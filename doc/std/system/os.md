@@ -98,6 +98,8 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`S_IFDIR`](#s_ifdir), [`S_IFREG`](#s_ifreg), [`S_IFLNK`](#s_iflnk) | |
 | [`SEEK_SET`](#seek_set) | seek whence |
 | [`SEEK_CUR`](#seek_cur), [`SEEK_END`](#seek_end) | |
+| [`THREAD_PRIORITY_NORMAL`](#thread_priority_normal) | thread priority levels |
+| [`THREAD_PRIORITY_BACKGROUND`](#thread_priority_background) | |
 | [`PROT_NONE`](#prot_none) | memory protection |
 | [`PROT_READ`](#prot_read), [`PROT_WRITE`](#prot_write), [`PROT_EXEC`](#prot_exec) | |
 | [`ADVISE_NORMAL`](#advise_normal) | memory advisory hints |
@@ -122,7 +124,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`sleep`](#sleep) | |
 | [`cpu_features`](#cpu_features) | a group a target does not claim has no member here, so naming one fails the build |
 | [`cpu_dit`](#cpu_dit) | a group a target does not claim has no member here, so naming one fails the build |
-| [`cpu_count`](#cpu_count), [`thread_affinity`](#thread_affinity), [`set_thread_affinity`](#set_thread_affinity), [`getcwd`](#getcwd) | |
+| [`cpu_count`](#cpu_count), [`thread_affinity`](#thread_affinity), [`set_thread_affinity`](#set_thread_affinity), [`thread_priority`](#thread_priority), [`set_thread_priority`](#set_thread_priority), [`getcwd`](#getcwd) | |
 | [`getcwd_native`](#getcwd_native) | getcwd(buf, size) in the host's native units, size counted in units, so a working directory whose path has no UTF-8 spelling is still reported |
 | [`getenv`](#getenv) | |
 | [`getenv_native`](#getenv_native) | getenv(name, buf, cap) in the host's native units, cap and the length counted in units, so a value with no UTF-8 spelling is still read |
@@ -1550,6 +1552,24 @@ Forwards [`std.system.os.shared.SEEK_END`](os/shared.md#constants).
 pub val SEEK_END: i32 = 2
 ```
 
+### THREAD_PRIORITY_NORMAL
+
+Forwards [`std.system.os.shared.THREAD_PRIORITY_NORMAL`](os/shared.md#constants).
+
+```mach
+pub val THREAD_PRIORITY_NORMAL:     u8 = 0
+```
+
+thread priority levels
+
+### THREAD_PRIORITY_BACKGROUND
+
+Forwards [`std.system.os.shared.THREAD_PRIORITY_BACKGROUND`](os/shared.md#constants).
+
+```mach
+pub val THREAD_PRIORITY_BACKGROUND: u8 = 1
+```
+
 ### PROT_NONE
 
 Forwards [`std.system.os.shared.PROT_NONE`](os/shared.md#constants).
@@ -2454,6 +2474,66 @@ pub fun set_thread_affinity(words: *u64, count: usize) i64
 Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.wasi`: [`std.system.os.wasi.set_thread_affinity`](os/wasi.md).
 
 pin the calling thread to the CPUs set in words
+
+### thread_priority
+
+Forwards the first of these whose condition holds, and they differ.
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.linux`: [`std.system.os.linux.thread_priority`](os/linux.md#thread_priority).
+
+```mach
+pub fun thread_priority() i64
+```
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.darwin`: [`std.system.os.darwin.thread_priority`](os/darwin.md#thread_priority).
+
+```mach
+pub fun thread_priority() i64
+```
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.windows`: [`std.system.os.windows.thread_priority`](os/windows.md#thread_priority).
+
+```mach
+pub fun thread_priority() i64
+```
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.wasi`: [`std.system.os.wasi.thread_priority`](os/wasi.md).
+
+the calling thread's priority level
+
+linux keeps nice per thread. getpriority returns 20 - nice so that no success
+is negative, and a nice of NICE_BACKGROUND or more reads as background
+
+### set_thread_priority
+
+Forwards the first of these whose condition holds, and they differ.
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.linux`: [`std.system.os.linux.set_thread_priority`](os/linux.md#set_thread_priority).
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.darwin`: [`std.system.os.darwin.set_thread_priority`](os/darwin.md#set_thread_priority).
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.windows`: [`std.system.os.windows.set_thread_priority`](os/windows.md#set_thread_priority).
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+Where `capability.HAS_THREADS` and `$mach.build.sys == $mach.sys.wasi`: [`std.system.os.wasi.set_thread_priority`](os/wasi.md).
+
+move the calling thread to a priority level by its nice
+
+a thread already at the level is left as it is, so a thread niced past
+NICE_BACKGROUND stays there. background sets nice NICE_BACKGROUND, which never
+needs a privilege. normal sets nice 0, which the kernel refuses with EPERM
+unless RLIMIT_NICE or CAP_SYS_NICE allows it
 
 ### getcwd
 

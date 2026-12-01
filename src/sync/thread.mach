@@ -45,6 +45,11 @@ $or {
     $error("std.sync.thread needs the pages and threads capabilities (std.system.capability.HAS_PAGES, HAS_THREADS)");
 }
 
+$if ($mach.build.sys == $mach.sys.linux) {
+    #[testing]
+    use std.system.os.linux;
+}
+
 pub val ERROR_INVALID:     i64 = -22;
 pub val ERROR_NO_MEMORY:   i64 = -12;
 pub val ERROR_UNSUPPORTED: i64 = -95;
@@ -88,24 +93,40 @@ val STATE_RUNNING:  i64 = 0;
 val STATE_FINISHED: i64 = 1;
 val STATE_DETACHED: i64 = 2;
 
+# how the scheduler weighs a thread against the others of its process
+#
+# there is no level above normal, since linux grants one only to a privileged
+# process. a level is a hint: each system maps it to its own scheduling knob
+# ---
+# normal:     the system's default for a thread nothing lowered
+# background: yields to every normal thread and still runs whenever a CPU would
+#             otherwise idle. linux nice 10, darwin qos utility, windows below normal
+pub tag Priority: u8 { normal; background; }
+
 # portable thread creation policy
 # ---
 # stack_reserve: virtual address space reserved for the stack, or 0 for default
 # stack_commit:  initial committed stack bytes, or 0 for the target default
 # name:          nil or a portable ASCII diagnostic name of at most 15 bytes
+# priority:      normal leaves the new thread where the system starts it, which on
+#                linux is the creating thread's nice and on darwin and windows
+#                the system default. background moves it there before f runs
 pub rec Config {
     stack_reserve: usize;
     stack_commit:  usize;
     name:          str;
+    priority:      Priority;
 }
 
 # initialize a thread configuration with portable defaults
 # ---
-# c: configuration to fill with the default reserve, no commit and no name
+# c: configuration to fill with the default reserve, no commit, no name and
+#    normal priority
 pub fun config_default(c: *Config) {
     c.stack_reserve = DEFAULT_STACK_RESERVE;
     c.stack_commit  = 0;
     c.name          = nil;
+    c.priority      = Priority.normal{};
 }
 
 # the most routines at_exit holds
@@ -144,6 +165,7 @@ rec Owner {
     reclaimable: i64;
     native:      usize;
     name:        [16]u8;
+    background:  bool;
 }
 
 fun destroy_arg(arg: *u8, destroy_addr: usize) {
@@ -160,6 +182,9 @@ fun owner_entry(arg: *u8) {
     val destroy_addr: usize    = o.destroy;
     atomic.store_word(?started, 1);
     exits_here = true;
+    # lowering a thread needs no privilege on any system, and spawn has returned,
+    # so a refusal here leaves the thread at the priority it inherited
+    if (o.background) { os.set_thread_priority(os.THREAD_PRIORITY_BACKGROUND); }
     entry(user_arg);
     destroy_arg(user_arg, destroy_addr);
     exits_run();
@@ -295,6 +320,7 @@ fun spawn_impl(f: fun(*u8), arg: *u8, destroy_addr: usize, c: *Config, t: *Threa
     o.reclaimable = 0;
     o.native      = 0;
     copy_name(?o.name[0], c.name);
+    o.background = sel c.priority.background;
 
     var reserve: usize = c.stack_reserve;
     if (reserve == 0) { reserve = DEFAULT_STACK_RESERVE; }
@@ -480,6 +506,39 @@ pub fun current_token() Token {
     val block: *os.ThreadBlock = os.thread_block();
     if (block != nil) { ret block::usize::i64; }
     ret TOKEN_FROM_ID | os.thread_current_id();
+}
+
+fun priority_level(p: Priority) u8 {
+    if (sel p.background) { ret os.THREAD_PRIORITY_BACKGROUND; }
+    ret os.THREAD_PRIORITY_NORMAL;
+}
+
+# move the calling thread to a priority, whether std started it or not
+#
+# a thread already at p is left as it is. going back to normal from background
+# raises the thread, which linux refuses with PERMISSION unless
+# RLIMIT_NICE or CAP_SYS_NICE allows it
+# ---
+# p:   the priority to run at
+# ret: ok, or the refusal
+pub fun set_current_priority(p: Priority) err[io_error.Error] {
+    val code: i64 = os.set_thread_priority(priority_level(p));
+    if (code < 0) { ret err[io_error.Error].err{os.error(code, io_error.OP_OPTION)}; }
+    ret err[io_error.Error].ok{};
+}
+
+# the calling thread's priority
+#
+# a thread something else lowered reads as background once it is at or below
+# the level background sets: linux nice 10 or more, darwin qos utility or
+# lower, windows below normal or lower
+# ---
+# ret: the priority, or the refusal
+pub fun current_priority() res[Priority, io_error.Error] {
+    val code: i64 = os.thread_priority();
+    if (code < 0)                                   { ret res[Priority, io_error.Error].err{os.error(code, io_error.OP_READ)}; }
+    if (code == os.THREAD_PRIORITY_BACKGROUND::i64) { ret res[Priority, io_error.Error].ok{Priority.background{}}; }
+    ret res[Priority, io_error.Error].ok{Priority.normal{}};
 }
 
 # a set of CPUs over words the caller owns
@@ -1019,6 +1078,91 @@ test thread__a_cpu_set_adds_finds_and_counts_cpus_in_index_order {
     if (!(sel opt_second.some && opt_second.some == 64)) { ret 7; }
     if (!(sel opt_third.some && opt_third.some == 130))  { ret 8; }
     if (!(sel opt_fourth.none))                          { ret 9; }
+    ret 0;
+}
+
+#[testing]
+rec PriorityProbe {
+    lower:   bool;
+    level:   i64;
+    lowered: i64;
+    nice:    i64;
+}
+
+# the calling thread's nice through getpriority, on linux only, else 0
+#[testing]
+fun probe_nice() i64 {
+    $if ($mach.build.sys == $mach.sys.linux) {
+        var number: usize = 141;
+        $if ($mach.build.arch == $mach.arch.x86_64) { number = 140; }
+        val got: i64 = linux.syscall2(number, 0, os.thread_current_id()::usize);
+        if (got < 0) { ret -100; }
+        ret 20 - got;
+    }
+    $or {
+        ret 0;
+    }
+}
+
+# record the thread's priority as it starts, then optionally lower it by hand
+#[testing]
+fun priority_worker(arg: *u8) {
+    val probe: *PriorityProbe = arg::*PriorityProbe;
+    probe.level = os.thread_priority();
+    probe.nice  = probe_nice();
+    if (probe.lower) {
+        val err_set: err[io_error.Error] = set_current_priority(Priority.background{});
+        probe.lowered = -1;
+        if (sel err_set.ok) {
+            val now: res[Priority, io_error.Error] = current_priority();
+            if (sel now.ok && sel now.ok.background) { probe.lowered = 1; }
+        }
+    }
+}
+
+#[testing]
+fun run_priority_probe(c: *Config, probe: *PriorityProbe) bool {
+    var t: Thread;
+    if (!done(spawn_with_config(priority_worker, probe::*u8, c, ?t))) { ret false; }
+    ret done(join(?t));
+}
+
+test thread__a_background_config_lowers_the_thread_before_it_runs {
+    var c: Config;
+    config_default(?c);
+    c.priority = Priority.background{};
+    var probe: PriorityProbe;
+    if (!run_priority_probe(?c, ?probe))                   { ret 1; }
+    if (probe.level != os.THREAD_PRIORITY_BACKGROUND::i64) { ret 2; }
+    $if ($mach.build.sys == $mach.sys.linux) {
+        if (probe.nice < 10) { ret 3; }
+    }
+    ret 0;
+}
+
+# linux starts a thread at its creator's nice, darwin and windows at their own default
+test thread__a_zeroed_or_default_config_leaves_the_priority_where_the_system_starts_it {
+    var zeroed: Config;
+    var probe:  PriorityProbe;
+    if (!run_priority_probe(?zeroed, ?probe)) { ret 1; }
+    var c: Config;
+    config_default(?c);
+    var defaulted: PriorityProbe;
+    if (!run_priority_probe(?c, ?defaulted))               { ret 2; }
+    if (probe.level < 0 || probe.level != defaulted.level) { ret 3; }
+    $if ($mach.build.sys == $mach.sys.linux) {
+        if (probe.level != os.thread_priority() || probe.nice != probe_nice()) { ret 4; }
+        if (defaulted.nice != probe.nice)                                      { ret 5; }
+    }
+    ret 0;
+}
+
+test thread__set_current_priority_lowers_the_calling_thread {
+    var c: Config;
+    config_default(?c);
+    var probe: PriorityProbe = PriorityProbe{lower: true};
+    if (!run_priority_probe(?c, ?probe)) { ret 1; }
+    if (probe.lowered != 1)              { ret 2; }
     ret 0;
 }
 
