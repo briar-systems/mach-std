@@ -155,6 +155,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`cpu_count`](#cpu_count) | the number of CPUs available to this process |
 | [`thread_affinity`](#thread_affinity) | read the calling thread's CPU affinity |
 | [`set_thread_affinity`](#set_thread_affinity) | pin the calling thread to the CPUs set in words |
+| [`thread_priority`](#thread_priority) | the calling thread's priority level |
+| [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its nice |
 | [`getcwd`](#getcwd) | get the current working directory |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
@@ -2043,6 +2045,39 @@ pin the calling thread to the CPUs set in words
 | `words` | mask words, CPU i is bit i % 64 of words[i / 64] |
 | `count` | number of mask words |
 | **returns** | 0, EINVAL for an empty or disallowed set, or the native refusal |
+
+### thread_priority
+
+```mach
+pub fun thread_priority() i64
+```
+
+the calling thread's priority level
+
+linux keeps nice per thread. getpriority returns 20 - nice so that no success
+is negative, and a nice of NICE_BACKGROUND or more reads as background
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND, or the native refusal |
+
+### set_thread_priority
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+move the calling thread to a priority level by its nice
+
+a thread already at the level is left as it is, so a thread niced past
+NICE_BACKGROUND stays there. background sets nice NICE_BACKGROUND, which never
+needs a privilege. normal sets nice 0, which the kernel refuses with EPERM
+unless RLIMIT_NICE or CAP_SYS_NICE allows it
+
+| Parameter | |
+| :--- | :--- |
+| `level` | THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND |
+| **returns** | 0, EINVAL for another level, or the native refusal |
 
 ### getcwd
 

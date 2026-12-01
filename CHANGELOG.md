@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.5.0] - 2026-12-01
+
+### Added
+
+- `std.sync.thread` has a portable `Priority` (`normal`, `background`), a `priority` field on `Config` that a started thread applies before its entry runs, and `set_current_priority` and `current_priority` for the calling thread, whoever started it. A background thread yields to every normal thread and still runs whenever a CPU would otherwise idle: linux nice 10 through `setpriority` on the thread's id, darwin qos utility and windows below normal. A zeroed or `config_default` config is `normal` and leaves the thread where the system starts it, so existing callers are unchanged. `worker_pool.make_with_config` passes the priority to every worker. The OS contract gains `thread_priority` and `set_thread_priority` (#1190).
+
 ## [10.4.0] - 2026-12-01
 
 ### Added

@@ -176,6 +176,8 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`pthread_setname_np`](#pthread_setname_np) | name the calling thread |
 | [`pthread_getname_np`](#pthread_getname_np) | read a thread's name |
 | [`pthread_self`](#pthread_self) | the calling thread |
+| [`pthread_set_qos_class_self_np`](#pthread_set_qos_class_self_np) | move the calling thread to a quality-of-service class |
+| [`qos_class_self`](#qos_class_self) | the calling thread's quality-of-service class |
 | [`pthread_threadid_np`](#pthread_threadid_np) | a thread's system-wide unique id |
 | [`pthread_get_stackaddr_np`](#pthread_get_stackaddr_np) | the top of thread's stack, its highest address plus one |
 | [`pthread_get_stacksize_np`](#pthread_get_stacksize_np) | the size of a thread's stack |
@@ -1482,6 +1484,34 @@ the calling thread
 | Parameter | |
 | :--- | :--- |
 | **returns** | its pthread handle |
+
+### pthread_set_qos_class_self_np
+
+```mach
+#[library("libsystem")]
+pub ext fun pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) i32
+```
+
+move the calling thread to a quality-of-service class
+
+| Parameter | |
+| :--- | :--- |
+| `qos_class` | the class, QOS_CLASS_* in sys/qos.h |
+| `relative_priority` | offset within the class, 0 or negative |
+| **returns** | 0, or an errno value |
+
+### qos_class_self
+
+```mach
+#[library("libsystem")]
+pub ext fun qos_class_self() u32
+```
+
+the calling thread's quality-of-service class
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the class, QOS_CLASS_UNSPECIFIED when none was set |
 
 ### pthread_threadid_np
 

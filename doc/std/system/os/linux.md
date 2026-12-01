@@ -34,7 +34,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | [`terminate`](#terminate) | process |
 | [`abort`](#abort), [`terminate_child`](#terminate_child), [`setpgid`](#setpgid), [`getpgid`](#getpgid), [`terminate_group`](#terminate_group), [`kill_group`](#kill_group), [`probe_group`](#probe_group), [`process_watch`](#process_watch), [`process_unwatch`](#process_unwatch), [`spawn`](#spawn), [`spawn_grouped`](#spawn_grouped), [`spawn_in`](#spawn_in), [`spawn_redirected`](#spawn_redirected), [`spawn_redirected_grouped`](#spawn_redirected_grouped), [`spawn_redirected_in`](#spawn_redirected_in), [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | |
 | [`spawn_native`](#spawn_native) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
-| [`spawn_in_native`](#spawn_in_native), [`spawn_redirected_native`](#spawn_redirected_native), [`spawn_redirected_in_native`](#spawn_redirected_in_native), [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native), [`getpid`](#getpid), [`running_under_user_emulation`](#running_under_user_emulation), [`pipe`](#pipe), [`ignore_sigpipe`](#ignore_sigpipe), [`sleep`](#sleep), [`cpu_count`](#cpu_count), [`cpu_features`](#cpu_features), [`cpu_dit`](#cpu_dit), [`thread_affinity`](#thread_affinity), [`set_thread_affinity`](#set_thread_affinity), [`getcwd`](#getcwd), [`getcwd_native`](#getcwd_native), [`getenv`](#getenv), [`environ`](#environ) | |
+| [`spawn_in_native`](#spawn_in_native), [`spawn_redirected_native`](#spawn_redirected_native), [`spawn_redirected_in_native`](#spawn_redirected_in_native), [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native), [`getpid`](#getpid), [`running_under_user_emulation`](#running_under_user_emulation), [`pipe`](#pipe), [`ignore_sigpipe`](#ignore_sigpipe), [`sleep`](#sleep), [`cpu_count`](#cpu_count), [`cpu_features`](#cpu_features), [`cpu_dit`](#cpu_dit), [`thread_affinity`](#thread_affinity), [`set_thread_affinity`](#set_thread_affinity), [`thread_priority`](#thread_priority), [`set_thread_priority`](#set_thread_priority), [`getcwd`](#getcwd), [`getcwd_native`](#getcwd_native), [`getenv`](#getenv), [`environ`](#environ) | |
 | [`getenv_native`](#getenv_native) | the environment is the bytes the kernel passed, so its native reads are the reads themselves |
 | [`environ_native`](#environ_native), [`temp_dir`](#temp_dir), [`fork`](#fork), [`vfork`](#vfork), [`exec`](#exec), [`wait`](#wait), [`wait_pid`](#wait_pid), [`ProcessStatus`](#processstatus), [`FileLimit`](#filelimit), [`MemoryLimit`](#memorylimit), [`LIMIT_UNLIMITED`](#limit_unlimited), [`open_file_limit`](#open_file_limit), [`set_open_file_limit`](#set_open_file_limit), [`locked_memory_limit`](#locked_memory_limit), [`ProcessWaitError`](#processwaiterror), [`WaitResult`](#waitresult), [`PROCESS_OP_WAIT`](#process_op_wait), [`PROCESS_OP_STATUS`](#process_op_status), [`PROCESS_OP_CLOSE`](#process_op_close), [`PROCESS_OP_SPAWN`](#process_op_spawn), [`PROCESS_OP_READ`](#process_op_read), [`PROCESS_OP_PIPE`](#process_op_pipe), [`PROCESS_OP_TERMINATE`](#process_op_terminate), [`PROCESS_EXITED`](#process_exited), [`PROCESS_SIGNALED`](#process_signaled), [`PROCESS_STOPPED`](#process_stopped), [`PROCESS_CONTINUED`](#process_continued) | |
 | [`AF_INET`](#af_inet) | sockets |
@@ -2696,6 +2696,44 @@ pub fun set_thread_affinity(words: *u64, count: usize) i64
 ```
 
 pin the calling thread to the CPUs set in words
+
+### thread_priority
+
+Forwards the first of these whose condition holds:
+
+- [`std.system.os.linux.x86_64.thread_priority`](linux/x86_64.md#thread_priority), where `$mach.build.arch == $mach.arch.x86_64`
+- [`std.system.os.linux.aarch64.thread_priority`](linux/aarch64.md#thread_priority), where `$mach.build.arch == $mach.arch.aarch64`
+- [`std.system.os.linux.riscv64.thread_priority`](linux/riscv64.md#thread_priority), where `$mach.build.arch == $mach.arch.riscv64`
+- [`std.system.os.linux.riscv32.thread_priority`](linux/riscv32.md#thread_priority), where `$mach.build.arch == $mach.arch.riscv32`
+
+```mach
+pub fun thread_priority() i64
+```
+
+the calling thread's priority level
+
+linux keeps nice per thread. getpriority returns 20 - nice so that no success
+is negative, and a nice of NICE_BACKGROUND or more reads as background
+
+### set_thread_priority
+
+Forwards the first of these whose condition holds:
+
+- [`std.system.os.linux.x86_64.set_thread_priority`](linux/x86_64.md#set_thread_priority), where `$mach.build.arch == $mach.arch.x86_64`
+- [`std.system.os.linux.aarch64.set_thread_priority`](linux/aarch64.md#set_thread_priority), where `$mach.build.arch == $mach.arch.aarch64`
+- [`std.system.os.linux.riscv64.set_thread_priority`](linux/riscv64.md#set_thread_priority), where `$mach.build.arch == $mach.arch.riscv64`
+- [`std.system.os.linux.riscv32.set_thread_priority`](linux/riscv32.md#set_thread_priority), where `$mach.build.arch == $mach.arch.riscv32`
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+move the calling thread to a priority level by its nice
+
+a thread already at the level is left as it is, so a thread niced past
+NICE_BACKGROUND stays there. background sets nice NICE_BACKGROUND, which never
+needs a privilege. normal sets nice 0, which the kernel refuses with EPERM
+unless RLIMIT_NICE or CAP_SYS_NICE allows it
 
 ### getcwd
 
