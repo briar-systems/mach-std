@@ -146,7 +146,7 @@ process. a level is a hint: each system maps it to its own scheduling knob
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `normal` |  | the system's default, what a thread std did not configure inherits |
+| `normal` |  | the system's default for a thread nothing lowered |
 | `background` |  | yields to every normal thread and still runs whenever a CPU would otherwise idle. linux nice 10, darwin qos utility, windows below normal |
 
 ### set_current_priority
@@ -200,7 +200,7 @@ portable thread creation policy
 | `stack_reserve` | `usize` | virtual address space reserved for the stack, or 0 for default |
 | `stack_commit` | `usize` | initial committed stack bytes, or 0 for the target default |
 | `name` | `str` | nil or a portable ASCII diagnostic name of at most 15 bytes |
-| `priority` | `Priority` | normal leaves the new thread as it inherits it, background moves it there before f runs |
+| `priority` | `Priority` | normal leaves the new thread where the system starts it, which on linux is the creating thread's nice and on darwin and windows the system default. background moves it there before f runs |
 
 ### config_default
 
