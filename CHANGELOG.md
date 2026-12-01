@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.4.0] - 2026-12-01
+
+### Added
+
+- `std.math.float` declares mirl's float operations for `f32` and `f64` as `#[intrinsic("mirl", "ir", ...)]`: `sqrt`, `floor`, `ceil`, `trunc`, `round_even` (to nearest, ties to even), `abs`, `copysign`, `fma` (one rounding), `minimum` and `maximum` (IEEE 754 minimum and maximum, a nan when either operand is one) and `minimum_number` and `maximum_number` (the other operand when exactly one is a nan), as `sqrt_f64`, `floor_f32` and so on. Each call is the target's instruction where it has one (#1186).
+- `std.simd.floats` declares the same twelve lanewise on `f32x4` and `f64x2` (#1186).
+
+### Changed
+
+- **Breaking:** std requires mach 7.7 (`mach = "^7.7"`) and no longer builds with mach 7.3 through 7.6, since mach 7.7 is the first to admit the float operations as intrinsics (#1186).
+- `sqrt_f32` is mirl's square root in place of a bit-seed estimate and five Newton steps, so it gives the IEEE square root, -0 for -0 and a nan for a negative argument. `rsqrt_f32` divides 1 by it, and `asin_f32` and `acos_f32` take the `f64` square root (#1186).
+
 ## [10.3.0] - 2026-11-28
 
 ### Changed
