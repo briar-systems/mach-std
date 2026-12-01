@@ -10,7 +10,7 @@ The directory's root module is [`std.math`](../math.md).
 | :--- | :--- |
 | [`bignum`](bignum.md) | fixed-capacity big integer |
 | [`bits`](bits.md) | bit manipulation utilities |
-| [`float`](float.md) | scalar floating-point math: roots and transcendentals in plain Mach |
+| [`float`](float.md) | scalar floating-point math: roots, roundings, the sign, bounds and transcendentals |
 | [`ieee`](ieee.md) | ieee 754 binary interchange formats as data |
 
 | Directory | |
