@@ -49,6 +49,8 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`PUBLICATION_RETAIN_REPLACE`](#constants), [`PUBLICATION_READ_RETAIN_REPLACE`](#constants) | |
 | [`SEEK_SET`](#constants) | seek whence |
 | [`SEEK_CUR`](#constants), [`SEEK_END`](#constants) | |
+| [`THREAD_PRIORITY_NORMAL`](#constants) | thread priority levels, as thread_priority reports and set_thread_priority takes them |
+| [`THREAD_PRIORITY_BACKGROUND`](#constants) | |
 | [`PROT_NONE`](#constants) | memory protection flags |
 | [`PROT_READ`](#constants), [`PROT_WRITE`](#constants), [`PROT_EXEC`](#constants) | |
 | [`ADVISE_NORMAL`](#constants) | memory advisory hints |
@@ -380,6 +382,8 @@ getenv's truncation contract
 | `SEEK_SET` | `i32` | `0` | seek whence |
 | `SEEK_CUR` | `i32` | `1` |  |
 | `SEEK_END` | `i32` | `2` |  |
+| `THREAD_PRIORITY_NORMAL` | `u8` | `0` | thread priority levels, as thread_priority reports and set_thread_priority takes them |
+| `THREAD_PRIORITY_BACKGROUND` | `u8` | `1` |  |
 | `PROT_NONE` | `u32` | `0b000` | memory protection flags |
 | `PROT_READ` | `u32` | `0b001` |  |
 | `PROT_WRITE` | `u32` | `0b010` |  |

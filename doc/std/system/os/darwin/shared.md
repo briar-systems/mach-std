@@ -116,6 +116,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`cpu_dit`](#cpu_dit) | whether the processor provides the data-independent-timing mode |
 | [`thread_affinity`](#thread_affinity) | darwin has no hard CPU affinity: THREAD_AFFINITY_POLICY is a scheduling hint over tags, not a CPU set, so neither affinity primitive is offered |
 | [`set_thread_affinity`](#set_thread_affinity) | darwin has no hard CPU affinity, so a thread cannot be pinned |
+| [`thread_priority`](#thread_priority) | the calling thread's priority level |
+| [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its qos class |
 | [`getcwd`](#getcwd) | get the current working directory |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
@@ -1521,6 +1523,37 @@ darwin has no hard CPU affinity, so a thread cannot be pinned
 | Parameter | |
 | :--- | :--- |
 | **returns** | ENOTSUP |
+
+### thread_priority
+
+```mach
+pub fun thread_priority() i64
+```
+
+the calling thread's priority level
+
+a qos class of utility or below (background) reads as background, anything
+else, unspecified included, as normal
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND |
+
+### set_thread_priority
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+move the calling thread to a priority level by its qos class
+
+a thread already at the level is left as it is. background is utility,
+normal is default
+
+| Parameter | |
+| :--- | :--- |
+| `level` | THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND |
+| **returns** | 0, EINVAL for another level, or pthread_set_qos_class_self_np's negated error |
 
 ### getcwd
 

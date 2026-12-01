@@ -151,6 +151,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`cpu_dit`](#cpu_dit) | windows offers no way to set the data-independent-timing mode |
 | [`thread_affinity`](#thread_affinity) | read the calling thread's CPU affinity, as global CPU indices |
 | [`set_thread_affinity`](#set_thread_affinity) | pin the calling thread to the CPUs set in words |
+| [`thread_priority`](#thread_priority) | the calling thread's priority level |
+| [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its thread priority |
 | [`getcwd`](#getcwd) | get the current working directory |
 | [`getcwd_native`](#getcwd_native) | getcwd in UTF-16 units, as the W API gives the path: a directory whose path holds an unpaired surrogate is reported as it is |
 | [`getenv`](#getenv) | look up an environment variable by name |
@@ -1789,6 +1791,36 @@ single group's mask. a set spanning groups is refused rather than truncated.
 | `words` | mask words, CPU i is bit i % 64 of words[i / 64] |
 | `count` | number of mask words |
 | **returns** | 0, EINVAL for an empty set or an inactive CPU, ENOTSUP for a set spanning groups, or the native refusal |
+
+### thread_priority
+
+```mach
+pub fun thread_priority() i64
+```
+
+the calling thread's priority level
+
+a thread priority below normal reads as background, anything else as normal
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND, or the native refusal |
+
+### set_thread_priority
+
+```mach
+pub fun set_thread_priority(level: u8) i64
+```
+
+move the calling thread to a priority level by its thread priority
+
+a thread already at the level is left as it is. background is below normal,
+normal is normal
+
+| Parameter | |
+| :--- | :--- |
+| `level` | THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND |
+| **returns** | 0, EINVAL for another level, or the native refusal |
 
 ### getcwd
 

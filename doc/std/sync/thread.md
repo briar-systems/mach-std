@@ -37,6 +37,7 @@ Uses types from [`std.io.error`](../io/error.md).
 | :--- | :--- | :--- |
 | [`ThreadError`](#threaderror) | `tag` | a refused thread operation |
 | [`Operation`](#operation) | `def` |  |
+| [`Priority`](#priority) | `tag` | how the scheduler weighs a thread against the others of its process |
 | [`Config`](#config) | `rec` | portable thread creation policy |
 | [`Thread`](#thread) | `rec` | handle to a spawned thread |
 | [`Token`](#token) | `def` | the calling thread's identity, as current_token returns it |
@@ -45,6 +46,11 @@ Uses types from [`std.io.error`](../io/error.md).
 | On `ThreadError` | |
 | :--- | :--- |
 | [`code`](#code) | the portable status code of an error, for diagnostics that keep an i64 |
+
+| On `Priority` | |
+| :--- | :--- |
+| [`set_current_priority`](#set_current_priority) | move the calling thread to a priority, whether std started it or not |
+| [`current_priority`](#current_priority) | the calling thread's priority |
 
 | On `Config` | |
 | :--- | :--- |
@@ -127,6 +133,55 @@ the portable status code of an error, for diagnostics that keep an i64
 pub def Operation: err[ThreadError]
 ```
 
+## Priority
+
+```mach
+pub tag Priority: u8 { normal; background; }
+```
+
+how the scheduler weighs a thread against the others of its process
+
+there is no level above normal, since linux grants one only to a privileged
+process. a level is a hint: each system maps it to its own scheduling knob
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `normal` |  | the system's default, what a thread std did not configure inherits |
+| `background` |  | yields to every normal thread and still runs whenever a CPU would otherwise idle. linux nice 10, darwin qos utility, windows below normal |
+
+### set_current_priority
+
+```mach
+pub fun set_current_priority(p: Priority) err[std.io.error.Error]
+```
+
+move the calling thread to a priority, whether std started it or not
+
+a thread already at p is left as it is. going back to normal from background
+raises the thread, which linux refuses with PERMISSION unless
+RLIMIT_NICE or CAP_SYS_NICE allows it
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the priority to run at |
+| **returns** | ok, or the refusal |
+
+### current_priority
+
+```mach
+pub fun current_priority() res[Priority, std.io.error.Error]
+```
+
+the calling thread's priority
+
+a thread something else lowered reads as background once it is at or below
+the level background sets: linux nice 10 or more, darwin qos utility or
+lower, windows below normal or lower
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the priority, or the refusal |
+
 ## Config
 
 ```mach
@@ -134,6 +189,7 @@ pub rec Config {
     stack_reserve: usize;
     stack_commit:  usize;
     name:          str;
+    priority:      Priority;
 }
 ```
 
@@ -144,6 +200,7 @@ portable thread creation policy
 | `stack_reserve` | `usize` | virtual address space reserved for the stack, or 0 for default |
 | `stack_commit` | `usize` | initial committed stack bytes, or 0 for the target default |
 | `name` | `str` | nil or a portable ASCII diagnostic name of at most 15 bytes |
+| `priority` | `Priority` | normal leaves the new thread as it inherits it, background moves it there before f runs |
 
 ### config_default
 
@@ -155,7 +212,7 @@ initialize a thread configuration with portable defaults
 
 | Parameter | |
 | :--- | :--- |
-| `c` | configuration to fill with the default reserve, no commit and no name |
+| `c` | configuration to fill with the default reserve, no commit, no name and normal priority |
 
 ### spawn_with_config
 
