@@ -21,6 +21,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`get_native`](#get_native) | get in the host's native units: name and value are std.runtime.native units and cap and the length count units, so a value with no UTF-8 spelling, which get refuses, is read as it is |
 | [`value`](#value) | read an environment variable into a freshly allocated string |
 | [`current_dir`](#current_dir) | read the current working directory into a freshly allocated string |
+| [`executable_path`](#executable_path) | read the absolute path of the running executable into a freshly allocated string |
 | [`environ`](#environ) | the environment in UTF-8, one projection of environ_native |
 
 | On `Listed` | |
@@ -161,6 +162,27 @@ the path is longer; a path that grew again between the reads is `changed`.
 | :--- | :--- |
 | `a` | allocator for the result |
 | **returns** | the owned working directory path, or the native or allocation failure |
+
+### executable_path
+
+```mach
+pub fun executable_path(a: *std.allocator.Allocator) res[OwnedString, EnvError]
+```
+
+read the absolute path of the running executable into a freshly allocated
+string
+
+the path the platform loaded this process from, so files installed beside
+the executable are found whatever the working directory is. linux and darwin
+report it with symlinks resolved, windows as the loader recorded it. probes
+with a stack buffer, then retries with an allocation that doubles until the
+path fits, so a long path is read whole and never truncated. wasi has no
+executable path and reports the native ENOTSUP
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| **returns** | the owned executable path, or the native or allocation failure |
 
 ### environ
 

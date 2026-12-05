@@ -34,7 +34,9 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | [`terminate`](#terminate) | process |
 | [`abort`](#abort), [`terminate_child`](#terminate_child), [`setpgid`](#setpgid), [`getpgid`](#getpgid), [`terminate_group`](#terminate_group), [`kill_group`](#kill_group), [`probe_group`](#probe_group), [`process_watch`](#process_watch), [`process_unwatch`](#process_unwatch), [`spawn`](#spawn), [`spawn_grouped`](#spawn_grouped), [`spawn_in`](#spawn_in), [`spawn_redirected`](#spawn_redirected), [`spawn_redirected_grouped`](#spawn_redirected_grouped), [`spawn_redirected_in`](#spawn_redirected_in), [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | |
 | [`spawn_native`](#spawn_native) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
-| [`spawn_in_native`](#spawn_in_native), [`spawn_redirected_native`](#spawn_redirected_native), [`spawn_redirected_in_native`](#spawn_redirected_in_native), [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native), [`getpid`](#getpid), [`running_under_user_emulation`](#running_under_user_emulation), [`pipe`](#pipe), [`ignore_sigpipe`](#ignore_sigpipe), [`sleep`](#sleep), [`cpu_count`](#cpu_count), [`cpu_features`](#cpu_features), [`cpu_dit`](#cpu_dit), [`thread_affinity`](#thread_affinity), [`set_thread_affinity`](#set_thread_affinity), [`thread_priority`](#thread_priority), [`set_thread_priority`](#set_thread_priority), [`getcwd`](#getcwd), [`getcwd_native`](#getcwd_native), [`getenv`](#getenv), [`environ`](#environ) | |
+| [`spawn_in_native`](#spawn_in_native), [`spawn_redirected_native`](#spawn_redirected_native), [`spawn_redirected_in_native`](#spawn_redirected_in_native), [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native), [`getpid`](#getpid), [`running_under_user_emulation`](#running_under_user_emulation), [`pipe`](#pipe), [`ignore_sigpipe`](#ignore_sigpipe), [`sleep`](#sleep), [`cpu_count`](#cpu_count), [`cpu_features`](#cpu_features), [`cpu_dit`](#cpu_dit), [`thread_affinity`](#thread_affinity), [`set_thread_affinity`](#set_thread_affinity), [`thread_priority`](#thread_priority), [`set_thread_priority`](#set_thread_priority), [`getcwd`](#getcwd), [`getcwd_native`](#getcwd_native), [`executable_path`](#executable_path) | |
+| [`executable_path_native`](#executable_path_native) | the path is bytes, so its native read is the read itself |
+| [`getenv`](#getenv), [`environ`](#environ) | |
 | [`getenv_native`](#getenv_native) | the environment is the bytes the kernel passed, so its native reads are the reads themselves |
 | [`environ_native`](#environ_native), [`temp_dir`](#temp_dir), [`fork`](#fork), [`vfork`](#vfork), [`exec`](#exec), [`wait`](#wait), [`wait_pid`](#wait_pid), [`ProcessStatus`](#processstatus), [`FileLimit`](#filelimit), [`MemoryLimit`](#memorylimit), [`LIMIT_UNLIMITED`](#limit_unlimited), [`open_file_limit`](#open_file_limit), [`set_open_file_limit`](#set_open_file_limit), [`locked_memory_limit`](#locked_memory_limit), [`ProcessWaitError`](#processwaiterror), [`WaitResult`](#waitresult), [`PROCESS_OP_WAIT`](#process_op_wait), [`PROCESS_OP_STATUS`](#process_op_status), [`PROCESS_OP_CLOSE`](#process_op_close), [`PROCESS_OP_SPAWN`](#process_op_spawn), [`PROCESS_OP_READ`](#process_op_read), [`PROCESS_OP_PIPE`](#process_op_pipe), [`PROCESS_OP_TERMINATE`](#process_op_terminate), [`PROCESS_EXITED`](#process_exited), [`PROCESS_SIGNALED`](#process_signaled), [`PROCESS_STOPPED`](#process_stopped), [`PROCESS_CONTINUED`](#process_continued) | |
 | [`AF_INET`](#af_inet) | sockets |
@@ -2772,6 +2774,42 @@ get the current working directory
 the raw syscall returns the length INCLUDING the terminator; this layer
 reports the path length the way darwin and windows do, so "length of path"
 means one thing across the three backends (#432).
+
+### executable_path
+
+Forwards the first of these whose condition holds:
+
+- [`std.system.os.linux.x86_64.executable_path`](linux/x86_64.md#executable_path), where `$mach.build.arch == $mach.arch.x86_64`
+- [`std.system.os.linux.aarch64.executable_path`](linux/aarch64.md#executable_path), where `$mach.build.arch == $mach.arch.aarch64`
+- [`std.system.os.linux.riscv64.executable_path`](linux/riscv64.md#executable_path), where `$mach.build.arch == $mach.arch.riscv64`
+- [`std.system.os.linux.riscv32.executable_path`](linux/riscv32.md#executable_path), where `$mach.build.arch == $mach.arch.riscv32`
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+get the absolute path of the running executable
+
+readlinkat on /proc/self/exe, which the kernel resolves to the executable's
+absolute path with symlinks resolved. it writes no terminator and truncates
+silently, so a read that fills the buffer is reported as ERANGE, as getcwd
+reports a path that does not fit. a deleted executable reads with the
+kernel's " (deleted)" suffix
+
+### executable_path_native
+
+Forwards the first of these whose condition holds:
+
+- [`std.system.os.linux.x86_64.executable_path`](linux/x86_64.md#executable_path), where `$mach.build.arch == $mach.arch.x86_64`
+- [`std.system.os.linux.aarch64.executable_path`](linux/aarch64.md#executable_path), where `$mach.build.arch == $mach.arch.aarch64`
+- [`std.system.os.linux.riscv64.executable_path`](linux/riscv64.md#executable_path), where `$mach.build.arch == $mach.arch.riscv64`
+- [`std.system.os.linux.riscv32.executable_path`](linux/riscv32.md#executable_path), where `$mach.build.arch == $mach.arch.riscv32`
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+the path is bytes, so its native read is the read itself
 
 ### getenv
 

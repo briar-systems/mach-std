@@ -150,6 +150,8 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`mkdirat`](#mkdirat) | create a directory relative to a directory |
 | [`faccessat`](#faccessat) | check access to a path relative to a directory |
 | [`getcwd`](#getcwd) | `getcwd(3)` replaces the open(".") + fcntl(F_GETPATH) dance the raw-syscall backend needed |
+| [`ns_get_executable_path`](#ns_get_executable_path) | the path the running executable was loaded by, as dyld recorded it: it may be relative or pass through symlinks |
+| [`realpath`](#realpath) | the absolute path a path names, every symlink, `.` and `..` resolved |
 | [`pipe`](#pipe) | create a unidirectional pipe |
 | [`socket`](#socket) | create a socket |
 | [`bind`](#bind) | bind a socket to a local address |
@@ -216,7 +218,9 @@ Uses types from [`std.system.os.shared`](../shared.md).
 
 | Constants | |
 | :--- | :--- |
-| [`F_DUPFD_CLOEXEC`](#constants), [`MSG_PEEK`](#constants), [`MSG_DONTWAIT`](#constants), [`MSG_TRUNC`](#constants), [`MSG_CTRUNC`](#constants), [`TCSAFLUSH`](#constants), [`TCIFLUSH`](#constants), [`ICANON`](#constants), [`ECHO`](#constants), [`VMIN`](#constants), [`VTIME`](#constants) | |
+| [`F_DUPFD_CLOEXEC`](#constants) | |
+| [`REALPATH_MAX`](#constants) | the most bytes realpath writes, the terminator included (PATH_MAX) |
+| [`MSG_PEEK`](#constants), [`MSG_DONTWAIT`](#constants), [`MSG_TRUNC`](#constants), [`MSG_CTRUNC`](#constants), [`TCSAFLUSH`](#constants), [`TCIFLUSH`](#constants), [`ICANON`](#constants), [`ECHO`](#constants), [`VMIN`](#constants), [`VTIME`](#constants) | |
 | [`PTHREAD_MUTEX_BYTES`](#constants) | opaque pthread object sizes, from \<sys/_pthread/_pthread_types.h> on LP64 |
 | [`PTHREAD_COND_BYTES`](#constants), [`PTHREAD_ATTR_BYTES`](#constants), [`PTHREAD_ONCE_BYTES`](#constants) | |
 | [`PTHREAD_CREATE_JOINABLE`](#constants) | pthread_attr_setdetachstate states (\<pthread.h>) |
@@ -1065,6 +1069,50 @@ by the callee instead of being defended against afterwards.
 | Parameter | |
 | :--- | :--- |
 | **returns** | `buf` on success, or nil with errno set (ERANGE when size is too small) |
+
+### ns_get_executable_path
+
+```mach
+#[library("libsystem")]
+#[symbol("_NSGetExecutablePath")]
+pub ext fun ns_get_executable_path(buf: *u8, bufsize: *u32) i32
+```
+
+the path the running executable was loaded by, as dyld recorded it: it may be
+relative or pass through symlinks
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | destination buffer |
+| `bufsize` | its capacity in bytes, the terminator included; set to the capacity needed when it is too small |
+| **returns** | 0, or -1 when the path does not fit |
+
+### realpath
+
+Declared by the first of these arms whose condition holds.
+
+Where `$mach.build.arch == $mach.arch.x86_64`:
+
+```mach
+#[library("libsystem")]
+#[symbol("realpath$DARWIN_EXTSN")]
+pub ext fun realpath(path: *u8, resolved: *u8) *u8
+```
+
+Otherwise:
+
+```mach
+#[library("libsystem")]
+pub ext fun realpath(path: *u8, resolved: *u8) *u8
+```
+
+the absolute path a path names, every symlink, `.` and `..` resolved
+
+| Parameter | |
+| :--- | :--- |
+| `path` | null-terminated path |
+| `resolved` | receives the result, REALPATH_MAX bytes |
+| **returns** | resolved, or nil with errno set |
 
 ### pipe
 
@@ -2004,6 +2052,7 @@ create a kernel event queue
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `F_DUPFD_CLOEXEC` | `i32` | `67` |  |
+| `REALPATH_MAX` | `usize` | `1024` | the most bytes realpath writes, the terminator included (PATH_MAX) |
 | `MSG_PEEK` | `i32` | `0x2` |  |
 | `MSG_DONTWAIT` | `i32` | `0x80` |  |
 | `MSG_TRUNC` | `i32` | `0x10` |  |

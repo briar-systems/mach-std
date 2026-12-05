@@ -129,6 +129,8 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`getenv`](#getenv) | |
 | [`getenv_native`](#getenv_native) | getenv(name, buf, cap) in the host's native units, cap and the length counted in units, so a value with no UTF-8 spelling is still read |
 | [`environ_native`](#environ_native) | the environment as the host holds it: a nil-terminated array of nul-terminated NAME=value entries in native units, captured once and kept for the life of the process, or nil when it cannot be read |
+| [`executable_path`](#executable_path) | the absolute path of the running executable under getcwd's contract: the length excluding the terminator, or ERANGE when it does not fit |
+| [`executable_path_native`](#executable_path_native) | executable_path(buf, size) in the host's native units, size counted in units, so a path with no UTF-8 spelling is still reported |
 | [`WNOHANG`](#wnohang), [`wait`](#wait), [`wait_pid`](#wait_pid), [`ProcessStatus`](#processstatus), [`FileLimit`](#filelimit), [`MemoryLimit`](#memorylimit), [`LIMIT_UNLIMITED`](#limit_unlimited), [`open_file_limit`](#open_file_limit), [`set_open_file_limit`](#set_open_file_limit), [`locked_memory_limit`](#locked_memory_limit), [`ProcessWaitError`](#processwaiterror), [`WaitResult`](#waitresult), [`PROCESS_OP_WAIT`](#process_op_wait), [`PROCESS_OP_STATUS`](#process_op_status), [`PROCESS_OP_CLOSE`](#process_op_close), [`PROCESS_OP_SPAWN`](#process_op_spawn), [`PROCESS_OP_READ`](#process_op_read), [`PROCESS_OP_PIPE`](#process_op_pipe), [`PROCESS_OP_TERMINATE`](#process_op_terminate), [`PROCESS_EXITED`](#process_exited), [`PROCESS_SIGNALED`](#process_signaled), [`PROCESS_STOPPED`](#process_stopped), [`PROCESS_CONTINUED`](#process_continued) | |
 | [`io_queue_create`](#io_queue_create) | completion wait queue |
 | [`io_queue_wait`](#io_queue_wait) | completion wait queue |
@@ -2670,6 +2672,55 @@ the process, or nil when it cannot be read. linux and darwin give the envp the
 kernel passed. windows captures its block once as UTF-16 and skips the hidden
 drive-current-directory names. it is the one capture, and
 std.process.env.environ is its UTF-8 projection
+
+### executable_path
+
+Forwards the first of these whose condition holds:
+
+- [`std.system.os.linux.executable_path`](os/linux.md#executable_path), where `$mach.build.sys == $mach.sys.linux`
+- [`std.system.os.darwin.executable_path`](os/darwin.md#executable_path), where `$mach.build.sys == $mach.sys.darwin`
+- [`std.system.os.windows.executable_path`](os/windows.md#executable_path), where `$mach.build.sys == $mach.sys.windows`
+- [`std.system.os.wasi.executable_path`](os/wasi.md#executable_path), where `$mach.build.sys == $mach.sys.wasi`
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+the absolute path of the running executable under getcwd's contract: the
+length excluding the terminator, or ERANGE when it does not fit. linux reads
+/proc/self/exe, darwin resolves _NSGetExecutablePath with realpath, windows
+reads GetModuleFileNameW, and wasi, which names no such file, answers ENOTSUP
+
+### executable_path_native
+
+Forwards the first of these whose condition holds, and they differ.
+
+Where `$mach.build.sys == $mach.sys.linux`: [`std.system.os.linux.executable_path_native`](os/linux.md#executable_path_native).
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+Where `$mach.build.sys == $mach.sys.darwin`: [`std.system.os.darwin.executable_path_native`](os/darwin.md#executable_path_native).
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+Where `$mach.build.sys == $mach.sys.windows`: [`std.system.os.windows.executable_path_native`](os/windows.md#executable_path_native).
+
+```mach
+pub fun executable_path_native(buf: *u16, size: usize) i64
+```
+
+Where `$mach.build.sys == $mach.sys.wasi`: [`std.system.os.wasi.executable_path_native`](os/wasi.md#executable_path_native).
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+executable_path(buf, size) in the host's native units, size counted in units,
+so a path with no UTF-8 spelling is still reported
 
 ### WNOHANG
 
