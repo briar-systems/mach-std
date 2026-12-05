@@ -155,6 +155,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its thread priority |
 | [`getcwd`](#getcwd) | get the current working directory |
 | [`getcwd_native`](#getcwd_native) | getcwd in UTF-16 units, as the W API gives the path: a directory whose path holds an unpaired surrogate is reported as it is |
+| [`executable_path_native`](#executable_path_native) | get the absolute path of the running executable in UTF-16 units, as GetModuleFileNameW gives it: a path that holds an unpaired surrogate is reported as it is |
+| [`executable_path`](#executable_path) | get the absolute path of the running executable in UTF-8 |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`getenv_native`](#getenv_native) | getenv in UTF-16 units: the value is read with GetEnvironmentVariableW and not converted, so one holding an unpaired surrogate reads as it is |
 | [`temp_dir`](#temp_dir) | resolve the directory designated for temporary files |
@@ -1850,6 +1852,42 @@ pub fun getcwd_native(buf: *u16, size: usize) i64
 
 getcwd in UTF-16 units, as the W API gives the path: a directory whose path
 holds an unpaired surrogate is reported as it is. size counts units
+
+### executable_path_native
+
+```mach
+pub fun executable_path_native(buf: *u16, size: usize) i64
+```
+
+get the absolute path of the running executable in UTF-16 units, as
+GetModuleFileNameW gives it: a path that holds an unpaired surrogate is
+reported as it is. GetModuleFileNameW truncates to the capacity and returns
+it, so a path that fills the buffer is ERANGE, as getcwd_native reports one
+that does not fit
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | destination buffer |
+| `size` | buffer capacity in units, including room for the terminator |
+| **returns** | length of the path in units, excluding the terminator, or a negative native code |
+
+### executable_path
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+get the absolute path of the running executable in UTF-8
+
+reads the units into a buffer that doubles from MODULE_PATH_PROBE until the
+path fits, then converts them once. a path with no UTF-8 spelling is EINVAL,
+and one that does not fit `size` is ERANGE, as getcwd reports it
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | destination buffer |
+| `size` | buffer capacity in bytes, including room for the terminator |
+| **returns** | length of the path, excluding the terminator, or a negative native code |
 
 ### getenv
 

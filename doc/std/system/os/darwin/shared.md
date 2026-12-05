@@ -119,6 +119,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`thread_priority`](#thread_priority) | the calling thread's priority level |
 | [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its qos class |
 | [`getcwd`](#getcwd) | get the current working directory |
+| [`executable_path`](#executable_path) | get the absolute path of the running executable |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
 | [`thread_block_enter`](#thread_block_enter) | install block as the calling thread's |
@@ -1578,6 +1579,28 @@ the copy loop, and the F_GETPATH constant all go away with it (#409, #413).
 | `buf` | destination buffer |
 | `size` | buffer capacity in bytes, including room for the terminator |
 | **returns** | length of path on success, or negative errno |
+
+### executable_path
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+get the absolute path of the running executable
+
+_NSGetExecutablePath gives the path dyld loaded the image by, which may be
+relative or pass through symlinks, so realpath resolves it to the absolute
+path with symlinks resolved that linux reports. realpath never writes more
+than REALPATH_MAX, so both reads use buffers of that size and only the copy
+out honours `size`, reporting a path that does not fit as ERANGE as getcwd
+does. a loaded path past REALPATH_MAX, which realpath could not resolve, is
+ENAMETOOLONG
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | destination buffer |
+| `size` | buffer capacity in bytes, including room for the terminator |
+| **returns** | length of the path, excluding the terminator, or negative errno |
 
 ### getenv
 

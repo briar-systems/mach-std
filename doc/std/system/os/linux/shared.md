@@ -158,6 +158,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`thread_priority`](#thread_priority) | the calling thread's priority level |
 | [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its nice |
 | [`getcwd`](#getcwd) | get the current working directory |
+| [`executable_path`](#executable_path) | get the absolute path of the running executable |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
 | [`thread_wait`](#thread_wait) | block until the value at addr changes from expected |
@@ -2090,6 +2091,26 @@ get the current working directory
 the raw syscall returns the length INCLUDING the terminator; this layer
 reports the path length the way darwin and windows do, so "length of path"
 means one thing across the three backends (#432).
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | destination buffer |
+| `size` | buffer capacity in bytes, including room for the terminator |
+| **returns** | length of the path, excluding the terminator, or negative errno |
+
+### executable_path
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+get the absolute path of the running executable
+
+readlinkat on /proc/self/exe, which the kernel resolves to the executable's
+absolute path with symlinks resolved. it writes no terminator and truncates
+silently, so a read that fills the buffer is reported as ERANGE, as getcwd
+reports a path that does not fit. a deleted executable reads with the
+kernel's " (deleted)" suffix
 
 | Parameter | |
 | :--- | :--- |
