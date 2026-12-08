@@ -32,21 +32,20 @@ Source: [`src/crypto/hash/siphash.mach`](../../../../src/crypto/hash/siphash.mac
 | [`Key`](#key) | `rec` | a 128-bit SipHash key as two little-endian words |
 | [`State`](#state) | `rec` | an incremental SipHash state |
 
-| On `Key` | |
+| Functions | |
 | :--- | :--- |
 | [`random_key`](#random_key) | draw a key from the operating system entropy source |
 | [`make`](#make) | start a hash under a key |
-| [`bytes`](#bytes) | hash a buffer in one call |
-
-| On `State` | |
-| :--- | :--- |
 | [`update`](#update) | absorb bytes |
 | [`update_u64`](#update_u64) | absorb a word as its eight little-endian bytes, on any host byte order |
 | [`final`](#final) | the hash of everything absorbed |
+| [`bytes`](#bytes) | hash a buffer in one call |
 
 ---
 
-## Key
+## Types
+
+### Key
 
 ```mach
 pub rec Key {
@@ -61,6 +60,34 @@ a 128-bit SipHash key as two little-endian words
 | :--- | :--- | :--- |
 | `k0` | `u64` | key bytes 0 to 7 |
 | `k1` | `u64` | key bytes 8 to 15 |
+
+### State
+
+```mach
+pub rec State {
+    v0:       u64;
+    v1:       u64;
+    v2:       u64;
+    v3:       u64;
+    tail:     u64;
+    tail_len: usize;
+    total:    u64;
+}
+```
+
+an incremental SipHash state
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `v0` | `u64` | internal word 0 |
+| `v1` | `u64` | internal word 1 |
+| `v2` | `u64` | internal word 2 |
+| `v3` | `u64` | internal word 3 |
+| `tail` | `u64` | the bytes of an incomplete word, little-endian |
+| `tail_len` | `usize` | number of bytes held in `tail`, below 8 |
+| `total` | `u64` | number of bytes absorbed so far |
+
+## Functions
 
 ### random_key
 
@@ -91,47 +118,6 @@ start a hash under a key
 | :--- | :--- |
 | `key` | the key |
 | **returns** | a state that has absorbed nothing |
-
-### bytes
-
-```mach
-pub fun bytes(key: Key, data: *u8, len: usize) u64
-```
-
-hash a buffer in one call
-
-| Parameter | |
-| :--- | :--- |
-| `key` | the key |
-| `data` | the bytes, which may be nil when len is 0 |
-| `len` | number of bytes |
-| **returns** | the 64-bit hash |
-
-## State
-
-```mach
-pub rec State {
-    v0:       u64;
-    v1:       u64;
-    v2:       u64;
-    v3:       u64;
-    tail:     u64;
-    tail_len: usize;
-    total:    u64;
-}
-```
-
-an incremental SipHash state
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `v0` | `u64` | internal word 0 |
-| `v1` | `u64` | internal word 1 |
-| `v2` | `u64` | internal word 2 |
-| `v3` | `u64` | internal word 3 |
-| `tail` | `u64` | the bytes of an incomplete word, little-endian |
-| `tail_len` | `usize` | number of bytes held in `tail`, below 8 |
-| `total` | `u64` | number of bytes absorbed so far |
 
 ### update
 
@@ -174,5 +160,20 @@ covers them too.
 | Parameter | |
 | :--- | :--- |
 | `s` | the state |
+| **returns** | the 64-bit hash |
+
+### bytes
+
+```mach
+pub fun bytes(key: Key, data: *u8, len: usize) u64
+```
+
+hash a buffer in one call
+
+| Parameter | |
+| :--- | :--- |
+| `key` | the key |
+| `data` | the bytes, which may be nil when len is 0 |
+| `len` | number of bytes |
 | **returns** | the 64-bit hash |
 

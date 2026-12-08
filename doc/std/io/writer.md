@@ -28,28 +28,19 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 | [`Buffered`](#buffered) | `rec` | a writer that stages bytes in a caller-provided buffer |
 | [`Memory`](#memory) | `rec` | a writer into memory |
 
-| On `WriteError` | |
+| Functions | |
 | :--- | :--- |
 | [`native_failure`](#native_failure) | a native failure as a write error |
 | [`persisted`](#persisted) | the bytes the sink persisted before the failure |
 | [`classify`](#classify) | a stall reported as a native error is the would_block case, which write() applies to every sink's failure and a caller that writes past a Writer applies to its own |
 | [`advance`](#advance) | add the bytes persisted by earlier calls to the error's prefix |
-| [`reprefix`](#reprefix) | the same failure with its persisted prefix replaced |
-
-| On `Writer` | |
-| :--- | :--- |
 | [`write`](#write) | write up to len bytes from buf |
 | [`write_all`](#write_all) | write exactly len bytes from buf |
 | [`write_str`](#write_str) | write a null-terminated string |
-
-| On `Buffered` | |
-| :--- | :--- |
+| [`reprefix`](#reprefix) | the same failure with its persisted prefix replaced |
 | [`buffered`](#buffered-1) | wire a buffered writer over inner |
 | [`flush`](#flush) | hand every staged byte to the inner writer |
 | [`pushed`](#pushed) | bytes the inner writer has taken over this buffer's life |
-
-| On `Memory` | |
-| :--- | :--- |
 | [`memory`](#memory-1) | wire a writer into caller storage |
 | [`memory_growing`](#memory_growing) | wire a writer into storage it grows through alloc |
 | [`memory_dnit`](#memory_dnit) | release the storage a growing memory holds; a fixed memory holds none |
@@ -57,7 +48,9 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 
 ---
 
-## WriteFailure
+## Types
+
+### WriteFailure
 
 ```mach
 pub rec WriteFailure {
@@ -68,7 +61,7 @@ pub rec WriteFailure {
 
 a native failure and the bytes persisted before it
 
-## WriteError
+### WriteError
 
 ```mach
 pub tag WriteError: u8 {
@@ -86,55 +79,7 @@ every way a write can fail
 | `would_block` | `usize` | the sink stalled natively (EAGAIN); payload is the prefix |
 | `native` | `WriteFailure` | the sink failed; payload carries the failure and the prefix |
 
-### native_failure
-
-```mach
-pub fun native_failure(written: usize, error: std.io.error.Error) WriteError
-```
-
-a native failure as a write error
-
-| Parameter | |
-| :--- | :--- |
-| `written` | bytes persisted before the failure |
-| `error` | the native failure |
-| **returns** | the native case carrying both |
-
-### persisted
-
-```mach
-pub fun persisted(error: WriteError) usize
-```
-
-the bytes the sink persisted before the failure
-
-### classify
-
-```mach
-pub fun classify(error: WriteError) WriteError
-```
-
-a stall reported as a native error is the would_block case, which write()
-applies to every sink's failure and a caller that writes past a Writer applies
-to its own
-
-### advance
-
-```mach
-pub fun advance(error: WriteError, written: usize) WriteError
-```
-
-add the bytes persisted by earlier calls to the error's prefix
-
-### reprefix
-
-```mach
-pub fun reprefix(error: WriteError, written: usize) WriteError
-```
-
-the same failure with its persisted prefix replaced
-
-## WriteFun
+### WriteFun
 
 ```mach
 pub def WriteFun: fun(ptr, *u8, usize) res[usize, WriteError]
@@ -149,7 +94,7 @@ write callback type
 | `len` |  | number of bytes to write, never zero |
 | `ret` |  | bytes accepted (zero when the sink stalls) or the failure |
 
-## Writer
+### Writer
 
 ```mach
 pub rec Writer {
@@ -165,51 +110,7 @@ generic write interface
 | `ctx` | `ptr` | opaque context passed to the write callback |
 | `fn_write` | `WriteFun` | write callback (ctx, buf, len) -> res[usize, WriteError] |
 
-### write
-
-```mach
-pub fun write(w: *Writer, buf: *u8, len: usize) res[usize, WriteError]
-```
-
-write up to len bytes from buf
-
-| Parameter | |
-| :--- | :--- |
-| `w` | writer to write to |
-| `buf` | buffer to write from |
-| `len` | maximum number of bytes to write |
-| **returns** | bytes accepted, or stalled, would_block or the native failure; ok{0} only for a zero-length request |
-
-### write_all
-
-```mach
-pub fun write_all(w: *Writer, buf: *u8, len: usize) err[WriteError]
-```
-
-write exactly len bytes from buf
-
-| Parameter | |
-| :--- | :--- |
-| `w` | writer to write to |
-| `buf` | buffer to write from |
-| `len` | number of bytes to write |
-| **returns** | the failure with the persisted prefix, or ok |
-
-### write_str
-
-```mach
-pub fun write_str(w: *Writer, s: str) err[WriteError]
-```
-
-write a null-terminated string
-
-| Parameter | |
-| :--- | :--- |
-| `w` | writer to write to |
-| `s` | string to write |
-| **returns** | the failure with the persisted prefix, or ok |
-
-## Buffered
+### Buffered
 
 ```mach
 pub rec Buffered {
@@ -257,6 +158,129 @@ failure instead of formatting into a buffer that will never reach the sink.
 | `failed` | `bool` | true once the inner writer has refused |
 | `error` | `WriteError` | the first refusal, retained for replay |
 
+### Memory
+
+```mach
+pub rec Memory {
+    alloc: *std.allocator.Allocator;
+    buf:   *u8;
+    cap:   usize;
+    len:   usize;
+    limit: opt[usize];
+}
+```
+
+a writer into memory
+
+ctx for a Writer whose sink appends to `buf`. a fixed memory writes into
+caller storage and accepts what fits, so a full one stalls; a growing memory
+owns `buf` and grows it through `alloc`, failing natively when the allocator
+refuses. either keeps one byte past the written bytes free, so text() can
+terminate them. a limit scripts a refusal: once `limit` bytes are held, every
+write fails natively, and a write that crosses it is cut at the limit.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `alloc` | `*std.allocator.Allocator` | grows buf; nil for a fixed memory |
+| `buf` | `*u8` | the written bytes |
+| `cap` | `usize` | capacity of buf in bytes |
+| `len` | `usize` | bytes written |
+| `limit` | `opt[usize]` | the bytes held before every write is refused, or none |
+
+## Functions
+
+### native_failure
+
+```mach
+pub fun native_failure(written: usize, error: std.io.error.Error) WriteError
+```
+
+a native failure as a write error
+
+| Parameter | |
+| :--- | :--- |
+| `written` | bytes persisted before the failure |
+| `error` | the native failure |
+| **returns** | the native case carrying both |
+
+### persisted
+
+```mach
+pub fun persisted(error: WriteError) usize
+```
+
+the bytes the sink persisted before the failure
+
+### classify
+
+```mach
+pub fun classify(error: WriteError) WriteError
+```
+
+a stall reported as a native error is the would_block case, which write()
+applies to every sink's failure and a caller that writes past a Writer applies
+to its own
+
+### advance
+
+```mach
+pub fun advance(error: WriteError, written: usize) WriteError
+```
+
+add the bytes persisted by earlier calls to the error's prefix
+
+### write
+
+```mach
+pub fun write(w: *Writer, buf: *u8, len: usize) res[usize, WriteError]
+```
+
+write up to len bytes from buf
+
+| Parameter | |
+| :--- | :--- |
+| `w` | writer to write to |
+| `buf` | buffer to write from |
+| `len` | maximum number of bytes to write |
+| **returns** | bytes accepted, or stalled, would_block or the native failure; ok{0} only for a zero-length request |
+
+### write_all
+
+```mach
+pub fun write_all(w: *Writer, buf: *u8, len: usize) err[WriteError]
+```
+
+write exactly len bytes from buf
+
+| Parameter | |
+| :--- | :--- |
+| `w` | writer to write to |
+| `buf` | buffer to write from |
+| `len` | number of bytes to write |
+| **returns** | the failure with the persisted prefix, or ok |
+
+### write_str
+
+```mach
+pub fun write_str(w: *Writer, s: str) err[WriteError]
+```
+
+write a null-terminated string
+
+| Parameter | |
+| :--- | :--- |
+| `w` | writer to write to |
+| `s` | string to write |
+| **returns** | the failure with the persisted prefix, or ok |
+
+### reprefix
+
+```mach
+pub fun reprefix(error: WriteError, written: usize) WriteError
+```
+
+the same failure with its persisted prefix replaced
+
 ### buffered
 
 ```mach
@@ -293,35 +317,6 @@ pub fun pushed(b: *Buffered) usize
 ```
 
 bytes the inner writer has taken over this buffer's life
-
-## Memory
-
-```mach
-pub rec Memory {
-    alloc: *std.allocator.Allocator;
-    buf:   *u8;
-    cap:   usize;
-    len:   usize;
-    limit: opt[usize];
-}
-```
-
-a writer into memory
-
-ctx for a Writer whose sink appends to `buf`. a fixed memory writes into
-caller storage and accepts what fits, so a full one stalls; a growing memory
-owns `buf` and grows it through `alloc`, failing natively when the allocator
-refuses. either keeps one byte past the written bytes free, so text() can
-terminate them. a limit scripts a refusal: once `limit` bytes are held, every
-write fails natively, and a write that crosses it is cut at the limit.
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `alloc` | `*std.allocator.Allocator` | grows buf; nil for a fixed memory |
-| `buf` | `*u8` | the written bytes |
-| `cap` | `usize` | capacity of buf in bytes |
-| `len` | `usize` | bytes written |
-| `limit` | `opt[usize]` | the bytes held before every write is refused, or none |
 
 ### memory
 

@@ -14,13 +14,10 @@ Uses types from [`std.io.error`](../../io/error.md).
 | [`Endpoint`](#endpoint) | `rec` | names are byte sequences and are never truncated or implicitly normalized |
 | [`Capabilities`](#capabilities) | `rec` | what the target's local transport supports |
 
-| On `Kind` | |
+| Functions | |
 | :--- | :--- |
-| [`FILESYSTEM`](#kind), [`ABSTRACT`](#kind), [`TARGET`](#kind) | |
+| [`capabilities`](#capabilities-1) | the local transport capabilities of the build target |
 | [`maximum_name_length`](#maximum_name_length) | the longest name the target accepts for a kind |
-
-| On `Endpoint` | |
-| :--- | :--- |
 | [`supported`](#supported) | check an endpoint's name is non-empty and within its kind's limit on this target |
 | [`filesystem_bytes`](#filesystem_bytes) | a filesystem endpoint named by length bytes of a path |
 | [`filesystem`](#filesystem) | a filesystem endpoint named by a nul-terminated path |
@@ -32,42 +29,26 @@ Uses types from [`std.io.error`](../../io/error.md).
 | [`to_sockaddr`](#to_sockaddr) | serialize only sockaddr-based endpoints |
 | [`from_sockaddr`](#from_sockaddr) | decode a local sockaddr into an endpoint |
 
-| On `Capabilities` | |
-| :--- | :--- |
-| [`capabilities`](#capabilities-1) | the local transport capabilities of the build target |
-
-| Constants | |
-| :--- | :--- |
-| [`NAME_CAPACITY`](#constants) | |
-
 ---
 
-## Kind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `FILESYSTEM` | `Kind` | `1` |  |
+| `ABSTRACT` | `Kind` | `2` |  |
+| `TARGET` | `Kind` | `3` |  |
+| `NAME_CAPACITY` | `usize` | `108` |  |
+
+## Types
+
+### Kind
 
 ```mach
 pub def Kind: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `FILESYSTEM` | `1` |  |
-| `ABSTRACT` | `2` |  |
-| `TARGET` | `3` |  |
-
-### maximum_name_length
-
-```mach
-pub fun maximum_name_length(kind: Kind) usize
-```
-
-the longest name the target accepts for a kind
-
-| Parameter | |
-| :--- | :--- |
-| `kind` | the endpoint kind |
-| **returns** | the limit in bytes, 0 when the target does not support the kind |
-
-## Endpoint
+### Endpoint
 
 ```mach
 pub rec Endpoint {
@@ -84,6 +65,77 @@ names are byte sequences and are never truncated or implicitly normalized
 | `kind` | `Kind` | the namespace of the name |
 | `name` | `[108]u8` | the name bytes, zero past length |
 | `length` | `usize` | name bytes in use |
+
+### Capabilities
+
+```mach
+pub rec Capabilities {
+    stream:                   bool;
+    message:                  bool;
+    datagram:                 bool;
+    sequenced_packet:         bool;
+    filesystem:               bool;
+    abstract:                 bool;
+    target_names:             bool;
+    peer_process:             bool;
+    peer_user:                bool;
+    peer_group:               bool;
+    owned_cleanup:            bool;
+    conditional_cleanup:      bool;
+    listener_rename:          bool;
+    atomic_rename_no_replace: bool;
+    stale_cleanup:            bool;
+    custom_permissions:       bool;
+}
+```
+
+what the target's local transport supports
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `stream` | `bool` | byte streams |
+| `message` | `bool` | message-preserving streams |
+| `datagram` | `bool` | datagrams |
+| `sequenced_packet` | `bool` | sequenced packets |
+| `filesystem` | `bool` | FILESYSTEM endpoints |
+| `abstract` | `bool` | ABSTRACT endpoints |
+| `target_names` | `bool` | TARGET endpoints |
+| `peer_process` | `bool` | peer identity reports the process |
+| `peer_user` | `bool` | peer identity reports the user |
+| `peer_group` | `bool` | peer identity reports the group |
+| `owned_cleanup` | `bool` | an OWNED listener removes its socket file on close |
+| `conditional_cleanup` | `bool` | that removal leaves a path that names another file |
+| `listener_rename` | `bool` | listener_rename is available |
+| `atomic_rename_no_replace` | `bool` | rename refuses an occupied path atomically |
+| `stale_cleanup` | `bool` | REMOVE_STALE_SOCKET is honoured |
+| `custom_permissions` | `bool` | bind options may set the socket file's permissions |
+
+## Functions
+
+### capabilities
+
+```mach
+pub fun capabilities() Capabilities
+```
+
+the local transport capabilities of the build target
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the capability set, all false on a target with no local transport |
+
+### maximum_name_length
+
+```mach
+pub fun maximum_name_length(kind: Kind) usize
+```
+
+the longest name the target accepts for a kind
+
+| Parameter | |
+| :--- | :--- |
+| `kind` | the endpoint kind |
+| **returns** | the limit in bytes, 0 when the target does not support the kind |
 
 ### supported
 
@@ -229,66 +281,4 @@ decode a local sockaddr into an endpoint
 | `length` | the sockaddr length the system reported |
 | `endpoint` | receives the endpoint |
 | **returns** | ok, or INVALID for a nil pointer, a malformed address or a name the target does not accept |
-
-## Capabilities
-
-```mach
-pub rec Capabilities {
-    stream:                   bool;
-    message:                  bool;
-    datagram:                 bool;
-    sequenced_packet:         bool;
-    filesystem:               bool;
-    abstract:                 bool;
-    target_names:             bool;
-    peer_process:             bool;
-    peer_user:                bool;
-    peer_group:               bool;
-    owned_cleanup:            bool;
-    conditional_cleanup:      bool;
-    listener_rename:          bool;
-    atomic_rename_no_replace: bool;
-    stale_cleanup:            bool;
-    custom_permissions:       bool;
-}
-```
-
-what the target's local transport supports
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `stream` | `bool` | byte streams |
-| `message` | `bool` | message-preserving streams |
-| `datagram` | `bool` | datagrams |
-| `sequenced_packet` | `bool` | sequenced packets |
-| `filesystem` | `bool` | FILESYSTEM endpoints |
-| `abstract` | `bool` | ABSTRACT endpoints |
-| `target_names` | `bool` | TARGET endpoints |
-| `peer_process` | `bool` | peer identity reports the process |
-| `peer_user` | `bool` | peer identity reports the user |
-| `peer_group` | `bool` | peer identity reports the group |
-| `owned_cleanup` | `bool` | an OWNED listener removes its socket file on close |
-| `conditional_cleanup` | `bool` | that removal leaves a path that names another file |
-| `listener_rename` | `bool` | listener_rename is available |
-| `atomic_rename_no_replace` | `bool` | rename refuses an occupied path atomically |
-| `stale_cleanup` | `bool` | REMOVE_STALE_SOCKET is honoured |
-| `custom_permissions` | `bool` | bind options may set the socket file's permissions |
-
-### capabilities
-
-```mach
-pub fun capabilities() Capabilities
-```
-
-the local transport capabilities of the build target
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the capability set, all false on a target with no local transport |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `NAME_CAPACITY` | `usize` | `108` |  |
 

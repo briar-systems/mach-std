@@ -13,7 +13,7 @@ Uses types from [`std.filesystem`](../../filesystem.md), [`std.io.error`](../err
 | [`Request`](#request) | `rec` | a secret request names its scratch span and read destination by borrow handle only: no welded pointer is stored here, so the request stays a `ptr` context the worker pool and the runtime can carry |
 | [`Adapter`](#adapter) | `rec` | request, task, abort, worker, thread, and scratch storage are caller-owned the adapter is initialized in place by init: the runtime source and the worker pool hold its address until dnit |
 
-| On `Adapter` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | initializes an adapter in place, registers it with the runtime and starts its workers |
 | [`submit_read`](#submit_read) | file handles and cancellation scopes remain borrowed until the request retires read buffers remain borrowed until their runtime completion is dequeued |
@@ -28,7 +28,9 @@ Uses types from [`std.filesystem`](../../filesystem.md), [`std.io.error`](../err
 
 ---
 
-## Request
+## Types
+
+### Request
 
 ```mach
 pub rec Request {
@@ -55,7 +57,7 @@ and the runtime dequeuing its completion; the dequeue is when the delivered
 prefix lands in the caller's welded storage, and the retire is when the
 scratch span is wiped and the borrow ends
 
-## Adapter
+### Adapter
 
 ```mach
 pub rec Adapter {
@@ -85,6 +87,8 @@ pub rec Adapter {
 request, task, abort, worker, thread, and scratch storage are caller-owned
 the adapter is initialized in place by init: the runtime source and the
 worker pool hold its address until dnit
+
+## Functions
 
 ### init
 

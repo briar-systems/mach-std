@@ -30,23 +30,6 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`timespec`](#timespec) | `rec` | time specification with seconds and nanoseconds |
 | [`DirectoryCursor`](#directorycursor) | `rec` | an open enumeration of one directory descriptor's entries |
 
-| On `stat_t` | |
-| :--- | :--- |
-| [`stat`](#stat) | get file status by file descriptor |
-| [`stat_path`](#stat_path) | get file status of a path, an absolute or AT_FDCWD path resolved onto a preopen |
-| [`stat_mode`](#stat_mode) | read the mode word from a filled stat buffer, the file type alone here |
-| [`stat_birth`](#stat_birth) | the birth time of a stat record, which preview1 filestat does not carry |
-
-| On `timespec` | |
-| :--- | :--- |
-| [`clock_gettime`](#clock_gettime) | get time from a clock source |
-
-| On `DirectoryCursor` | |
-| :--- | :--- |
-| [`directory_init`](#directory_init) | start enumerating a directory descriptor |
-| [`directory_next`](#directory_next) | read the next entry of a directory |
-| [`directory_dnit`](#directory_dnit) | end an enumeration and release the cursor's buffer |
-
 | Functions | |
 | :--- | :--- |
 | [`read`](#read) | read bytes from a file descriptor |
@@ -57,6 +40,10 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`open`](#open) | open a path, the rights asked for cut to what its directory may pass on |
 | [`close`](#close) | close a file descriptor |
 | [`sync_fd`](#sync_fd) | the preview syncs files, and a host may refuse a directory, which is the host not supporting it rather than a bad descriptor |
+| [`stat`](#stat) | get file status by file descriptor |
+| [`stat_path`](#stat_path) | get file status of a path, an absolute or AT_FDCWD path resolved onto a preopen |
+| [`stat_mode`](#stat_mode) | read the mode word from a filled stat buffer, the file type alone here |
+| [`stat_birth`](#stat_birth) | the birth time of a stat record, which preview1 filestat does not carry |
 | [`access`](#access) | check that a path exists, as the preview has no permission bits to test mode against |
 | [`set_mode`](#set_mode) | the preview has no permission bits, so setting them always fails |
 | [`set_mode_at`](#set_mode_at) | the preview has no permission bits, so setting them always fails |
@@ -73,6 +60,9 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`pipe`](#pipe) | the preview cannot create pipes, so this always fails |
 | [`map_file`](#map_file) | the preview cannot map files, so this always fails |
 | [`sync_file`](#sync_file) | the preview cannot map files, so there is no mapping to flush |
+| [`directory_init`](#directory_init) | start enumerating a directory descriptor |
+| [`directory_next`](#directory_next) | read the next entry of a directory |
+| [`directory_dnit`](#directory_dnit) | end an enumeration and release the cursor's buffer |
 | [`getcwd`](#getcwd) | the preview has one directory the program starts in, the root |
 | [`capture_process`](#capture_process) | take the arguments and the environment from the host before main, where any reader would otherwise take each on its first use |
 | [`arguments`](#arguments) | the program's arguments |
@@ -95,16 +85,15 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`set_open_file_limit`](#set_open_file_limit) | the preview states no open-file limit, so setting it always fails |
 | [`locked_memory_limit`](#locked_memory_limit) | the preview states no locked-memory limit, so reading it always fails |
 | [`random_fill`](#random_fill) | fill a buffer with cryptographic random bytes from the host |
+| [`clock_gettime`](#clock_gettime) | get time from a clock source |
 | [`sleep`](#sleep) | block the one thread for nsec nanoseconds |
 | [`stack_bounds`](#stack_bounds) | linear memory holds its stack with no bound the module can read |
 
-| Forwards | |
-| :--- | :--- |
-| [`DirectoryEntry`](#directoryentry), [`DirectoryInitResult`](#directoryinitresult), [`ProcessStatus`](#processstatus), [`FileLimit`](#filelimit), [`MemoryLimit`](#memorylimit), [`LIMIT_UNLIMITED`](#limit_unlimited), [`ProcessWaitError`](#processwaiterror), [`WaitResult`](#waitresult), [`Environment`](#environment), [`PROCESS_OP_WAIT`](#process_op_wait), [`PROCESS_OP_STATUS`](#process_op_status), [`PROCESS_OP_CLOSE`](#process_op_close), [`PROCESS_OP_SPAWN`](#process_op_spawn), [`PROCESS_OP_READ`](#process_op_read), [`PROCESS_OP_PIPE`](#process_op_pipe), [`PROCESS_OP_TERMINATE`](#process_op_terminate), [`PROCESS_EXITED`](#process_exited), [`PROCESS_SIGNALED`](#process_signaled), [`PROCESS_STOPPED`](#process_stopped), [`PROCESS_CONTINUED`](#process_continued) | |
-
 ---
 
-## stat_t
+## Types
+
+### stat_t
 
 ```mach
 pub rec stat_t {
@@ -124,65 +113,7 @@ pub rec stat_t {
 
 the attributes of a file as the contract's consumers read them
 
-### stat
-
-```mach
-pub fun stat(fd: i32, st: *stat_t) i64
-```
-
-get file status by file descriptor
-
-| Parameter | |
-| :--- | :--- |
-| `fd` | file descriptor |
-| `st` | pointer to stat_t to fill |
-| **returns** | 0 on success, or a negative native code |
-
-### stat_path
-
-```mach
-pub fun stat_path(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64
-```
-
-get file status of a path, an absolute or AT_FDCWD path resolved onto a preopen
-
-| Parameter | |
-| :--- | :--- |
-| `dirfd` | directory fd (or AT_FDCWD) |
-| `path` | null-terminated path |
-| `st` | pointer to stat_t to fill |
-| `flags` | AT_SYMLINK_NOFOLLOW to stat a final symlink itself |
-| **returns** | 0 on success, ENOENT for a path under no preopen, or a negative native code |
-
-### stat_mode
-
-```mach
-pub fun stat_mode(st: *stat_t) u32
-```
-
-read the mode word from a filled stat buffer, the file type alone here
-
-| Parameter | |
-| :--- | :--- |
-| `st` | pointer to a filled stat_t |
-| **returns** | the mode bits |
-
-### stat_birth
-
-```mach
-pub fun stat_birth(st: *stat_t, sec: *i64, nsec: *i64) bool
-```
-
-the birth time of a stat record, which preview1 filestat does not carry
-
-| Parameter | |
-| :--- | :--- |
-| `st` | pointer to a filled stat_t |
-| `sec` | left unwritten |
-| `nsec` | left unwritten |
-| **returns** | false |
-
-## timespec
+### timespec
 
 ```mach
 pub rec timespec {
@@ -198,21 +129,7 @@ time specification with seconds and nanoseconds
 | `tv_sec` | `i64` | whole seconds |
 | `tv_nsec` | `i64` | nanoseconds within the second |
 
-### clock_gettime
-
-```mach
-pub fun clock_gettime(clock_id: i32, ts: *timespec) i64
-```
-
-get time from a clock source
-
-| Parameter | |
-| :--- | :--- |
-| `clock_id` | clock to query (CLOCK_REALTIME, CLOCK_MONOTONIC) |
-| `ts` | pointer to timespec to fill, untouched on failure |
-| **returns** | 0 on success, or a negative native code |
-
-## DirectoryCursor
+### DirectoryCursor
 
 ```mach
 pub rec DirectoryCursor {
@@ -241,50 +158,6 @@ an open enumeration of one directory descriptor's entries
 | `offset` | `usize` | the byte offset of the next unread entry in buffer |
 | `count` | `usize` | the bytes the last fd_readdir filled |
 | `cookie` | `u64` | where the next fd_readdir resumes |
-
-### directory_init
-
-```mach
-pub fun directory_init(out: *DirectoryCursor, fd: i32) DirectoryInitResult
-```
-
-start enumerating a directory descriptor
-
-| Parameter | |
-| :--- | :--- |
-| `out` | the cursor, zeroed or one directory_dnit closed |
-| `fd` | an open directory descriptor, lent to the cursor until directory_dnit |
-| **returns** | a zero code, or EINVAL for a cursor in use, ENOTDIR, ENOMEM or a native code |
-
-### directory_next
-
-```mach
-pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64
-```
-
-read the next entry of a directory
-
-the entry's name is borrowed from the cursor's buffer until the next cursor
-operation. a failure is kept, so every later call returns it again
-
-| Parameter | |
-| :--- | :--- |
-| `cursor` | a cursor directory_init made active |
-| `out` | receives the entry, untouched unless 1 is returned |
-| **returns** | 1 for an entry, 0 at the end, EINVAL for an inactive or moved cursor, ENAMETOOLONG for an entry that does not fit the buffer, or a native code |
-
-### directory_dnit
-
-```mach
-pub fun directory_dnit(cursor: *DirectoryCursor) i64
-```
-
-end an enumeration and release the cursor's buffer
-
-| Parameter | |
-| :--- | :--- |
-| `cursor` | a cursor directory_init opened, or one already ended |
-| **returns** | 0, EINVAL for a cursor never opened or since moved, or the code of a failed release |
 
 ## Functions
 
@@ -394,6 +267,64 @@ pub fun sync_fd(fd: i32) i64
 
 the preview syncs files, and a host may refuse a directory, which is the host
 not supporting it rather than a bad descriptor
+
+### stat
+
+```mach
+pub fun stat(fd: i32, st: *stat_t) i64
+```
+
+get file status by file descriptor
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | file descriptor |
+| `st` | pointer to stat_t to fill |
+| **returns** | 0 on success, or a negative native code |
+
+### stat_path
+
+```mach
+pub fun stat_path(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64
+```
+
+get file status of a path, an absolute or AT_FDCWD path resolved onto a preopen
+
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | directory fd (or AT_FDCWD) |
+| `path` | null-terminated path |
+| `st` | pointer to stat_t to fill |
+| `flags` | AT_SYMLINK_NOFOLLOW to stat a final symlink itself |
+| **returns** | 0 on success, ENOENT for a path under no preopen, or a negative native code |
+
+### stat_mode
+
+```mach
+pub fun stat_mode(st: *stat_t) u32
+```
+
+read the mode word from a filled stat buffer, the file type alone here
+
+| Parameter | |
+| :--- | :--- |
+| `st` | pointer to a filled stat_t |
+| **returns** | the mode bits |
+
+### stat_birth
+
+```mach
+pub fun stat_birth(st: *stat_t, sec: *i64, nsec: *i64) bool
+```
+
+the birth time of a stat record, which preview1 filestat does not carry
+
+| Parameter | |
+| :--- | :--- |
+| `st` | pointer to a filled stat_t |
+| `sec` | left unwritten |
+| `nsec` | left unwritten |
+| **returns** | false |
 
 ### access
 
@@ -596,6 +527,50 @@ the preview cannot map files, so there is no mapping to flush
 | Parameter | |
 | :--- | :--- |
 | **returns** | ENOTSUP |
+
+### directory_init
+
+```mach
+pub fun directory_init(out: *DirectoryCursor, fd: i32) DirectoryInitResult
+```
+
+start enumerating a directory descriptor
+
+| Parameter | |
+| :--- | :--- |
+| `out` | the cursor, zeroed or one directory_dnit closed |
+| `fd` | an open directory descriptor, lent to the cursor until directory_dnit |
+| **returns** | a zero code, or EINVAL for a cursor in use, ENOTDIR, ENOMEM or a native code |
+
+### directory_next
+
+```mach
+pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64
+```
+
+read the next entry of a directory
+
+the entry's name is borrowed from the cursor's buffer until the next cursor
+operation. a failure is kept, so every later call returns it again
+
+| Parameter | |
+| :--- | :--- |
+| `cursor` | a cursor directory_init made active |
+| `out` | receives the entry, untouched unless 1 is returned |
+| **returns** | 1 for an entry, 0 at the end, EINVAL for an inactive or moved cursor, ENAMETOOLONG for an entry that does not fit the buffer, or a native code |
+
+### directory_dnit
+
+```mach
+pub fun directory_dnit(cursor: *DirectoryCursor) i64
+```
+
+end an enumeration and release the cursor's buffer
+
+| Parameter | |
+| :--- | :--- |
+| `cursor` | a cursor directory_init opened, or one already ended |
+| **returns** | 0, EINVAL for a cursor never opened or since moved, or the code of a failed release |
 
 ### getcwd
 
@@ -862,6 +837,20 @@ fill a buffer with cryptographic random bytes from the host
 | `len` | number of bytes to fill |
 | **returns** | 0 on success, or a negative native code |
 
+### clock_gettime
+
+```mach
+pub fun clock_gettime(clock_id: i32, ts: *timespec) i64
+```
+
+get time from a clock source
+
+| Parameter | |
+| :--- | :--- |
+| `clock_id` | clock to query (CLOCK_REALTIME, CLOCK_MONOTONIC) |
+| `ts` | pointer to timespec to fill, untouched on failure |
+| **returns** | 0 on success, or a negative native code |
+
 ### sleep
 
 ```mach
@@ -880,212 +869,26 @@ linear memory holds its stack with no bound the module can read
 
 ## Forwards
 
-### DirectoryEntry
-
-Forwards [`std.system.os.shared.DirectoryEntry`](../shared.md#directoryentry).
-
-```mach
-pub rec DirectoryEntry {
-    name:      str;
-    length:    usize;
-    type_hint: u8;
-}
-```
-
-the name is borrowed until the next cursor operation, including eof or failure
-
-### DirectoryInitResult
-
-Forwards [`std.system.os.shared.DirectoryInitResult`](../shared.md#directoryinitresult).
-
-```mach
-pub rec DirectoryInitResult {
-    code:         i64;
-    cleanup_code: i64;
-}
-```
-
-initialization failure and failed duplicate cleanup remain independent
-
-### ProcessStatus
-
-Forwards [`std.system.os.shared.ProcessStatus`](../shared.md#processstatus).
-
-```mach
-pub rec ProcessStatus {
-    kind:        u8;
-    code:        u32;
-    signal:      i32;
-    core_dumped: bool;
-}
-```
-
-one observed change in a child's state
-
-### FileLimit
-
-Forwards [`std.system.os.shared.FileLimit`](../shared.md#filelimit).
-
-```mach
-pub rec FileLimit {
-    soft:    u64;
-    hard:    u64;
-    ceiling: u64;
-}
-```
-
-the open-file limit. soft is the limit in force, hard its ceiling for an
-unprivileged raise, and ceiling the highest soft value this process may set,
-which the implementation fills and a set ignores
-
-### MemoryLimit
-
-Forwards [`std.system.os.shared.MemoryLimit`](../shared.md#memorylimit).
-
-```mach
-pub rec MemoryLimit {
-    soft: u64;
-    hard: u64;
-}
-```
-
-the locked-memory limit in bytes. soft is the limit in force and hard its
-ceiling for an unprivileged raise
-
-### LIMIT_UNLIMITED
-
-Forwards [`std.system.os.shared.LIMIT_UNLIMITED`](../shared.md#constants).
-
-```mach
-pub val LIMIT_UNLIMITED: u64 = 0xffffffffffffffff
-```
-
-a limit with no bound
-
-### ProcessWaitError
-
-Forwards [`std.system.os.shared.ProcessWaitError`](../shared.md#processwaiterror).
-
-```mach
-pub rec ProcessWaitError {
-    code:        i64;
-    native_code: u32;
-    operation:   u8;
-}
-```
-
-why a process wait or the release of a child's handle failed
-
-### WaitResult
-
-Forwards [`std.system.os.shared.WaitResult`](../shared.md#waitresult).
-
-```mach
-pub rec WaitResult {
-    pid:   i64;
-    error: ProcessWaitError;
-}
-```
-
-pid is positive for an observation, zero for no event or an error
-
-### Environment
-
-Forwards [`std.system.os.shared.Environment`](../shared.md#environment).
-
-```mach
-pub def Environment: EnvironmentOf[u8]
-```
-
-the environment of a UTF-8 spawn, its entries in UTF-8
-
-### PROCESS_OP_WAIT
-
-Forwards [`std.system.os.shared.PROCESS_OP_WAIT`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_WAIT:      u8 = 1
-```
-
-### PROCESS_OP_STATUS
-
-Forwards [`std.system.os.shared.PROCESS_OP_STATUS`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_STATUS:    u8 = 2
-```
-
-### PROCESS_OP_CLOSE
-
-Forwards [`std.system.os.shared.PROCESS_OP_CLOSE`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_CLOSE:     u8 = 3
-```
-
-### PROCESS_OP_SPAWN
-
-Forwards [`std.system.os.shared.PROCESS_OP_SPAWN`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_SPAWN:     u8 = 4
-```
-
-### PROCESS_OP_READ
-
-Forwards [`std.system.os.shared.PROCESS_OP_READ`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_READ:      u8 = 5
-```
-
-### PROCESS_OP_PIPE
-
-Forwards [`std.system.os.shared.PROCESS_OP_PIPE`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_PIPE:      u8 = 6
-```
-
-### PROCESS_OP_TERMINATE
-
-Forwards [`std.system.os.shared.PROCESS_OP_TERMINATE`](../shared.md#constants).
-
-```mach
-pub val PROCESS_OP_TERMINATE: u8 = 7
-```
-
-### PROCESS_EXITED
-
-Forwards [`std.system.os.shared.PROCESS_EXITED`](../shared.md#constants).
-
-```mach
-pub val PROCESS_EXITED:    u8 = 1
-```
-
-a process state observation, with a full native windows exit code
-
-### PROCESS_SIGNALED
-
-Forwards [`std.system.os.shared.PROCESS_SIGNALED`](../shared.md#constants).
-
-```mach
-pub val PROCESS_SIGNALED:  u8 = 2
-```
-
-### PROCESS_STOPPED
-
-Forwards [`std.system.os.shared.PROCESS_STOPPED`](../shared.md#constants).
-
-```mach
-pub val PROCESS_STOPPED:   u8 = 3
-```
-
-### PROCESS_CONTINUED
-
-Forwards [`std.system.os.shared.PROCESS_CONTINUED`](../shared.md#constants).
-
-```mach
-pub val PROCESS_CONTINUED: u8 = 4
-```
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `DirectoryEntry` | `rec` | [`std.system.os.shared.DirectoryEntry`](../shared.md#directoryentry) | the name is borrowed until the next cursor operation, including eof or failure |
+| `DirectoryInitResult` | `rec` | [`std.system.os.shared.DirectoryInitResult`](../shared.md#directoryinitresult) | initialization failure and failed duplicate cleanup remain independent |
+| `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](../shared.md#processstatus) | one observed change in a child's state |
+| `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](../shared.md#filelimit) | the open-file limit |
+| `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](../shared.md#memorylimit) | the locked-memory limit in bytes |
+| `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](../shared.md#constants) | a limit with no bound |
+| `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](../shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
+| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](../shared.md#waitresult) | pid is positive for an observation, zero for no event or an error |
+| `Environment` | `def` | [`std.system.os.shared.Environment`](../shared.md#environment) | the environment of a UTF-8 spawn, its entries in UTF-8 |
+| `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](../shared.md#constants) |  |
+| `PROCESS_OP_STATUS` | `val` | [`std.system.os.shared.PROCESS_OP_STATUS`](../shared.md#constants) |  |
+| `PROCESS_OP_CLOSE` | `val` | [`std.system.os.shared.PROCESS_OP_CLOSE`](../shared.md#constants) |  |
+| `PROCESS_OP_SPAWN` | `val` | [`std.system.os.shared.PROCESS_OP_SPAWN`](../shared.md#constants) |  |
+| `PROCESS_OP_READ` | `val` | [`std.system.os.shared.PROCESS_OP_READ`](../shared.md#constants) |  |
+| `PROCESS_OP_PIPE` | `val` | [`std.system.os.shared.PROCESS_OP_PIPE`](../shared.md#constants) |  |
+| `PROCESS_OP_TERMINATE` | `val` | [`std.system.os.shared.PROCESS_OP_TERMINATE`](../shared.md#constants) |  |
+| `PROCESS_EXITED` | `val` | [`std.system.os.shared.PROCESS_EXITED`](../shared.md#constants) | a process state observation, with a full native windows exit code |
+| `PROCESS_SIGNALED` | `val` | [`std.system.os.shared.PROCESS_SIGNALED`](../shared.md#constants) |  |
+| `PROCESS_STOPPED` | `val` | [`std.system.os.shared.PROCESS_STOPPED`](../shared.md#constants) |  |
+| `PROCESS_CONTINUED` | `val` | [`std.system.os.shared.PROCESS_CONTINUED`](../shared.md#constants) |  |
 

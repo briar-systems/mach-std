@@ -20,13 +20,15 @@ Uses types from [`std.allocator`](../allocator.md).
 | :--- | :--- | :--- |
 | [`BumpState`](#bumpstate) | `rec` | brk bump allocator tracking state |
 
-| On `BumpState` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | initialize a bump-backed Allocator and its BumpState |
 
 ---
 
-## BumpState
+## Types
+
+### BumpState
 
 ```mach
 pub rec BumpState {
@@ -41,6 +43,8 @@ brk bump allocator tracking state
 | :--- | :--- | :--- |
 | `current` | `usize` | current bump pointer position |
 | `end` | `usize` | current end of the brk region |
+
+## Functions
 
 ### make
 

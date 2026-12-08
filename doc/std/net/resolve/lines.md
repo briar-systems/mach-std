@@ -12,19 +12,23 @@ Uses types from [`std.io.error`](../../io/error.md).
 | :--- | :--- | :--- |
 | [`Reader`](#reader) | `rec` | a buffered reader yielding one nul-terminated line at a time |
 
-| On `Reader` | |
+| Functions | |
 | :--- | :--- |
 | [`open`](#open) | open path for reading and reset the reader |
 | [`close`](#close) | release the descriptor |
 | [`next`](#next) | copy the next line into output without its LF or CRLF ending, nul-terminated |
 
-| Constants | |
-| :--- | :--- |
-| [`MAX_LINE`](#constants) | |
-
 ---
 
-## Reader
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_LINE` | `usize` | `512` |  |
+
+## Types
+
+### Reader
 
 ```mach
 pub rec Reader {
@@ -45,6 +49,8 @@ a buffered reader yielding one nul-terminated line at a time
 | `len` | `usize` | valid bytes in buf |
 | `pos` | `usize` | next unread byte in buf |
 | `done` | `bool` | no more bytes will arrive from fd |
+
+## Functions
 
 ### open
 
@@ -90,10 +96,4 @@ error, and a zero capacity is invalid use.
 | `output` | destination for the line bytes |
 | `capacity` | size of output in bytes |
 | **returns** | the untruncated line length, absent when exhausted, or the failure |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MAX_LINE` | `usize` | `512` |  |
 

@@ -17,11 +17,13 @@ Uses types from [`std.net.async.types`](types.md).
 | [`packet_metadata`](#packet_metadata) | fill a received packet's local destination and interface from its control messages |
 | [`packet_send_metadata`](#packet_send_metadata) | build the control messages that send a packet from its local destination and interface |
 
-| Constants | |
-| :--- | :--- |
-| [`MSG_TRUNC`](#constants) | |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MSG_TRUNC` | `i32` | `0x10` |  |
 
 ## Functions
 
@@ -67,10 +69,4 @@ build the control messages that send a packet from its local destination and int
 | `control` | at least 48 bytes of control message storage |
 | `length` | receives the control message length, 0 when the packet asks for neither |
 | **returns** | 0, or a negative native error for metadata the family cannot carry |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MSG_TRUNC` | `i32` | `0x10` |  |
 

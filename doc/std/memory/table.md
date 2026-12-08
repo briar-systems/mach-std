@@ -13,7 +13,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`Table`](#table) | `rec` | chunk 0 holds `1 << shift` elements and chunk k holds `1 << (shift + k - 1)`, so capacity doubles per chunk and an element address is fixed once handed out allocator: where every chunk comes from and goes back to |
 | [`Pool`](#pool) | `rec` | the free indices of a table, handed out lowest chunk first and oldest first within a chunk, so steady churn drains the high chunks and an index waits behind the other free ones of its chunk |
 
-| On `Table` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | a table whose chunks come from a |
 | [`grow`](#grow) | appended elements are uninitialised and the caller owns their first write |
@@ -26,11 +26,6 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`index_of`](#index_of) | recover an element's index from its address, for callers that hand the address itself out as a resource identity |
 | [`dnit`](#dnit) | return every chunk to the table's allocator |
 | [`aliases`](#aliases) | tell whether a byte range overlaps any chunk of the table |
-| [`trim`](#trim) | release the capacity a peak left behind |
-| [`trim_backed`](#trim_backed) | trim for a table that has promised capacity no element holds yet |
-
-| On `Pool` | |
-| :--- | :--- |
 | [`pool_make`](#pool_make) | an empty pool whose elements link through the usize at byte offset link |
 | [`pool_adopt`](#pool_adopt) | every index of the owner's newest chunk joins the pool free, in index order |
 | [`pool_untouched`](#pool_untouched) | whether the pool has never handed index out since its chunk was adopted, so neither the pool nor a taker has written it |
@@ -43,18 +38,24 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`pool_take`](#pool_take) | the lowest chunk's oldest free index, now taken, or NO_INDEX when every index is taken |
 | [`pool_put`](#pool_put) | a taken index goes back to the pool, behind the other free ones of its chunk |
 | [`pool_shrink`](#pool_shrink) | release the owner's last chunk, whose indices are all free, with its list |
+| [`trim`](#trim) | release the capacity a peak left behind |
+| [`trim_backed`](#trim_backed) | trim for a table that has promised capacity no element holds yet |
 | [`pool_trim`](#pool_trim) | trim for a pooled table, whose floor is the pool's |
 | [`pool_trim_backed`](#pool_trim_backed) | trim_backed for a pooled table, whose floor is the pool's |
 
-| Constants | |
-| :--- | :--- |
-| [`DIRECTORY`](#constants) | the directory is inline and fixed, so growth never moves it either |
-| [`ELEMENT_ALIGN`](#constants) | every chunk is requested at this alignment, so an element type may need at most this much |
-| [`NO_INDEX`](#constants) | |
-
 ---
 
-## Table
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `DIRECTORY` | `usize` | `40` | the directory is inline and fixed, so growth never moves it either |
+| `ELEMENT_ALIGN` | `usize` | `16` | every chunk is requested at this alignment, so an element type may need at most this much |
+| `NO_INDEX` | `usize` | `~(0::usize)` |  |
+
+## Types
+
+### Table
 
 ```mach
 pub rec Table {
@@ -70,6 +71,40 @@ pub rec Table {
 chunk 0 holds `1 << shift` elements and chunk k holds `1 << (shift + k - 1)`,
 so capacity doubles per chunk and an element address is fixed once handed out
 allocator: where every chunk comes from and goes back to
+
+### Pool
+
+```mach
+pub rec Pool {
+    live:     [DIRECTORY]usize;
+    head:     [DIRECTORY]usize;
+    tail:     [DIRECTORY]usize;
+    frontier: [DIRECTORY]usize;
+    lowest:   usize;
+    link:     usize;
+    floor:    u32;
+}
+```
+
+the free indices of a table, handed out lowest chunk first and oldest first
+within a chunk, so steady churn drains the high chunks and an index waits
+behind the other free ones of its chunk. an index the pool has never handed
+out is older than every index given back, and the pool reads and writes none
+of its bytes, so a chunk's untouched tail costs address space and not
+resident memory. the free lists of indices given back link through a usize
+inside each free element, so the pool allocates nothing
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `live` | `[DIRECTORY]usize` | taken indices per chunk |
+| `head` | `[DIRECTORY]usize` | each chunk's oldest index given back and free |
+| `tail` | `[DIRECTORY]usize` | each chunk's newest index given back and free |
+| `frontier` | `[DIRECTORY]usize` | each chunk's lowest index never handed out, the chunk's end once every index has been |
+| `lowest` | `usize` | no chunk below this one holds a free index |
+| `link` | `usize` | byte offset of the usize link inside an element |
+| `floor` | `u32` | the generation an element of a regrown chunk starts from, above every generation a released chunk issued (pool_trim) |
+
+## Functions
 
 ### init
 
@@ -210,79 +245,6 @@ tell whether a byte range overlaps any chunk of the table
 | `len` | the range's length |
 | **returns** | true on any overlap, and conservatively true for a nil table, a malformed range or a chunk whose size cannot be represented, false for an empty range |
 
-### trim
-
-```mach
-pub fun trim(table: *Table, live: *usize, generation: usize, floor: *u32) usize
-```
-
-release the capacity a peak left behind. the last chunk goes once it and the
-chunk below it both hold nothing live, so one empty chunk always remains as
-slack and a load crossing a chunk boundary back and forth never reallocates.
-only empty chunks are released, so nothing live moves. over an allocator
-that does not reclaim nothing is released and the table keeps its peak, as
-shrink does
-
-an element that carries a generation keeps it as a u32 at byte offset
-generation, and floor rises to the highest one a released chunk held. an
-element made in a regrown chunk starts from floor, so no handle issued in the
-released chunk matches it
-
-| Parameter | |
-| :--- | :--- |
-| `live` | the live element count of each chunk, DIRECTORY entries |
-| `generation` | byte offset of the elements' u32 generation, or NO_INDEX for elements that carry none |
-| `floor` | raised to the released chunks' highest generation, nil when generation is NO_INDEX |
-| **returns** | chunks released. a refused release stops there and keeps the chunk |
-
-### trim_backed
-
-```mach
-pub fun trim_backed(table: *Table, live: *usize, generation: usize, floor: *u32, backed: usize) usize
-```
-
-trim for a table that has promised capacity no element holds yet. the lowest
-backed indices count as live whatever their chunks' live counts say, so a
-chunk goes only once the promise fits below the chunk under it, and the
-capacity never falls below backed
-
-| Parameter | |
-| :--- | :--- |
-| `backed` | elements that must stay backed, as though they filled the lowest indices |
-| **returns** | chunks released |
-
-## Pool
-
-```mach
-pub rec Pool {
-    live:     [DIRECTORY]usize;
-    head:     [DIRECTORY]usize;
-    tail:     [DIRECTORY]usize;
-    frontier: [DIRECTORY]usize;
-    lowest:   usize;
-    link:     usize;
-    floor:    u32;
-}
-```
-
-the free indices of a table, handed out lowest chunk first and oldest first
-within a chunk, so steady churn drains the high chunks and an index waits
-behind the other free ones of its chunk. an index the pool has never handed
-out is older than every index given back, and the pool reads and writes none
-of its bytes, so a chunk's untouched tail costs address space and not
-resident memory. the free lists of indices given back link through a usize
-inside each free element, so the pool allocates nothing
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `live` | `[DIRECTORY]usize` | taken indices per chunk |
-| `head` | `[DIRECTORY]usize` | each chunk's oldest index given back and free |
-| `tail` | `[DIRECTORY]usize` | each chunk's newest index given back and free |
-| `frontier` | `[DIRECTORY]usize` | each chunk's lowest index never handed out, the chunk's end once every index has been |
-| `lowest` | `usize` | no chunk below this one holds a free index |
-| `link` | `usize` | byte offset of the usize link inside an element |
-| `floor` | `u32` | the generation an element of a regrown chunk starts from, above every generation a released chunk issued (pool_trim) |
-
 ### pool_make
 
 ```mach
@@ -395,6 +357,47 @@ release the owner's last chunk, whose indices are all free, with its list
 | :--- | :--- |
 | **returns** | whether the chunk was released. a refusal keeps the chunk and its list |
 
+### trim
+
+```mach
+pub fun trim(table: *Table, live: *usize, generation: usize, floor: *u32) usize
+```
+
+release the capacity a peak left behind. the last chunk goes once it and the
+chunk below it both hold nothing live, so one empty chunk always remains as
+slack and a load crossing a chunk boundary back and forth never reallocates.
+only empty chunks are released, so nothing live moves. over an allocator
+that does not reclaim nothing is released and the table keeps its peak, as
+shrink does
+
+an element that carries a generation keeps it as a u32 at byte offset
+generation, and floor rises to the highest one a released chunk held. an
+element made in a regrown chunk starts from floor, so no handle issued in the
+released chunk matches it
+
+| Parameter | |
+| :--- | :--- |
+| `live` | the live element count of each chunk, DIRECTORY entries |
+| `generation` | byte offset of the elements' u32 generation, or NO_INDEX for elements that carry none |
+| `floor` | raised to the released chunks' highest generation, nil when generation is NO_INDEX |
+| **returns** | chunks released. a refused release stops there and keeps the chunk |
+
+### trim_backed
+
+```mach
+pub fun trim_backed(table: *Table, live: *usize, generation: usize, floor: *u32, backed: usize) usize
+```
+
+trim for a table that has promised capacity no element holds yet. the lowest
+backed indices count as live whatever their chunks' live counts say, so a
+chunk goes only once the promise fits below the chunk under it, and the
+capacity never falls below backed
+
+| Parameter | |
+| :--- | :--- |
+| `backed` | elements that must stay backed, as though they filled the lowest indices |
+| **returns** | chunks released |
+
 ### pool_trim
 
 ```mach
@@ -421,12 +424,4 @@ trim_backed for a pooled table, whose floor is the pool's
 | `generation` | byte offset of the elements' u32 generation, or NO_INDEX |
 | `backed` | elements that must stay backed, as in trim_backed |
 | **returns** | chunks released |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `DIRECTORY` | `usize` | `40` | the directory is inline and fixed, so growth never moves it either |
-| `ELEMENT_ALIGN` | `usize` | `16` | every chunk is requested at this alignment, so an element type may need at most this much |
-| `NO_INDEX` | `usize` | `~(0::usize)` |  |
 

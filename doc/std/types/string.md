@@ -19,10 +19,11 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`StrError`](#strerror) | `tag` | why an allocating string constructor did not produce a string |
 | [`OwnedString`](#ownedstring) | `rec` | a string that owns its storage, with the extent needed to release it |
 
-| On `str` | |
+| Functions | |
 | :--- | :--- |
 | [`owned_adopt`](#owned_adopt) | take ownership of a buffer an allocator already served |
 | [`owned_dup`](#owned_dup) | an owned copy of a string whose extent is exactly its length plus one |
+| [`owned_dnit`](#owned_dnit) | release an owned string's extent and leave the record owning nothing |
 | [`str_len`](#str_len) | calculate the length of a null-terminated string |
 | [`str_is_empty`](#str_is_empty) | check if the string is empty or nil |
 | [`str_equals`](#str_equals) | compare two null-terminated strings for equality |
@@ -52,19 +53,65 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`str_repeat`](#str_repeat) | repeat a string n times, returning a new allocated string |
 | [`str_replace`](#str_replace) | replace every occurrence of a substring, returning a new allocated string |
 
-| On `OwnedString` | |
-| :--- | :--- |
-| [`owned_dnit`](#owned_dnit) | release an owned string's extent and leave the record owning nothing |
-
 ---
 
-## str
+## Types
+
+### str
 
 ```mach
 pub def str: *char
 ```
 
 a pointer to a null-terminated sequence of char
+
+### StrError
+
+```mach
+pub tag StrError: u8 {
+    alloc: std.allocator.Error;
+    bounds;
+}
+```
+
+why an allocating string constructor did not produce a string
+
+the first case is the zero default, so a zero-initialized `res[str, StrError]`
+reads as an allocation refusal.
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `alloc` | `std.allocator.Error` | the allocator refused, with its reason |
+| `bounds` |  | a slice does not lie within its string |
+
+### OwnedString
+
+```mach
+pub rec OwnedString {
+    data:   str;
+    len:    usize;
+    extent: usize;
+    a:      *std.allocator.Allocator;
+}
+```
+
+a string that owns its storage, with the extent needed to release it
+
+a plain owned `str` from this module is released with `str_len + 1` bytes,
+because that is what its constructor reserved. a producer whose buffer may
+be larger than its final text (an environment value read into a probe, a
+path normalized in place) cannot be released by length, so it hands the
+caller this record instead. the record holds no pointer to itself and may
+be copied into its final storage; exactly one copy is released.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `data` | `str` | the null-terminated text, or nil when nothing is owned |
+| `len` | `usize` | the logical length, excluding the terminator |
+| `extent` | `usize` | the allocated byte count, at least len + 1 when data is not nil |
+| `a` | `*std.allocator.Allocator` | the allocator that owns the extent |
+
+## Functions
 
 ### owned_adopt
 
@@ -98,6 +145,22 @@ an owned copy of a string whose extent is exactly its length plus one
 | `a` | allocator for the copy |
 | `s` | string to copy (nil copies as empty) |
 | **returns** | the owning record, or the allocator's refusal |
+
+### owned_dnit
+
+```mach
+pub fun owned_dnit(o: *OwnedString) err[std.allocator.Error]
+```
+
+release an owned string's extent and leave the record owning nothing
+
+releasing a record that owns nothing succeeds. on a refused release the
+record is left as it was, still owning the extent.
+
+| Parameter | |
+| :--- | :--- |
+| `o` | the record to release |
+| **returns** | ok, or the allocator's refusal |
 
 ### str_len
 
@@ -485,66 +548,4 @@ occurrences are found left to right and do not overlap. a nil or empty
 | `old` | substring to replace |
 | `new` | replacement substring |
 | **returns** | the replaced string, or the allocator's refusal |
-
-## StrError
-
-```mach
-pub tag StrError: u8 {
-    alloc: std.allocator.Error;
-    bounds;
-}
-```
-
-why an allocating string constructor did not produce a string
-
-the first case is the zero default, so a zero-initialized `res[str, StrError]`
-reads as an allocation refusal.
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `alloc` | `std.allocator.Error` | the allocator refused, with its reason |
-| `bounds` |  | a slice does not lie within its string |
-
-## OwnedString
-
-```mach
-pub rec OwnedString {
-    data:   str;
-    len:    usize;
-    extent: usize;
-    a:      *std.allocator.Allocator;
-}
-```
-
-a string that owns its storage, with the extent needed to release it
-
-a plain owned `str` from this module is released with `str_len + 1` bytes,
-because that is what its constructor reserved. a producer whose buffer may
-be larger than its final text (an environment value read into a probe, a
-path normalized in place) cannot be released by length, so it hands the
-caller this record instead. the record holds no pointer to itself and may
-be copied into its final storage; exactly one copy is released.
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `data` | `str` | the null-terminated text, or nil when nothing is owned |
-| `len` | `usize` | the logical length, excluding the terminator |
-| `extent` | `usize` | the allocated byte count, at least len + 1 when data is not nil |
-| `a` | `*std.allocator.Allocator` | the allocator that owns the extent |
-
-### owned_dnit
-
-```mach
-pub fun owned_dnit(o: *OwnedString) err[std.allocator.Error]
-```
-
-release an owned string's extent and leave the record owning nothing
-
-releasing a record that owns nothing succeeds. on a refused release the
-record is left as it was, still owning the extent.
-
-| Parameter | |
-| :--- | :--- |
-| `o` | the record to release |
-| **returns** | ok, or the allocator's refusal |
 

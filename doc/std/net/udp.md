@@ -12,7 +12,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | :--- | :--- | :--- |
 | [`Socket`](#socket) | `rec` | a bound or unbound UDP socket |
 
-| On `Socket` | |
+| Functions | |
 | :--- | :--- |
 | [`create`](#create) | create an unbound blocking IPv4 UDP socket |
 | [`create_v6`](#create_v6) | create an unbound blocking IPv6 UDP socket |
@@ -30,7 +30,9 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 
 ---
 
-## Socket
+## Types
+
+### Socket
 
 ```mach
 pub rec Socket {
@@ -45,6 +47,8 @@ a bound or unbound UDP socket
 | :--- | :--- | :--- |
 | `handle` | `std.io.handle.SocketHandle` | the native-width socket handle |
 | `family` | `i32` | the address family it was created for, AF_INET or AF_INET6 |
+
+## Functions
 
 ### create
 

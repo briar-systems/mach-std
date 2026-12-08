@@ -32,10 +32,6 @@ Source: [`src/system/cpu.mach`](../../../src/system/cpu.mach)
 | :--- | :--- |
 | [`features`](#features) | the extensions the running processor has |
 
-| Forwards | |
-| :--- | :--- |
-| [`Features`](#features-1) | |
-
 ---
 
 ## Functions
@@ -58,57 +54,7 @@ value twice and stores it twice, which is harmless
 
 ## Forwards
 
-### Features
-
-Forwards [`std.system.cpu.features.Features`](cpu/features.md#features).
-
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.arch == $mach.arch.x86_64`:
-
-```mach
-pub rec Features {
-    sha:    bool;
-    ssse3:  bool;
-    sse41:  bool;
-    aes:    bool;
-    pclmul: bool;
-}
-```
-
-Where `$mach.build.arch == $mach.arch.aarch64`:
-
-```mach
-pub rec Features {
-    sha2:  bool;
-    aes:   bool;
-    pmull: bool;
-}
-```
-
-Where `$mach.build.arch == $mach.arch.riscv64 || $mach.build.arch == $mach.arch.riscv32`:
-
-```mach
-pub rec Features {
-    i:        bool;
-    m:        bool;
-    a:        bool;
-    f:        bool;
-    d:        bool;
-    c:        bool;
-    zicsr:    bool;
-    zifencei: bool;
-    zkt:      bool;
-}
-```
-
-Where `$mach.build.arch == $mach.arch.wasm32`:
-
-```mach
-pub rec Features {
-    simd128: bool;
-}
-```
-
-x86_64 extensions std detects
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Features` | `rec` | [`std.system.cpu.features.Features`](cpu/features.md#features) | x86_64 extensions std detects |
 

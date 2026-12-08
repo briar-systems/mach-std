@@ -50,12 +50,6 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`F32WriteGWork`](#f32writegwork) | `def` |  |
 | [`F64WriteGWork`](#f64writegwork) | `def` |  |
 
-| On `FormatError` | |
-| :--- | :--- |
-| [`vformat`](#vformat) | format a comptime-variadic pack into a writer |
-| [`format`](#format) | format a comptime-variadic pack into a writer |
-| [`sprint`](#sprint) | format a comptime-variadic pack into a freshly allocated string |
-
 | Functions | |
 | :--- | :--- |
 | [`write_bytes`](#write_bytes) | write raw bytes to a writer |
@@ -83,14 +77,21 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`write_f32_g`](#write_f32_g) | write a 32-bit float to `precision` significant digits, as write_float_g |
 | [`write_f16_g`](#write_f16_g) | write a 16-bit float to `precision` significant digits, as write_float_g |
 | [`write_value`](#write_value) | write values in their default rendering, the `{}` of vformat without a format string |
-
-| Constants | |
-| :--- | :--- |
-| [`DECIMAL_MAX`](#constants) | the most bytes put_u64 or put_i64 writes |
+| [`vformat`](#vformat) | format a comptime-variadic pack into a writer |
+| [`format`](#format) | format a comptime-variadic pack into a writer |
+| [`sprint`](#sprint) | format a comptime-variadic pack into a freshly allocated string |
 
 ---
 
-## FormatError
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `DECIMAL_MAX` | `usize` | `20` | the most bytes put_u64 or put_i64 writes |
+
+## Types
+
+### FormatError
 
 ```mach
 pub tag FormatError: u8 {
@@ -112,72 +113,7 @@ every way a format can fail beyond the writer's own outcome
 | `write` | `WriteError` | the sink failed; payload carries the persisted prefix and cause |
 | `alloc` | `std.allocator.Error` | sprint's result buffer was refused; nothing was written |
 
-### vformat
-
-```mach
-pub fun vformat(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
-```
-
-format a comptime-variadic pack into a writer
-
-holes are type-directed `{}` matched to args in order: signed/unsigned int ->
-decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
-at its own width. specs:
-`{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
-width (right-align), `{:<N}` left-align. `{{` and `}}` are literal-brace
-escapes. each argument is erased to an Arg where the pack is unrolled, so an
-argument of a type with no rendering is a compile error, and the format scan
-runs in one function shared by every pack shape.
-
-| Parameter | |
-| :--- | :--- |
-| `w` | target writer |
-| `fmt` | format string |
-| `va` | comptime variadic argument pack |
-| **returns** | total bytes written, or the failure; a write failure carries the bytes persisted before it |
-
-### format
-
-```mach
-pub fun format(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
-```
-
-format a comptime-variadic pack into a writer
-
-thin wrapper that forwards the whole pack to vformat.
-
-| Parameter | |
-| :--- | :--- |
-| `w` | target writer |
-| `fmt` | format string |
-| `va` | comptime variadic argument pack |
-| **returns** | total bytes written, or the failure |
-
-### sprint
-
-```mach
-pub fun sprint(a: *std.allocator.Allocator, fmt: str, va: ...) res[str, FormatError]
-```
-
-format a comptime-variadic pack into a freshly allocated string
-
-the allocating counterpart to `format`/`vformat`: renders the same `{}` holes
-with identical type-directed dispatch and spec vocabulary, but returns a new
-str owned by `a` rather than writing to a Writer. the result is an exact-size,
-null-terminated allocation (str_len + 1 bytes), matching the std.types.string
-allocating constructors and released with text.string.str_free. formats
-twice: a measuring pass over vformat sizes the buffer, then a filling pass
-renders into it, so no growth or trimming is needed. a format error is
-reported before any allocation.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the result |
-| `fmt` | format string |
-| `va` | comptime variadic argument pack |
-| **returns** | the formatted string, or the format's failure, or alloc when the allocator refuses the buffer |
-
-## F16WriteWork
+### F16WriteWork
 
 ```mach
 pub def F16WriteWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS]u32
@@ -187,19 +123,19 @@ write_float work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: WRITE_BIGNUMS bignums of the row's limbs, the length
 write_float_work gives
 
-## F32WriteWork
+### F32WriteWork
 
 ```mach
 pub def F32WriteWork:  [WRITE_BIGNUMS * ieee.F32_LIMBS]u32
 ```
 
-## F64WriteWork
+### F64WriteWork
 
 ```mach
 pub def F64WriteWork:  [WRITE_BIGNUMS * ieee.F64_LIMBS]u32
 ```
 
-## F16WriteGWork
+### F16WriteGWork
 
 ```mach
 pub def F16WriteGWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS + (2 * ieee.F16_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
@@ -210,13 +146,13 @@ passes as ?work[0]: the row's WriteWork and the words of its digits and line
 (two of the row's significant digits and LINE_SLACK bytes), the length
 write_float_g_work gives. it also serves write_float
 
-## F32WriteGWork
+### F32WriteGWork
 
 ```mach
 pub def F32WriteGWork:  [WRITE_BIGNUMS * ieee.F32_LIMBS + (2 * ieee.F32_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
 ```
 
-## F64WriteGWork
+### F64WriteGWork
 
 ```mach
 pub def F64WriteGWork:  [WRITE_BIGNUMS * ieee.F64_LIMBS + (2 * ieee.F64_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
@@ -614,9 +550,68 @@ is refused at instantiation, since the pack's types are known.
 | `va` | the values to render |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
-## Constants
+### vformat
 
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `DECIMAL_MAX` | `usize` | `20` | the most bytes put_u64 or put_i64 writes |
+```mach
+pub fun vformat(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
+```
+
+format a comptime-variadic pack into a writer
+
+holes are type-directed `{}` matched to args in order: signed/unsigned int ->
+decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
+at its own width. specs:
+`{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
+width (right-align), `{:<N}` left-align. `{{` and `}}` are literal-brace
+escapes. each argument is erased to an Arg where the pack is unrolled, so an
+argument of a type with no rendering is a compile error, and the format scan
+runs in one function shared by every pack shape.
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `fmt` | format string |
+| `va` | comptime variadic argument pack |
+| **returns** | total bytes written, or the failure; a write failure carries the bytes persisted before it |
+
+### format
+
+```mach
+pub fun format(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
+```
+
+format a comptime-variadic pack into a writer
+
+thin wrapper that forwards the whole pack to vformat.
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `fmt` | format string |
+| `va` | comptime variadic argument pack |
+| **returns** | total bytes written, or the failure |
+
+### sprint
+
+```mach
+pub fun sprint(a: *std.allocator.Allocator, fmt: str, va: ...) res[str, FormatError]
+```
+
+format a comptime-variadic pack into a freshly allocated string
+
+the allocating counterpart to `format`/`vformat`: renders the same `{}` holes
+with identical type-directed dispatch and spec vocabulary, but returns a new
+str owned by `a` rather than writing to a Writer. the result is an exact-size,
+null-terminated allocation (str_len + 1 bytes), matching the std.types.string
+allocating constructors and released with text.string.str_free. formats
+twice: a measuring pass over vformat sizes the buffer, then a filling pass
+renders into it, so no growth or trimming is needed. a format error is
+reported before any allocation.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| `fmt` | format string |
+| `va` | comptime variadic argument pack |
+| **returns** | the formatted string, or the format's failure, or alloc when the allocator refuses the buffer |
 

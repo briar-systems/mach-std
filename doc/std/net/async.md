@@ -31,10 +31,17 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`Driver`](#driver) | `rec` | the driver borrows one io runtime and never creates a second native queue |
 | [`Detached`](#detached) | `rec` | an accepted or connected stream taken out of its driver by detach, owning the socket and nothing of any driver |
 
-| On `Driver` | |
+| Functions | |
 | :--- | :--- |
 | [`aliases`](#aliases) | whether a byte range overlaps the driver, its platform backend or its borrowed runtime |
 | [`init`](#init) | the driver starts at the runtime's initial size and grows with it |
+| [`listen`](#listen) | a nonblocking listener for this driver's runtime |
+| [`bind_datagram`](#bind_datagram) | a nonblocking datagram socket bound to an endpoint |
+| [`listen_with`](#listen_with) | a nonblocking listener with explicit options, for this driver's runtime |
+| [`bind_datagram_with`](#bind_datagram_with) | a nonblocking datagram socket bound with explicit options |
+| [`create_datagram`](#create_datagram) | an unbound nonblocking datagram socket |
+| [`stream`](#stream) | the stream an accept or connect completion hands over |
+| [`accepted`](#accepted) | the stream an accept completion hands over, whether it succeeded or was cancelled after its socket was already accepted |
 | [`submit_accept`](#submit_accept) | the socket is closed through this driver once submitted (module header) |
 | [`submit_connect`](#submit_connect) | the socket is closed through this driver once submitted (module header) |
 | [`submit_read`](#submit_read) | the socket is closed through this driver once submitted (module header) |
@@ -53,23 +60,11 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`wait`](#wait) | one thread owns wait; submission may run concurrently returns 0 only on timeout, a caller's io.runtime.wake, or a closed runtime |
 | [`dnit`](#dnit) | tear down an idle driver: retire its runtime source, destroy its backend and free its slot table |
 
-| Functions | |
-| :--- | :--- |
-| [`listen`](#listen) | a nonblocking listener for this driver's runtime |
-| [`bind_datagram`](#bind_datagram) | a nonblocking datagram socket bound to an endpoint |
-| [`listen_with`](#listen_with) | a nonblocking listener with explicit options, for this driver's runtime |
-| [`bind_datagram_with`](#bind_datagram_with) | a nonblocking datagram socket bound with explicit options |
-| [`create_datagram`](#create_datagram) | an unbound nonblocking datagram socket |
-| [`stream`](#stream) | the stream an accept or connect completion hands over |
-| [`accepted`](#accepted) | the stream an accept completion hands over, whether it succeeded or was cancelled after its socket was already accepted |
-
-| Forwards | |
-| :--- | :--- |
-| [`IoVector`](#iovector), [`Packet`](#packet) | |
-
 ---
 
-## Driver
+## Types
+
+### Driver
 
 ```mach
 pub rec Driver {
@@ -90,6 +85,20 @@ pub rec Driver {
 
 the driver borrows one io runtime and never creates a second native queue
 
+### Detached
+
+```mach
+pub rec Detached {
+    stream: std.net.tcp.Stream;
+}
+```
+
+an accepted or connected stream taken out of its driver by detach, owning the
+socket and nothing of any driver. adopt hands it to a driver, and one never
+adopted is closed with tcp.stream_close
+
+## Functions
+
 ### aliases
 
 ```mach
@@ -106,6 +115,108 @@ pub fun init(driver: *Driver, runtime: *std.io.runtime.Runtime) err[std.io.error
 ```
 
 the driver starts at the runtime's initial size and grows with it
+
+### listen
+
+```mach
+pub fun listen(endpoint: std.net.ip.Endpoint, backlog: i32) res[std.net.tcp.Listener, std.io.error.Error]
+```
+
+a nonblocking listener for this driver's runtime
+
+| Parameter | |
+| :--- | :--- |
+| `endpoint` | endpoint to bind to |
+| `backlog` | pending connections the system may queue |
+| **returns** | the listener, or the refusal |
+
+### bind_datagram
+
+```mach
+pub fun bind_datagram(endpoint: std.net.ip.Endpoint) res[std.net.udp.Socket, std.io.error.Error]
+```
+
+a nonblocking datagram socket bound to an endpoint
+
+| Parameter | |
+| :--- | :--- |
+| `endpoint` | endpoint to bind to |
+| **returns** | the socket, or the refusal |
+
+### listen_with
+
+```mach
+pub fun listen_with(endpoint: std.net.ip.Endpoint, options: std.net.tcp.ListenOptions) res[std.net.tcp.Listener, std.io.error.Error]
+```
+
+a nonblocking listener with explicit options, for this driver's runtime
+
+| Parameter | |
+| :--- | :--- |
+| `endpoint` | endpoint to bind to |
+| `options` | bind options (reuse_port for one listener per thread where std.system.capability.REUSE_PORT_BALANCES holds) and backlog |
+| **returns** | the listener, or the refusal |
+
+### bind_datagram_with
+
+```mach
+pub fun bind_datagram_with(endpoint: std.net.ip.Endpoint, options: std.net.socket.BindOptions) res[std.net.udp.Socket, std.io.error.Error]
+```
+
+a nonblocking datagram socket bound with explicit options
+
+| Parameter | |
+| :--- | :--- |
+| `endpoint` | endpoint to bind to |
+| `options` | options applied between creation and bind |
+| **returns** | the socket, or the refusal |
+
+### create_datagram
+
+```mach
+pub fun create_datagram(family: i32) res[std.net.udp.Socket, std.io.error.Error]
+```
+
+an unbound nonblocking datagram socket
+
+| Parameter | |
+| :--- | :--- |
+| `family` | os.AF_INET or os.AF_INET6 |
+| **returns** | the socket, or the refusal |
+
+### stream
+
+```mach
+pub fun stream(completion: *std.io.runtime.Completion) std.net.tcp.Stream
+```
+
+the stream an accept or connect completion hands over
+
+the handle keeps the opening the driver recorded for the socket, so the
+driver knows the stream as the socket it accepted or connected
+
+| Parameter | |
+| :--- | :--- |
+| `completion` | a successful ACCEPT or CONNECT completion from this driver |
+| **returns** | the stream, which the caller now owns and closes through the driver |
+
+### accepted
+
+```mach
+pub fun accepted(completion: *std.io.runtime.Completion) opt[std.net.tcp.Stream]
+```
+
+the stream an accept completion hands over, whether it succeeded or was
+cancelled after its socket was already accepted
+
+a cancelled accept can have taken a connection first, and its completion is
+then the only thing that holds it, so a caller that cancels accepts takes the
+stream from every accept completion it receives and serves or closes it
+
+| Parameter | |
+| :--- | :--- |
+| `completion` | an ACCEPT completion from this driver |
+| **returns** | the stream, which the caller now owns and closes through the driver, or none when the completion hands nothing over |
 
 ### submit_accept
 
@@ -376,155 +487,10 @@ the runtime stays the caller's to close
 | `driver` | the driver |
 | **returns** | ok, INVALID for a nil or torn down driver, BUSY while any operation's completion has not been released, or the runtime's, backend's or allocator's refusal |
 
-## Detached
-
-```mach
-pub rec Detached {
-    stream: std.net.tcp.Stream;
-}
-```
-
-an accepted or connected stream taken out of its driver by detach, owning the
-socket and nothing of any driver. adopt hands it to a driver, and one never
-adopted is closed with tcp.stream_close
-
-## Functions
-
-### listen
-
-```mach
-pub fun listen(endpoint: std.net.ip.Endpoint, backlog: i32) res[std.net.tcp.Listener, std.io.error.Error]
-```
-
-a nonblocking listener for this driver's runtime
-
-| Parameter | |
-| :--- | :--- |
-| `endpoint` | endpoint to bind to |
-| `backlog` | pending connections the system may queue |
-| **returns** | the listener, or the refusal |
-
-### bind_datagram
-
-```mach
-pub fun bind_datagram(endpoint: std.net.ip.Endpoint) res[std.net.udp.Socket, std.io.error.Error]
-```
-
-a nonblocking datagram socket bound to an endpoint
-
-| Parameter | |
-| :--- | :--- |
-| `endpoint` | endpoint to bind to |
-| **returns** | the socket, or the refusal |
-
-### listen_with
-
-```mach
-pub fun listen_with(endpoint: std.net.ip.Endpoint, options: std.net.tcp.ListenOptions) res[std.net.tcp.Listener, std.io.error.Error]
-```
-
-a nonblocking listener with explicit options, for this driver's runtime
-
-| Parameter | |
-| :--- | :--- |
-| `endpoint` | endpoint to bind to |
-| `options` | bind options (reuse_port for one listener per thread where std.system.capability.REUSE_PORT_BALANCES holds) and backlog |
-| **returns** | the listener, or the refusal |
-
-### bind_datagram_with
-
-```mach
-pub fun bind_datagram_with(endpoint: std.net.ip.Endpoint, options: std.net.socket.BindOptions) res[std.net.udp.Socket, std.io.error.Error]
-```
-
-a nonblocking datagram socket bound with explicit options
-
-| Parameter | |
-| :--- | :--- |
-| `endpoint` | endpoint to bind to |
-| `options` | options applied between creation and bind |
-| **returns** | the socket, or the refusal |
-
-### create_datagram
-
-```mach
-pub fun create_datagram(family: i32) res[std.net.udp.Socket, std.io.error.Error]
-```
-
-an unbound nonblocking datagram socket
-
-| Parameter | |
-| :--- | :--- |
-| `family` | os.AF_INET or os.AF_INET6 |
-| **returns** | the socket, or the refusal |
-
-### stream
-
-```mach
-pub fun stream(completion: *std.io.runtime.Completion) std.net.tcp.Stream
-```
-
-the stream an accept or connect completion hands over
-
-the handle keeps the opening the driver recorded for the socket, so the
-driver knows the stream as the socket it accepted or connected
-
-| Parameter | |
-| :--- | :--- |
-| `completion` | a successful ACCEPT or CONNECT completion from this driver |
-| **returns** | the stream, which the caller now owns and closes through the driver |
-
-### accepted
-
-```mach
-pub fun accepted(completion: *std.io.runtime.Completion) opt[std.net.tcp.Stream]
-```
-
-the stream an accept completion hands over, whether it succeeded or was
-cancelled after its socket was already accepted
-
-a cancelled accept can have taken a connection first, and its completion is
-then the only thing that holds it, so a caller that cancels accepts takes the
-stream from every accept completion it receives and serves or closes it
-
-| Parameter | |
-| :--- | :--- |
-| `completion` | an ACCEPT completion from this driver |
-| **returns** | the stream, which the caller now owns and closes through the driver, or none when the completion hands nothing over |
-
 ## Forwards
 
-### IoVector
-
-Forwards [`std.system.os.IoVector`](../system/os.md#iovector), only where `capability.HAS_CLOCK && capability.HAS_SOCKETS`.
-
-```mach
-pub rec IoVector {
-    data:   *u8;
-    length: usize;
-}
-```
-
-one buffer of a gather write, laid out as struct iovec on linux and darwin
-and as wasi's ciovec
-
-### Packet
-
-Forwards [`std.net.async.types.Packet`](async/types.md#packet), only where `capability.HAS_CLOCK && capability.HAS_SOCKETS`.
-
-```mach
-pub rec Packet {
-    buffer:                *u8;
-    capacity:              usize;
-    length:                usize;
-    peer:                  std.net.ip.Endpoint;
-    local_destination:     std.net.ip.Addr;
-    interface_index:       u32;
-    has_local_destination: bool;
-    truncated:             bool;
-    zero_length:           bool;
-}
-```
-
-packet storage is borrowed until its operation completes
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `IoVector` | `rec` | [`std.system.os.shared.IoVector`](../system/os/shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
+| `Packet` | `rec` | [`std.net.async.types.Packet`](async/types.md#packet) | packet storage is borrowed until its operation completes |
 

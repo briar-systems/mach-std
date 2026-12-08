@@ -22,14 +22,16 @@ Uses types from [`std.io.reader`](io/reader.md).
 | :--- | :--- | :--- |
 | [`InputError`](#inputerror) | `tag` | every way a line read can fail |
 
-| On `InputError` | |
+| Functions | |
 | :--- | :--- |
 | [`read_line_from`](#read_line_from) | read one line from a reader into buf, up to cap bytes including the terminator |
 | [`read_line`](#read_line) | read one line from stdin into buf, up to cap bytes including the terminator |
 
 ---
 
-## InputError
+## Types
+
+### InputError
 
 ```mach
 pub tag InputError: u8 {
@@ -44,6 +46,8 @@ every way a line read can fail
 | :--- | :--- | :--- |
 | `read` | `ReadError` | the reader failed; the payload's progress is the bytes buffered before the outcome, and eof{0} is the end of input with nothing buffered (a final line without a newline is not an error) |
 | `too_long` | `usize` | the line does not fit; payload is the bytes buffered. the byte that overflowed was consumed from the reader and dropped, so the next call continues after it. an overflowing carriage return drops the byte after it too, read to tell it from "\\r\\n" |
+
+## Functions
 
 ### read_line_from
 

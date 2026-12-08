@@ -89,37 +89,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.memory.table`](table.m
 | [`Snapshot`](#snapshot) | `rec` | a point-in-time view of a pool |
 | [`Pool`](#pool) | `rec` | std's buffer source |
 
-| On `Source` | |
-| :--- | :--- |
-| [`source_account_init`](#source_account_init) | open an account on a source |
-| [`source_account_dnit`](#source_account_dnit) | close an account, dropping any registration it holds |
-| [`source_acquire`](#source_acquire) | acquire one chunk from a source |
-| [`source_acquire_n`](#source_acquire_n) | acquire every requested chunk, or none of them |
-| [`source_release`](#source_release) | release a chunk to its source |
-| [`source_data`](#source_data) | the address of a held plain chunk, nil when the ref is stale |
-| [`source_retain`](#source_retain) | count one more in-flight user of a held chunk |
-| [`source_settle`](#source_settle) | count one in-flight user of a held chunk finished |
-| [`source_in_flight`](#source_in_flight) | whether a held chunk has in-flight users |
-| [`source_ready`](#source_ready) | drain woken account handles into output, oldest first |
-| [`source_lanes`](#source_lanes) | budget lanes per account the source declares |
-| [`source_measure`](#source_measure) | the bytes an acquisition of `request` would charge on a source |
-
-| On `SecretSource` | |
-| :--- | :--- |
-| [`secret_source_lanes`](#secret_source_lanes) | budget lanes per account a secret source declares, as `source_lanes` |
-| [`secret_source_measure`](#secret_source_measure) | the bytes an acquisition would charge on a secret source, as `source_measure` |
-| [`secret_source_account_init`](#secret_source_account_init) | open an account on a secret source, as `source_account_init` |
-| [`secret_source_account_dnit`](#secret_source_account_dnit) | close an account on a secret source |
-| [`secret_source_acquire`](#secret_source_acquire) | acquire one secret chunk, `request.secret` must be set |
-| [`secret_source_release`](#secret_source_release) | release a secret chunk, wiping it in full |
-| [`secret_source_view`](#secret_source_view) | the welded view of a held secret chunk, nil when stale, as `secret` |
-| [`secret_source_view_typed`](#secret_source_view_typed) | a held secret chunk viewed as count values of T, as `secret_typed` |
-
-| On `Config` | |
-| :--- | :--- |
-| [`arena_bytes`](#arena_bytes) | bytes an allocator.fixed arena needs to hold a pool's slot metadata and the given number of plain chunks of every class, for embedded use |
-
-| On `Pool` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | make a pool |
 | [`dnit`](#dnit) | release every retained chunk and the slot metadata |
@@ -141,16 +111,43 @@ Uses types from [`std.allocator`](../allocator.md), [`std.memory.table`](table.m
 | [`snapshot`](#snapshot-1) | a point-in-time view of the pool's counters |
 | [`source`](#source-1) | the pool as a Source, borrowing the pool |
 | [`secret_source`](#secret_source) | the pool as a SecretSource, borrowing the pool |
-
-| Constants | |
-| :--- | :--- |
-| [`MAX_CLASSES`](#constants), [`MAX_LANES`](#constants), [`OVERSIZE`](#constants) | |
-| [`WELDED`](#constants) | welded storage goes through std.memory.secret borrows, so no welded pointer is ever held behind the pool's untyped context |
-| [`SECRET_ALIGN_MAX`](#constants) | the largest alignment a secret class or request may declare: every welded allocation starts on a page boundary at least this aligned |
+| [`source_account_init`](#source_account_init) | open an account on a source |
+| [`source_account_dnit`](#source_account_dnit) | close an account, dropping any registration it holds |
+| [`source_acquire`](#source_acquire) | acquire one chunk from a source |
+| [`source_acquire_n`](#source_acquire_n) | acquire every requested chunk, or none of them |
+| [`source_release`](#source_release) | release a chunk to its source |
+| [`source_data`](#source_data) | the address of a held plain chunk, nil when the ref is stale |
+| [`source_retain`](#source_retain) | count one more in-flight user of a held chunk |
+| [`source_settle`](#source_settle) | count one in-flight user of a held chunk finished |
+| [`source_in_flight`](#source_in_flight) | whether a held chunk has in-flight users |
+| [`source_ready`](#source_ready) | drain woken account handles into output, oldest first |
+| [`source_lanes`](#source_lanes) | budget lanes per account the source declares |
+| [`source_measure`](#source_measure) | the bytes an acquisition of `request` would charge on a source |
+| [`secret_source_lanes`](#secret_source_lanes) | budget lanes per account a secret source declares, as `source_lanes` |
+| [`secret_source_measure`](#secret_source_measure) | the bytes an acquisition would charge on a secret source, as `source_measure` |
+| [`secret_source_account_init`](#secret_source_account_init) | open an account on a secret source, as `source_account_init` |
+| [`secret_source_account_dnit`](#secret_source_account_dnit) | close an account on a secret source |
+| [`secret_source_acquire`](#secret_source_acquire) | acquire one secret chunk, `request.secret` must be set |
+| [`secret_source_release`](#secret_source_release) | release a secret chunk, wiping it in full |
+| [`secret_source_view`](#secret_source_view) | the welded view of a held secret chunk, nil when stale, as `secret` |
+| [`secret_source_view_typed`](#secret_source_view_typed) | a held secret chunk viewed as count values of T, as `secret_typed` |
+| [`arena_bytes`](#arena_bytes) | bytes an allocator.fixed arena needs to hold a pool's slot metadata and the given number of plain chunks of every class, for embedded use |
 
 ---
 
-## Request
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_CLASSES` | `usize` | `32` |  |
+| `MAX_LANES` | `usize` | `8` |  |
+| `OVERSIZE` | `u16` | `0xffff` |  |
+| `WELDED` | `bool` | `true` where `capability.HAS_PAGES`; `false` otherwise | welded storage goes through std.memory.secret borrows, so no welded pointer is ever held behind the pool's untyped context |
+| `SECRET_ALIGN_MAX` | `usize` | `secret_memory.ALIGN` where `capability.HAS_PAGES`; `0` otherwise | the largest alignment a secret class or request may declare: every welded allocation starts on a page boundary at least this aligned |
+
+## Types
+
+### Request
 
 ```mach
 pub rec Request {
@@ -170,7 +167,7 @@ what a caller asks for
 | `lane` | `u8` | the budget lane the bytes are charged to |
 | `secret` | `bool` | whether the chunk must be secret-welded |
 
-## Ref
+### Ref
 
 ```mach
 pub rec Ref {
@@ -181,7 +178,7 @@ pub rec Ref {
 
 a chunk's identity: an index and a generation, stale once released
 
-## Chunk
+### Chunk
 
 ```mach
 pub rec Chunk {
@@ -201,7 +198,7 @@ a held chunk
 | `bytes` | `usize` | usable bytes, at least what was requested |
 | `data` | `*u8` | the address, nil for a secret chunk (see `secret`) |
 
-## Status
+### Status
 
 ```mach
 pub tag Status: u8 {
@@ -219,7 +216,7 @@ how an acquisition ended
 | `blocked` |  | a budget, the shared budget or a backing refused, see the reason |
 | `error` |  | the call was misuse and had no effect |
 
-## Reason
+### Reason
 
 ```mach
 pub tag Reason: u8 {
@@ -241,7 +238,7 @@ why a call was refused
 | `memory` |  | a backing or the slot metadata refused |
 | `misuse` |  | a stale ref, a foreign chunk, a held or in-flight violation, a malformed request or a concurrent entry |
 
-## Acquired
+### Acquired
 
 ```mach
 pub rec Acquired {
@@ -259,7 +256,7 @@ the outcome of an acquisition
 | `reason` | `Reason` | none on success, otherwise why it was refused |
 | `chunk` | `Chunk` | the chunk on success, the first of the set for acquire_n, zeroed otherwise |
 
-## Budgets
+### Budgets
 
 ```mach
 pub rec Budgets {
@@ -281,7 +278,7 @@ because there is no pointer to read past. `bytes` is `MAX_LANES` long, as
 | `lanes` | `usize` | how many budgets are filled, which must equal the pool's lanes |
 | `bytes` | `[8]usize` | the budget per lane, in bytes |
 
-## Account
+### Account
 
 ```mach
 pub rec Account {
@@ -305,7 +302,7 @@ an owner of chunks and budgets, embedded by the caller
 
 the fields belong to the source that opened it. it must not move while open.
 
-## Shape
+### Shape
 
 ```mach
 pub rec Shape {
@@ -325,7 +322,7 @@ the typed shape a held secret chunk is viewed as, built by the typed views
 | `align` | `usize` | the element alignment |
 | `count` | `usize` | elements in the view |
 
-## Source
+### Source
 
 ```mach
 pub rec Source {
@@ -368,133 +365,7 @@ type holds nothing welded, so a record holding a source passes through `ptr`
 | `fn_lanes` | `fun(ptr) usize` | budget lanes per account, 0 when undeclared |
 | `fn_measure` | `fun(ptr, Request) usize` | the bytes an acquisition would charge, 0 when refused |
 
-### source_account_init
-
-```mach
-pub fun source_account_init(s: *Source, account: *Account, handle: u64, budgets: Budgets, reserve: usize) Reason
-```
-
-open an account on a source
-
-| Parameter | |
-| :--- | :--- |
-| `s` | the source |
-| `account` | caller-embedded account, which must not move while open |
-| `handle` | the value `source_ready` reports when the account is woken |
-| `budgets` | one byte budget per lane the source declares, `budgets.lanes` equal to `source_lanes` |
-| `reserve` | bytes reserved for the account at open |
-| **returns** | `none` on success, or the refusal |
-
-### source_account_dnit
-
-```mach
-pub fun source_account_dnit(s: *Source, account: *Account) Reason
-```
-
-close an account, dropping any registration it holds
-
-### source_acquire
-
-```mach
-pub fun source_acquire(s: *Source, account: *Account, request: Request, register: bool) Acquired
-```
-
-acquire one chunk from a source
-
-| Parameter | |
-| :--- | :--- |
-| `register` | whether an exhausted or memory refusal registers the account |
-
-### source_acquire_n
-
-```mach
-pub fun source_acquire_n(s: *Source, account: *Account, requests: *Request, count: usize, out: *Chunk, register: bool) Acquired
-```
-
-acquire every requested chunk, or none of them
-
-### source_release
-
-```mach
-pub fun source_release(s: *Source, account: *Account, chunk: Chunk) Reason
-```
-
-release a chunk to its source
-
-### source_data
-
-```mach
-pub fun source_data(s: *Source, ref: Ref) *u8
-```
-
-the address of a held plain chunk, nil when the ref is stale
-
-### source_retain
-
-```mach
-pub fun source_retain(s: *Source, ref: Ref) Reason
-```
-
-count one more in-flight user of a held chunk
-
-### source_settle
-
-```mach
-pub fun source_settle(s: *Source, ref: Ref) Reason
-```
-
-count one in-flight user of a held chunk finished
-
-### source_in_flight
-
-```mach
-pub fun source_in_flight(s: *Source, ref: Ref) bool
-```
-
-whether a held chunk has in-flight users
-
-### source_ready
-
-```mach
-pub fun source_ready(s: *Source, output: *u64, capacity: usize) usize
-```
-
-drain woken account handles into output, oldest first
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | how many handles were written, at most capacity |
-
-### source_lanes
-
-```mach
-pub fun source_lanes(s: *Source) usize
-```
-
-budget lanes per account the source declares
-
-`source_account_init` refuses a `Budgets` whose `lanes` differs from this
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the lane count, 0 when the source declares none |
-
-### source_measure
-
-```mach
-pub fun source_measure(s: *Source, request: Request) usize
-```
-
-the bytes an acquisition of `request` would charge on a source
-
-what `source_acquire` charges the account's lane for this request, so a
-borrower can size a budget before acquiring
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the charge, 0 when the source declines to measure or would refuse |
-
-## SecretSource
+### SecretSource
 
 ```mach
 pub rec SecretSource {
@@ -528,78 +399,7 @@ returns a welded pointer, so a record holding a secret source is welded
 | `fn_measure` | `fun(ptr, Request) usize` | the bytes an acquisition would charge, 0 when refused |
 | `fn_bind` | `fun(ptr, Chunk, Shape) *^u8` | bind a held secret chunk to a typed shape, as `secret_bind` |
 
-### secret_source_lanes
-
-```mach
-pub fun secret_source_lanes(s: *SecretSource) usize
-```
-
-budget lanes per account a secret source declares, as `source_lanes`
-
-### secret_source_measure
-
-```mach
-pub fun secret_source_measure(s: *SecretSource, request: Request) usize
-```
-
-the bytes an acquisition would charge on a secret source, as `source_measure`
-
-### secret_source_account_init
-
-```mach
-pub fun secret_source_account_init(s: *SecretSource, account: *Account, handle: u64, budgets: Budgets, reserve: usize) Reason
-```
-
-open an account on a secret source, as `source_account_init`
-
-### secret_source_account_dnit
-
-```mach
-pub fun secret_source_account_dnit(s: *SecretSource, account: *Account) Reason
-```
-
-close an account on a secret source
-
-### secret_source_acquire
-
-```mach
-pub fun secret_source_acquire(s: *SecretSource, account: *Account, request: Request, register: bool) Acquired
-```
-
-acquire one secret chunk, `request.secret` must be set
-
-| Parameter | |
-| :--- | :--- |
-| `register` | whether an exhausted or memory refusal registers the account |
-
-### secret_source_release
-
-```mach
-pub fun secret_source_release(s: *SecretSource, account: *Account, chunk: Chunk) Reason
-```
-
-release a secret chunk, wiping it in full
-
-### secret_source_view
-
-```mach
-pub fun secret_source_view(s: *SecretSource, chunk: Chunk) *^u8
-```
-
-the welded view of a held secret chunk, nil when stale, as `secret`
-
-### secret_source_view_typed
-
-```mach
-pub fun secret_source_view_typed[T](s: *SecretSource, chunk: Chunk, count: usize) *T
-```
-
-a held secret chunk viewed as count values of T, as `secret_typed`
-
-nil as well for a source without `fn_bind`, or storage it returns that is not
-aligned for T
-
-## ClassConfig
+### ClassConfig
 
 ```mach
 pub rec ClassConfig {
@@ -619,7 +419,7 @@ one declared size class
 | `secret` | `bool` | whether chunks are secret-welded |
 | `high_water` | `usize` | released chunks kept for reuse, the rest go back to the backing |
 
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -649,28 +449,7 @@ pool configuration
 | `trap` | `fun(ptr)` | optional, called on every misuse refusal |
 | `trap_context` | `ptr` | first argument to trap |
 
-### arena_bytes
-
-```mach
-pub fun arena_bytes(config: Config, chunks: *usize) res[usize, std.allocator.Error]
-```
-
-bytes an allocator.fixed arena needs to hold a pool's slot metadata and the
-given number of plain chunks of every class, for embedded use
-
-a fixed arena does not reclaim, so the slot table never gives back what a
-peak grew and the metadata part of the bound holds however often a peak
-returns. a chunk given back past its class high_water still goes to the
-arena, which never reuses it, so the chunk part holds only while every class
-keeps its chunks with a high_water that covers them
-
-| Parameter | |
-| :--- | :--- |
-| `config` | the pool configuration |
-| `chunks` | chunks per class, one entry per class |
-| **returns** | the byte count, or the overflow refusal |
-
-## ClassCounters
+### ClassCounters
 
 ```mach
 pub rec ClassCounters {
@@ -700,7 +479,7 @@ one class's counters in a snapshot
 | `refusals` | `u64` | acquisitions refused |
 | `backing_allocations` | `u64` | chunks taken from the backing |
 
-## Snapshot
+### Snapshot
 
 ```mach
 pub rec Snapshot {
@@ -728,7 +507,7 @@ pub rec Snapshot {
 
 a point-in-time view of a pool
 
-## Pool
+### Pool
 
 ```mach
 pub rec Pool {
@@ -775,6 +554,8 @@ pub rec Pool {
 ```
 
 std's buffer source
+
+## Functions
 
 ### init
 
@@ -1003,13 +784,221 @@ pub fun secret_source(pool: *Pool) SecretSource
 
 the pool as a SecretSource, borrowing the pool
 
-## Constants
+### source_account_init
 
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MAX_CLASSES` | `usize` | `32` |  |
-| `MAX_LANES` | `usize` | `8` |  |
-| `OVERSIZE` | `u16` | `0xffff` |  |
-| `WELDED` | `bool` | `true` where `capability.HAS_PAGES`; `false` otherwise | welded storage goes through std.memory.secret borrows, so no welded pointer is ever held behind the pool's untyped context |
-| `SECRET_ALIGN_MAX` | `usize` | `secret_memory.ALIGN` where `capability.HAS_PAGES`; `0` otherwise | the largest alignment a secret class or request may declare: every welded allocation starts on a page boundary at least this aligned |
+```mach
+pub fun source_account_init(s: *Source, account: *Account, handle: u64, budgets: Budgets, reserve: usize) Reason
+```
+
+open an account on a source
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `account` | caller-embedded account, which must not move while open |
+| `handle` | the value `source_ready` reports when the account is woken |
+| `budgets` | one byte budget per lane the source declares, `budgets.lanes` equal to `source_lanes` |
+| `reserve` | bytes reserved for the account at open |
+| **returns** | `none` on success, or the refusal |
+
+### source_account_dnit
+
+```mach
+pub fun source_account_dnit(s: *Source, account: *Account) Reason
+```
+
+close an account, dropping any registration it holds
+
+### source_acquire
+
+```mach
+pub fun source_acquire(s: *Source, account: *Account, request: Request, register: bool) Acquired
+```
+
+acquire one chunk from a source
+
+| Parameter | |
+| :--- | :--- |
+| `register` | whether an exhausted or memory refusal registers the account |
+
+### source_acquire_n
+
+```mach
+pub fun source_acquire_n(s: *Source, account: *Account, requests: *Request, count: usize, out: *Chunk, register: bool) Acquired
+```
+
+acquire every requested chunk, or none of them
+
+### source_release
+
+```mach
+pub fun source_release(s: *Source, account: *Account, chunk: Chunk) Reason
+```
+
+release a chunk to its source
+
+### source_data
+
+```mach
+pub fun source_data(s: *Source, ref: Ref) *u8
+```
+
+the address of a held plain chunk, nil when the ref is stale
+
+### source_retain
+
+```mach
+pub fun source_retain(s: *Source, ref: Ref) Reason
+```
+
+count one more in-flight user of a held chunk
+
+### source_settle
+
+```mach
+pub fun source_settle(s: *Source, ref: Ref) Reason
+```
+
+count one in-flight user of a held chunk finished
+
+### source_in_flight
+
+```mach
+pub fun source_in_flight(s: *Source, ref: Ref) bool
+```
+
+whether a held chunk has in-flight users
+
+### source_ready
+
+```mach
+pub fun source_ready(s: *Source, output: *u64, capacity: usize) usize
+```
+
+drain woken account handles into output, oldest first
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | how many handles were written, at most capacity |
+
+### source_lanes
+
+```mach
+pub fun source_lanes(s: *Source) usize
+```
+
+budget lanes per account the source declares
+
+`source_account_init` refuses a `Budgets` whose `lanes` differs from this
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the lane count, 0 when the source declares none |
+
+### source_measure
+
+```mach
+pub fun source_measure(s: *Source, request: Request) usize
+```
+
+the bytes an acquisition of `request` would charge on a source
+
+what `source_acquire` charges the account's lane for this request, so a
+borrower can size a budget before acquiring
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the charge, 0 when the source declines to measure or would refuse |
+
+### secret_source_lanes
+
+```mach
+pub fun secret_source_lanes(s: *SecretSource) usize
+```
+
+budget lanes per account a secret source declares, as `source_lanes`
+
+### secret_source_measure
+
+```mach
+pub fun secret_source_measure(s: *SecretSource, request: Request) usize
+```
+
+the bytes an acquisition would charge on a secret source, as `source_measure`
+
+### secret_source_account_init
+
+```mach
+pub fun secret_source_account_init(s: *SecretSource, account: *Account, handle: u64, budgets: Budgets, reserve: usize) Reason
+```
+
+open an account on a secret source, as `source_account_init`
+
+### secret_source_account_dnit
+
+```mach
+pub fun secret_source_account_dnit(s: *SecretSource, account: *Account) Reason
+```
+
+close an account on a secret source
+
+### secret_source_acquire
+
+```mach
+pub fun secret_source_acquire(s: *SecretSource, account: *Account, request: Request, register: bool) Acquired
+```
+
+acquire one secret chunk, `request.secret` must be set
+
+| Parameter | |
+| :--- | :--- |
+| `register` | whether an exhausted or memory refusal registers the account |
+
+### secret_source_release
+
+```mach
+pub fun secret_source_release(s: *SecretSource, account: *Account, chunk: Chunk) Reason
+```
+
+release a secret chunk, wiping it in full
+
+### secret_source_view
+
+```mach
+pub fun secret_source_view(s: *SecretSource, chunk: Chunk) *^u8
+```
+
+the welded view of a held secret chunk, nil when stale, as `secret`
+
+### secret_source_view_typed
+
+```mach
+pub fun secret_source_view_typed[T](s: *SecretSource, chunk: Chunk, count: usize) *T
+```
+
+a held secret chunk viewed as count values of T, as `secret_typed`
+
+nil as well for a source without `fn_bind`, or storage it returns that is not
+aligned for T
+
+### arena_bytes
+
+```mach
+pub fun arena_bytes(config: Config, chunks: *usize) res[usize, std.allocator.Error]
+```
+
+bytes an allocator.fixed arena needs to hold a pool's slot metadata and the
+given number of plain chunks of every class, for embedded use
+
+a fixed arena does not reclaim, so the slot table never gives back what a
+peak grew and the metadata part of the bound holds however often a peak
+returns. a chunk given back past its class high_water still goes to the
+arena, which never reuses it, so the chunk part holds only while every class
+keeps its chunks with a high_water that covers them
+
+| Parameter | |
+| :--- | :--- |
+| `config` | the pool configuration |
+| `chunks` | chunks per class, one entry per class |
+| **returns** | the byte count, or the overflow refusal |
 

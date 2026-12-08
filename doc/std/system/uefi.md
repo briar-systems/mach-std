@@ -23,20 +23,23 @@ Source: [`src/system/uefi.mach`](../../../src/system/uefi.mach)
 | [`RuntimeServices`](#runtimeservices) | `rec` | EFI_RUNTIME_SERVICES |
 | [`BootServices`](#bootservices) | `rec` | EFI_BOOT_SERVICES |
 
-| On `Status` | |
-| :--- | :--- |
-| [`SUCCESS`](#status) | |
-| [`ERROR`](#status) | the bit every error status carries |
-| [`ABORTED`](#status) | EFI_ABORTED, the operation was aborted |
-
-| Constants | |
-| :--- | :--- |
-| [`RESET_COLD`](#constants) | EFI_RESET_TYPE, what RuntimeServices.reset_system does |
-| [`RESET_WARM`](#constants), [`RESET_SHUTDOWN`](#constants), [`RESET_PLATFORM_SPECIFIC`](#constants) | |
-
 ---
 
-## Status
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `SUCCESS` | `Status` | `0` |  |
+| `ERROR` | `Status` | `0x8000_0000_0000_0000` | the bit every error status carries |
+| `ABORTED` | `Status` | `ERROR \| 21` | EFI_ABORTED, the operation was aborted |
+| `RESET_COLD` | `u32` | `0` | EFI_RESET_TYPE, what RuntimeServices.reset_system does |
+| `RESET_WARM` | `u32` | `1` |  |
+| `RESET_SHUTDOWN` | `u32` | `2` |  |
+| `RESET_PLATFORM_SPECIFIC` | `u32` | `3` |  |
+
+## Types
+
+### Status
 
 ```mach
 pub def Status: u64
@@ -44,13 +47,7 @@ pub def Status: u64
 
 a service's result: zero is success, and an error has the high bit set
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `SUCCESS` | `0` |  |
-| `ERROR` | `0x8000_0000_0000_0000` | the bit every error status carries |
-| `ABORTED` | `ERROR \| 21` | EFI_ABORTED, the operation was aborted |
-
-## TableHeader
+### TableHeader
 
 ```mach
 pub rec TableHeader {
@@ -64,7 +61,7 @@ pub rec TableHeader {
 
 EFI_TABLE_HEADER, which begins every table
 
-## Guid
+### Guid
 
 ```mach
 pub rec Guid {
@@ -77,7 +74,7 @@ pub rec Guid {
 
 EFI_GUID
 
-## ConfigurationTable
+### ConfigurationTable
 
 ```mach
 pub rec ConfigurationTable {
@@ -88,7 +85,7 @@ pub rec ConfigurationTable {
 
 EFI_CONFIGURATION_TABLE
 
-## SystemTable
+### SystemTable
 
 ```mach
 pub rec SystemTable {
@@ -110,7 +107,7 @@ pub rec SystemTable {
 
 EFI_SYSTEM_TABLE, passed to the image's entry
 
-## InputKey
+### InputKey
 
 ```mach
 pub rec InputKey {
@@ -121,7 +118,7 @@ pub rec InputKey {
 
 EFI_INPUT_KEY
 
-## SimpleTextInputProtocol
+### SimpleTextInputProtocol
 
 ```mach
 pub rec SimpleTextInputProtocol {
@@ -133,7 +130,7 @@ pub rec SimpleTextInputProtocol {
 
 EFI_SIMPLE_TEXT_INPUT_PROTOCOL
 
-## SimpleTextOutputMode
+### SimpleTextOutputMode
 
 ```mach
 pub rec SimpleTextOutputMode {
@@ -148,7 +145,7 @@ pub rec SimpleTextOutputMode {
 
 SIMPLE_TEXT_OUTPUT_MODE
 
-## SimpleTextOutputProtocol
+### SimpleTextOutputProtocol
 
 ```mach
 pub rec SimpleTextOutputProtocol {
@@ -167,7 +164,7 @@ pub rec SimpleTextOutputProtocol {
 
 EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL. a string is nul-terminated UCS-2
 
-## Time
+### Time
 
 ```mach
 pub rec Time {
@@ -187,7 +184,7 @@ pub rec Time {
 
 EFI_TIME
 
-## TimeCapabilities
+### TimeCapabilities
 
 ```mach
 pub rec TimeCapabilities {
@@ -199,7 +196,7 @@ pub rec TimeCapabilities {
 
 EFI_TIME_CAPABILITIES
 
-## MemoryDescriptor
+### MemoryDescriptor
 
 ```mach
 pub rec MemoryDescriptor {
@@ -214,7 +211,7 @@ pub rec MemoryDescriptor {
 EFI_MEMORY_DESCRIPTOR. a memory map's descriptors are DescriptorSize bytes apart, which may
 exceed this record's size
 
-## RuntimeServices
+### RuntimeServices
 
 ```mach
 pub rec RuntimeServices {
@@ -238,7 +235,7 @@ pub rec RuntimeServices {
 
 EFI_RUNTIME_SERVICES
 
-## BootServices
+### BootServices
 
 ```mach
 pub rec BootServices {
@@ -292,13 +289,4 @@ pub rec BootServices {
 
 EFI_BOOT_SERVICES. the two multiple-interface services take a variable argument list, which
 a mach function pointer does not spell, so they are `ptr`
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `RESET_COLD` | `u32` | `0` | EFI_RESET_TYPE, what RuntimeServices.reset_system does |
-| `RESET_WARM` | `u32` | `1` |  |
-| `RESET_SHUTDOWN` | `u32` | `2` |  |
-| `RESET_PLATFORM_SPECIFIC` | `u32` | `3` |  |
 

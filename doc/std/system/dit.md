@@ -43,26 +43,18 @@ Source: [`src/system/dit.mach`](../../../src/system/dit.mach)
 | [`read`](#read) | the calling thread's PSTATE.DIT, `DIT_BIT` when the mode is on |
 | [`engage`](#engage) | set the mode for the calling thread where the processor provides it |
 
-| Constants | |
-| :--- | :--- |
-| [`PROVIDED`](#constants) | whether this target has the mode for a process to set |
-| [`DIT_BIT`](#constants) | the bit the mode occupies in PSTATE, as `mrs x0, dit` reads it |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `PROVIDED` | `bool` | `true` where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows`; `false` otherwise | whether this target has the mode for a process to set |
+| `DIT_BIT` | `u64` | `1 << 24` where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows` | the bit the mode occupies in PSTATE, as `mrs x0, dit` reads it |
 
 ## Functions
 
 ### publish
-
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows`:
-
-```mach
-pub fun publish(available: i64)
-```
-
-Otherwise:
 
 ```mach
 pub fun publish(available: i64)
@@ -76,16 +68,6 @@ any thread starts
 | `available` | 1 when the processor and kernel provide DIT, 0 when not, negative when the answer could not be read. `os.cpu_dit()` on linux and darwin, the entry's own read on freestanding |
 
 ### available
-
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows`:
-
-```mach
-pub fun available() bool
-```
-
-Otherwise:
 
 ```mach
 pub fun available() bool
@@ -135,16 +117,6 @@ the calling thread's PSTATE.DIT, `DIT_BIT` when the mode is on
 
 ### engage
 
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows`:
-
-```mach
-pub fun engage() bool
-```
-
-Otherwise:
-
 ```mach
 pub fun engage() bool
 ```
@@ -154,11 +126,4 @@ set the mode for the calling thread where the processor provides it
 | Parameter | |
 | :--- | :--- |
 | **returns** | whether the mode is now on for the calling thread |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `PROVIDED` | `bool` | `true` where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows`; `false` otherwise | whether this target has the mode for a process to set |
-| `DIT_BIT` | `u64` | `1 << 24` where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.windows` | the bit the mode occupies in PSTATE, as `mrs x0, dit` reads it |
 

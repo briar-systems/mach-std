@@ -36,7 +36,9 @@ Source: [`src/types/result.mach`](../../../src/types/result.mach)
 
 ---
 
-## res
+## Types
+
+### res
 
 ```mach
 pub tag res[T, E]: u8 { err: E; ok: T; }

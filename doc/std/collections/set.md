@@ -17,37 +17,36 @@ Uses types from [`std.allocator`](../allocator.md), [`std.collections.map`](map.
 | [`Set`](#set) | `rec` | hash set of unique keys by the natural hash and equality of `K` |
 | [`SetBy`](#setby) | `rec` | hash set of unique keys by caller-supplied hash and equality functions |
 
-| On `Set` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | create an empty set |
-| [`dnit`](#dnit) | free all backing storage and reset the set |
-| [`is_empty`](#is_empty) | check if the set has no entries |
-| [`length`](#length) | return the number of entries in the set |
-| [`insert`](#insert) | add a key to the set |
-| [`contains`](#contains) | check if the set contains a key |
-| [`remove`](#remove) | remove a key from the set |
-| [`clone`](#clone) | a copy of the set on another allocator, without rehashing; see `map.clone` |
-| [`iter`](#iter) | begin a walk over the set's keys; see `map.iter` for the walk's rules |
-| [`next`](#next) | advance to the next live key |
-| [`clear`](#clear) | remove all entries but keep allocated capacity |
-
-| On `SetBy` | |
-| :--- | :--- |
 | [`init_by`](#init_by) | create an empty set keyed by the given functions |
+| [`dnit`](#dnit) | free all backing storage and reset the set |
 | [`dnit_by`](#dnit_by) | free all backing storage of a `SetBy`; see `dnit` |
+| [`is_empty`](#is_empty) | check if the set has no entries |
 | [`is_empty_by`](#is_empty_by) | check if a `SetBy` has no entries; see `is_empty` |
+| [`length`](#length) | return the number of entries in the set |
 | [`length_by`](#length_by) | return the number of entries in a `SetBy`; see `length` |
+| [`insert`](#insert) | add a key to the set |
 | [`insert_by`](#insert_by) | add a key to a `SetBy`; see `insert` |
+| [`contains`](#contains) | check if the set contains a key |
 | [`contains_by`](#contains_by) | check if a `SetBy` contains a key; see `contains` |
+| [`remove`](#remove) | remove a key from the set |
 | [`remove_by`](#remove_by) | remove a key from a `SetBy`; see `remove` |
+| [`clone`](#clone) | a copy of the set on another allocator, without rehashing; see `map.clone` |
 | [`clone_by`](#clone_by) | a copy of a `SetBy` on another allocator, carrying its functions; see `clone` |
+| [`iter`](#iter) | begin a walk over the set's keys; see `map.iter` for the walk's rules |
 | [`iter_by`](#iter_by) | begin a walk over a `SetBy`'s keys; see `iter` |
+| [`next`](#next) | advance to the next live key |
 | [`next_by`](#next_by) | advance to the next live key of a `SetBy`; see `next` |
+| [`clear`](#clear) | remove all entries but keep allocated capacity |
 | [`clear_by`](#clear_by) | remove all entries of a `SetBy` but keep allocated capacity; see `clear` |
 
 ---
 
-## Set
+## Types
+
+### Set
 
 ```mach
 pub rec Set[K] {
@@ -61,142 +60,7 @@ hash set of unique keys by the natural hash and equality of `K`
 | :--- | :--- | :--- |
 | `inner` | `std.collections.map.Map[K, u8]` | backing hash map with u8 dummy values |
 
-### init
-
-```mach
-pub fun init[K](alloc: *std.allocator.Allocator) Set[K]
-```
-
-create an empty set
-
-| Parameter | |
-| :--- | :--- |
-| `alloc` | allocator for backing storage |
-| **returns** | a new empty Set[K] |
-
-### dnit
-
-```mach
-pub fun dnit[K](s: *Set[K]) err[std.allocator.Error]
-```
-
-free all backing storage and reset the set
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | ok when the backing storage was released, or the first refusal |
-
-### is_empty
-
-```mach
-pub fun is_empty[K](s: Set[K]) bool
-```
-
-check if the set has no entries
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | true if the set is empty |
-
-### length
-
-```mach
-pub fun length[K](s: Set[K]) usize
-```
-
-return the number of entries in the set
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | number of entries |
-
-### insert
-
-```mach
-pub fun insert[K](s: *Set[K], key: K) res[bool, std.allocator.Error]
-```
-
-add a key to the set
-
-| Parameter | |
-| :--- | :--- |
-| `key` | key to insert |
-| **returns** | true if the key was new, false if it already existed, or the allocator's refusal |
-
-### contains
-
-```mach
-pub fun contains[K](s: *Set[K], key: *K) bool
-```
-
-check if the set contains a key
-
-| Parameter | |
-| :--- | :--- |
-| `key` | pointer to the key to check |
-| **returns** | true if the key exists |
-
-### remove
-
-```mach
-pub fun remove[K](s: *Set[K], key: *K) bool
-```
-
-remove a key from the set
-
-| Parameter | |
-| :--- | :--- |
-| `key` | pointer to the key to remove |
-| **returns** | true if removed, false if the key was not found |
-
-### clone
-
-```mach
-pub fun clone[K](s: *Set[K], alloc: *std.allocator.Allocator) res[Set[K], std.allocator.Error]
-```
-
-a copy of the set on another allocator, without rehashing; see `map.clone`
-
-| Parameter | |
-| :--- | :--- |
-| `alloc` | allocator for the copy's backing storage |
-| **returns** | the copy, or the allocator's refusal |
-
-### iter
-
-```mach
-pub fun iter[K](s: *Set[K]) std.collections.map.Iter
-```
-
-begin a walk over the set's keys; see `map.iter` for the walk's rules
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | a cursor at the first slot |
-
-### next
-
-```mach
-pub fun next[K](s: *Set[K], it: *std.collections.map.Iter, out: **K) bool
-```
-
-advance to the next live key
-
-| Parameter | |
-| :--- | :--- |
-| `it` | the cursor, advanced past the key yielded |
-| `out` | filled with a pointer to the key, into the set's storage |
-| **returns** | true with `out` filled, or false when the walk is over |
-
-### clear
-
-```mach
-pub fun clear[K](s: *Set[K])
-```
-
-remove all entries but keep allocated capacity
-
-## SetBy
+### SetBy
 
 ```mach
 pub rec SetBy[K] {
@@ -209,6 +73,21 @@ hash set of unique keys by caller-supplied hash and equality functions
 | Field | Type | |
 | :--- | :--- | :--- |
 | `inner` | `std.collections.map.MapBy[K, u8]` | backing hash map with u8 dummy values |
+
+## Functions
+
+### init
+
+```mach
+pub fun init[K](alloc: *std.allocator.Allocator) Set[K]
+```
+
+create an empty set
+
+| Parameter | |
+| :--- | :--- |
+| `alloc` | allocator for backing storage |
+| **returns** | a new empty Set[K] |
 
 ### init_by
 
@@ -225,6 +104,18 @@ create an empty set keyed by the given functions
 | `eq_fn` | equality function over two keys |
 | **returns** | a new empty SetBy[K] |
 
+### dnit
+
+```mach
+pub fun dnit[K](s: *Set[K]) err[std.allocator.Error]
+```
+
+free all backing storage and reset the set
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | ok when the backing storage was released, or the first refusal |
+
 ### dnit_by
 
 ```mach
@@ -232,6 +123,18 @@ pub fun dnit_by[K](s: *SetBy[K]) err[std.allocator.Error]
 ```
 
 free all backing storage of a `SetBy`; see `dnit`
+
+### is_empty
+
+```mach
+pub fun is_empty[K](s: Set[K]) bool
+```
+
+check if the set has no entries
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | true if the set is empty |
 
 ### is_empty_by
 
@@ -241,6 +144,18 @@ pub fun is_empty_by[K](s: SetBy[K]) bool
 
 check if a `SetBy` has no entries; see `is_empty`
 
+### length
+
+```mach
+pub fun length[K](s: Set[K]) usize
+```
+
+return the number of entries in the set
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | number of entries |
+
 ### length_by
 
 ```mach
@@ -248,6 +163,19 @@ pub fun length_by[K](s: SetBy[K]) usize
 ```
 
 return the number of entries in a `SetBy`; see `length`
+
+### insert
+
+```mach
+pub fun insert[K](s: *Set[K], key: K) res[bool, std.allocator.Error]
+```
+
+add a key to the set
+
+| Parameter | |
+| :--- | :--- |
+| `key` | key to insert |
+| **returns** | true if the key was new, false if it already existed, or the allocator's refusal |
 
 ### insert_by
 
@@ -257,6 +185,19 @@ pub fun insert_by[K](s: *SetBy[K], key: K) res[bool, std.allocator.Error]
 
 add a key to a `SetBy`; see `insert`
 
+### contains
+
+```mach
+pub fun contains[K](s: *Set[K], key: *K) bool
+```
+
+check if the set contains a key
+
+| Parameter | |
+| :--- | :--- |
+| `key` | pointer to the key to check |
+| **returns** | true if the key exists |
+
 ### contains_by
 
 ```mach
@@ -264,6 +205,19 @@ pub fun contains_by[K](s: *SetBy[K], key: *K) bool
 ```
 
 check if a `SetBy` contains a key; see `contains`
+
+### remove
+
+```mach
+pub fun remove[K](s: *Set[K], key: *K) bool
+```
+
+remove a key from the set
+
+| Parameter | |
+| :--- | :--- |
+| `key` | pointer to the key to remove |
+| **returns** | true if removed, false if the key was not found |
 
 ### remove_by
 
@@ -273,6 +227,19 @@ pub fun remove_by[K](s: *SetBy[K], key: *K) bool
 
 remove a key from a `SetBy`; see `remove`
 
+### clone
+
+```mach
+pub fun clone[K](s: *Set[K], alloc: *std.allocator.Allocator) res[Set[K], std.allocator.Error]
+```
+
+a copy of the set on another allocator, without rehashing; see `map.clone`
+
+| Parameter | |
+| :--- | :--- |
+| `alloc` | allocator for the copy's backing storage |
+| **returns** | the copy, or the allocator's refusal |
+
 ### clone_by
 
 ```mach
@@ -280,6 +247,18 @@ pub fun clone_by[K](s: *SetBy[K], alloc: *std.allocator.Allocator) res[SetBy[K],
 ```
 
 a copy of a `SetBy` on another allocator, carrying its functions; see `clone`
+
+### iter
+
+```mach
+pub fun iter[K](s: *Set[K]) std.collections.map.Iter
+```
+
+begin a walk over the set's keys; see `map.iter` for the walk's rules
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | a cursor at the first slot |
 
 ### iter_by
 
@@ -289,6 +268,20 @@ pub fun iter_by[K](s: *SetBy[K]) std.collections.map.Iter
 
 begin a walk over a `SetBy`'s keys; see `iter`
 
+### next
+
+```mach
+pub fun next[K](s: *Set[K], it: *std.collections.map.Iter, out: **K) bool
+```
+
+advance to the next live key
+
+| Parameter | |
+| :--- | :--- |
+| `it` | the cursor, advanced past the key yielded |
+| `out` | filled with a pointer to the key, into the set's storage |
+| **returns** | true with `out` filled, or false when the walk is over |
+
 ### next_by
 
 ```mach
@@ -296,6 +289,14 @@ pub fun next_by[K](s: *SetBy[K], it: *std.collections.map.Iter, out: **K) bool
 ```
 
 advance to the next live key of a `SetBy`; see `next`
+
+### clear
+
+```mach
+pub fun clear[K](s: *Set[K])
+```
+
+remove all entries but keep allocated capacity
 
 ### clear_by
 

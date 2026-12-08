@@ -22,16 +22,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.time`](../chron
 | [`WaitPlan`](#waitplan) | `rec` | wait is false when the driver must not poll: the runtime is closed or a caller woke it, and woken says which |
 | [`Runtime`](#runtime) | `rec` | one thread owns wait and dequeue, while submission and resolution may be concurrent |
 
-| On `Kind` | |
-| :--- | :--- |
-| [`ACCEPT`](#kind), [`CONNECT`](#kind), [`READ`](#kind), [`WRITE`](#kind), [`RECEIVE_FROM`](#kind), [`SEND_TO`](#kind), [`FILE_READ`](#kind), [`FILE_WRITE`](#kind), [`TIMER`](#kind), [`PROCESS_WAIT`](#kind), [`USER_WAKE`](#kind), [`SHUTDOWN`](#kind), [`CLOSE`](#kind), [`BIND`](#kind), [`LISTEN`](#kind), [`RESOLVE`](#kind) | |
-| [`READABLE`](#kind) | a stream is readable, at EOF, or failed; nothing is read and no buffer is held |
-
-| On `SourceToken` | |
-| :--- | :--- |
-| [`source_id`](#source_id) | the id native events carry for a source |
-
-| On `Runtime` | |
+| Functions | |
 | :--- | :--- |
 | [`aliases`](#aliases) | whether a byte range overlaps the runtime or any storage reachable through it |
 | [`capacity`](#capacity) | the slot table is the runtime's current size, not a limit it was given the slots the runtime holds now, which grow with load and fall back after it |
@@ -41,6 +32,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.time`](../chron
 | [`retire_source`](#retire_source) | stops a source from taking new operations, the first step of unregistering |
 | [`release_source`](#release_source) | frees a retired source's slot and id |
 | [`unregister_source`](#unregister_source) | retires and releases a source in one call |
+| [`source_id`](#source_id) | the id native events carry for a source |
 | [`unrouted_events`](#unrouted_events) | native events whose source id matched no registered source since init |
 | [`submit`](#submit) | submits an operation no source owns |
 | [`submit_owned`](#submit_owned) | submits an operation a registered source owns |
@@ -69,39 +61,43 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.time`](../chron
 | [`pending`](#pending) | the number of operations submitted and not yet dequeued |
 | [`snapshot`](#snapshot) | the runtime's lifecycle state |
 
-| Constants | |
-| :--- | :--- |
-| [`CANCELLATION_PENDING`](#constants), [`OPEN`](#constants), [`CLOSING`](#constants), [`CLOSED`](#constants) | |
-
 ---
 
-## Kind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ACCEPT` | `Kind` | `0` |  |
+| `CONNECT` | `Kind` | `1` |  |
+| `READ` | `Kind` | `2` |  |
+| `WRITE` | `Kind` | `3` |  |
+| `RECEIVE_FROM` | `Kind` | `4` |  |
+| `SEND_TO` | `Kind` | `5` |  |
+| `FILE_READ` | `Kind` | `6` |  |
+| `FILE_WRITE` | `Kind` | `7` |  |
+| `TIMER` | `Kind` | `8` |  |
+| `PROCESS_WAIT` | `Kind` | `9` |  |
+| `USER_WAKE` | `Kind` | `10` |  |
+| `SHUTDOWN` | `Kind` | `11` |  |
+| `CLOSE` | `Kind` | `12` |  |
+| `BIND` | `Kind` | `13` |  |
+| `LISTEN` | `Kind` | `14` |  |
+| `RESOLVE` | `Kind` | `15` |  |
+| `READABLE` | `Kind` | `16` | a stream is readable, at EOF, or failed; nothing is read and no buffer is held |
+| `CANCELLATION_PENDING` | `i64` | `1` |  |
+| `OPEN` | `u8` | `lifecycle.OPEN` |  |
+| `CLOSING` | `u8` | `lifecycle.CLOSING` |  |
+| `CLOSED` | `u8` | `lifecycle.CLOSED` |  |
+
+## Types
+
+### Kind
 
 ```mach
 pub def Kind: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ACCEPT` | `0` |  |
-| `CONNECT` | `1` |  |
-| `READ` | `2` |  |
-| `WRITE` | `3` |  |
-| `RECEIVE_FROM` | `4` |  |
-| `SEND_TO` | `5` |  |
-| `FILE_READ` | `6` |  |
-| `FILE_WRITE` | `7` |  |
-| `TIMER` | `8` |  |
-| `PROCESS_WAIT` | `9` |  |
-| `USER_WAKE` | `10` |  |
-| `SHUTDOWN` | `11` |  |
-| `CLOSE` | `12` |  |
-| `BIND` | `13` |  |
-| `LISTEN` | `14` |  |
-| `RESOLVE` | `15` |  |
-| `READABLE` | `16` | a stream is readable, at EOF, or failed; nothing is read and no buffer is held |
-
-## Token
+### Token
 
 ```mach
 pub rec Token {
@@ -117,7 +113,7 @@ names one submitted operation until its completion is dequeued
 | `index` | `u32` | the slot holding the operation |
 | `generation` | `u32` | the slot's generation at submission, so a stale token is refused |
 
-## Operation
+### Operation
 
 ```mach
 pub rec Operation {
@@ -132,7 +128,7 @@ pub rec Operation {
 
 buffer is borrowed from successful submission until its completion is dequeued
 
-## Completion
+### Completion
 
 ```mach
 pub rec Completion {
@@ -159,7 +155,7 @@ completion hands the caller a socket in resource: a successful accept or
 connect, or a cancelled accept that had already accepted, whose socket the
 caller owns and closes like any other
 
-## NativeEvent
+### NativeEvent
 
 ```mach
 pub rec NativeEvent {
@@ -177,7 +173,7 @@ one native completion, laid out as the platform's IoCompletion
 | :--- | :--- | :--- |
 | `source` | `u16` | the id of the source the event belongs to, 0 for a wake |
 
-## SourceToken
+### SourceToken
 
 ```mach
 pub rec SourceToken {
@@ -195,20 +191,7 @@ names one registered source until it is released
 | `generation` | `u32` | the slot's generation at registration |
 | `tag` | `u16` | the source id native events carry, never 0 |
 
-### source_id
-
-```mach
-pub fun source_id(token: SourceToken) u16
-```
-
-the id native events carry for a source
-
-| Parameter | |
-| :--- | :--- |
-| `token` | the source |
-| **returns** | its id, never 0 for a registered source |
-
-## DispatchFun
+### DispatchFun
 
 ```mach
 pub def DispatchFun: fun(ptr, u64, u32, i64, u64) bool
@@ -217,19 +200,19 @@ pub def DispatchFun: fun(ptr, u64, u32, i64, u64) bool
 offered each native event carrying the source's id, and every wake (context
 0). returns true when the source consumed the event
 
-## CancelFun
+### CancelFun
 
 ```mach
 pub def CancelFun:   fun(ptr, Token, std.io.error.Error) i64
 ```
 
-## ReleaseFun
+### ReleaseFun
 
 ```mach
 pub def ReleaseFun:  fun(ptr, *Completion)
 ```
 
-## WaitPlan
+### WaitPlan
 
 ```mach
 pub rec WaitPlan {
@@ -242,7 +225,7 @@ pub rec WaitPlan {
 wait is false when the driver must not poll: the runtime is closed or a
 caller woke it, and woken says which
 
-## Runtime
+### Runtime
 
 ```mach
 pub rec Runtime {
@@ -296,6 +279,8 @@ pub rec Runtime {
 ```
 
 one thread owns wait and dequeue, while submission and resolution may be concurrent
+
+## Functions
 
 ### aliases
 
@@ -444,6 +429,19 @@ retires and releases a source in one call
 | `runtime` | the runtime the source is registered with |
 | `token` | the source |
 | **returns** | the failure from retire_source or release_source |
+
+### source_id
+
+```mach
+pub fun source_id(token: SourceToken) u16
+```
+
+the id native events carry for a source
+
+| Parameter | |
+| :--- | :--- |
+| `token` | the source |
+| **returns** | its id, never 0 for a registered source |
 
 ### unrouted_events
 
@@ -782,13 +780,4 @@ the runtime's lifecycle state
 | :--- | :--- |
 | `runtime` | the runtime to inspect |
 | **returns** | its snapshot, or a CLOSED, ABORTIVE, FAILURE one for a nil or destroyed runtime |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CANCELLATION_PENDING` | `i64` | `1` |  |
-| `OPEN` | `u8` | `lifecycle.OPEN` |  |
-| `CLOSING` | `u8` | `lifecycle.CLOSING` |  |
-| `CLOSED` | `u8` | `lifecycle.CLOSED` |  |
 

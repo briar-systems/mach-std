@@ -18,12 +18,14 @@ Source: [`src/system/timing.mach`](../../../src/system/timing.mach)
 | :--- | :--- |
 | [`mode`](#mode) | whether the processor provides the timing mode |
 
-| Constants | |
-| :--- | :--- |
-| [`AVAILABLE`](#constants) | the processor provides the mode and the process may switch it |
-| [`UNAVAILABLE`](#constants) | the processor or target does not provide a mode the process can switch |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `AVAILABLE` | `i64` | `0` | the processor provides the mode and the process may switch it |
+| `UNAVAILABLE` | `i64` | `1` | the processor or target does not provide a mode the process can switch |
 
 ## Functions
 
@@ -38,11 +40,4 @@ whether the processor provides the timing mode
 | Parameter | |
 | :--- | :--- |
 | **returns** | AVAILABLE or UNAVAILABLE |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `AVAILABLE` | `i64` | `0` | the processor provides the mode and the process may switch it |
-| `UNAVAILABLE` | `i64` | `1` | the processor or target does not provide a mode the process can switch |
 

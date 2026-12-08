@@ -20,18 +20,22 @@ Uses types from [`std.net.ip`](../ip.md), [`std.net.resolve.conf`](conf.md), [`s
 | [`Outcome`](#outcome) | `tag` | how a lookup ended |
 | [`Answer`](#answer) | `rec` | a completed lookup: addresses in the order their responses arrived, each response's records in answer order, and the canonical name |
 
-| On `Answer` | |
+| Functions | |
 | :--- | :--- |
 | [`query_name`](#query_name) | query one fully-composed name (hostname, optionally suffixed by a search domain) for the requested families across the configured nameservers |
 | [`resolve_name`](#resolve_name) | resolve a hostname applying the search-domain and ndots policy: a name at or above the dot threshold (or fully qualified) tries the literal name first, otherwise the search list is tried first |
 
-| Constants | |
-| :--- | :--- |
-| [`MAX_ADDRS`](#constants) | |
-
 ---
 
-## Outcome
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_ADDRS` | `usize` | `32` |  |
+
+## Types
+
+### Outcome
 
 ```mach
 pub tag Outcome: u8 { found; no_name; temporary; failed; ended: std.sync.cancel.Reason; }
@@ -47,7 +51,7 @@ how a lookup ended
 | `failed` |  | no nameserver is configured or no family was requested |
 | `ended` | `std.sync.cancel.Reason` | the scope ended the lookup first, with its reason (invalid for a nil scope) |
 
-## Answer
+### Answer
 
 ```mach
 pub rec Answer {
@@ -67,6 +71,8 @@ response's records in answer order, and the canonical name
 | `count` | `usize` | valid entries in addrs |
 | `canonical` | `[254]u8` | nul-terminated final CNAME target when a chain was followed, otherwise after resolve_name the name that resolved |
 | `canonical_length` | `usize` | text length of canonical, 0 when there is none |
+
+## Functions
 
 ### query_name
 
@@ -110,10 +116,4 @@ the search.
 | `want_v6` | ask for AAAA records |
 | `answer` | filled with what was found, meaningful when the outcome is found |
 | **returns** | how the lookup ended |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MAX_ADDRS` | `usize` | `32` |  |
 

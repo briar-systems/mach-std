@@ -15,57 +15,101 @@ Source: [`src/io/error.mach`](../../../src/io/error.mach)
 | [`Operation`](#operation) | `def` |  |
 | [`Error`](#error) | `rec` | a normalized I/O error |
 
-| On `Kind` | |
+| Functions | |
 | :--- | :--- |
-| [`INTERRUPTED`](#kind), [`WOULD_BLOCK`](#kind), [`TIMEOUT`](#kind), [`CANCELLED`](#kind), [`REFUSED`](#kind), [`RESET`](#kind), [`ABORTED`](#kind), [`CLOSED`](#kind), [`ADDRESS_IN_USE`](#kind), [`UNREACHABLE`](#kind), [`PERMISSION`](#kind), [`RESOURCE_EXHAUSTED`](#kind), [`INVALID`](#kind), [`UNSUPPORTED`](#kind), [`OTHER`](#kind), [`NOT_FOUND`](#kind), [`EXISTS`](#kind), [`NOT_DIRECTORY`](#kind), [`IS_DIRECTORY`](#kind), [`NOT_EMPTY`](#kind), [`NAME_TOO_LONG`](#kind), [`BUSY`](#kind), [`IO`](#kind), [`RANGE`](#kind), [`NO_CHILD`](#kind), [`LOOP`](#kind) | |
 | [`make`](#make) | an error std raised itself, with no native code behind it |
 | [`kind_name`](#kind_name) | the name of a kind, for messages about an error with no native code |
-
-| On `Operation` | |
-| :--- | :--- |
-| [`OP_UNKNOWN`](#operation), [`OP_OPEN`](#operation), [`OP_CLOSE`](#operation), [`OP_READ`](#operation), [`OP_WRITE`](#operation), [`OP_CREATE`](#operation), [`OP_BIND`](#operation), [`OP_LISTEN`](#operation), [`OP_ACCEPT`](#operation), [`OP_CONNECT`](#operation), [`OP_RECEIVE`](#operation), [`OP_SEND`](#operation), [`OP_SHUTDOWN`](#operation), [`OP_OPTION`](#operation), [`OP_SEEK`](#operation), [`OP_SYNC`](#operation), [`OP_SUBMIT`](#operation), [`OP_WAIT`](#operation), [`OP_WAKE`](#operation) | |
-| [`OP_LOCK`](#operation) | pinning memory resident, refused when the host will not lock it |
-
-| On `Error` | |
-| :--- | :--- |
 | [`retryable`](#retryable) | whether retrying the failed operation may succeed |
 
 ---
 
-## Kind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `INTERRUPTED` | `Kind` | `0` |  |
+| `WOULD_BLOCK` | `Kind` | `1` |  |
+| `TIMEOUT` | `Kind` | `2` |  |
+| `CANCELLED` | `Kind` | `3` |  |
+| `REFUSED` | `Kind` | `4` |  |
+| `RESET` | `Kind` | `5` |  |
+| `ABORTED` | `Kind` | `6` |  |
+| `CLOSED` | `Kind` | `7` |  |
+| `ADDRESS_IN_USE` | `Kind` | `8` |  |
+| `UNREACHABLE` | `Kind` | `9` |  |
+| `PERMISSION` | `Kind` | `10` |  |
+| `RESOURCE_EXHAUSTED` | `Kind` | `11` |  |
+| `INVALID` | `Kind` | `12` |  |
+| `UNSUPPORTED` | `Kind` | `13` |  |
+| `OTHER` | `Kind` | `14` |  |
+| `NOT_FOUND` | `Kind` | `15` |  |
+| `EXISTS` | `Kind` | `16` |  |
+| `NOT_DIRECTORY` | `Kind` | `17` |  |
+| `IS_DIRECTORY` | `Kind` | `18` |  |
+| `NOT_EMPTY` | `Kind` | `19` |  |
+| `NAME_TOO_LONG` | `Kind` | `20` |  |
+| `BUSY` | `Kind` | `21` |  |
+| `IO` | `Kind` | `22` |  |
+| `RANGE` | `Kind` | `23` |  |
+| `NO_CHILD` | `Kind` | `24` |  |
+| `LOOP` | `Kind` | `25` |  |
+| `OP_UNKNOWN` | `Operation` | `0` |  |
+| `OP_OPEN` | `Operation` | `1` |  |
+| `OP_CLOSE` | `Operation` | `2` |  |
+| `OP_READ` | `Operation` | `3` |  |
+| `OP_WRITE` | `Operation` | `4` |  |
+| `OP_CREATE` | `Operation` | `5` |  |
+| `OP_BIND` | `Operation` | `6` |  |
+| `OP_LISTEN` | `Operation` | `7` |  |
+| `OP_ACCEPT` | `Operation` | `8` |  |
+| `OP_CONNECT` | `Operation` | `9` |  |
+| `OP_RECEIVE` | `Operation` | `10` |  |
+| `OP_SEND` | `Operation` | `11` |  |
+| `OP_SHUTDOWN` | `Operation` | `12` |  |
+| `OP_OPTION` | `Operation` | `13` |  |
+| `OP_SEEK` | `Operation` | `14` |  |
+| `OP_SYNC` | `Operation` | `15` |  |
+| `OP_SUBMIT` | `Operation` | `16` |  |
+| `OP_WAIT` | `Operation` | `17` |  |
+| `OP_WAKE` | `Operation` | `18` |  |
+| `OP_LOCK` | `Operation` | `19` | pinning memory resident, refused when the host will not lock it |
+
+## Types
+
+### Kind
 
 ```mach
 pub def Kind: u8
 ```
 
-| Name | Value | |
+### Operation
+
+```mach
+pub def Operation: u8
+```
+
+### Error
+
+```mach
+pub rec Error {
+    kind:      Kind;
+    code:      i64;
+    operation: Operation;
+    # first secondary cleanup failure, zero when none was observed
+    cleanup_code: i64;
+}
+```
+
+a normalized I/O error
+
+| Field | Type | |
 | :--- | :--- | :--- |
-| `INTERRUPTED` | `0` |  |
-| `WOULD_BLOCK` | `1` |  |
-| `TIMEOUT` | `2` |  |
-| `CANCELLED` | `3` |  |
-| `REFUSED` | `4` |  |
-| `RESET` | `5` |  |
-| `ABORTED` | `6` |  |
-| `CLOSED` | `7` |  |
-| `ADDRESS_IN_USE` | `8` |  |
-| `UNREACHABLE` | `9` |  |
-| `PERMISSION` | `10` |  |
-| `RESOURCE_EXHAUSTED` | `11` |  |
-| `INVALID` | `12` |  |
-| `UNSUPPORTED` | `13` |  |
-| `OTHER` | `14` |  |
-| `NOT_FOUND` | `15` |  |
-| `EXISTS` | `16` |  |
-| `NOT_DIRECTORY` | `17` |  |
-| `IS_DIRECTORY` | `18` |  |
-| `NOT_EMPTY` | `19` |  |
-| `NAME_TOO_LONG` | `20` |  |
-| `BUSY` | `21` |  |
-| `IO` | `22` |  |
-| `RANGE` | `23` |  |
-| `NO_CHILD` | `24` |  |
-| `LOOP` | `25` |  |
+| `kind` | `Kind` | the portable classification |
+| `code` | `i64` | the native error code, 0 when std raised the error itself |
+| `operation` | `Operation` | the operation that failed |
+| `cleanup_code` | `i64` | first secondary cleanup failure, zero when none was observed |
+
+## Functions
 
 ### make
 
@@ -88,56 +132,6 @@ pub fun kind_name(kind: Kind) str
 ```
 
 the name of a kind, for messages about an error with no native code
-
-## Operation
-
-```mach
-pub def Operation: u8
-```
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `OP_UNKNOWN` | `0` |  |
-| `OP_OPEN` | `1` |  |
-| `OP_CLOSE` | `2` |  |
-| `OP_READ` | `3` |  |
-| `OP_WRITE` | `4` |  |
-| `OP_CREATE` | `5` |  |
-| `OP_BIND` | `6` |  |
-| `OP_LISTEN` | `7` |  |
-| `OP_ACCEPT` | `8` |  |
-| `OP_CONNECT` | `9` |  |
-| `OP_RECEIVE` | `10` |  |
-| `OP_SEND` | `11` |  |
-| `OP_SHUTDOWN` | `12` |  |
-| `OP_OPTION` | `13` |  |
-| `OP_SEEK` | `14` |  |
-| `OP_SYNC` | `15` |  |
-| `OP_SUBMIT` | `16` |  |
-| `OP_WAIT` | `17` |  |
-| `OP_WAKE` | `18` |  |
-| `OP_LOCK` | `19` | pinning memory resident, refused when the host will not lock it |
-
-## Error
-
-```mach
-pub rec Error {
-    kind:      Kind;
-    code:      i64;
-    operation: Operation;
-    # first secondary cleanup failure, zero when none was observed
-    cleanup_code: i64;
-}
-```
-
-a normalized I/O error
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `kind` | `Kind` | the portable classification |
-| `code` | `i64` | the native error code, 0 when std raised the error itself |
-| `operation` | `Operation` | the operation that failed |
-| `cleanup_code` | `i64` | first secondary cleanup failure, zero when none was observed |
 
 ### retryable
 

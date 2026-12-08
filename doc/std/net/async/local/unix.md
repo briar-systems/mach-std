@@ -26,10 +26,6 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.net.async.readin
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
 | [`submit_close`](#submit_close) | queue a close, which closes the native socket once its queued writes finish |
 
-| Forwards | |
-| :--- | :--- |
-| [`Token`](#token), [`NativeCompletion`](#nativecompletion), [`CANCEL_NEEDS_NATIVE_CONTROL`](#cancel_needs_native_control), [`Backend`](#backend), [`aliases`](#aliases), [`cancel`](#cancel), [`flush`](#flush), [`dispatch`](#dispatch), [`poll`](#poll), [`completion`](#completion), [`dnit`](#dnit) | |
-
 ---
 
 ## Functions
@@ -236,161 +232,17 @@ queue a close, which closes the native socket once its queued writes finish
 
 ## Forwards
 
-### Token
-
-Forwards [`std.net.async.types.Token`](../types.md#token).
-
-```mach
-pub rec Token {
-    index:      u32;
-    generation: u32;
-}
-```
-
-names one operation a backend holds, refused once the slot is reused
-
-### NativeCompletion
-
-Forwards [`std.net.async.types.NativeCompletion`](../types.md#nativecompletion).
-
-```mach
-pub rec NativeCompletion {
-    context:       u64;
-    kind:          std.io.runtime.Kind;
-    bytes:         usize;
-    items:         usize;
-    resource:      usize;
-    status:        i64;
-    end_of_stream: bool;
-}
-```
-
-what a backend reports for one finished operation
-
-### CANCEL_NEEDS_NATIVE_CONTROL
-
-Forwards [`std.net.async.readiness.CANCEL_NEEDS_NATIVE_CONTROL`](../readiness.md#constants).
-
-```mach
-pub val CANCEL_NEEDS_NATIVE_CONTROL: bool = true
-```
-
-cancel ends native access synchronously, so it runs while no thread is
-inside the native wait
-
-### Backend
-
-Forwards [`std.net.async.readiness.Backend`](../readiness.md#backend).
-
-```mach
-pub rec Backend {
-    queue:     *std.system.os.shared.IoQueue;
-    source_id: u16;
-    protocol:  Protocol;
-    # where every table's chunks come from
-    allocator:      std.allocator.Allocator;
-    operations:     std.memory.table.Table;
-    resources:      std.memory.table.Table;
-    ready:          std.memory.table.Table;
-    resource_map:   *u32;
-    native:         *sys.IoCompletion;
-    map_capacity:   usize;
-    live:           usize;
-    resource_count: usize;
-    # free operations and resources, lowest chunk first. each pool's floor is
-    # the generation an entry of a regrown chunk starts from
-    operation_pool: std.memory.table.Pool;
-    resource_pool:  std.memory.table.Pool;
-    queued_head:    u32;
-    queued_tail:    u32;
-    queued_count:   usize;
-    ready_count:    usize;
-    sequence:       u64;
-    # registrations held, zero once destroy returns
-    registered: usize;
-    lock:       std.sync.mutex.Mutex;
-}
-```
-
-a readiness backend: the native queue, the tables and the finished queue
-
-### aliases
-
-Forwards [`std.net.async.readiness.aliases`](../readiness.md#aliases).
-
-```mach
-pub fun aliases(backend: *Backend, data: *u8, len: usize) bool
-```
-
-whether a caller range overlaps memory the backend owns
-
-### cancel
-
-Forwards [`std.net.async.readiness.cancel`](../readiness.md#cancel).
-
-```mach
-pub fun cancel(backend: *Backend, token: std.net.async.types.Token, finished: *opt[std.net.async.types.NativeCompletion]) i64
-```
-
-cancel an operation. one that already finished and waits to be published is
-withdrawn and handed back through finished, whatever it moved included, so the
-caller reports it with the cancellation: an accepted socket in it is the
-caller's to hand over or close
-
-### flush
-
-Forwards [`std.net.async.readiness.flush`](../readiness.md#flush).
-
-```mach
-pub fun flush(backend: *Backend) i64
-```
-
-publish the finished operations without waiting
-
-### dispatch
-
-Forwards [`std.net.async.readiness.dispatch`](../readiness.md#dispatch).
-
-```mach
-pub fun dispatch(
-    backend: *Backend,
-    context: u64,
-    events: u32,
-    status: i64,
-    flags: u64,
-    claimed: *bool,
-) i64
-```
-
-handle one event the runtime's shared queue delivered
-
-### poll
-
-Forwards [`std.net.async.readiness.poll`](../readiness.md#poll).
-
-```mach
-pub fun poll(backend: *Backend, timeout_ms: i32) i64
-```
-
-one thread owns poll and completion retrieval
-
-### completion
-
-Forwards [`std.net.async.readiness.completion`](../readiness.md#completion).
-
-```mach
-pub fun completion(backend: *Backend, index: usize, out: *std.net.async.types.NativeCompletion) i64
-```
-
-copy out one completion the last publish made readable
-
-### dnit
-
-Forwards [`std.net.async.readiness.dnit`](../readiness.md#dnit).
-
-```mach
-pub fun dnit(backend: *Backend) i64
-```
-
-release the backend, its idle resources and their registrations
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Token` | `rec` | [`std.net.async.types.Token`](../types.md#token) | names one operation a backend holds, refused once the slot is reused |
+| `NativeCompletion` | `rec` | [`std.net.async.types.NativeCompletion`](../types.md#nativecompletion) | what a backend reports for one finished operation |
+| `CANCEL_NEEDS_NATIVE_CONTROL` | `val` | [`std.net.async.readiness.CANCEL_NEEDS_NATIVE_CONTROL`](../readiness.md#constants) | cancel ends native access synchronously, so it runs while no thread is inside the native wait |
+| `Backend` | `rec` | [`std.net.async.readiness.Backend`](../readiness.md#backend) | a readiness backend: the native queue, the tables and the finished queue |
+| `aliases` | `fun` | [`std.net.async.readiness.aliases`](../readiness.md#aliases) | whether a caller range overlaps memory the backend owns |
+| `cancel` | `fun` | [`std.net.async.readiness.cancel`](../readiness.md#cancel) | cancel an operation |
+| `flush` | `fun` | [`std.net.async.readiness.flush`](../readiness.md#flush) | publish the finished operations without waiting |
+| `dispatch` | `fun` | [`std.net.async.readiness.dispatch`](../readiness.md#dispatch) | handle one event the runtime's shared queue delivered |
+| `poll` | `fun` | [`std.net.async.readiness.poll`](../readiness.md#poll) | one thread owns poll and completion retrieval |
+| `completion` | `fun` | [`std.net.async.readiness.completion`](../readiness.md#completion) | copy out one completion the last publish made readable |
+| `dnit` | `fun` | [`std.net.async.readiness.dnit`](../readiness.md#dnit) | release the backend, its idle resources and their registrations |
 

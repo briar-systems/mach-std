@@ -14,14 +14,18 @@ Uses types from [`std.io.runtime`](../../io/runtime.md), [`std.net.ip`](../ip.md
 | [`Packet`](#packet) | `rec` | packet storage is borrowed until its operation completes |
 | [`NativeCompletion`](#nativecompletion) | `rec` | what a backend reports for one finished operation |
 
-| Constants | |
-| :--- | :--- |
-| [`STATUS_STALE`](#constants) | the status a backend reports for an operation left pending on a socket that was closed outside its driver |
-| [`STATUS_CANCELLED`](#constants) | the status a backend reports for an operation whose cancellation it finished asynchronously: the driver publishes the cancellation, never a result |
-
 ---
 
-## Token
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `STATUS_STALE` | `i64` | `-0x4000000000000000` | the status a backend reports for an operation left pending on a socket that was closed outside its driver |
+| `STATUS_CANCELLED` | `i64` | `-0x4000000000000001` | the status a backend reports for an operation whose cancellation it finished asynchronously: the driver publishes the cancellation, never a result |
+
+## Types
+
+### Token
 
 ```mach
 pub rec Token {
@@ -37,7 +41,7 @@ names one operation a backend holds, refused once the slot is reused
 | `index` | `u32` | the operation's slot in the backend's table |
 | `generation` | `u32` | the slot's generation when the operation was claimed |
 
-## Packet
+### Packet
 
 ```mach
 pub rec Packet {
@@ -61,7 +65,7 @@ packet storage is borrowed until its operation completes
 | `capacity` | `usize` | the storage size in bytes. a send refuses a length above it |
 | `length` | `usize` | bytes to send, or bytes received |
 
-## NativeCompletion
+### NativeCompletion
 
 ```mach
 pub rec NativeCompletion {
@@ -86,11 +90,4 @@ what a backend reports for one finished operation
 | `resource` | `usize` | the native socket, or the accepted socket for an accept |
 | `status` | `i64` | 0, a negative native error, STATUS_STALE or STATUS_CANCELLED |
 | `end_of_stream` | `bool` | a read or readable wait saw the orderly end of the stream |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `STATUS_STALE` | `i64` | `-0x4000000000000000` | the status a backend reports for an operation left pending on a socket that was closed outside its driver |
-| `STATUS_CANCELLED` | `i64` | `-0x4000000000000001` | the status a backend reports for an operation whose cancellation it finished asynchronously: the driver publishes the cancellation, never a result |
 

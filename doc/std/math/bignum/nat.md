@@ -18,7 +18,7 @@ Source: [`src/math/bignum/nat.mach`](../../../../src/math/bignum/nat.mach)
 | :--- | :--- | :--- |
 | [`Nat`](#nat) | `rec` | an unsigned big integer whose limbs live in caller storage |
 
-| On `Nat` | |
+| Functions | |
 | :--- | :--- |
 | [`over`](#over) | zero over the limbs at d |
 | [`zero`](#zero) | set b to zero |
@@ -39,7 +39,9 @@ Source: [`src/math/bignum/nat.mach`](../../../../src/math/bignum/nat.mach)
 
 ---
 
-## Nat
+## Types
+
+### Nat
 
 ```mach
 pub rec Nat {
@@ -54,6 +56,8 @@ an unsigned big integer whose limbs live in caller storage
 | :--- | :--- | :--- |
 | `n` | `usize` | active limbs |
 | `d` | `*u32` | the storage, borrowed for the number's lifetime |
+
+## Functions
 
 ### over
 

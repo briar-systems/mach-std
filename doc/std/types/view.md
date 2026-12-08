@@ -15,7 +15,7 @@ Source: [`src/types/view.mach`](../../../src/types/view.mach)
 | :--- | :--- | :--- |
 | [`View`](#view) | `rec` | a borrowed view over len chars starting at data |
 
-| On `View` | |
+| Functions | |
 | :--- | :--- |
 | [`view`](#view-1) | construct a View over `len` chars starting at `data` |
 | [`view_eq_str`](#view_eq_str) | compare a view against a null-terminated string for byte equality |
@@ -24,7 +24,9 @@ Source: [`src/types/view.mach`](../../../src/types/view.mach)
 
 ---
 
-## View
+## Types
+
+### View
 
 ```mach
 pub rec View {
@@ -39,6 +41,8 @@ a borrowed view over len chars starting at data
 | :--- | :--- | :--- |
 | `data` | `*char` | pointer to the first character (not owned) |
 | `len` | `usize` | number of characters in the view |
+
+## Functions
 
 ### view
 

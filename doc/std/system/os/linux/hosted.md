@@ -28,7 +28,9 @@ Source: [`src/system/os/linux/hosted.mach`](../../../../../src/system/os/linux/h
 
 ---
 
-## Entry
+## Types
+
+### Entry
 
 ```mach
 pub def Entry: fun(*u8) *u8

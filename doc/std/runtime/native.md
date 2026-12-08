@@ -24,10 +24,6 @@ Source: [`src/runtime/native.mach`](../../../src/runtime/native.mach)
 | [`args`](#args) | the process arguments in native units |
 | [`get`](#get) | the argument at an index |
 
-| Forwards | |
-| :--- | :--- |
-| [`Unit`](#unit), [`Args`](#args-1) | |
-
 ---
 
 ## Functions
@@ -60,36 +56,8 @@ the argument at an index
 
 ## Forwards
 
-### Unit
-
-Forwards [`std.runtime.native.view.Unit`](native/view.md#unit).
-
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.sys == $mach.sys.windows`:
-
-```mach
-pub def Unit: u16
-```
-
-Otherwise:
-
-```mach
-pub def Unit: u8
-```
-
-one unit of a native argument: a UTF-16 code unit on windows, a byte elsewhere
-
-### Args
-
-Forwards [`std.runtime.native.view.Args`](native/view.md#args).
-
-```mach
-pub rec Args {
-    count: usize;
-    argv:  **Unit;
-}
-```
-
-the process arguments in native units
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Unit` | `def` | [`std.runtime.native.view.Unit`](native/view.md#unit) | one unit of a native argument: a UTF-16 code unit on windows, a byte elsewhere |
+| `Args` | `rec` | [`std.runtime.native.view.Args`](native/view.md#args) | the process arguments in native units |
 

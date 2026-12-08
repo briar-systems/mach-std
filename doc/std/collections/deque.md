@@ -12,7 +12,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | :--- | :--- | :--- |
 | [`Deque`](#deque) | `rec` | growable ring buffer of T with pushes and pops at both ends |
 
-| On `Deque` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | create an empty deque |
 | [`dnit`](#dnit) | free the backing buffer |
@@ -27,7 +27,9 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## Deque
+## Types
+
+### Deque
 
 ```mach
 pub rec Deque[T] {
@@ -48,6 +50,8 @@ growable ring buffer of T with pushes and pops at both ends
 | `head` | `usize` | slot index of the front element |
 | `len` | `usize` | number of elements held |
 | `cap` | `usize` | number of slots in data |
+
+## Functions
 
 ### init
 

@@ -12,7 +12,7 @@ Source: [`src/sync/semaphore.mach`](../../../src/sync/semaphore.mach)
 | [`Operation`](#operation) | `def` |  |
 | [`Semaphore`](#semaphore) | `rec` | a counting semaphore with an upper bound, made with make |
 
-| On `Semaphore` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | semaphores are unfair and a new caller may acquire before a woken waiter waits may wake spuriously and always retry permit acquisition failed work does not poison permits or change the configured bound initialization must complete before the semaphore is published semaphores own no target handle and may be discarded only without waiters |
 | [`try_wait`](#try_wait) | take one permit only if one is available right now |
@@ -23,7 +23,9 @@ Source: [`src/sync/semaphore.mach`](../../../src/sync/semaphore.mach)
 
 ---
 
-## StateError
+## Types
+
+### StateError
 
 ```mach
 pub tag StateError: u8 { invalid; overflow; }
@@ -36,13 +38,13 @@ a refused semaphore operation
 | `invalid` |  | a nil semaphore, a negative count or bound, or an initial count above the bound |
 | `overflow` |  | a release that would exceed the bound; the count is unchanged |
 
-## Operation
+### Operation
 
 ```mach
 pub def Operation: err[StateError]
 ```
 
-## Semaphore
+### Semaphore
 
 ```mach
 pub rec Semaphore {
@@ -61,6 +63,8 @@ a counting semaphore with an upper bound, made with make
 | `limit` | `i64` | the most permits the semaphore may hold |
 | `generation` | `i64` | bumped by every release, the word waiters sleep on |
 | `waiters` | `i64` | threads sleeping in wait |
+
+## Functions
 
 ### make
 

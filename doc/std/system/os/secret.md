@@ -31,28 +31,29 @@ Source: [`src/system/os/secret.mach`](../../../../src/system/os/secret.mach)
 | :--- | :--- | :--- |
 | [`Status`](#status) | `rec` | how an allocation ended |
 
-| On `Status` | |
-| :--- | :--- |
-| [`allocate`](#allocate) | allocate one zero-initialized secret-welded byte region |
-| [`allocate_typed`](#allocate_typed) | allocate a zero-initialized region of total bytes typed as T, without changing T's secrecy shape |
-
 | Functions | |
 | :--- | :--- |
+| [`allocate`](#allocate) | allocate one zero-initialized secret-welded byte region |
 | [`free`](#free) | release a region allocate returned, without wiping it |
+| [`allocate_typed`](#allocate_typed) | allocate a zero-initialized region of total bytes typed as T, without changing T's secrecy shape |
 | [`free_typed`](#free_typed) | release a region allocate_typed returned, without wiping it |
 | [`random_fill`](#random_fill) | fill part of a region from the operating-system csprng in one native call |
 | [`read_at`](#read_at) | one positioned read into welded storage: the kernel writes it through this call and nothing else |
 | [`write_at`](#write_at) | one positioned write from welded storage: the kernel reads it through this call and nothing else |
 
-| Constants | |
-| :--- | :--- |
-| [`ALIGN`](#constants) | the alignment every allocation starts on: the smallest page size any host has |
-| [`LOCKS`](#constants) | every host std reaches locks secret pages |
-| [`RANDOM_FILL_MAX`](#constants) | the most bytes one random_fill call accepts |
-
 ---
 
-## Status
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ALIGN` | `usize` | `4096` | the alignment every allocation starts on: the smallest page size any host has |
+| `LOCKS` | `bool` | `true` where `$mach.build.sys == $mach.sys.linux`; `true` where `$mach.build.sys == $mach.sys.darwin`; `false` where `$mach.build.sys == $mach.sys.wasi`; `true` where `$mach.build.sys == $mach.sys.windows` | every host std reaches locks secret pages |
+| `RANDOM_FILL_MAX` | `usize` | `256` where `$mach.build.sys == $mach.sys.darwin`; `0xFFFFFFFF` where `$mach.build.sys == $mach.sys.windows`; `~(0::usize)` otherwise | the most bytes one random_fill call accepts |
+
+## Types
+
+### Status
 
 ```mach
 pub rec Status {
@@ -68,6 +69,8 @@ how an allocation ended
 | `code` | `i64` | zero, or the negative native code of the step that failed |
 | `lock` | `bool` | whether that step was the host refusing to lock the pages |
 
+## Functions
+
 ### allocate
 
 ```mach
@@ -81,6 +84,20 @@ allocate one zero-initialized secret-welded byte region
 | `size` | number of addressable bytes, nonzero |
 | `out` | receives the region, aligned to at least ALIGN, untouched on failure |
 | **returns** | the outcome. EINVAL for zero size, ENOMEM for one too large to map |
+
+### free
+
+```mach
+pub fun free(data: *^u8, size: usize) i64
+```
+
+release a region allocate returned, without wiping it
+
+| Parameter | |
+| :--- | :--- |
+| `data` | the region |
+| `size` | the size it was allocated with |
+| **returns** | zero, or a negative native code with the region still owned |
 
 ### allocate_typed
 
@@ -96,22 +113,6 @@ changing T's secrecy shape
 | `total` | region size in bytes, nonzero |
 | `out` | receives the region, aligned to at least ALIGN, untouched on failure |
 | **returns** | the outcome. EINVAL for zero total, ENOMEM for one too large to map |
-
-## Functions
-
-### free
-
-```mach
-pub fun free(data: *^u8, size: usize) i64
-```
-
-release a region allocate returned, without wiping it
-
-| Parameter | |
-| :--- | :--- |
-| `data` | the region |
-| `size` | the size it was allocated with |
-| **returns** | zero, or a negative native code with the region still owned |
 
 ### free_typed
 
@@ -166,12 +167,4 @@ call and nothing else
 | Parameter | |
 | :--- | :--- |
 | **returns** | bytes persisted, or a negative native code |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ALIGN` | `usize` | `4096` | the alignment every allocation starts on: the smallest page size any host has |
-| `LOCKS` | `bool` | `true` where `$mach.build.sys == $mach.sys.linux`; `true` where `$mach.build.sys == $mach.sys.darwin`; `false` where `$mach.build.sys == $mach.sys.wasi`; `true` where `$mach.build.sys == $mach.sys.windows` | every host std reaches locks secret pages |
-| `RANDOM_FILL_MAX` | `usize` | `256` where `$mach.build.sys == $mach.sys.darwin`; `0xFFFFFFFF` where `$mach.build.sys == $mach.sys.windows`; `~(0::usize)` otherwise | the most bytes one random_fill call accepts |
 

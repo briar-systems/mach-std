@@ -13,7 +13,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`EnvError`](#enverror) | `tag` | why an environment read failed |
 | [`Listed`](#listed) | `tag` | one entry of the UTF-8 environment listing, mirroring std.filesystem's Listed |
 
-| On `EnvError` | |
+| Functions | |
 | :--- | :--- |
 | [`compare_names`](#compare_names) | compare complete variable names in UTF-8, returning -1, 0, or 1 |
 | [`compare_names_native`](#compare_names_native) | compare complete variable names in native units as given, returning -1, 0, or 1, the one order every name comparison runs |
@@ -21,19 +21,15 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`get_native`](#get_native) | get in the host's native units: name and value are std.runtime.native units and cap and the length count units, so a value with no UTF-8 spelling, which get refuses, is read as it is |
 | [`value`](#value) | read an environment variable into a freshly allocated string |
 | [`current_dir`](#current_dir) | read the current working directory into a freshly allocated string |
-| [`environ`](#environ) | the environment in UTF-8, one projection of environ_native |
-
-| On `Listed` | |
-| :--- | :--- |
-| [`environ_dnit`](#environ_dnit) | release a listing environ returned: every entry, then the vector |
-
-| Functions | |
-| :--- | :--- |
 | [`environ_native`](#environ_native) | the environment in native units, the one capture: at startup on linux and darwin, at first use on windows, where hidden drive-current-directory entries are left out (see std.system.os.environ_native) |
+| [`environ`](#environ) | the environment in UTF-8, one projection of environ_native |
+| [`environ_dnit`](#environ_dnit) | release a listing environ returned: every entry, then the vector |
 
 ---
 
-## EnvError
+## Types
+
+### EnvError
 
 ```mach
 pub tag EnvError: u8 {
@@ -52,6 +48,24 @@ why an environment read failed
 | `alloc` | `std.allocator.Error` | the owned copy could not be acquired |
 | `changed` |  | the variable changed between the probe and the exact read |
 | `unavailable` |  | there is no environment capture to list, before runtime init or when windows cannot read its block |
+
+### Listed
+
+```mach
+pub tag Listed: u8 {
+    variable:    str;
+    unspellable: NativeName;
+}
+```
+
+one entry of the UTF-8 environment listing, mirroring std.filesystem's Listed
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `variable` | `str` | the entry as NAME=value in UTF-8 |
+| `unspellable` | `NativeName` | an entry with no UTF-8 spelling, which only windows can hold, as its variable name in native units, which get_native reads |
+
+## Functions
 
 ### compare_names
 
@@ -162,6 +176,20 @@ the path is longer; a path that grew again between the reads is `changed`.
 | `a` | allocator for the result |
 | **returns** | the owned working directory path, or the native or allocation failure |
 
+### environ_native
+
+```mach
+pub fun environ_native() **Unit
+```
+
+the environment in native units, the one capture: at startup on linux and
+darwin, at first use on windows, where hidden drive-current-directory entries
+are left out (see std.system.os.environ_native)
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | nil-terminated array of nul-terminated NAME=value entries in std.runtime.native units, kept for the life of the process, or nil when the environment is unavailable (e.g. before runtime init) |
+
 ### environ
 
 ```mach
@@ -183,22 +211,6 @@ every native name are owned by the caller and released with environ_dnit
 | `a` | allocator for the vector and every entry |
 | **returns** | the entries in order, or why they could not be listed, with nothing left allocated |
 
-## Listed
-
-```mach
-pub tag Listed: u8 {
-    variable:    str;
-    unspellable: NativeName;
-}
-```
-
-one entry of the UTF-8 environment listing, mirroring std.filesystem's Listed
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `variable` | `str` | the entry as NAME=value in UTF-8 |
-| `unspellable` | `NativeName` | an entry with no UTF-8 spelling, which only windows can hold, as its variable name in native units, which get_native reads |
-
 ### environ_dnit
 
 ```mach
@@ -206,20 +218,4 @@ pub fun environ_dnit(listed: *Vector[Listed])
 ```
 
 release a listing environ returned: every entry, then the vector
-
-## Functions
-
-### environ_native
-
-```mach
-pub fun environ_native() **Unit
-```
-
-the environment in native units, the one capture: at startup on linux and
-darwin, at first use on windows, where hidden drive-current-directory entries
-are left out (see std.system.os.environ_native)
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | nil-terminated array of nul-terminated NAME=value entries in std.runtime.native units, kept for the life of the process, or nil when the environment is unavailable (e.g. before runtime init) |
 

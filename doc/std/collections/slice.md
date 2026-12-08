@@ -10,7 +10,7 @@ Source: [`src/collections/slice.mach`](../../../src/collections/slice.mach)
 | :--- | :--- | :--- |
 | [`Slice`](#slice) | `rec` | pointer + length view over a contiguous sequence of T |
 
-| On `Slice` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | create a Slice[T] from a pointer and element count |
 | [`is_empty`](#is_empty) | check if the slice has no elements |
@@ -19,7 +19,9 @@ Source: [`src/collections/slice.mach`](../../../src/collections/slice.mach)
 
 ---
 
-## Slice
+## Types
+
+### Slice
 
 ```mach
 pub rec Slice[T] {
@@ -34,6 +36,8 @@ pointer + length view over a contiguous sequence of T
 | :--- | :--- | :--- |
 | `data` | `*T` | pointer to the first element |
 | `size` | `usize` | number of elements in the slice |
+
+## Functions
 
 ### make
 

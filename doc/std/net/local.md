@@ -68,10 +68,6 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | [`stream_close`](#stream_close) | close a stream, shutting down its sending side first when graceful |
 | [`listener_close`](#listener_close) | close a listener, and when it is owned remove its socket file if the path still names it |
 
-| Forwards | |
-| :--- | :--- |
-| [`Kind`](#kind), [`Endpoint`](#endpoint), [`Capabilities`](#capabilities-1), [`FILESYSTEM`](#filesystem-1), [`ABSTRACT`](#abstract-1), [`TARGET`](#target-1), [`Ownership`](#ownership), [`BORROWED`](#borrowed), [`OWNED`](#owned), [`StalePolicy`](#stalepolicy), [`REJECT_STALE`](#reject_stale), [`REMOVE_STALE_SOCKET`](#remove_stale_socket), [`INHERIT_PERMISSIONS`](#inherit_permissions), [`BindOptions`](#bindoptions), [`ListenOptions`](#listenoptions), [`Listener`](#listener), [`Stream`](#stream), [`PeerIdentity`](#peeridentity) | |
-
 ---
 
 ## Functions
@@ -354,208 +350,24 @@ the listener is marked closed whatever the outcome
 
 ## Forwards
 
-### Kind
-
-Forwards [`std.net.local.endpoint.Kind`](local/endpoint.md#kind).
-
-```mach
-pub def Kind: u8
-```
-
-### Endpoint
-
-Forwards [`std.net.local.endpoint.Endpoint`](local/endpoint.md#endpoint).
-
-```mach
-pub rec Endpoint {
-    kind:   Kind;
-    name:   [108]u8;
-    length: usize;
-}
-```
-
-names are byte sequences and are never truncated or implicitly normalized
-
-### Capabilities
-
-Forwards [`std.net.local.endpoint.Capabilities`](local/endpoint.md#capabilities).
-
-```mach
-pub rec Capabilities {
-    stream:                   bool;
-    message:                  bool;
-    datagram:                 bool;
-    sequenced_packet:         bool;
-    filesystem:               bool;
-    abstract:                 bool;
-    target_names:             bool;
-    peer_process:             bool;
-    peer_user:                bool;
-    peer_group:               bool;
-    owned_cleanup:            bool;
-    conditional_cleanup:      bool;
-    listener_rename:          bool;
-    atomic_rename_no_replace: bool;
-    stale_cleanup:            bool;
-    custom_permissions:       bool;
-}
-```
-
-what the target's local transport supports
-
-### FILESYSTEM
-
-Forwards [`std.net.local.endpoint.FILESYSTEM`](local/endpoint.md#kind).
-
-```mach
-pub val FILESYSTEM: Kind = 1
-```
-
-### ABSTRACT
-
-Forwards [`std.net.local.endpoint.ABSTRACT`](local/endpoint.md#kind).
-
-```mach
-pub val ABSTRACT:   Kind = 2
-```
-
-### TARGET
-
-Forwards [`std.net.local.endpoint.TARGET`](local/endpoint.md#kind).
-
-```mach
-pub val TARGET:     Kind = 3
-```
-
-### Ownership
-
-Forwards [`std.net.local.types.Ownership`](local/types.md#ownership).
-
-```mach
-pub def Ownership: u8
-```
-
-### BORROWED
-
-Forwards [`std.net.local.types.BORROWED`](local/types.md#ownership).
-
-```mach
-pub val BORROWED: Ownership = 0
-```
-
-### OWNED
-
-Forwards [`std.net.local.types.OWNED`](local/types.md#ownership).
-
-```mach
-pub val OWNED:    Ownership = 1
-```
-
-### StalePolicy
-
-Forwards [`std.net.local.types.StalePolicy`](local/types.md#stalepolicy).
-
-```mach
-pub def StalePolicy: u8
-```
-
-### REJECT_STALE
-
-Forwards [`std.net.local.types.REJECT_STALE`](local/types.md#stalepolicy).
-
-```mach
-pub val REJECT_STALE:        StalePolicy = 0
-```
-
-### REMOVE_STALE_SOCKET
-
-Forwards [`std.net.local.types.REMOVE_STALE_SOCKET`](local/types.md#stalepolicy).
-
-```mach
-pub val REMOVE_STALE_SOCKET: StalePolicy = 1
-```
-
-### INHERIT_PERMISSIONS
-
-Forwards [`std.net.local.types.INHERIT_PERMISSIONS`](local/types.md#constants).
-
-```mach
-pub val INHERIT_PERMISSIONS: u32 = 0xffffffff
-```
-
-### BindOptions
-
-Forwards [`std.net.local.types.BindOptions`](local/types.md#bindoptions).
-
-```mach
-pub rec BindOptions {
-    ownership:   Ownership;
-    stale:       StalePolicy;
-    permissions: u32;
-}
-```
-
-how a listener is bound
-
-### ListenOptions
-
-Forwards [`std.net.local.types.ListenOptions`](local/types.md#listenoptions).
-
-```mach
-pub rec ListenOptions {
-    backlog:     i32;
-    ownership:   Ownership;
-    stale:       StalePolicy;
-    permissions: u32;
-}
-```
-
-how a listener is bound and started
-
-### Listener
-
-Forwards [`std.net.local.types.Listener`](local/types.md#listener).
-
-```mach
-pub rec Listener {
-    handle:            usize;
-    endpoint:          std.net.local.endpoint.Endpoint;
-    ownership:         Ownership;
-    node_device:       u64;
-    node_file:         u64;
-    has_node_identity: bool;
-}
-```
-
-a bound local listener
-
-### Stream
-
-Forwards [`std.net.local.types.Stream`](local/types.md#stream).
-
-```mach
-pub rec Stream {
-    handle:      usize;
-    server_side: bool;
-}
-```
-
-one owner closes the handle, and receive operations exclude aliased reads and close.
-
-### PeerIdentity
-
-Forwards [`std.net.local.types.PeerIdentity`](local/types.md#peeridentity).
-
-```mach
-pub rec PeerIdentity {
-    process:     u64;
-    user:        u64;
-    group:       u64;
-    has_process: bool;
-    has_user:    bool;
-    has_group:   bool;
-}
-```
-
-the credentials of a connected peer, as far as the target reports them
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Kind` | `def` | [`std.net.local.endpoint.Kind`](local/endpoint.md#kind) |  |
+| `Endpoint` | `rec` | [`std.net.local.endpoint.Endpoint`](local/endpoint.md#endpoint) | names are byte sequences and are never truncated or implicitly normalized |
+| `Capabilities` | `rec` | [`std.net.local.endpoint.Capabilities`](local/endpoint.md#capabilities) | what the target's local transport supports |
+| `FILESYSTEM` | `val` | [`std.net.local.endpoint.FILESYSTEM`](local/endpoint.md#constants) |  |
+| `ABSTRACT` | `val` | [`std.net.local.endpoint.ABSTRACT`](local/endpoint.md#constants) |  |
+| `TARGET` | `val` | [`std.net.local.endpoint.TARGET`](local/endpoint.md#constants) |  |
+| `Ownership` | `def` | [`std.net.local.types.Ownership`](local/types.md#ownership) |  |
+| `BORROWED` | `val` | [`std.net.local.types.BORROWED`](local/types.md#constants) |  |
+| `OWNED` | `val` | [`std.net.local.types.OWNED`](local/types.md#constants) |  |
+| `StalePolicy` | `def` | [`std.net.local.types.StalePolicy`](local/types.md#stalepolicy) |  |
+| `REJECT_STALE` | `val` | [`std.net.local.types.REJECT_STALE`](local/types.md#constants) |  |
+| `REMOVE_STALE_SOCKET` | `val` | [`std.net.local.types.REMOVE_STALE_SOCKET`](local/types.md#constants) |  |
+| `INHERIT_PERMISSIONS` | `val` | [`std.net.local.types.INHERIT_PERMISSIONS`](local/types.md#constants) |  |
+| `BindOptions` | `rec` | [`std.net.local.types.BindOptions`](local/types.md#bindoptions) | how a listener is bound |
+| `ListenOptions` | `rec` | [`std.net.local.types.ListenOptions`](local/types.md#listenoptions) | how a listener is bound and started |
+| `Listener` | `rec` | [`std.net.local.types.Listener`](local/types.md#listener) | a bound local listener |
+| `Stream` | `rec` | [`std.net.local.types.Stream`](local/types.md#stream) | one owner closes the handle, and receive operations exclude aliased reads and close |
+| `PeerIdentity` | `rec` | [`std.net.local.types.PeerIdentity`](local/types.md#peeridentity) | the credentials of a connected peer, as far as the target reports them |
 

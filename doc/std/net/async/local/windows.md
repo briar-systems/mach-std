@@ -29,17 +29,17 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.net.async.iocp.p
 | [`submit_shutdown_write`](#submit_shutdown_write) | a shutdown waits for the socket's writes, and runs once none is left |
 | [`submit_close`](#submit_close) | a close aborts the socket's requests and completes once they have all left |
 
-| Constants | |
-| :--- | :--- |
-| [`CANCEL_NEEDS_NATIVE_CONTROL`](#constants) | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
-
-| Forwards | |
-| :--- | :--- |
-| [`Token`](#token), [`NativeCompletion`](#nativecompletion), [`Backend`](#backend), [`aliases`](#aliases), [`cancel`](#cancel), [`flush`](#flush), [`dispatch`](#dispatch), [`poll`](#poll), [`completion`](#completion), [`dnit`](#dnit), [`awaiting_cancellations`](#awaiting_cancellations) | |
-
 ---
 
-## Operation
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `false` | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
+
+## Types
+
+### Operation
 
 ```mach
 pub rec Operation {
@@ -218,161 +218,19 @@ pub fun submit_close(backend: *Backend, resource: usize, context: u64, token: *s
 
 a close aborts the socket's requests and completes once they have all left
 
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `false` | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
-
 ## Forwards
 
-### Token
-
-Forwards [`std.net.async.types.Token`](../types.md#token).
-
-```mach
-pub rec Token {
-    index:      u32;
-    generation: u32;
-}
-```
-
-names one operation a backend holds, refused once the slot is reused
-
-### NativeCompletion
-
-Forwards [`std.net.async.types.NativeCompletion`](../types.md#nativecompletion).
-
-```mach
-pub rec NativeCompletion {
-    context:       u64;
-    kind:          std.io.runtime.Kind;
-    bytes:         usize;
-    items:         usize;
-    resource:      usize;
-    status:        i64;
-    end_of_stream: bool;
-}
-```
-
-what a backend reports for one finished operation
-
-### Backend
-
-Forwards [`std.net.async.iocp.port.Backend`](../iocp/port.md#backend).
-
-```mach
-pub rec Backend {
-    queue:     *std.system.os.shared.IoQueue;
-    source_id: u16;
-    # where every table's chunks come from
-    allocator:      std.allocator.Allocator;
-    operations:     std.memory.table.Table;
-    completions:    std.memory.table.Table;
-    core:           std.net.async.iocp.Core;
-    native:         *std.system.os.windows.IoCompletion;
-    hooks:          Hooks;
-    operation_pool: std.memory.table.Pool;
-    active:         usize;
-    ready:          usize;
-    awaiting:       usize;
-    lock:           std.sync.mutex.Mutex;
-}
-```
-
-a bounded completion port backend
-
-### aliases
-
-Forwards [`std.net.async.iocp.port.aliases`](../iocp/port.md#aliases).
-
-```mach
-pub fun aliases(backend: *Backend, data: *u8, len: usize) bool
-```
-
-whether a caller range overlaps memory the backend owns
-
-### cancel
-
-Forwards [`std.net.async.iocp.port.cancel`](../iocp/port.md#cancel).
-
-```mach
-pub fun cancel(backend: *Backend, token: std.net.async.types.Token, finished: *opt[std.net.async.types.NativeCompletion]) i64
-```
-
-cancellation is asynchronous for a request the kernel holds. the request is
-aborted and cancel returns io.runtime.CANCELLATION_PENDING. its packet still
-arrives, and dispatch then reports it with types.STATUS_CANCELLED, so its
-borrowed storage stays with the kernel until that completion is published.
-that completion carries whatever the request finished before the abort
-landed: a read's bytes, a write's sent bytes, a batch's datagrams. a request
-the kernel never held is released at once and cancel returns 0. no finished
-completion is ever held back here, so finished is always none
-
-### flush
-
-Forwards [`std.net.async.iocp.port.flush`](../iocp/port.md#flush).
-
-```mach
-pub fun flush(backend: *Backend) i64
-```
-
-publish the settled controls without waiting
-
-### dispatch
-
-Forwards [`std.net.async.iocp.port.dispatch`](../iocp/port.md#dispatch).
-
-```mach
-pub fun dispatch(
-    backend: *Backend,
-    context: u64,
-    events: u32,
-    status: i64,
-    flags: u64,
-    claimed: *bool,
-) i64
-```
-
-handle one packet the runtime's shared queue delivered
-
-### poll
-
-Forwards [`std.net.async.iocp.port.poll`](../iocp/port.md#poll).
-
-```mach
-pub fun poll(backend: *Backend, timeout_ms: i32) i64
-```
-
-one thread owns poll and completion storage
-
-### completion
-
-Forwards [`std.net.async.iocp.port.completion`](../iocp/port.md#completion).
-
-```mach
-pub fun completion(backend: *Backend, index: usize, out: *std.net.async.types.NativeCompletion) i64
-```
-
-copy out one completion the last publish made readable
-
-### dnit
-
-Forwards [`std.net.async.iocp.port.dnit`](../iocp/port.md#dnit).
-
-```mach
-pub fun dnit(backend: *Backend) i64
-```
-
-a cancelled operation keeps the backend busy until its packet is consumed
-
-### awaiting_cancellations
-
-Forwards [`std.net.async.iocp.port.awaiting_cancellations`](../iocp/port.md#awaiting_cancellations).
-
-```mach
-pub fun awaiting_cancellations(backend: *Backend) usize
-```
-
-cancelled operations whose packet has not arrived yet
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Token` | `rec` | [`std.net.async.types.Token`](../types.md#token) | names one operation a backend holds, refused once the slot is reused |
+| `NativeCompletion` | `rec` | [`std.net.async.types.NativeCompletion`](../types.md#nativecompletion) | what a backend reports for one finished operation |
+| `Backend` | `rec` | [`std.net.async.iocp.port.Backend`](../iocp/port.md#backend) | a bounded completion port backend |
+| `aliases` | `fun` | [`std.net.async.iocp.port.aliases`](../iocp/port.md#aliases) | whether a caller range overlaps memory the backend owns |
+| `cancel` | `fun` | [`std.net.async.iocp.port.cancel`](../iocp/port.md#cancel) | cancellation is asynchronous for a request the kernel holds |
+| `flush` | `fun` | [`std.net.async.iocp.port.flush`](../iocp/port.md#flush) | publish the settled controls without waiting |
+| `dispatch` | `fun` | [`std.net.async.iocp.port.dispatch`](../iocp/port.md#dispatch) | handle one packet the runtime's shared queue delivered |
+| `poll` | `fun` | [`std.net.async.iocp.port.poll`](../iocp/port.md#poll) | one thread owns poll and completion storage |
+| `completion` | `fun` | [`std.net.async.iocp.port.completion`](../iocp/port.md#completion) | copy out one completion the last publish made readable |
+| `dnit` | `fun` | [`std.net.async.iocp.port.dnit`](../iocp/port.md#dnit) | a cancelled operation keeps the backend busy until its packet is consumed |
+| `awaiting_cancellations` | `fun` | [`std.net.async.iocp.port.awaiting_cancellations`](../iocp/port.md#awaiting_cancellations) | cancelled operations whose packet has not arrived yet |
 

@@ -20,18 +20,14 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`InstantClock`](#instantclock) | `def` | the outcome of reading the monotonic clock |
 | [`Elapsed`](#elapsed) | `def` | the outcome of measuring against a clock |
 | [`Time`](#time) | `rec` | a wall-clock time with nanosecond precision |
-| [`Instant`](#instant-1) | `rec` | a monotonic instant with nanosecond precision |
+| [`Instant`](#instant) | `rec` | a monotonic instant with nanosecond precision |
 
-| On `Clock` | |
+| Functions | |
 | :--- | :--- |
 | [`now`](#now) | return the current wall-clock time |
-
-| On `InstantClock` | |
-| :--- | :--- |
-| [`instant`](#instant) | return the current monotonic instant |
-
-| On `Time` | |
-| :--- | :--- |
+| [`instant`](#instant-1) | return the current monotonic instant |
+| [`elapsed`](#elapsed-1) | return the monotonic time elapsed since start |
+| [`remaining`](#remaining) | return how long remains until deadline, negative once it has passed |
 | [`since`](#since) | return the wall-clock time elapsed since t |
 | [`until`](#until) | return the wall-clock duration until t |
 | [`unix`](#unix) | create a Time from a Unix timestamp |
@@ -45,11 +41,6 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`time_after`](#time_after) | report whether t is after u |
 | [`time_equal`](#time_equal) | report whether t and u represent the same instant |
 | [`time_is_zero`](#time_is_zero) | report whether t represents the zero time instant |
-
-| On `Instant` | |
-| :--- | :--- |
-| [`elapsed`](#elapsed-1) | return the monotonic time elapsed since start |
-| [`remaining`](#remaining) | return how long remains until deadline, negative once it has passed |
 | [`instant_add`](#instant_add) | return i + d |
 | [`instant_sub`](#instant_sub) | return the duration i - j |
 | [`instant_before`](#instant_before) | report whether i is before j |
@@ -58,13 +49,71 @@ Uses types from [`std.io.error`](../io/error.md).
 
 ---
 
-## Clock
+## Types
+
+### Clock
 
 ```mach
 pub def Clock: res[Time, std.io.error.Error]
 ```
 
 the outcome of reading the wall clock
+
+### InstantClock
+
+```mach
+pub def InstantClock: res[Instant, std.io.error.Error]
+```
+
+the outcome of reading the monotonic clock
+
+### Elapsed
+
+```mach
+pub def Elapsed: res[Duration, std.io.error.Error]
+```
+
+the outcome of measuring against a clock
+
+### Time
+
+```mach
+pub rec Time {
+    sec:  i64;
+    nsec: i64;
+}
+```
+
+a wall-clock time with nanosecond precision
+
+for dates, timestamps and logs. never a deadline or a timeout: those are
+Instants
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `sec` | `i64` | seconds since Unix epoch (1970-01-01 00:00:00 UTC) |
+| `nsec` | `i64` | nanoseconds within second [0, 999999999] |
+
+### Instant
+
+```mach
+pub rec Instant {
+    sec:  i64;
+    nsec: i64;
+}
+```
+
+a monotonic instant with nanosecond precision
+
+read only from `instant`. it has no epoch meaning and is only compared with,
+or measured against, other Instants. every deadline in std is an Instant
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `sec` | `i64` | seconds since the monotonic clock's unspecified start |
+| `nsec` | `i64` | nanoseconds within second [0, 999999999] |
+
+## Functions
 
 ### now
 
@@ -83,14 +132,6 @@ this for a deadline or a timeout: see `instant`
 | :--- | :--- |
 | **returns** | current Time from the system clock, or the native refusal |
 
-## InstantClock
-
-```mach
-pub def InstantClock: res[Instant, std.io.error.Error]
-```
-
-the outcome of reading the monotonic clock
-
 ### instant
 
 Only where `capability.HAS_CLOCK`.
@@ -108,32 +149,35 @@ the clock for deadlines, timeouts and elapsed time. a deadline is
 | :--- | :--- |
 | **returns** | the current Instant, or the native refusal |
 
-## Elapsed
+### elapsed
+
+Only where `capability.HAS_CLOCK`.
 
 ```mach
-pub def Elapsed: res[Duration, std.io.error.Error]
+pub fun elapsed(start: Instant) Elapsed
 ```
 
-the outcome of measuring against a clock
+return the monotonic time elapsed since start
 
-## Time
+| Parameter | |
+| :--- | :--- |
+| `start` | an earlier Instant |
+| **returns** | the duration since start, or the monotonic clock's refusal |
+
+### remaining
+
+Only where `capability.HAS_CLOCK`.
 
 ```mach
-pub rec Time {
-    sec:  i64;
-    nsec: i64;
-}
+pub fun remaining(deadline: Instant) Elapsed
 ```
 
-a wall-clock time with nanosecond precision
+return how long remains until deadline, negative once it has passed
 
-for dates, timestamps and logs. never a deadline or a timeout: those are
-Instants
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `sec` | `i64` | seconds since Unix epoch (1970-01-01 00:00:00 UTC) |
-| `nsec` | `i64` | nanoseconds within second [0, 999999999] |
+| Parameter | |
+| :--- | :--- |
+| `deadline` | the Instant to measure to |
+| **returns** | the duration until deadline, or the monotonic clock's refusal |
 
 ### since
 
@@ -317,55 +361,6 @@ report whether t represents the zero time instant
 | :--- | :--- |
 | `t` | time to test |
 | **returns** | true if t is the zero time (Unix epoch) |
-
-## Instant
-
-```mach
-pub rec Instant {
-    sec:  i64;
-    nsec: i64;
-}
-```
-
-a monotonic instant with nanosecond precision
-
-read only from `instant`. it has no epoch meaning and is only compared with,
-or measured against, other Instants. every deadline in std is an Instant
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `sec` | `i64` | seconds since the monotonic clock's unspecified start |
-| `nsec` | `i64` | nanoseconds within second [0, 999999999] |
-
-### elapsed
-
-Only where `capability.HAS_CLOCK`.
-
-```mach
-pub fun elapsed(start: Instant) Elapsed
-```
-
-return the monotonic time elapsed since start
-
-| Parameter | |
-| :--- | :--- |
-| `start` | an earlier Instant |
-| **returns** | the duration since start, or the monotonic clock's refusal |
-
-### remaining
-
-Only where `capability.HAS_CLOCK`.
-
-```mach
-pub fun remaining(deadline: Instant) Elapsed
-```
-
-return how long remains until deadline, negative once it has passed
-
-| Parameter | |
-| :--- | :--- |
-| `deadline` | the Instant to measure to |
-| **returns** | the duration until deadline, or the monotonic clock's refusal |
 
 ### instant_add
 

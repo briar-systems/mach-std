@@ -21,7 +21,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`Socket`](#socket) | `rec` | one native socket under one opening |
 | [`Core`](#core) | `rec` | the socket records of one backend, their map and the control lists |
 
-| On `Core` | |
+| Functions | |
 | :--- | :--- |
 | [`link`](#link-1) | the Link embedded in an operation record |
 | [`socket_at`](#socket_at) | the socket record at a table index, which must be inside the table |
@@ -40,21 +40,28 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`take_deferred`](#take_deferred) | the oldest held read-lane request, now active, once nothing in flight holds it back |
 | [`progress`](#progress) | settle what the socket's control is now waiting on |
 
-| Constants | |
-| :--- | :--- |
-| [`NONE`](#constants), [`FREE`](#constants), [`ACTIVE`](#constants) | |
-| [`CANCELLED`](#constants) | a driver cancel that waits for the operation's packet itself |
-| [`CANCEL_READY`](#constants) | settled with its result once its aborted packet arrives |
-| [`CONTROL_PENDING`](#constants) | a control waiting for its socket to allow it |
-| [`CONTROL_READY`](#constants) | settled with its result without a packet |
-| [`DEFERRED`](#constants) | a read-lane request held back so it posts in submission order |
-| [`ACQUIRED`](#constants), [`CREATED`](#constants) | |
-| [`STALE`](#constants) | the handle's socket was closed and its value reused by a newer opening |
-| [`EXHAUSTED`](#constants) | |
-
 ---
 
-## Link
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `NONE` | `u32` | `0xffffffff` |  |
+| `FREE` | `u8` | `0` |  |
+| `ACTIVE` | `u8` | `1` |  |
+| `CANCELLED` | `u8` | `2` | a driver cancel that waits for the operation's packet itself |
+| `CANCEL_READY` | `u8` | `3` | settled with its result once its aborted packet arrives |
+| `CONTROL_PENDING` | `u8` | `4` | a control waiting for its socket to allow it |
+| `CONTROL_READY` | `u8` | `5` | settled with its result without a packet |
+| `DEFERRED` | `u8` | `6` | a read-lane request held back so it posts in submission order |
+| `ACQUIRED` | `u8` | `0` |  |
+| `CREATED` | `u8` | `1` |  |
+| `STALE` | `u8` | `2` | the handle's socket was closed and its value reused by a newer opening |
+| `EXHAUSTED` | `u8` | `3` |  |
+
+## Types
+
+### Link
 
 ```mach
 pub rec Link {
@@ -82,7 +89,7 @@ the core's part of an operation, embedded in the backend's operation record
 | `lane_next` | `u32` | next operation on that lane list |
 | `result` | `i64` | the status a ready or cancel-ready operation settles with |
 
-## Socket
+### Socket
 
 ```mach
 pub rec Socket {
@@ -126,7 +133,7 @@ one native socket under one opening
 | `retired` | `bool` | whether the socket was detached under its opening, so a handle still carrying that opening is stale |
 | `live` | `bool` | whether the record is in use |
 
-## Core
+### Core
 
 ```mach
 pub rec Core {
@@ -157,6 +164,8 @@ the socket records of one backend, their map and the control lists
 | `live_count` | `usize` | records in use, mapped or still draining |
 | `ready_head` | `u32` | oldest operation in the control-ready state |
 | `pending_head` | `u32` | an operation in the control-pending state |
+
+## Functions
 
 ### link
 
@@ -346,21 +355,4 @@ left, and the caller shuts the socket down and moves it to ready
 | Parameter | |
 | :--- | :--- |
 | **returns** | a shutdown that is due, or NONE |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `NONE` | `u32` | `0xffffffff` |  |
-| `FREE` | `u8` | `0` |  |
-| `ACTIVE` | `u8` | `1` |  |
-| `CANCELLED` | `u8` | `2` | a driver cancel that waits for the operation's packet itself |
-| `CANCEL_READY` | `u8` | `3` | settled with its result once its aborted packet arrives |
-| `CONTROL_PENDING` | `u8` | `4` | a control waiting for its socket to allow it |
-| `CONTROL_READY` | `u8` | `5` | settled with its result without a packet |
-| `DEFERRED` | `u8` | `6` | a read-lane request held back so it posts in submission order |
-| `ACQUIRED` | `u8` | `0` |  |
-| `CREATED` | `u8` | `1` |  |
-| `STALE` | `u8` | `2` | the handle's socket was closed and its value reused by a newer opening |
-| `EXHAUSTED` | `u8` | `3` |  |
 

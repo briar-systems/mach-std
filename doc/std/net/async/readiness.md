@@ -19,11 +19,12 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`Protocol`](#protocol) | `rec` | what a backend brings to the engine |
 | [`Backend`](#backend) | `rec` | a readiness backend: the native queue, the tables and the finished queue |
 
-| On `Backend` | |
+| Functions | |
 | :--- | :--- |
 | [`operation_at`](#operation_at) | the operation record at a table index, which must be inside the table |
 | [`resource_at`](#resource_at) | the resource record at a table index, which must be inside the table |
 | [`aliases`](#aliases) | whether a caller range overlaps memory the backend owns |
+| [`invalid`](#invalid) | the status for an invalid argument |
 | [`token_context`](#token_context) | the wire context is a 16-bit source id, a 32-bit resource index and a 16-bit generation |
 | [`context_token`](#context_token) | decode a wire context back into the resource token it carries |
 | [`operation_any`](#operation_any) | the operation a token names, active or finished and waiting to be published |
@@ -36,6 +37,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`operation_release`](#operation_release) | return an operation to the free pool |
 | [`trim_locked`](#trim_locked) | give back what a peak grew |
 | [`finish`](#finish) | a finished operation carries its own completion and the queue links them, so the finished queue is never a table that has to be sized |
+| [`would_block`](#would_block) | a connect in flight is the contract's CONNECT_PENDING, never this |
 | [`stale`](#stale) | whether a handle under opening names a socket this backend knows was closed and reused, or detached |
 | [`begin`](#begin) | a refused submission may have dropped a stale resource, so it trims too |
 | [`submission_done`](#submission_done) | end a submission: drive the resource once, trim, unlock and wake the waiter |
@@ -52,21 +54,23 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`poll`](#poll) | one thread owns poll and completion retrieval |
 | [`completion`](#completion) | copy out one completion the last publish made readable |
 | [`dnit`](#dnit) | release the backend, its idle resources and their registrations |
-
-| Functions | |
-| :--- | :--- |
-| [`invalid`](#invalid) | the status for an invalid argument |
-| [`would_block`](#would_block) | a connect in flight is the contract's CONNECT_PENDING, never this |
 | [`socket_close`](#socket_close) | close a native socket |
-
-| Constants | |
-| :--- | :--- |
-| [`CANCEL_NEEDS_NATIVE_CONTROL`](#constants) | cancel ends native access synchronously, so it runs while no thread is inside the native wait |
-| [`LANE_NONE`](#constants), [`LANE_READ`](#constants), [`LANE_WRITE`](#constants), [`NONE`](#constants) | |
 
 ---
 
-## Operation
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `true` | cancel ends native access synchronously, so it runs while no thread is inside the native wait |
+| `LANE_NONE` | `u8` | `0` |  |
+| `LANE_READ` | `u8` | `1` |  |
+| `LANE_WRITE` | `u8` | `2` |  |
+| `NONE` | `u32` | `0xffffffff` |  |
+
+## Types
+
+### Operation
 
 ```mach
 pub rec Operation {
@@ -93,7 +97,7 @@ pub rec Operation {
 the part of an operation the engine owns. a backend's operation record starts
 with one, and the rest of the record is the backend's, zeroed on every claim
 
-## Resource
+### Resource
 
 ```mach
 pub rec Resource {
@@ -140,7 +144,7 @@ one native socket the engine tracks: its queued operations and its registration
 | `configured` | `bool` | the backend set its datagram packet options on the socket |
 | `next_free` | `usize` | the pool's free-list link while the resource is free |
 
-## Protocol
+### Protocol
 
 ```mach
 pub rec Protocol {
@@ -159,7 +163,7 @@ pub rec Protocol {
 
 what a backend brings to the engine
 
-## Backend
+### Backend
 
 ```mach
 pub rec Backend {
@@ -213,6 +217,8 @@ a readiness backend: the native queue, the tables and the finished queue
 | `sequence` | `u64` | the next submission order number |
 | `lock` | `std.sync.mutex.Mutex` | guards every field |
 
+## Functions
+
 ### operation_at
 
 ```mach
@@ -255,6 +261,18 @@ whether a caller range overlaps memory the backend owns
 | `data` | start of the range |
 | `len` | bytes in the range |
 | **returns** | true on overlap, and also when the range or the backend is not valid |
+
+### invalid
+
+```mach
+pub fun invalid() i64
+```
+
+the status for an invalid argument
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the native EINVAL |
 
 ### token_context
 
@@ -414,6 +432,14 @@ pub fun finish(backend: *Backend, resource: *Resource, operation: *Operation, st
 
 a finished operation carries its own completion and the queue links them, so
 the finished queue is never a table that has to be sized
+
+### would_block
+
+```mach
+pub fun would_block(status: i64) bool
+```
+
+a connect in flight is the contract's CONNECT_PENDING, never this
 
 ### stale
 
@@ -643,28 +669,6 @@ release the backend, its idle resources and their registrations
 | `backend` | the backend |
 | **returns** | 0, EBUSY while an operation is live or unpublished, EINVAL for nil |
 
-## Functions
-
-### invalid
-
-```mach
-pub fun invalid() i64
-```
-
-the status for an invalid argument
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the native EINVAL |
-
-### would_block
-
-```mach
-pub fun would_block(status: i64) bool
-```
-
-a connect in flight is the contract's CONNECT_PENDING, never this
-
 ### socket_close
 
 ```mach
@@ -677,14 +681,4 @@ close a native socket
 | :--- | :--- |
 | `resource` | the native socket |
 | **returns** | 0, or a negative native error |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `true` | cancel ends native access synchronously, so it runs while no thread is inside the native wait |
-| `LANE_NONE` | `u8` | `0` |  |
-| `LANE_READ` | `u8` | `1` |  |
-| `LANE_WRITE` | `u8` | `2` |  |
-| `NONE` | `u32` | `0xffffffff` |  |
 

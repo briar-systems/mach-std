@@ -17,9 +17,9 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | [`Operation`](#operation) | `def` |  |
 | [`Worker`](#worker) | `rec` | the argument one worker thread starts with |
 | [`Pool`](#pool) | `rec` | all backing arrays and task contexts are caller-owned |
-| [`Stats`](#stats-1) | `rec` | a snapshot of pool counters |
+| [`Stats`](#stats) | `rec` | a snapshot of pool counters |
 
-| On `Pool` | |
+| Functions | |
 | :--- | :--- |
 | [`make_with_config`](#make_with_config) | workers are unfair, task failure is counted, and the worker continues callbacks must not unwind or reclaim their context before pool ownership ends |
 | [`make`](#make) | make a pool whose workers use the default thread configuration |
@@ -34,18 +34,20 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | [`shutdown_abort`](#shutdown_abort) | close_abort then join |
 | [`state`](#state) | read the pool's lifecycle state |
 | [`last_thread_error`](#last_thread_error) | the portable code of the first retained worker refusal, 0 when none |
-| [`stats`](#stats) | read the pool's counters |
+| [`stats`](#stats-1) | read the pool's counters |
 | [`dnit`](#dnit) | destruction is valid only after join and does not own caller storage |
 
 ---
 
-## TaskFun
+## Types
+
+### TaskFun
 
 ```mach
 pub def TaskFun: fun(ptr) bool
 ```
 
-## Task
+### Task
 
 ```mach
 pub rec Task {
@@ -61,7 +63,7 @@ context is borrowed after acceptance and returned by completion or abort
 | `context` | `ptr` | caller pointer passed to fn_run |
 | `fn_run` | `TaskFun` | task body, never nil for a submitted task |
 
-## Status
+### Status
 
 ```mach
 pub tag Status: u8 {
@@ -97,7 +99,7 @@ the outcome of a pool operation, and the pool's lifecycle state
 | `join_failed` | `std.sync.thread.ThreadError` | a worker join was refused; the first refusal is carried |
 | `joining` |  | another caller is joining |
 
-## StateError
+### StateError
 
 ```mach
 pub tag StateError: u8 { invalid; unjoined; busy; queue: std.sync.channel.StateError; }
@@ -112,13 +114,13 @@ a refused pool destruction
 | `busy` |  | callers are still waiting on join |
 | `queue` | `std.sync.channel.StateError` | the queue refused destruction |
 
-## Operation
+### Operation
 
 ```mach
 pub def Operation: err[StateError]
 ```
 
-## Worker
+### Worker
 
 ```mach
 pub rec Worker {
@@ -134,7 +136,7 @@ the argument one worker thread starts with
 | `pool` | `*Pool` | pool the worker serves |
 | `index` | `usize` | position of the worker in the pool's arrays |
 
-## Pool
+### Pool
 
 ```mach
 pub rec Pool {
@@ -174,6 +176,26 @@ fields are internal.
 | `initialized` | `bool` | true between make and dnit |
 | `lock` | `std.sync.mutex.Mutex` | guards state and the error fields |
 | `joined` | `std.sync.condition.Condition` | signalled when a join finishes |
+
+### Stats
+
+```mach
+pub rec Stats {
+    completed: usize;
+    failed:    usize;
+    queued:    usize;
+}
+```
+
+a snapshot of pool counters
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `completed` | `usize` | tasks run so far, failed ones included |
+| `failed` | `usize` | tasks whose run returned false |
+| `queued` | `usize` | tasks accepted and not yet taken by a worker |
+
+## Functions
 
 ### make_with_config
 
@@ -394,22 +416,4 @@ destruction is valid only after join and does not own caller storage
 | Parameter | |
 | :--- | :--- |
 | **returns** | ok once destroyed, invalid for a nil or unmade pool, unjoined before join completed, busy while joiners wait, or the queue's own refusal |
-
-## Stats
-
-```mach
-pub rec Stats {
-    completed: usize;
-    failed:    usize;
-    queued:    usize;
-}
-```
-
-a snapshot of pool counters
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `completed` | `usize` | tasks run so far, failed ones included |
-| `failed` | `usize` | tasks whose run returned false |
-| `queued` | `usize` | tasks accepted and not yet taken by a worker |
 

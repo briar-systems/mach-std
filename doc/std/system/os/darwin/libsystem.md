@@ -85,43 +85,19 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`ControlHeader`](#controlheader) | `rec` | the header of one ancillary data item, the layout of struct cmsghdr |
 | [`MessageHeader`](#messageheader) | `rec` | the argument of sendmsg and recvmsg, the layout of struct msghdr |
 | [`Termios`](#termios) | `rec` | public lp64 termios layout from darwin sys/termios.h |
+| [`Winsize`](#winsize) | `rec` | darwin's struct winsize: rows and columns in cells, then pixels, 8 bytes |
+| [`PollFd`](#pollfd) | `rec` | darwin's struct pollfd, 8 bytes |
 | [`DlInfo`](#dlinfo) | `rec` | what dladdr reports of the image holding an address |
 | [`ResourceLimit`](#resourcelimit) | `rec` | a resource limit, the layout of struct rlimit |
 | [`Kevent`](#kevent) | `rec` | pointer-only storage with the SDK field offsets and stronger alignment |
-
-| On `DirectoryStream` | |
-| :--- | :--- |
-| [`fdopendir`](#fdopendir) | open a directory stream over a directory descriptor, which the stream then owns |
-| [`readdir`](#readdir) | the next record of a directory stream |
-| [`closedir`](#closedir) | close a directory stream and the descriptor it owns |
-
-| On `MessageHeader` | |
-| :--- | :--- |
-| [`sendmsg`](#sendmsg) | send a message with optional address and ancillary data |
-| [`recvmsg`](#recvmsg) | receive a message with its address and ancillary data |
-
-| On `Termios` | |
-| :--- | :--- |
-| [`tcgetattr`](#tcgetattr) | read a terminal's settings |
-| [`tcsetattr`](#tcsetattr) | apply a terminal's settings |
-
-| On `DlInfo` | |
-| :--- | :--- |
-| [`dladdr`](#dladdr) | describe the image and nearest symbol holding an address |
-
-| On `ResourceLimit` | |
-| :--- | :--- |
-| [`getrlimit`](#getrlimit) | read a resource limit |
-| [`setrlimit`](#setrlimit) | set a resource limit |
-
-| On `Kevent` | |
-| :--- | :--- |
-| [`kevent`](#kevent-1) | apply changes to an event queue and collect pending events |
 
 | Functions | |
 | :--- | :--- |
 | [`errno`](#errno) | the calling thread's current errno, as a positive number |
 | [`clear_errno`](#clear_errno) | set the calling thread's errno to 0 |
+| [`fdopendir`](#fdopendir) | open a directory stream over a directory descriptor, which the stream then owns |
+| [`readdir`](#readdir) | the next record of a directory stream |
+| [`closedir`](#closedir) | close a directory stream and the descriptor it owns |
 | [`fail_errno`](#fail_errno) | the current errno negated, for a darwin OS primitive's return |
 | [`sysctlbyname`](#sysctlbyname) | read or write a kernel state value by name |
 | [`getentropy`](#getentropy) | fill a buffer with cryptographic random bytes |
@@ -164,6 +140,12 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`getsockname`](#getsockname) | read a socket's local address |
 | [`getpeername`](#getpeername) | read a connected socket's peer address |
 | [`writev`](#writev) | write a gather list to a descriptor |
+| [`sendmsg`](#sendmsg) | send a message with optional address and ancillary data |
+| [`recvmsg`](#recvmsg) | receive a message with its address and ancillary data |
+| [`ioctl`](#ioctl) | control a device |
+| [`poll`](#poll) | wait for descriptors to become ready |
+| [`tcgetattr`](#tcgetattr) | read a terminal's settings |
+| [`tcsetattr`](#tcsetattr) | apply a terminal's settings |
 | [`tcflush`](#tcflush) | discard a terminal's queued data |
 | [`signal`](#signal) | install a process-wide signal disposition |
 | [`sigaction`](#sigaction) | examine or change a signal's disposition |
@@ -184,6 +166,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`pthread_key_create`](#pthread_key_create) | a pthread_key_t is an unsigned long on darwin |
 | [`pthread_setspecific`](#pthread_setspecific) | set the calling thread's value for a key |
 | [`pthread_getspecific`](#pthread_getspecific) | the calling thread's value for a key |
+| [`dladdr`](#dladdr) | describe the image and nearest symbol holding an address |
 | [`pthread_attr_init`](#pthread_attr_init) | initialize thread attributes to the defaults |
 | [`pthread_attr_destroy`](#pthread_attr_destroy) | release thread attributes |
 | [`pthread_attr_setstacksize`](#pthread_attr_setstacksize) | set the stack size threads created with attr get |
@@ -211,34 +194,249 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`getpgid`](#getpgid) | the process group of a process |
 | [`dup2`](#dup2) | make to name what from names, closing what to named before |
 | [`chdir`](#chdir) | change the working directory |
+| [`getrlimit`](#getrlimit) | read a resource limit |
+| [`setrlimit`](#setrlimit) | set a resource limit |
 | [`_exit`](#_exit) | end the process at once without running atexit handlers |
 | [`kqueue`](#kqueue) | create a kernel event queue |
-
-| Constants | |
-| :--- | :--- |
-| [`F_DUPFD_CLOEXEC`](#constants), [`MSG_PEEK`](#constants), [`MSG_DONTWAIT`](#constants), [`MSG_TRUNC`](#constants), [`MSG_CTRUNC`](#constants), [`TCSAFLUSH`](#constants), [`TCIFLUSH`](#constants), [`ICANON`](#constants), [`ECHO`](#constants), [`VMIN`](#constants), [`VTIME`](#constants) | |
-| [`PTHREAD_MUTEX_BYTES`](#constants) | opaque pthread object sizes, from \<sys/_pthread/_pthread_types.h> on LP64 |
-| [`PTHREAD_COND_BYTES`](#constants), [`PTHREAD_ATTR_BYTES`](#constants), [`PTHREAD_ONCE_BYTES`](#constants) | |
-| [`PTHREAD_CREATE_JOINABLE`](#constants) | pthread_attr_setdetachstate states (\<pthread.h>) |
-| [`PTHREAD_CREATE_DETACHED`](#constants) | |
-| [`P_PID`](#constants) | waitid selectors and options (\<sys/wait.h>) |
-| [`WEXITED`](#constants), [`WNOWAIT`](#constants) | |
-| [`RLIMIT_MEMLOCK`](#constants) | resource limits (\<sys/resource.h>); `rlim_t` is u64 on LP64 |
-| [`RLIMIT_NOFILE`](#constants) | |
-
-| Forwards | |
-| :--- | :--- |
-| [`IoVector`](#iovector) | |
+| [`kevent`](#kevent-1) | apply changes to an event queue and collect pending events |
 
 ---
 
-## DirectoryStream
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `F_DUPFD_CLOEXEC` | `i32` | `67` |  |
+| `MSG_PEEK` | `i32` | `0x2` |  |
+| `MSG_DONTWAIT` | `i32` | `0x80` |  |
+| `MSG_TRUNC` | `i32` | `0x10` |  |
+| `MSG_CTRUNC` | `i32` | `0x20` |  |
+| `TCSAFLUSH` | `i32` | `2` |  |
+| `TCIFLUSH` | `i32` | `1` |  |
+| `ICANON` | `u64` | `0x0100` |  |
+| `ECHO` | `u64` | `0x0008` |  |
+| `VMIN` | `usize` | `16` |  |
+| `VTIME` | `usize` | `17` |  |
+| `IGNBRK` | `u64` | `0x0001` | the rest of the termios bits cfmakeraw clears, from darwin sys/termios.h |
+| `BRKINT` | `u64` | `0x0002` |  |
+| `PARMRK` | `u64` | `0x0008` |  |
+| `ISTRIP` | `u64` | `0x0020` |  |
+| `INLCR` | `u64` | `0x0040` |  |
+| `IGNCR` | `u64` | `0x0080` |  |
+| `ICRNL` | `u64` | `0x0100` |  |
+| `IXON` | `u64` | `0x0200` |  |
+| `CSIZE` | `u64` | `0x0300` |  |
+| `CS8` | `u64` | `0x0300` |  |
+| `PARENB` | `u64` | `0x1000` |  |
+| `ECHONL` | `u64` | `0x0010` |  |
+| `ISIG` | `u64` | `0x0080` |  |
+| `IEXTEN` | `u64` | `0x0400` |  |
+| `TIOCGWINSZ` | `u64` | `0x40087468` | the window-size request, _IOR('t', 104, struct winsize) |
+| `POLLIN` | `i16` | `0x0001` |  |
+| `POLLOUT` | `i16` | `0x0004` |  |
+| `POLLERR` | `i16` | `0x0008` |  |
+| `POLLHUP` | `i16` | `0x0010` |  |
+| `POLLNVAL` | `i16` | `0x0020` |  |
+| `PTHREAD_MUTEX_BYTES` | `usize` | `64` | opaque pthread object sizes, from \<sys/_pthread/_pthread_types.h> on LP64 |
+| `PTHREAD_COND_BYTES` | `usize` | `48` |  |
+| `PTHREAD_ATTR_BYTES` | `usize` | `64` |  |
+| `PTHREAD_ONCE_BYTES` | `usize` | `16` |  |
+| `PTHREAD_CREATE_JOINABLE` | `i32` | `1` | pthread_attr_setdetachstate states (\<pthread.h>) |
+| `PTHREAD_CREATE_DETACHED` | `i32` | `2` |  |
+| `P_PID` | `i32` | `1` | waitid selectors and options (\<sys/wait.h>) |
+| `WEXITED` | `i32` | `0x4` |  |
+| `WNOWAIT` | `i32` | `0x20` |  |
+| `RLIMIT_MEMLOCK` | `i32` | `6` | resource limits (\<sys/resource.h>); `rlim_t` is u64 on LP64 |
+| `RLIMIT_NOFILE` | `i32` | `8` |  |
+
+## Types
+
+### DirectoryStream
 
 ```mach
 pub def DirectoryStream: ptr
 ```
 
 opaque public dir stream, never dereferenced by mach
+
+### DirectoryRecord
+
+```mach
+pub rec DirectoryRecord {
+    inode:         u64;
+    seek_offset:   u64;
+    record_length: u16;
+    name_length:   u16;
+    type_hint:     u8;
+    name:          [1]u8;
+}
+```
+
+variable-length native record, only the header and actual name extent are read
+
+### ControlHeader
+
+```mach
+pub rec ControlHeader {
+    length: u32;
+    level:  i32;
+    kind:   i32;
+}
+```
+
+the header of one ancillary data item, the layout of struct cmsghdr
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `length` | `u32` | bytes of the item, header included |
+| `level` | `i32` | originating protocol |
+| `kind` | `i32` | protocol-specific type |
+
+### MessageHeader
+
+```mach
+pub rec MessageHeader {
+    address:        *u8;
+    address_length: u32;
+    vectors:        *IoVector;
+    vector_count:   i32;
+    control:        *u8;
+    control_length: u32;
+    flags:          i32;
+}
+```
+
+the argument of sendmsg and recvmsg, the layout of struct msghdr
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `address` | `*u8` | peer address, or nil |
+| `address_length` | `u32` | size of address |
+| `vectors` | `*IoVector` | the gather or scatter list |
+| `vector_count` | `i32` | entries in vectors |
+| `control` | `*u8` | ancillary data buffer, or nil |
+| `control_length` | `u32` | size of control |
+| `flags` | `i32` | flags recvmsg reports |
+
+### Termios
+
+```mach
+pub rec Termios {
+    iflag:  u64;
+    oflag:  u64;
+    cflag:  u64;
+    lflag:  u64;
+    cc:     [20]u8;
+    ispeed: u64;
+    ospeed: u64;
+}
+```
+
+public lp64 termios layout from darwin sys/termios.h
+
+### Winsize
+
+```mach
+pub rec Winsize {
+    rows:   u16;
+    cols:   u16;
+    xpixel: u16;
+    ypixel: u16;
+}
+```
+
+darwin's struct winsize: rows and columns in cells, then pixels, 8 bytes
+
+### PollFd
+
+```mach
+pub rec PollFd {
+    fd:      i32;
+    events:  i16;
+    revents: i16;
+}
+```
+
+darwin's struct pollfd, 8 bytes
+
+### DlInfo
+
+```mach
+pub rec DlInfo {
+    fname: *u8;
+    fbase: usize;
+    sname: *u8;
+    saddr: usize;
+}
+```
+
+what dladdr reports of the image holding an address
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `fname` | `*u8` | the image's path |
+| `fbase` | `usize` | the image's mach header |
+| `sname` | `*u8` | the nearest symbol's name, or nil |
+| `saddr` | `usize` | the nearest symbol's address, or 0 |
+
+### ResourceLimit
+
+```mach
+pub rec ResourceLimit {
+    current: u64;
+    maximum: u64;
+}
+```
+
+a resource limit, the layout of struct rlimit
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `current` | `u64` | the soft limit in force |
+| `maximum` | `u64` | the hard limit |
+
+### Kevent
+
+```mach
+pub rec Kevent {
+    ident:  usize;
+    filter: i16;
+    flags:  u16;
+    fflags: u32;
+    data:   isize;
+    udata:  ptr;
+}
+```
+
+pointer-only storage with the SDK field offsets and stronger alignment
+
+## Functions
+
+### errno
+
+```mach
+pub fun errno() i32
+```
+
+the calling thread's current errno, as a positive number
+
+only meaningful directly after a call whose return value already reported
+failure - errno is not cleared by a successful call.
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the current errno |
+
+### clear_errno
+
+```mach
+pub fun clear_errno()
+```
+
+set the calling thread's errno to 0
+
+a call that reports failure only through errno, such as readdir at its end,
+needs errno cleared before it so a stale value is not read as its failure
 
 ### fdopendir
 
@@ -305,287 +503,6 @@ close a directory stream and the descriptor it owns
 | :--- | :--- |
 | `stream` | a stream fdopendir opened, consumed even when the close fails |
 | **returns** | 0, or -1 with errno set |
-
-## DirectoryRecord
-
-```mach
-pub rec DirectoryRecord {
-    inode:         u64;
-    seek_offset:   u64;
-    record_length: u16;
-    name_length:   u16;
-    type_hint:     u8;
-    name:          [1]u8;
-}
-```
-
-variable-length native record, only the header and actual name extent are read
-
-## ControlHeader
-
-```mach
-pub rec ControlHeader {
-    length: u32;
-    level:  i32;
-    kind:   i32;
-}
-```
-
-the header of one ancillary data item, the layout of struct cmsghdr
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `length` | `u32` | bytes of the item, header included |
-| `level` | `i32` | originating protocol |
-| `kind` | `i32` | protocol-specific type |
-
-## MessageHeader
-
-```mach
-pub rec MessageHeader {
-    address:        *u8;
-    address_length: u32;
-    vectors:        *IoVector;
-    vector_count:   i32;
-    control:        *u8;
-    control_length: u32;
-    flags:          i32;
-}
-```
-
-the argument of sendmsg and recvmsg, the layout of struct msghdr
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `address` | `*u8` | peer address, or nil |
-| `address_length` | `u32` | size of address |
-| `vectors` | `*IoVector` | the gather or scatter list |
-| `vector_count` | `i32` | entries in vectors |
-| `control` | `*u8` | ancillary data buffer, or nil |
-| `control_length` | `u32` | size of control |
-| `flags` | `i32` | flags recvmsg reports |
-
-### sendmsg
-
-```mach
-#[library("libsystem")]
-pub ext fun sendmsg(fd: i32, message: *MessageHeader, flags: i32) i64
-```
-
-send a message with optional address and ancillary data
-
-| Parameter | |
-| :--- | :--- |
-| `fd` | the socket |
-| `message` | what to send |
-| `flags` | MSG_* bits |
-| **returns** | bytes sent, or -1 with errno set |
-
-### recvmsg
-
-```mach
-#[library("libsystem")]
-pub ext fun recvmsg(fd: i32, message: *MessageHeader, flags: i32) i64
-```
-
-receive a message with its address and ancillary data
-
-| Parameter | |
-| :--- | :--- |
-| `fd` | the socket |
-| `message` | the buffers to fill, whose lengths and flags are updated |
-| `flags` | MSG_* bits |
-| **returns** | bytes received, 0 at orderly end, or -1 with errno set |
-
-## Termios
-
-```mach
-pub rec Termios {
-    iflag:  u64;
-    oflag:  u64;
-    cflag:  u64;
-    lflag:  u64;
-    cc:     [20]u8;
-    ispeed: u64;
-    ospeed: u64;
-}
-```
-
-public lp64 termios layout from darwin sys/termios.h
-
-### tcgetattr
-
-```mach
-#[library("libsystem")]
-pub ext fun tcgetattr(fd: i32, settings: *Termios) i32
-```
-
-read a terminal's settings
-
-| Parameter | |
-| :--- | :--- |
-| `fd` | the terminal descriptor |
-| `settings` | receives the settings |
-| **returns** | 0, or -1 with errno set |
-
-### tcsetattr
-
-```mach
-#[library("libsystem")]
-pub ext fun tcsetattr(fd: i32, action: i32, settings: *Termios) i32
-```
-
-apply a terminal's settings
-
-| Parameter | |
-| :--- | :--- |
-| `fd` | the terminal descriptor |
-| `action` | when to apply them, such as TCSAFLUSH |
-| `settings` | the settings |
-| **returns** | 0, or -1 with errno set |
-
-## DlInfo
-
-```mach
-pub rec DlInfo {
-    fname: *u8;
-    fbase: usize;
-    sname: *u8;
-    saddr: usize;
-}
-```
-
-what dladdr reports of the image holding an address
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `fname` | `*u8` | the image's path |
-| `fbase` | `usize` | the image's mach header |
-| `sname` | `*u8` | the nearest symbol's name, or nil |
-| `saddr` | `usize` | the nearest symbol's address, or 0 |
-
-### dladdr
-
-```mach
-#[library("libsystem")]
-pub ext fun dladdr(addr: ptr, info: *DlInfo) i32
-```
-
-describe the image and nearest symbol holding an address
-
-| Parameter | |
-| :--- | :--- |
-| `addr` | the address |
-| `info` | receives the description |
-| **returns** | nonzero on success, 0 when no image holds addr |
-
-## ResourceLimit
-
-```mach
-pub rec ResourceLimit {
-    current: u64;
-    maximum: u64;
-}
-```
-
-a resource limit, the layout of struct rlimit
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `current` | `u64` | the soft limit in force |
-| `maximum` | `u64` | the hard limit |
-
-### getrlimit
-
-```mach
-#[library("libsystem")]
-pub ext fun getrlimit(resource: i32, limit: *ResourceLimit) i32
-```
-
-read a resource limit
-
-| Parameter | |
-| :--- | :--- |
-| `resource` | RLIMIT_* value |
-| `limit` | receives the limit |
-| **returns** | 0, or -1 with errno set |
-
-### setrlimit
-
-```mach
-#[library("libsystem")]
-pub ext fun setrlimit(resource: i32, limit: *ResourceLimit) i32
-```
-
-set a resource limit
-
-| Parameter | |
-| :--- | :--- |
-| `resource` | RLIMIT_* value |
-| `limit` | the limit |
-| **returns** | 0, or -1 with errno set |
-
-## Kevent
-
-```mach
-pub rec Kevent {
-    ident:  usize;
-    filter: i16;
-    flags:  u16;
-    fflags: u32;
-    data:   isize;
-    udata:  ptr;
-}
-```
-
-pointer-only storage with the SDK field offsets and stronger alignment
-
-### kevent
-
-```mach
-#[library("libsystem")]
-pub ext fun kevent(queue: i32, changes: *Kevent, change_count: i32, events: *Kevent, capacity: i32, timeout: *std.system.os.shared.Timespec) i32
-```
-
-apply changes to an event queue and collect pending events
-
-| Parameter | |
-| :--- | :--- |
-| `queue` | the kqueue descriptor |
-| `changes` | filters to add, change or delete, or nil |
-| `change_count` | entries in changes |
-| `events` | receives pending events, or nil |
-| `capacity` | entries events holds |
-| `timeout` | how long to wait, or nil to wait indefinitely |
-| **returns** | events stored, 0 on timeout, or -1 with errno set |
-
-## Functions
-
-### errno
-
-```mach
-pub fun errno() i32
-```
-
-the calling thread's current errno, as a positive number
-
-only meaningful directly after a call whose return value already reported
-failure - errno is not cleared by a successful call.
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the current errno |
-
-### clear_errno
-
-```mach
-pub fun clear_errno()
-```
-
-set the calling thread's errno to 0
-
-a call that reports failure only through errno, such as readdir at its end,
-needs errno cleared before it so a stale value is not read as its failure
 
 ### fail_errno
 
@@ -1296,6 +1213,100 @@ write a gather list to a descriptor
 | `count` | entries in vectors |
 | **returns** | bytes written, or -1 with errno set |
 
+### sendmsg
+
+```mach
+#[library("libsystem")]
+pub ext fun sendmsg(fd: i32, message: *MessageHeader, flags: i32) i64
+```
+
+send a message with optional address and ancillary data
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the socket |
+| `message` | what to send |
+| `flags` | MSG_* bits |
+| **returns** | bytes sent, or -1 with errno set |
+
+### recvmsg
+
+```mach
+#[library("libsystem")]
+pub ext fun recvmsg(fd: i32, message: *MessageHeader, flags: i32) i64
+```
+
+receive a message with its address and ancillary data
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the socket |
+| `message` | the buffers to fill, whose lengths and flags are updated |
+| `flags` | MSG_* bits |
+| **returns** | bytes received, 0 at orderly end, or -1 with errno set |
+
+### ioctl
+
+```mach
+#[library("libsystem")]
+pub ext fun ioctl(fd: i32, request: u64, ...) i32
+```
+
+control a device
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the descriptor |
+| `request` | the request, such as TIOCGWINSZ |
+| **returns** | 0 or a request-defined value, or -1 with errno set |
+
+### poll
+
+```mach
+#[library("libsystem")]
+pub ext fun poll(fds: *PollFd, count: u32, timeout: i32) i32
+```
+
+wait for descriptors to become ready
+
+| Parameter | |
+| :--- | :--- |
+| `fds` | the descriptors and the events to wait for |
+| `count` | how many descriptors |
+| `timeout` | milliseconds to wait at most, -1 for no limit |
+| **returns** | how many descriptors are ready, 0 on timeout, or -1 with errno set |
+
+### tcgetattr
+
+```mach
+#[library("libsystem")]
+pub ext fun tcgetattr(fd: i32, settings: *Termios) i32
+```
+
+read a terminal's settings
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the terminal descriptor |
+| `settings` | receives the settings |
+| **returns** | 0, or -1 with errno set |
+
+### tcsetattr
+
+```mach
+#[library("libsystem")]
+pub ext fun tcsetattr(fd: i32, action: i32, settings: *Termios) i32
+```
+
+apply a terminal's settings
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the terminal descriptor |
+| `action` | when to apply them, such as TCSAFLUSH |
+| `settings` | the settings |
+| **returns** | 0, or -1 with errno set |
+
 ### tcflush
 
 ```mach
@@ -1588,6 +1599,21 @@ the calling thread's value for a key
 | :--- | :--- |
 | `key` | a key pthread_key_create made |
 | **returns** | the value, or nil when none is set |
+
+### dladdr
+
+```mach
+#[library("libsystem")]
+pub ext fun dladdr(addr: ptr, info: *DlInfo) i32
+```
+
+describe the image and nearest symbol holding an address
+
+| Parameter | |
+| :--- | :--- |
+| `addr` | the address |
+| `info` | receives the description |
+| **returns** | nonzero on success, 0 when no image holds addr |
 
 ### pthread_attr_init
 
@@ -1972,6 +1998,36 @@ change the working directory
 | `path` | null-terminated path |
 | **returns** | 0, or -1 with errno set |
 
+### getrlimit
+
+```mach
+#[library("libsystem")]
+pub ext fun getrlimit(resource: i32, limit: *ResourceLimit) i32
+```
+
+read a resource limit
+
+| Parameter | |
+| :--- | :--- |
+| `resource` | RLIMIT_* value |
+| `limit` | receives the limit |
+| **returns** | 0, or -1 with errno set |
+
+### setrlimit
+
+```mach
+#[library("libsystem")]
+pub ext fun setrlimit(resource: i32, limit: *ResourceLimit) i32
+```
+
+set a resource limit
+
+| Parameter | |
+| :--- | :--- |
+| `resource` | RLIMIT_* value |
+| `limit` | the limit |
+| **returns** | 0, or -1 with errno set |
+
 ### _exit
 
 ```mach
@@ -1999,46 +2055,28 @@ create a kernel event queue
 | :--- | :--- |
 | **returns** | its descriptor, or -1 with errno set |
 
-## Constants
+### kevent
 
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `F_DUPFD_CLOEXEC` | `i32` | `67` |  |
-| `MSG_PEEK` | `i32` | `0x2` |  |
-| `MSG_DONTWAIT` | `i32` | `0x80` |  |
-| `MSG_TRUNC` | `i32` | `0x10` |  |
-| `MSG_CTRUNC` | `i32` | `0x20` |  |
-| `TCSAFLUSH` | `i32` | `2` |  |
-| `TCIFLUSH` | `i32` | `1` |  |
-| `ICANON` | `u64` | `0x0100` |  |
-| `ECHO` | `u64` | `0x0008` |  |
-| `VMIN` | `usize` | `16` |  |
-| `VTIME` | `usize` | `17` |  |
-| `PTHREAD_MUTEX_BYTES` | `usize` | `64` | opaque pthread object sizes, from \<sys/_pthread/_pthread_types.h> on LP64 |
-| `PTHREAD_COND_BYTES` | `usize` | `48` |  |
-| `PTHREAD_ATTR_BYTES` | `usize` | `64` |  |
-| `PTHREAD_ONCE_BYTES` | `usize` | `16` |  |
-| `PTHREAD_CREATE_JOINABLE` | `i32` | `1` | pthread_attr_setdetachstate states (\<pthread.h>) |
-| `PTHREAD_CREATE_DETACHED` | `i32` | `2` |  |
-| `P_PID` | `i32` | `1` | waitid selectors and options (\<sys/wait.h>) |
-| `WEXITED` | `i32` | `0x4` |  |
-| `WNOWAIT` | `i32` | `0x20` |  |
-| `RLIMIT_MEMLOCK` | `i32` | `6` | resource limits (\<sys/resource.h>); `rlim_t` is u64 on LP64 |
-| `RLIMIT_NOFILE` | `i32` | `8` |  |
+```mach
+#[library("libsystem")]
+pub ext fun kevent(queue: i32, changes: *Kevent, change_count: i32, events: *Kevent, capacity: i32, timeout: *std.system.os.shared.Timespec) i32
+```
+
+apply changes to an event queue and collect pending events
+
+| Parameter | |
+| :--- | :--- |
+| `queue` | the kqueue descriptor |
+| `changes` | filters to add, change or delete, or nil |
+| `change_count` | entries in changes |
+| `events` | receives pending events, or nil |
+| `capacity` | entries events holds |
+| `timeout` | how long to wait, or nil to wait indefinitely |
+| **returns** | events stored, 0 on timeout, or -1 with errno set |
 
 ## Forwards
 
-### IoVector
-
-Forwards [`std.system.os.shared.IoVector`](../shared.md#iovector).
-
-```mach
-pub rec IoVector {
-    data:   *u8;
-    length: usize;
-}
-```
-
-one buffer of a gather write, laid out as struct iovec on linux and darwin
-and as wasi's ciovec
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `IoVector` | `rec` | [`std.system.os.shared.IoVector`](../shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
 

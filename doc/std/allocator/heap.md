@@ -107,15 +107,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | [`Region`](#region) | `rec` | the state of a region source: the part of the region not yet handed out |
 | [`Pool`](#pool) | `rec` | spans kept between heaps |
 
-| On `Source` | |
-| :--- | :--- |
-| [`native_source`](#native_source) | fill in a Source backed by the host's page mapper |
-| [`linear_source`](#linear_source) | fill in a Source over the module's linear memory |
-| [`allocator_source`](#allocator_source) | fill in a Source backed by another allocator |
-| [`region_source`](#region_source) | fill in a Source that carves spans from one region of memory |
-| [`pool_source`](#pool_source) | fill in a Source that draws spans from a pool and gives them back to it |
-
-| On `Heap` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | initialize a Heap over a span source |
 | [`allocator`](#allocator) | wire up an Allocator backed by this Heap |
@@ -129,24 +121,30 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | [`allocated_blocks`](#allocated_blocks) | blocks handed out over the heap's life, never decremented |
 | [`allocated_bytes`](#allocated_bytes) | bytes handed out over the heap's life, counted as the class size or payload capacity charged for each block as live_bytes counts it, never decremented |
 | [`check`](#check) | verify the heap's own invariants |
-
-| On `Pool` | |
-| :--- | :--- |
+| [`native_source`](#native_source) | fill in a Source backed by the host's page mapper |
+| [`linear_source`](#linear_source) | fill in a Source over the module's linear memory |
+| [`allocator_source`](#allocator_source) | fill in a Source backed by another allocator |
+| [`region_source`](#region_source) | fill in a Source that carves spans from one region of memory |
 | [`pool_init`](#pool_init) | initialize a Pool over a span source |
 | [`pool_dnit`](#pool_dnit) | give every held span back to the source |
-
-| Constants | |
-| :--- | :--- |
-| [`CLASS_COUNT`](#constants) | number of small size classes |
-| [`MAX_SMALL`](#constants) | largest request served from a size class |
-| [`SPAN_SIZE`](#constants) | span size for size-class spans, and the address granularity of every span |
-| [`SPAN_ALIGN`](#constants) | |
-| [`DEFAULT_CACHE`](#constants) | default byte budget for retained empty spans |
-| [`PAGE_FLOOR`](#constants) | the granule a span's size rounds to on a target with no host page size |
+| [`pool_source`](#pool_source) | fill in a Source that draws spans from a pool and gives them back to it |
 
 ---
 
-## Source
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `CLASS_COUNT` | `usize` | `32` | number of small size classes |
+| `MAX_SMALL` | `usize` | `8192` | largest request served from a size class |
+| `SPAN_SIZE` | `usize` | `65536` | span size for size-class spans, and the address granularity of every span |
+| `SPAN_ALIGN` | `usize` | `65536` |  |
+| `DEFAULT_CACHE` | `usize` | `4194304` | default byte budget for retained empty spans |
+| `PAGE_FLOOR` | `usize` | `4096` | the granule a span's size rounds to on a target with no host page size |
+
+## Types
+
+### Source
 
 ```mach
 pub rec Source {
@@ -180,104 +178,7 @@ pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own.
 | `stale` | `bool` | a span it gives may hold what was written to it before |
 | `cuts` | `bool` | a span it gives may come back in pieces |
 
-### native_source
-
-Only where `capability.HAS_PAGES`.
-
-```mach
-pub fun native_source(s: *Source)
-```
-
-fill in a Source backed by the host's page mapper
-
-spans come from the platform mapper over-mapped and trimmed to SPAN_ALIGN,
-and are returned to it whole.
-
-| Parameter | |
-| :--- | :--- |
-| `s` | Source to initialize |
-
-### linear_source
-
-Only where `$mach.build.arch == $mach.arch.wasm32`.
-
-```mach
-pub fun linear_source(s: *Source)
-```
-
-fill in a Source over the module's linear memory
-
-spans are whole 64 KiB pages, a multiple of SPAN_ALIGN, grown past the
-memory's end with memory.grow and kept for the next span when given back,
-since linear memory never shrinks. it reaches no system, so it is a heap's
-source on a freestanding module as on wasi
-
-| Parameter | |
-| :--- | :--- |
-| `s` | Source to initialize |
-
-### allocator_source
-
-```mach
-pub fun allocator_source(s: *Source, backing: *std.allocator.Allocator)
-```
-
-fill in a Source backed by another allocator
-
-spans are requested at SPAN_ALIGN and zeroed on the way out, so any backing
-allocator that honors alignment can host a heap: a fixed buffer, an arena,
-the page allocator, or the testing allocator for span-level accounting. a
-backing that hands back a span off the SPAN_ALIGN grid gets it straight back
-and the request is refused.
-
-over a backing that does not reclaim (`allocator.reclaims` is false), giving
-a span back would only spend the backing, so the source cannot release: the
-heap keeps its spans, reuses them for any class, and growing past the budget
-again takes nothing more from the backing. the backing's retains flag is read
-here, so it must be settled before this call.
-
-| Parameter | |
-| :--- | :--- |
-| `s` | Source to initialize |
-| `backing` | allocator spans are drawn from (must outlive the heap) |
-
-### region_source
-
-```mach
-pub fun region_source(s: *Source, r: *Region, base: ptr, len: usize)
-```
-
-fill in a Source that carves spans from one region of memory
-
-the program states the region, such as a RAM range on bare metal that its
-manifest leaves free, and every span comes from it in address order at
-SPAN_ALIGN. a span is zeroed on the way out, since the region holds whatever
-was there before. the region cannot take a span back, so fn_release is nil
-and the heap keeps every span it obtained and reuses it, the way it does over
-a backing that does not reclaim. a request the rest of the region cannot
-hold is refused.
-
-| Parameter | |
-| :--- | :--- |
-| `s` | Source to initialize |
-| `r` | region state the source keeps (must outlive the heap) |
-| `base` | first byte of the region |
-| `len` | region length in bytes |
-
-### pool_source
-
-```mach
-pub fun pool_source(s: *Source, p: *Pool)
-```
-
-fill in a Source that draws spans from a pool and gives them back to it
-
-| Parameter | |
-| :--- | :--- |
-| `s` | Source to initialize |
-| `p` | pool the spans are drawn from (must outlive the heap) |
-
-## Grant
+### Grant
 
 ```mach
 pub rec Grant {
@@ -293,7 +194,7 @@ a span a source granted
 | `base` | `ptr` | its first byte, a multiple of SPAN_ALIGN |
 | `size` | `usize` | the bytes it holds, from the least to the most asked for |
 
-## Heap
+### Heap
 
 ```mach
 pub rec Heap {
@@ -362,6 +263,69 @@ initialized once and then shared; every field below is under `lock`.
 | `spare` | `*Cache` | cache records given back, for the next thread that binds |
 | `records` | `*Span` | the span cache records are carved from, nil before the first |
 | `carved` | `usize` | records carved from it |
+
+### Region
+
+```mach
+pub rec Region {
+    next: usize;
+    stop: usize;
+}
+```
+
+the state of a region source: the part of the region not yet handed out
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `next` | `usize` | first byte not yet handed out |
+| `stop` | `usize` | one past the region's last byte |
+
+### Pool
+
+```mach
+pub rec Pool {
+    src:    Source;
+    lock:   std.sync.mutex.Mutex;
+    bins:   [POOL_BINS]*Held;
+    newest: *Held;
+    oldest: *Held;
+    held:   usize;
+    budget: usize;
+}
+```
+
+spans kept between heaps
+
+a heap gives its spans back to its source when it is torn down or runs past
+its budget. over the host mapper that unmaps them, and the next heap maps and
+faults the same memory in again. a pool stands between heaps and their real
+source: a span given back is held at the size it was granted and granted
+again, whole, to the next request whose range takes it, the smallest such
+span and of those the last given back. a heap uses only the least of a
+grant, so which span a heap is handed, which depends on what other heaps
+gave back, never changes what the heap does or counts. nothing is rounded, so no byte of a
+span lies past what its holder was granted. when no held span is in range and
+the source cuts, the smallest span past the range is cut: its first bytes,
+the request rounded to SPAN_ALIGN when the range takes that, are granted and
+the rest stays held, so a pool holding large spans serves a smaller request
+without going to its source. when a span given back would
+take the held bytes past the budget, the spans held longest go back to the
+source first, since the next requests take the last given back. a request no
+held span fits goes to the source as it is, and so does a span past the
+largest bin. a held span keeps what was written to it, so a pool's source is
+stale.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `src` | `Source` | where spans come from and go back to |
+| `lock` | `std.sync.mutex.Mutex` | covers every field below |
+| `bins` | `[POOL_BINS]*Held` | held spans by size, latest given back first |
+| `newest` | `*Held` | the span given back last |
+| `oldest` | `*Held` | the span held longest |
+| `held` | `usize` | bytes in the bins |
+| `budget` | `usize` | byte ceiling for `held`, past which the oldest spans go back to the source |
+
+## Functions
 
 ### init
 
@@ -513,66 +477,89 @@ for tests and for a caller that suspects heap corruption.
 | `h` | Heap to check |
 | **returns** | true when every invariant holds |
 
-## Region
+### native_source
+
+Only where `capability.HAS_PAGES`.
 
 ```mach
-pub rec Region {
-    next: usize;
-    stop: usize;
-}
+pub fun native_source(s: *Source)
 ```
 
-the state of a region source: the part of the region not yet handed out
+fill in a Source backed by the host's page mapper
 
-| Field | Type | |
-| :--- | :--- | :--- |
-| `next` | `usize` | first byte not yet handed out |
-| `stop` | `usize` | one past the region's last byte |
+spans come from the platform mapper over-mapped and trimmed to SPAN_ALIGN,
+and are returned to it whole.
 
-## Pool
+| Parameter | |
+| :--- | :--- |
+| `s` | Source to initialize |
+
+### linear_source
+
+Only where `$mach.build.arch == $mach.arch.wasm32`.
 
 ```mach
-pub rec Pool {
-    src:    Source;
-    lock:   std.sync.mutex.Mutex;
-    bins:   [POOL_BINS]*Held;
-    newest: *Held;
-    oldest: *Held;
-    held:   usize;
-    budget: usize;
-}
+pub fun linear_source(s: *Source)
 ```
 
-spans kept between heaps
+fill in a Source over the module's linear memory
 
-a heap gives its spans back to its source when it is torn down or runs past
-its budget. over the host mapper that unmaps them, and the next heap maps and
-faults the same memory in again. a pool stands between heaps and their real
-source: a span given back is held at the size it was granted and granted
-again, whole, to the next request whose range takes it, the smallest such
-span and of those the last given back. a heap uses only the least of a
-grant, so which span a heap is handed, which depends on what other heaps
-gave back, never changes what the heap does or counts. nothing is rounded, so no byte of a
-span lies past what its holder was granted. when no held span is in range and
-the source cuts, the smallest span past the range is cut: its first bytes,
-the request rounded to SPAN_ALIGN when the range takes that, are granted and
-the rest stays held, so a pool holding large spans serves a smaller request
-without going to its source. when a span given back would
-take the held bytes past the budget, the spans held longest go back to the
-source first, since the next requests take the last given back. a request no
-held span fits goes to the source as it is, and so does a span past the
-largest bin. a held span keeps what was written to it, so a pool's source is
-stale.
+spans are whole 64 KiB pages, a multiple of SPAN_ALIGN, grown past the
+memory's end with memory.grow and kept for the next span when given back,
+since linear memory never shrinks. it reaches no system, so it is a heap's
+source on a freestanding module as on wasi
 
-| Field | Type | |
-| :--- | :--- | :--- |
-| `src` | `Source` | where spans come from and go back to |
-| `lock` | `std.sync.mutex.Mutex` | covers every field below |
-| `bins` | `[POOL_BINS]*Held` | held spans by size, latest given back first |
-| `newest` | `*Held` | the span given back last |
-| `oldest` | `*Held` | the span held longest |
-| `held` | `usize` | bytes in the bins |
-| `budget` | `usize` | byte ceiling for `held`, past which the oldest spans go back to the source |
+| Parameter | |
+| :--- | :--- |
+| `s` | Source to initialize |
+
+### allocator_source
+
+```mach
+pub fun allocator_source(s: *Source, backing: *std.allocator.Allocator)
+```
+
+fill in a Source backed by another allocator
+
+spans are requested at SPAN_ALIGN and zeroed on the way out, so any backing
+allocator that honors alignment can host a heap: a fixed buffer, an arena,
+the page allocator, or the testing allocator for span-level accounting. a
+backing that hands back a span off the SPAN_ALIGN grid gets it straight back
+and the request is refused.
+
+over a backing that does not reclaim (`allocator.reclaims` is false), giving
+a span back would only spend the backing, so the source cannot release: the
+heap keeps its spans, reuses them for any class, and growing past the budget
+again takes nothing more from the backing. the backing's retains flag is read
+here, so it must be settled before this call.
+
+| Parameter | |
+| :--- | :--- |
+| `s` | Source to initialize |
+| `backing` | allocator spans are drawn from (must outlive the heap) |
+
+### region_source
+
+```mach
+pub fun region_source(s: *Source, r: *Region, base: ptr, len: usize)
+```
+
+fill in a Source that carves spans from one region of memory
+
+the program states the region, such as a RAM range on bare metal that its
+manifest leaves free, and every span comes from it in address order at
+SPAN_ALIGN. a span is zeroed on the way out, since the region holds whatever
+was there before. the region cannot take a span back, so fn_release is nil
+and the heap keeps every span it obtained and reuses it, the way it does over
+a backing that does not reclaim. a request the rest of the region cannot
+hold is refused.
+
+| Parameter | |
+| :--- | :--- |
+| `s` | Source to initialize |
+| `r` | region state the source keeps (must outlive the heap) |
+| `base` | first byte of the region |
+| `len` | region length in bytes |
 
 ### pool_init
 
@@ -607,14 +594,16 @@ must be torn down first
 | `p` | Pool to tear down |
 | **returns** | ok, or the first status the source refused a span with |
 
-## Constants
+### pool_source
 
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CLASS_COUNT` | `usize` | `32` | number of small size classes |
-| `MAX_SMALL` | `usize` | `8192` | largest request served from a size class |
-| `SPAN_SIZE` | `usize` | `65536` | span size for size-class spans, and the address granularity of every span |
-| `SPAN_ALIGN` | `usize` | `65536` |  |
-| `DEFAULT_CACHE` | `usize` | `4194304` | default byte budget for retained empty spans |
-| `PAGE_FLOOR` | `usize` | `4096` | the granule a span's size rounds to on a target with no host page size |
+```mach
+pub fun pool_source(s: *Source, p: *Pool)
+```
+
+fill in a Source that draws spans from a pool and gives them back to it
+
+| Parameter | |
+| :--- | :--- |
+| `s` | Source to initialize |
+| `p` | pool the spans are drawn from (must outlive the heap) |
 

@@ -20,11 +20,13 @@ Uses types from [`std.system.os`](../../system/os.md).
 | [`write_at`](#write_at) | writes at an offset without moving the descriptor's position |
 | [`unmap_file`](#unmap_file) | releases a file mapping |
 
-| Constants | |
-| :--- | :--- |
-| [`MAX_COMPONENT_BYTES`](#constants) | |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_COMPONENT_BYTES` | `usize` | `255` |  |
 
 ## Functions
 
@@ -158,10 +160,4 @@ releases a file mapping
 | `data` | the mapped region |
 | `length` | its length in bytes |
 | **returns** | 0 on success, or negative errno |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MAX_COMPONENT_BYTES` | `usize` | `255` |  |
 

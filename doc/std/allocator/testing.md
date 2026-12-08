@@ -75,7 +75,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`Testing`](#testing) | `rec` | a tracking, guarding, failing allocator |
 | [`Outcome`](#outcome) | `rec` | how a walk ended |
 
-| On `Testing` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | initialize a testing allocator |
 | [`allocator_of`](#allocator_of) | the allocator interface to hand to the code under test |
@@ -102,25 +102,26 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`tracking_exhausted`](#tracking_exhausted) | true when tracking filled up, which makes the other counters unreliable |
 | [`clean`](#clean) | nothing outstanding, nothing released wrongly, and tracking never filled |
 | [`dnit`](#dnit) | release everything still outstanding, the tracking table with it, and reset the live counters |
-
-| On `Outcome` | |
-| :--- | :--- |
 | [`walk`](#walk) | run `attempt` once per ordinal: zero first, then one to the count the baseline made |
-
-| Constants | |
-| :--- | :--- |
-| [`POISON_NEW`](#constants) | filled into memory as it is handed out, so an uninitialized read is visible |
-| [`POISON_FREE`](#constants) | written over memory as it is taken back, so a use-after-free is visible |
-| [`MAX_TRACKED`](#constants) | how many live allocations one instance can track at once |
-| [`WALK_NONALLOCATING`](#constants) | the attempt made no request at ordinal zero |
-| [`WALK_LEAK`](#constants) | the attempt left an allocation outstanding |
-| [`WALK_MISMATCH`](#constants) | the attempt released a block it did not own, twice, or with the wrong size |
-| [`WALK_OVERFLOW`](#constants) | the attempt held more live allocations than one instance tracks |
-| [`WALK_UNFIRED`](#constants) | the armed ordinal was never reached, or was refused more than once |
 
 ---
 
-## Testing
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `POISON_NEW` | `u8` | `0xAA` | filled into memory as it is handed out, so an uninitialized read is visible |
+| `POISON_FREE` | `u8` | `0xDE` | written over memory as it is taken back, so a use-after-free is visible |
+| `MAX_TRACKED` | `usize` | `4096` | how many live allocations one instance can track at once |
+| `WALK_NONALLOCATING` | `i32` | `-1` | the attempt made no request at ordinal zero |
+| `WALK_LEAK` | `i32` | `-2` | the attempt left an allocation outstanding |
+| `WALK_MISMATCH` | `i32` | `-3` | the attempt released a block it did not own, twice, or with the wrong size |
+| `WALK_OVERFLOW` | `i32` | `-4` | the attempt held more live allocations than one instance tracks |
+| `WALK_UNFIRED` | `i32` | `-5` | the armed ordinal was never reached, or was refused more than once |
+
+## Types
+
+### Testing
 
 ```mach
 pub rec Testing {
@@ -177,6 +178,24 @@ a tracking, guarding, failing allocator
 
 create with `init`, hand `?state.a` to the code under test, and read the
 counters afterwards. one instance is not safe to share across threads.
+
+### Outcome
+
+```mach
+pub rec Outcome {
+    # zero when every attempt passed, else the failing attempt's own code or
+    # one of the WALK_ codes
+    code: i32;
+    # the ordinal that failed, zero when the walk passed
+    ordinal: usize;
+    # the requests the operation made at ordinal zero
+    attempts: usize;
+}
+```
+
+how a walk ended
+
+## Functions
 
 ### init
 
@@ -415,22 +434,6 @@ holds nothing, a second dnit reclaims nothing, and `init` makes it usable again.
 | :--- | :--- |
 | **returns** | how many live allocations had to be reclaimed, which is the leak count |
 
-## Outcome
-
-```mach
-pub rec Outcome {
-    # zero when every attempt passed, else the failing attempt's own code or
-    # one of the WALK_ codes
-    code: i32;
-    # the ordinal that failed, zero when the walk passed
-    ordinal: usize;
-    # the requests the operation made at ordinal zero
-    attempts: usize;
-}
-```
-
-how a walk ended
-
 ### walk
 
 ```mach
@@ -451,17 +454,4 @@ operation that makes no request at ordinal zero ends the walk with
 | `context` | handed to every attempt unchanged |
 | `attempt` | one run of the operation under the instance |
 | **returns** | how the walk ended |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `POISON_NEW` | `u8` | `0xAA` | filled into memory as it is handed out, so an uninitialized read is visible |
-| `POISON_FREE` | `u8` | `0xDE` | written over memory as it is taken back, so a use-after-free is visible |
-| `MAX_TRACKED` | `usize` | `4096` | how many live allocations one instance can track at once |
-| `WALK_NONALLOCATING` | `i32` | `-1` | the attempt made no request at ordinal zero |
-| `WALK_LEAK` | `i32` | `-2` | the attempt left an allocation outstanding |
-| `WALK_MISMATCH` | `i32` | `-3` | the attempt released a block it did not own, twice, or with the wrong size |
-| `WALK_OVERFLOW` | `i32` | `-4` | the attempt held more live allocations than one instance tracks |
-| `WALK_UNFIRED` | `i32` | `-5` | the armed ordinal was never reached, or was refused more than once |
 

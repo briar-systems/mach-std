@@ -16,7 +16,7 @@ Uses types from [`std.io.error`](../io/error.md).
 | :--- | :--- | :--- |
 | [`Error`](#error) | `rec` | why a removal failed |
 
-| On `Error` | |
+| Functions | |
 | :--- | :--- |
 | [`message`](#message) | a static description of a removal error |
 | [`from_native`](#from_native) | the error for a native code a primitive returned |
@@ -29,7 +29,9 @@ Uses types from [`std.io.error`](../io/error.md).
 
 ---
 
-## Error
+## Types
+
+### Error
 
 ```mach
 pub rec Error {
@@ -50,6 +52,8 @@ why a removal failed
 | `code` | `i64` | the native code behind it, 0 when removal refused on its own |
 | `containment` | `bool` | true when removal refused the target, a component, a swapped directory or the depth limit |
 | `cleanup_code` | `i64` | the first independent cleanup failure, 0 when none |
+
+## Functions
 
 ### message
 

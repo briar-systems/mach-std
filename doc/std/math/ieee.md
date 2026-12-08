@@ -24,13 +24,10 @@ Source: [`src/math/ieee.mach`](../../../src/math/ieee.mach)
 | Type | | |
 | :--- | :--- | :--- |
 | [`Format`](#format) | `rec` | one ieee 754 binary interchange format |
-| [`Fields`](#fields-1) | `rec` | a pattern taken apart into sign, biased exponent field and stored fraction |
+| [`Fields`](#fields) | `rec` | a pattern taken apart into sign, biased exponent field and stored fraction |
 
-| On `Format` | |
+| Functions | |
 | :--- | :--- |
-| [`F16`](#format) | binary16, the f16 type |
-| [`F32`](#format) | binary32, the f32 type |
-| [`F64`](#format) | binary64, the f64 type |
 | [`precision`](#precision) | significand precision in bits, the hidden bit included |
 | [`exp_field_max`](#exp_field_max) | the all-ones biased exponent field that marks inf and nan |
 | [`min_lsb`](#min_lsb) | exponent of the smallest subnormal's single bit, the floor every lsb rounds at |
@@ -43,20 +40,29 @@ Source: [`src/math/ieee.mach`](../../../src/math/ieee.mach)
 | [`min_decimal_exp`](#min_decimal_exp) | decimal magnitude below which a value certainly rounds to zero |
 | [`bignum_bits`](#bignum_bits) | a bound on the bits any exact conversion of f holds in one bignum |
 | [`bignum_limbs`](#bignum_limbs) | the 32-bit limbs one bignum of an exact conversion of f needs |
-| [`fields`](#fields) | take a pattern apart |
+| [`fields`](#fields-1) | take a pattern apart |
 | [`value`](#value) | the finite value of a pattern's fields as sig * 2^exp |
 | [`pack`](#pack) | the nearest pattern to (sig + d) * 2^exp, 0 \<= d \< 1, ties to even |
 
-| Constants | |
-| :--- | :--- |
-| [`F16_SIG_DIGITS`](#constants) | max_sig_digits of each row, over its fields so storage can be declared from it |
-| [`F32_SIG_DIGITS`](#constants), [`F64_SIG_DIGITS`](#constants) | |
-| [`F16_LIMBS`](#constants) | bignum_limbs of each row, over its fields so storage can be declared from it |
-| [`F32_LIMBS`](#constants), [`F64_LIMBS`](#constants) | |
-
 ---
 
-## Format
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `F16` | `Format` | `Format{mant_bits: 10, exp_bits: 5, bias: 15}` | binary16, the f16 type |
+| `F32` | `Format` | `Format{mant_bits: 23, exp_bits: 8, bias: 127}` | binary32, the f32 type |
+| `F64` | `Format` | `Format{mant_bits: 52, exp_bits: 11, bias: 1023}` | binary64, the f64 type |
+| `F16_SIG_DIGITS` | `usize` | `(F16.bias + F16.mant_bits::i64 + 1 - ((F16.bias - 2) * 1233) / 4096)::usize` | max_sig_digits of each row, over its fields so storage can be declared from it |
+| `F32_SIG_DIGITS` | `usize` | `(F32.bias + F32.mant_bits::i64 + 1 - ((F32.bias - 2) * 1233) / 4096)::usize` |  |
+| `F64_SIG_DIGITS` | `usize` | `(F64.bias + F64.mant_bits::i64 + 1 - ((F64.bias - 2) * 1233) / 4096)::usize` |  |
+| `F16_LIMBS` | `usize` | `((((F16_SIG_DIGITS::i64 + ((F16.bias + F16.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F16.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` | bignum_limbs of each row, over its fields so storage can be declared from it |
+| `F32_LIMBS` | `usize` | `((((F32_SIG_DIGITS::i64 + ((F32.bias + F32.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F32.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
+| `F64_LIMBS` | `usize` | `((((F64_SIG_DIGITS::i64 + ((F64.bias + F64.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F64.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
+
+## Types
+
+### Format
 
 ```mach
 pub rec Format {
@@ -76,11 +82,25 @@ every conversion accepts any row, with storage sized from it.
 | `exp_bits` | `u32` | width of the biased exponent field (11 for f64) |
 | `bias` | `i64` | exponent bias (1023 for f64) |
 
-| Name | Value | |
+### Fields
+
+```mach
+pub rec Fields {
+    neg:   bool;
+    field: i64;
+    frac:  u128;
+}
+```
+
+a pattern taken apart into sign, biased exponent field and stored fraction
+
+| Field | Type | |
 | :--- | :--- | :--- |
-| `F16` | `Format{mant_bits: 10, exp_bits: 5, bias: 15}` | binary16, the f16 type |
-| `F32` | `Format{mant_bits: 23, exp_bits: 8, bias: 127}` | binary32, the f32 type |
-| `F64` | `Format{mant_bits: 52, exp_bits: 11, bias: 1023}` | binary64, the f64 type |
+| `neg` | `bool` | the sign bit |
+| `field` | `i64` | the biased exponent field |
+| `frac` | `u128` | the stored fraction bits |
+
+## Functions
 
 ### precision
 
@@ -243,33 +263,4 @@ largest finite by half an ulp or more is inf.
 | `exp` | the exponent of sig's lowest bit |
 | `sticky` | whether nonzero bits lie below sig |
 | **returns** | the correctly rounded pattern |
-
-## Fields
-
-```mach
-pub rec Fields {
-    neg:   bool;
-    field: i64;
-    frac:  u128;
-}
-```
-
-a pattern taken apart into sign, biased exponent field and stored fraction
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `neg` | `bool` | the sign bit |
-| `field` | `i64` | the biased exponent field |
-| `frac` | `u128` | the stored fraction bits |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `F16_SIG_DIGITS` | `usize` | `(F16.bias + F16.mant_bits::i64 + 1 - ((F16.bias - 2) * 1233) / 4096)::usize` | max_sig_digits of each row, over its fields so storage can be declared from it |
-| `F32_SIG_DIGITS` | `usize` | `(F32.bias + F32.mant_bits::i64 + 1 - ((F32.bias - 2) * 1233) / 4096)::usize` |  |
-| `F64_SIG_DIGITS` | `usize` | `(F64.bias + F64.mant_bits::i64 + 1 - ((F64.bias - 2) * 1233) / 4096)::usize` |  |
-| `F16_LIMBS` | `usize` | `((((F16_SIG_DIGITS::i64 + ((F16.bias + F16.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F16.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` | bignum_limbs of each row, over its fields so storage can be declared from it |
-| `F32_LIMBS` | `usize` | `((((F32_SIG_DIGITS::i64 + ((F32.bias + F32.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F32.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
-| `F64_LIMBS` | `usize` | `((((F64_SIG_DIGITS::i64 + ((F64.bias + F64.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F64.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
 

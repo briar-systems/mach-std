@@ -22,19 +22,13 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 | [`Hooks`](#hooks) | `rec` | what differs between the backends |
 | [`Backend`](#backend) | `rec` | a bounded completion port backend |
 
-| On `NativeOverlapped` | |
-| :--- | :--- |
-| [`zero_overlapped`](#zero_overlapped) | clear a native request before it is posted |
-
-| On `Header` | |
-| :--- | :--- |
-| [`cancelled`](#cancelled) | whether the driver cancelled the operation while its request was outstanding |
-
-| On `Backend` | |
+| Functions | |
 | :--- | :--- |
 | [`header_at`](#header_at) | the operation record at a table index, which must be inside the table |
 | [`socket_record`](#socket_record) | the core's socket record at an index |
 | [`aliases`](#aliases) | whether a caller range overlaps memory the backend owns |
+| [`invalid`](#invalid) | the status for an invalid argument |
+| [`zero_overlapped`](#zero_overlapped) | clear a native request before it is posted |
 | [`operation_for`](#operation_for) | the operation a token names, in any state but free |
 | [`trim_locked`](#trim_locked) | give back what a peak grew |
 | [`unlock`](#unlock) | every hold of backend.lock that may have freed something ends here, so what a drained peak grew goes back as soon as the lock is let go |
@@ -52,6 +46,7 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 | [`detach`](#detach) | give up a socket with no operation on it, so another completion port can take it |
 | [`adopt`](#adopt) | take a socket another backend detached, under the opening its handle now carries, so a handle with an older opening is refused as stale |
 | [`cancel`](#cancel) | cancellation is asynchronous for a request the kernel holds |
+| [`cancelled`](#cancelled) | whether the driver cancelled the operation while its request was outstanding |
 | [`settle_locked`](#settle_locked) | publish the operation's result and release it |
 | [`finish_locked`](#finish_locked) | a request settled with status: an accept's socket is finished or closed, a readiness wait reads the queued byte count, and the rest report their bytes |
 | [`flush`](#flush) | publish the settled controls without waiting |
@@ -61,17 +56,17 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 | [`dnit`](#dnit) | a cancelled operation keeps the backend busy until its packet is consumed |
 | [`awaiting_cancellations`](#awaiting_cancellations) | cancelled operations whose packet has not arrived yet |
 
-| Functions | |
-| :--- | :--- |
-| [`invalid`](#invalid) | the status for an invalid argument |
-
-| Constants | |
-| :--- | :--- |
-| [`INVALID_SOCKET`](#constants) | |
-
 ---
 
-## NativeOverlapped
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `INVALID_SOCKET` | `usize` | `(-1)::usize` |  |
+
+## Types
+
+### NativeOverlapped
 
 ```mach
 pub rec NativeOverlapped {
@@ -93,19 +88,7 @@ the native OVERLAPPED a request posts with, laid out as the kernel reads it
 | `offset_high` | `u32` | high half of a file offset, zero for sockets |
 | `event` | `usize` | an event handle to signal, zero here |
 
-### zero_overlapped
-
-```mach
-pub fun zero_overlapped(overlapped: *NativeOverlapped)
-```
-
-clear a native request before it is posted
-
-| Parameter | |
-| :--- | :--- |
-| `overlapped` | the request |
-
-## NativeBuffer
+### NativeBuffer
 
 ```mach
 pub rec NativeBuffer {
@@ -121,7 +104,7 @@ the native WSABUF a send or receive borrows
 | `length` | `u32` | bytes in data |
 | `data` | `*u8` | the bytes |
 
-## Header
+### Header
 
 ```mach
 pub rec Header {
@@ -151,15 +134,7 @@ stable until the operation's packet is consumed
 | `buffer` | `NativeBuffer` | the one buffer a read or write borrows |
 | `address` | `[288]u8` | native address storage for accept and connect |
 
-### cancelled
-
-```mach
-pub fun cancelled(operation: *Header) bool
-```
-
-whether the driver cancelled the operation while its request was outstanding
-
-## Hooks
+### Hooks
 
 ```mach
 pub rec Hooks {
@@ -179,7 +154,7 @@ what differs between the backends
 | `finish` | `fun(ptr, *Header, i64, usize, u32)` | settles an active packet of a kind this layer does not know, or nil |
 | `stale` | `bool` | whether a request aborted outside the driver reports STATUS_STALE |
 
-## Backend
+### Backend
 
 ```mach
 pub rec Backend {
@@ -208,6 +183,8 @@ a bounded completion port backend
 | `core` | `std.net.async.iocp.Core` | the socket records, their map and the control lists |
 | `operation_pool` | `std.memory.table.Pool` | free operations, lowest chunk first. its floor is the generation an operation of a regrown chunk starts from |
 | `awaiting` | `usize` | cancelled operations whose packet has not arrived |
+
+## Functions
 
 ### header_at
 
@@ -251,6 +228,30 @@ whether a caller range overlaps memory the backend owns
 | `data` | start of the range |
 | `len` | bytes in the range |
 | **returns** | true on overlap, and also when the range or the backend is not valid |
+
+### invalid
+
+```mach
+pub fun invalid() i64
+```
+
+the status for an invalid argument
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the native EINVAL |
+
+### zero_overlapped
+
+```mach
+pub fun zero_overlapped(overlapped: *NativeOverlapped)
+```
+
+clear a native request before it is posted
+
+| Parameter | |
+| :--- | :--- |
+| `overlapped` | the request |
 
 ### operation_for
 
@@ -455,6 +456,14 @@ landed: a read's bytes, a write's sent bytes, a batch's datagrams. a request
 the kernel never held is released at once and cancel returns 0. no finished
 completion is ever held back here, so finished is always none
 
+### cancelled
+
+```mach
+pub fun cancelled(operation: *Header) bool
+```
+
+whether the driver cancelled the operation while its request was outstanding
+
 ### settle_locked
 
 ```mach
@@ -552,24 +561,4 @@ pub fun awaiting_cancellations(backend: *Backend) usize
 ```
 
 cancelled operations whose packet has not arrived yet
-
-## Functions
-
-### invalid
-
-```mach
-pub fun invalid() i64
-```
-
-the status for an invalid argument
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the native EINVAL |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `INVALID_SOCKET` | `usize` | `(-1)::usize` |  |
 

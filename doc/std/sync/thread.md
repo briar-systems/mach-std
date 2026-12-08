@@ -43,38 +43,26 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`Token`](#token) | `def` | the calling thread's identity, as current_token returns it |
 | [`CpuSet`](#cpuset) | `rec` | a set of CPUs over words the caller owns |
 
-| On `ThreadError` | |
+| Functions | |
 | :--- | :--- |
 | [`code`](#code) | the portable status code of an error, for diagnostics that keep an i64 |
-
-| On `Priority` | |
-| :--- | :--- |
-| [`set_current_priority`](#set_current_priority) | move the calling thread to a priority, whether std started it or not |
-| [`current_priority`](#current_priority) | the calling thread's priority |
-
-| On `Config` | |
-| :--- | :--- |
 | [`config_default`](#config_default) | initialize a thread configuration with portable defaults |
+| [`at_exit`](#at_exit) | register a routine every thread std starts runs once its entry has returned and its context was destroyed, after the routines registered before it, for a module that keeps per-thread state to give it back |
+| [`any_started`](#any_started) | whether std has started a thread in this process, without reading a thread-local |
+| [`runs_at_exit`](#runs_at_exit) | whether the calling thread runs the routines at_exit registers when it ends, which only a thread std started does |
 | [`spawn_with_config`](#spawn_with_config) | spawn with borrowed caller context and explicit configuration |
 | [`spawn_owned_with_config`](#spawn_owned_with_config) | spawn with owned caller context and explicit configuration |
-| [`spawn_config`](#spawn_config) | spawn a zero-argument function with explicit configuration |
-
-| On `Thread` | |
-| :--- | :--- |
 | [`spawn_with`](#spawn_with) | spawn with borrowed caller context and default configuration |
+| [`spawn_config`](#spawn_config) | spawn a zero-argument function with explicit configuration |
 | [`spawn_owned`](#spawn_owned) | spawn with owned caller context and default configuration |
 | [`spawn`](#spawn) | spawn a zero-argument function with default configuration |
 | [`join`](#join) | join and release every library-owned resource |
 | [`detach`](#detach) | transfer ownership to the running or completed thread |
 | [`is_done`](#is_done) | check whether a joinable thread body has finished |
 | [`diagnostic_id`](#diagnostic_id) | return the stable native diagnostic identifier captured at spawn |
-
-| On `Token` | |
-| :--- | :--- |
 | [`current_token`](#current_token) | the calling thread's identity, read without a system call |
-
-| On `CpuSet` | |
-| :--- | :--- |
+| [`set_current_priority`](#set_current_priority) | move the calling thread to a priority, whether std started it or not |
+| [`current_priority`](#current_priority) | the calling thread's priority |
 | [`cpu_set`](#cpu_set) | an empty CPU set over caller-provided words |
 | [`cpu_set_clear`](#cpu_set_clear) | remove every CPU from the set |
 | [`cpu_set_add`](#cpu_set_add) | add a CPU to the set |
@@ -82,24 +70,27 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`cpu_set_size`](#cpu_set_size) | the number of CPUs in the set |
 | [`cpu_set_nth`](#cpu_set_nth) | the n-th CPU in the set, counting from zero in ascending index order |
 | [`current_affinity`](#current_affinity) | read the calling thread's CPU affinity into set |
-| [`set_current_affinity`](#set_current_affinity) | pin the calling thread to the CPUs in set |
-
-| Functions | |
-| :--- | :--- |
-| [`at_exit`](#at_exit) | register a routine every thread std starts runs once its entry has returned and its context was destroyed, after the routines registered before it, for a module that keeps per-thread state to give it back |
-| [`any_started`](#any_started) | whether std has started a thread in this process, without reading a thread-local |
-| [`runs_at_exit`](#runs_at_exit) | whether the calling thread runs the routines at_exit registers when it ends, which only a thread std started does |
 | [`affinity_words`](#affinity_words) | the number of words a CPU set needs to hold the calling thread's affinity |
+| [`set_current_affinity`](#set_current_affinity) | pin the calling thread to the CPUs in set |
 | [`pin_current_to`](#pin_current_to) | pin the calling thread to one CPU |
 | [`allowed_cpus`](#allowed_cpus) | list the CPUs the calling thread may run on, in ascending index order |
 
-| Constants | |
-| :--- | :--- |
-| [`ERROR_INVALID`](#constants), [`ERROR_NO_MEMORY`](#constants), [`ERROR_UNSUPPORTED`](#constants), [`DEFAULT_STACK_RESERVE`](#constants), [`MIN_STACK_RESERVE`](#constants), [`MAX_NAME_BYTES`](#constants) | |
-
 ---
 
-## ThreadError
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ERROR_INVALID` | `i64` | `-22` |  |
+| `ERROR_NO_MEMORY` | `i64` | `-12` |  |
+| `ERROR_UNSUPPORTED` | `i64` | `-95` |  |
+| `DEFAULT_STACK_RESERVE` | `usize` | `2097152` |  |
+| `MIN_STACK_RESERVE` | `usize` | `65536` |  |
+| `MAX_NAME_BYTES` | `usize` | `15` |  |
+
+## Types
+
+### ThreadError
 
 ```mach
 pub tag ThreadError: u8 { invalid; exhausted; unsupported; native: i64; }
@@ -114,26 +105,13 @@ a refused thread operation
 | `unsupported` |  | the target refused a policy it does not implement (stack commit), or a loader-hosted linux process has no thread backend installed |
 | `native` | `i64` | the target refused with its negative code, kept whole |
 
-### code
-
-```mach
-pub fun code(e: ThreadError) i64
-```
-
-the portable status code of an error, for diagnostics that keep an i64
-
-| Parameter | |
-| :--- | :--- |
-| `e` | error to convert |
-| **returns** | a negative code, the native code itself for ThreadError.native |
-
-## Operation
+### Operation
 
 ```mach
 pub def Operation: err[ThreadError]
 ```
 
-## Priority
+### Priority
 
 ```mach
 pub tag Priority: u8 { normal; background; }
@@ -149,40 +127,7 @@ process. a level is a hint: each system maps it to its own scheduling knob
 | `normal` |  | the system's default for a thread nothing lowered |
 | `background` |  | yields to every normal thread and still runs whenever a CPU would otherwise idle. linux nice 10, darwin qos utility, windows below normal |
 
-### set_current_priority
-
-```mach
-pub fun set_current_priority(p: Priority) err[std.io.error.Error]
-```
-
-move the calling thread to a priority, whether std started it or not
-
-a thread already at p is left as it is. going back to normal from background
-raises the thread, which linux refuses with PERMISSION unless
-RLIMIT_NICE or CAP_SYS_NICE allows it
-
-| Parameter | |
-| :--- | :--- |
-| `p` | the priority to run at |
-| **returns** | ok, or the refusal |
-
-### current_priority
-
-```mach
-pub fun current_priority() res[Priority, std.io.error.Error]
-```
-
-the calling thread's priority
-
-a thread something else lowered reads as background once it is at or below
-the level background sets: linux nice 10 or more, darwin qos utility or
-lower, windows below normal or lower
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the priority, or the refusal |
-
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -202,6 +147,72 @@ portable thread creation policy
 | `name` | `str` | nil or a portable ASCII diagnostic name of at most 15 bytes |
 | `priority` | `Priority` | normal leaves the new thread where the system starts it, which on linux is the creating thread's nice and on darwin and windows the system default. background moves it there before f runs |
 
+### Thread
+
+```mach
+pub rec Thread {
+    tid:   i64;
+    stack: usize;
+    done:  i64;
+}
+```
+
+handle to a spawned thread
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `tid` | `i64` | stable native diagnostic identifier, or a negative spawn error |
+| `stack` | `usize` | opaque resource-owner address, retained for source compatibility |
+| `done` | `i64` | 0 while joinable, 1 after join, -1 after detach |
+
+### Token
+
+```mach
+pub def Token: i64
+```
+
+the calling thread's identity, as current_token returns it
+
+a token is positive and never 0, so a caller may keep 0 for "no thread". two
+live threads never share one, and one thread reads the same token for its
+whole life. a thread that has ended may leave its token to a later thread.
+
+### CpuSet
+
+```mach
+pub rec CpuSet {
+    words:    *u64;
+    capacity: usize;
+    count:    usize;
+}
+```
+
+a set of CPUs over words the caller owns
+
+CPU i is bit i % 64 of words[i / 64]. count is how many leading words are
+meaningful, capacity how many the caller provided. nothing is allocated.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `words` | `*u64` | the mask words |
+| `capacity` | `usize` | words available at words |
+| `count` | `usize` | words in use, never more than capacity |
+
+## Functions
+
+### code
+
+```mach
+pub fun code(e: ThreadError) i64
+```
+
+the portable status code of an error, for diagnostics that keep an i64
+
+| Parameter | |
+| :--- | :--- |
+| `e` | error to convert |
+| **returns** | a negative code, the native code itself for ThreadError.native |
+
 ### config_default
 
 ```mach
@@ -213,6 +224,43 @@ initialize a thread configuration with portable defaults
 | Parameter | |
 | :--- | :--- |
 | `c` | configuration to fill with the default reserve, no commit, no name and normal priority |
+
+### at_exit
+
+```mach
+pub fun at_exit(f: fun()) bool
+```
+
+register a routine every thread std starts runs once its entry has returned and its context was
+destroyed, after the routines registered before it, for a module that keeps per-thread state to
+give it back. a thread std did not start never runs them (runs_at_exit). nothing takes one back
+
+| Parameter | |
+| :--- | :--- |
+| `f` | the routine, run on the ending thread |
+| **returns** | false when EXIT_ROUTINES are registered already and f is not |
+
+### any_started
+
+```mach
+pub fun any_started() bool
+```
+
+whether std has started a thread in this process, without reading a thread-local
+
+until it holds, no thread std started exists, so per-thread state std keeps
+for its own threads has nothing to find. a program that never spawns, or
+whose spawns all failed, reads no thread-local in std, which is what lets one
+that replaced the runtime's mach_thread_setup allocate, print and exit
+
+### runs_at_exit
+
+```mach
+pub fun runs_at_exit() bool
+```
+
+whether the calling thread runs the routines at_exit registers when it ends, which only a thread
+std started does. it reads a thread-local only once any_started holds
 
 ### spawn_with_config
 
@@ -252,39 +300,6 @@ if spawning fails, destroy runs before this call returns.
 | `t` | handle filled in, its tid holding the failure code on refusal |
 | **returns** | as spawn_with_config |
 
-### spawn_config
-
-```mach
-pub fun spawn_config(f: fun(), c: *Config, t: *Thread) Operation
-```
-
-spawn a zero-argument function with explicit configuration
-
-| Parameter | |
-| :--- | :--- |
-| `f` | entry function run on the new thread |
-| `c` | creation policy |
-| `t` | handle filled in |
-| **returns** | as spawn_with_config |
-
-## Thread
-
-```mach
-pub rec Thread {
-    tid:   i64;
-    stack: usize;
-    done:  i64;
-}
-```
-
-handle to a spawned thread
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `tid` | `i64` | stable native diagnostic identifier, or a negative spawn error |
-| `stack` | `usize` | opaque resource-owner address, retained for source compatibility |
-| `done` | `i64` | 0 while joinable, 1 after join, -1 after detach |
-
 ### spawn_with
 
 ```mach
@@ -297,6 +312,21 @@ spawn with borrowed caller context and default configuration
 | :--- | :--- |
 | `f` | entry function run on the new thread with arg |
 | `arg` | borrowed context passed to f, valid until f returns |
+| `t` | handle filled in |
+| **returns** | as spawn_with_config |
+
+### spawn_config
+
+```mach
+pub fun spawn_config(f: fun(), c: *Config, t: *Thread) Operation
+```
+
+spawn a zero-argument function with explicit configuration
+
+| Parameter | |
+| :--- | :--- |
+| `f` | entry function run on the new thread |
+| `c` | creation policy |
 | `t` | handle filled in |
 | **returns** | as spawn_with_config |
 
@@ -382,18 +412,6 @@ return the stable native diagnostic identifier captured at spawn
 | `t` | thread handle |
 | **returns** | its tid, negative when the spawn failed |
 
-## Token
-
-```mach
-pub def Token: i64
-```
-
-the calling thread's identity, as current_token returns it
-
-a token is positive and never 0, so a caller may keep 0 for "no thread". two
-live threads never share one, and one thread reads the same token for its
-whole life. a thread that has ended may leave its token to a later thread.
-
 ### current_token
 
 ```mach
@@ -412,26 +430,38 @@ and must not call into std. on darwin and windows a thread std did not create
 has no block, and its token falls back to its thread id. no freestanding
 target has threads, so this is not built there.
 
-## CpuSet
+### set_current_priority
 
 ```mach
-pub rec CpuSet {
-    words:    *u64;
-    capacity: usize;
-    count:    usize;
-}
+pub fun set_current_priority(p: Priority) err[std.io.error.Error]
 ```
 
-a set of CPUs over words the caller owns
+move the calling thread to a priority, whether std started it or not
 
-CPU i is bit i % 64 of words[i / 64]. count is how many leading words are
-meaningful, capacity how many the caller provided. nothing is allocated.
+a thread already at p is left as it is. going back to normal from background
+raises the thread, which linux refuses with PERMISSION unless
+RLIMIT_NICE or CAP_SYS_NICE allows it
 
-| Field | Type | |
-| :--- | :--- | :--- |
-| `words` | `*u64` | the mask words |
-| `capacity` | `usize` | words available at words |
-| `count` | `usize` | words in use, never more than capacity |
+| Parameter | |
+| :--- | :--- |
+| `p` | the priority to run at |
+| **returns** | ok, or the refusal |
+
+### current_priority
+
+```mach
+pub fun current_priority() res[Priority, std.io.error.Error]
+```
+
+the calling thread's priority
+
+a thread something else lowered reads as background once it is at or below
+the level background sets: linux nice 10 or more, darwin qos utility or
+lower, windows below normal or lower
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the priority, or the refusal |
 
 ### cpu_set
 
@@ -530,6 +560,18 @@ affinity_words first. darwin has no CPU affinity and refuses with UNSUPPORTED.
 | `set` | set whose words receive the mask |
 | **returns** | ok with set.count updated, or the refusal |
 
+### affinity_words
+
+```mach
+pub fun affinity_words() res[usize, std.io.error.Error]
+```
+
+the number of words a CPU set needs to hold the calling thread's affinity
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the word count, or the refusal |
+
 ### set_current_affinity
 
 ```mach
@@ -542,57 +584,6 @@ pin the calling thread to the CPUs in set
 | :--- | :--- |
 | `set` | CPUs to allow |
 | **returns** | ok, INVALID for an empty set or CPUs the process may not use, UNSUPPORTED where the platform cannot express the set, or the refusal |
-
-## Functions
-
-### at_exit
-
-```mach
-pub fun at_exit(f: fun()) bool
-```
-
-register a routine every thread std starts runs once its entry has returned and its context was
-destroyed, after the routines registered before it, for a module that keeps per-thread state to
-give it back. a thread std did not start never runs them (runs_at_exit). nothing takes one back
-
-| Parameter | |
-| :--- | :--- |
-| `f` | the routine, run on the ending thread |
-| **returns** | false when EXIT_ROUTINES are registered already and f is not |
-
-### any_started
-
-```mach
-pub fun any_started() bool
-```
-
-whether std has started a thread in this process, without reading a thread-local
-
-until it holds, no thread std started exists, so per-thread state std keeps
-for its own threads has nothing to find. a program that never spawns, or
-whose spawns all failed, reads no thread-local in std, which is what lets one
-that replaced the runtime's mach_thread_setup allocate, print and exit
-
-### runs_at_exit
-
-```mach
-pub fun runs_at_exit() bool
-```
-
-whether the calling thread runs the routines at_exit registers when it ends, which only a thread
-std started does. it reads a thread-local only once any_started holds
-
-### affinity_words
-
-```mach
-pub fun affinity_words() res[usize, std.io.error.Error]
-```
-
-the number of words a CPU set needs to hold the calling thread's affinity
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the word count, or the refusal |
 
 ### pin_current_to
 
@@ -623,15 +614,4 @@ a consumer that runs one worker per CPU pins worker i to out[i].
 | `capacity` | entries available at out |
 | `out_count` | CPUs listed, or CPUs available when capacity is too small |
 | **returns** | ok, RANGE when capacity is too small, or the refusal |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ERROR_INVALID` | `i64` | `-22` |  |
-| `ERROR_NO_MEMORY` | `i64` | `-12` |  |
-| `ERROR_UNSUPPORTED` | `i64` | `-95` |  |
-| `DEFAULT_STACK_RESERVE` | `usize` | `2097152` |  |
-| `MIN_STACK_RESERVE` | `usize` | `65536` |  |
-| `MAX_NAME_BYTES` | `usize` | `15` |  |
 

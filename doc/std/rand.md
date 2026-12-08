@@ -13,7 +13,7 @@ Source: [`src/rand.mach`](../../src/rand.mach)
 | :--- | :--- | :--- |
 | [`Rng`](#rng) | `rec` | the state of one xoshiro256** generator, which make and seed keep from being all zero |
 
-| On `Rng` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | create an Rng seeded from the kernel entropy pool |
 | [`seed`](#seed) | create an Rng with explicit seed values |
@@ -25,7 +25,9 @@ Source: [`src/rand.mach`](../../src/rand.mach)
 
 ---
 
-## Rng
+## Types
+
+### Rng
 
 ```mach
 pub rec Rng {
@@ -44,6 +46,8 @@ the state of one xoshiro256** generator, which make and seed keep from being all
 | `s1` | `u64` | second state word |
 | `s2` | `u64` | third state word |
 | `s3` | `u64` | fourth state word |
+
+## Functions
 
 ### make
 

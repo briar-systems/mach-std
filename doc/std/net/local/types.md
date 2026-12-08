@@ -18,43 +18,33 @@ Uses types from [`std.net.local.endpoint`](endpoint.md).
 | [`Stream`](#stream) | `rec` | one owner closes the handle, and receive operations exclude aliased reads and close |
 | [`PeerIdentity`](#peeridentity) | `rec` | the credentials of a connected peer, as far as the target reports them |
 
-| On `Ownership` | |
-| :--- | :--- |
-| [`BORROWED`](#ownership), [`OWNED`](#ownership) | |
-
-| On `StalePolicy` | |
-| :--- | :--- |
-| [`REJECT_STALE`](#stalepolicy), [`REMOVE_STALE_SOCKET`](#stalepolicy) | |
-
-| Constants | |
-| :--- | :--- |
-| [`INHERIT_PERMISSIONS`](#constants) | |
-
 ---
 
-## Ownership
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `BORROWED` | `Ownership` | `0` |  |
+| `OWNED` | `Ownership` | `1` |  |
+| `REJECT_STALE` | `StalePolicy` | `0` |  |
+| `REMOVE_STALE_SOCKET` | `StalePolicy` | `1` |  |
+| `INHERIT_PERMISSIONS` | `u32` | `0xffffffff` |  |
+
+## Types
+
+### Ownership
 
 ```mach
 pub def Ownership: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `BORROWED` | `0` |  |
-| `OWNED` | `1` |  |
-
-## StalePolicy
+### StalePolicy
 
 ```mach
 pub def StalePolicy: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `REJECT_STALE` | `0` |  |
-| `REMOVE_STALE_SOCKET` | `1` |  |
-
-## BindOptions
+### BindOptions
 
 ```mach
 pub rec BindOptions {
@@ -72,7 +62,7 @@ how a listener is bound
 | `stale` | `StalePolicy` | what to do with a socket file already at the path |
 | `permissions` | `u32` | mode bits 0o777 to set on the socket file, or INHERIT_PERMISSIONS |
 
-## ListenOptions
+### ListenOptions
 
 ```mach
 pub rec ListenOptions {
@@ -92,7 +82,7 @@ how a listener is bound and started
 | `stale` | `StalePolicy` | what to do with a socket file already at the path |
 | `permissions` | `u32` | mode bits 0o777 to set on the socket file, or INHERIT_PERMISSIONS |
 
-## Listener
+### Listener
 
 ```mach
 pub rec Listener {
@@ -116,7 +106,7 @@ a bound local listener
 | `node_file` | `u64` | file number of the socket file as bound |
 | `has_node_identity` | `bool` | node_device and node_file were captured |
 
-## Stream
+### Stream
 
 ```mach
 pub rec Stream {
@@ -127,7 +117,7 @@ pub rec Stream {
 
 one owner closes the handle, and receive operations exclude aliased reads and close.
 
-## PeerIdentity
+### PeerIdentity
 
 ```mach
 pub rec PeerIdentity {
@@ -150,10 +140,4 @@ the credentials of a connected peer, as far as the target reports them
 | `has_process` | `bool` | process was reported |
 | `has_user` | `bool` | user was reported |
 | `has_group` | `bool` | group was reported |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `INHERIT_PERMISSIONS` | `u32` | `0xffffffff` |  |
 

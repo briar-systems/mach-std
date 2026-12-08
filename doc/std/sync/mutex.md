@@ -14,7 +14,7 @@ Source: [`src/sync/mutex.mach`](../../../src/sync/mutex.mach)
 | :--- | :--- | :--- |
 | [`Mutex`](#mutex) | `def` |  |
 
-| On `Mutex` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | mutexes are unfair and may admit a new caller before a woken waiter waits may wake spuriously, so acquisition always rechecks the state mutexes are not poisoned when a protected operation fails mutexes own no target handle and may be discarded only without waiters |
 | [`lock`](#lock) | acquire the mutex, sleeping or spinning while another holder has it |
@@ -24,11 +24,15 @@ Source: [`src/sync/mutex.mach`](../../../src/sync/mutex.mach)
 
 ---
 
-## Mutex
+## Types
+
+### Mutex
 
 ```mach
 pub def Mutex: i64
 ```
+
+## Functions
 
 ### make
 

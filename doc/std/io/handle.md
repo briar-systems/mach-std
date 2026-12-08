@@ -11,24 +11,25 @@ Source: [`src/io/handle.mach`](../../../src/io/handle.mach)
 | [`FileHandle`](#filehandle) | `rec` | file handle owned by the filesystem layer |
 | [`SocketHandle`](#sockethandle) | `rec` | socket handle owned by the networking layer |
 
-| On `FileHandle` | |
+| Functions | |
 | :--- | :--- |
 | [`invalid_file`](#invalid_file) | a file handle that refers to no file |
-| [`file_is_valid`](#file_is_valid) | whether a file handle refers to a file |
-
-| On `SocketHandle` | |
-| :--- | :--- |
 | [`invalid_socket`](#invalid_socket) | a socket handle that refers to no socket |
 | [`socket`](#socket) | a handle for a native socket this process has just opened or accepted |
+| [`file_is_valid`](#file_is_valid) | whether a file handle refers to a file |
 | [`socket_is_valid`](#socket_is_valid) | whether a socket handle refers to a socket |
-
-| Constants | |
-| :--- | :--- |
-| [`INVALID_VALUE`](#constants) | |
 
 ---
 
-## FileHandle
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `INVALID_VALUE` | `usize` | `(-1)::isize::usize` |  |
+
+## Types
+
+### FileHandle
 
 ```mach
 pub rec FileHandle {
@@ -38,32 +39,7 @@ pub rec FileHandle {
 
 file handle owned by the filesystem layer
 
-### invalid_file
-
-```mach
-pub fun invalid_file() FileHandle
-```
-
-a file handle that refers to no file
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | a handle holding INVALID_VALUE |
-
-### file_is_valid
-
-```mach
-pub fun file_is_valid(handle: FileHandle) bool
-```
-
-whether a file handle refers to a file
-
-| Parameter | |
-| :--- | :--- |
-| `handle` | the handle to test |
-| **returns** | true unless the handle holds INVALID_VALUE |
-
-## SocketHandle
+### SocketHandle
 
 ```mach
 pub rec SocketHandle {
@@ -80,6 +56,20 @@ and every copy of the handle carries the same stamp. an async driver keys
 its state by value and opening together, so a socket closed outside its
 driver is detected on the next submission rather than mistaken for the
 socket that took over its value
+
+## Functions
+
+### invalid_file
+
+```mach
+pub fun invalid_file() FileHandle
+```
+
+a file handle that refers to no file
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | a handle holding INVALID_VALUE |
 
 ### invalid_socket
 
@@ -110,6 +100,19 @@ sockets, and an async driver treats the older one as closed
 | `value` | the native socket |
 | **returns** | the handle, with an opening no other handle in this process shares |
 
+### file_is_valid
+
+```mach
+pub fun file_is_valid(handle: FileHandle) bool
+```
+
+whether a file handle refers to a file
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the handle to test |
+| **returns** | true unless the handle holds INVALID_VALUE |
+
 ### socket_is_valid
 
 ```mach
@@ -122,10 +125,4 @@ whether a socket handle refers to a socket
 | :--- | :--- |
 | `handle` | the handle to test |
 | **returns** | true unless the handle holds INVALID_VALUE |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `INVALID_VALUE` | `usize` | `(-1)::isize::usize` |  |
 

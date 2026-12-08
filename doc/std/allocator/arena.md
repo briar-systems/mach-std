@@ -20,7 +20,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`Chunk`](#chunk) | `rec` | header for each backing allocation |
 | [`Arena`](#arena) | `rec` | bump allocator state with chunked growth |
 
-| On `Arena` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | initialize an Arena with a backing allocator and optional initial capacity |
 | [`dnit`](#dnit) | free all chunks and zero the Arena state |
@@ -29,7 +29,9 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## Chunk
+## Types
+
+### Chunk
 
 ```mach
 pub rec Chunk {
@@ -45,7 +47,7 @@ header for each backing allocation
 | `prev` | `*Chunk` | previous chunk in the linked list |
 | `cap` | `usize` | data capacity in bytes (data follows the header) |
 
-## Arena
+### Arena
 
 ```mach
 pub rec Arena {
@@ -77,6 +79,8 @@ bump allocator state with chunked growth
 | `chunk` | `*Chunk` | current chunk header |
 | `first_chunk` | `*Chunk` | first chunk (for reset/dnit) |
 | `default_cap` | `usize` | minimum chunk capacity for growth |
+
+## Functions
 
 ### init
 

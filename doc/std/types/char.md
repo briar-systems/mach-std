@@ -10,7 +10,7 @@ Source: [`src/types/char.mach`](../../../src/types/char.mach)
 | :--- | :--- | :--- |
 | [`char`](#char) | `def` | a single byte representing a character |
 
-| On `char` | |
+| Functions | |
 | :--- | :--- |
 | [`char_is_space`](#char_is_space) | check if a character is ASCII whitespace |
 | [`char_is_digit`](#char_is_digit) | check if a character is an ASCII digit |
@@ -28,13 +28,17 @@ Source: [`src/types/char.mach`](../../../src/types/char.mach)
 
 ---
 
-## char
+## Types
+
+### char
 
 ```mach
 pub def char: u8
 ```
 
 a single byte representing a character
+
+## Functions
 
 ### char_is_space
 

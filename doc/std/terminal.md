@@ -2,7 +2,8 @@
 
 # std.terminal
 
-terminal keyboard input: raw single-key polling for game loops
+terminal control: raw mode, single-key polling, and the byte stream a
+full-screen program draws with
 
 raw mode turns off line buffering and local echo so keystrokes arrive one
 byte at a time without waiting for enter; poll_key / poll_key_decoded then
@@ -10,15 +11,27 @@ read at most one key per call without blocking, suiting a per-frame loop.
 plain press-enter line input is not a terminal concern and lives in
 std.input (it needs no tty and works over pipes and redirects).
 
-lifecycle: enable_raw once, poll each frame, disable_raw on exit. always pair
-the two -- e.g. `fin { terminal.disable_raw(); }` -- so the terminal is
+a full-screen program takes the same contract on every os: bytes in, bytes
+out, size by query. enable_raw_full makes every key arrive as its bytes,
+enable_vt_output lets escape sequences through, wait_input waits for input
+with a timeout (so a lone ESC can be told from the start of a sequence),
+read_input reads what is waiting as utf-8 with VT escape sequences,
+write_output writes utf-8 and escape sequences, and size asks for the cell
+grid. decoding the keys and drawing the screen are the program's own. on
+windows the console's utf-16 is converted both ways, so the bytes are the
+ones a unix terminal would carry.
+
+lifecycle: enable_raw (or enable_raw_full) once, poll each frame, disable_raw
+on exit, and likewise enable_vt_output with disable_vt_output. always pair
+them -- e.g. `fin { terminal.disable_raw(); }` -- so the terminal is
 restored even on an early return. raw-mode state is a single process-global
 toggle: not thread-safe, not reentrant. all i/o targets the stdin fd.
 
 outcomes: the mode and queue controls return err[TermError] and a poll
 returns res[opt[Key], TermError], where an empty queue is absence and a
-native read failure is the error. TermError nests the native io failure with
-its operation.
+native read failure is the error. a size query returns Measured, a wait
+Ready and a read or write Transfer. TermError nests the native io failure
+with its operation.
 
 the Key type, its kinds, and the special-key constants come from
 std.terminal.key and the outcome tags from std.terminal.error; both are
@@ -35,16 +48,8 @@ Uses types from [`std.terminal.error`](terminal/error.md).
 | [`flush_input`](#flush_input) | drop whatever's sitting unread in the input queue, read-ahead bytes included |
 | [`poll_key`](#poll_key) | read one key without blocking |
 | [`poll_key_decoded`](#poll_key_decoded) | poll_key, which already decodes arrows on windows |
-
-| Forwards | |
-| :--- | :--- |
-| [`KeyKind`](#keykind) | key representation (from std.terminal.key) |
-| [`KIND_NONE`](#kind_none), [`KIND_BYTE`](#kind_byte), [`KIND_SPECIAL`](#kind_special), [`Special`](#special), [`KEY_UP`](#key_up), [`KEY_DOWN`](#key_down), [`KEY_LEFT`](#key_left), [`KEY_RIGHT`](#key_right), [`Key`](#key), [`key_none`](#key_none), [`key_byte`](#key_byte), [`key_special`](#key_special), [`is_none`](#is_none), [`is_byte`](#is_byte), [`is_special`](#is_special) | |
-| [`TermError`](#termerror) | outcomes (from std.terminal.error) |
-| [`Operation`](#operation), [`Poll`](#poll), [`code`](#code) | |
-| [`is_terminal`](#is_terminal) | whether a descriptor is a terminal, as os.stdout() or any other handle |
-| [`enable_raw`](#enable_raw) | mode control (per-os backend) |
-| [`disable_raw`](#disable_raw), [`is_raw`](#is_raw) | |
+| [`wait_input`](#wait_input) | wait until input is ready to read, or the timeout passes |
+| [`read_input`](#read_input) | read the input bytes waiting without blocking |
 
 ---
 
@@ -98,16 +103,6 @@ backend's own poll. requires raw mode (enable_raw).
 
 ### poll_key_decoded
 
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.sys == $mach.sys.windows`:
-
-```mach
-pub fun poll_key_decoded() std.terminal.error.Poll
-```
-
-Otherwise:
-
 ```mach
 pub fun poll_key_decoded() std.terminal.error.Poll
 ```
@@ -118,261 +113,77 @@ poll_key, which already decodes arrows on windows
 | :--- | :--- |
 | **returns** | some{key} -- a special arrow or an ordinary byte -- none when nothing was waiting, or the native read failure |
 
+### wait_input
+
+```mach
+pub fun wait_input(timeout_ms: i64) std.terminal.error.Ready
+```
+
+wait until input is ready to read, or the timeout passes
+
+bytes poll_key_decoded read ahead count as ready. a signal that interrupts
+the wait reads as a timeout.
+
+| Parameter | |
+| :--- | :--- |
+| `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
+| **returns** | true when input is ready, false when the wait timed out, or the native refusal |
+
+### read_input
+
+```mach
+pub fun read_input(buf: *u8, cap: usize) std.terminal.error.Transfer
+```
+
+read the input bytes waiting without blocking
+
+bytes poll_key_decoded read ahead and did not consume come first. requires
+raw mode, and enable_raw_full for the keys to arrive as the bytes a terminal
+sends rather than as signals or flow control.
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | receives the bytes, utf-8 with VT escape sequences |
+| `cap` | the room in buf |
+| **returns** | the bytes read, 0 when none were waiting, or the native read failure |
+
 ## Forwards
 
-### KeyKind
-
-Forwards [`std.terminal.key.KeyKind`](terminal/key.md#keykind).
-
-```mach
-pub def KeyKind: u8
-```
-
-key representation (from std.terminal.key)
-
-### KIND_NONE
-
-Forwards [`std.terminal.key.KIND_NONE`](terminal/key.md#keykind).
-
-```mach
-pub val KIND_NONE:    KeyKind = 0
-```
-
-### KIND_BYTE
-
-Forwards [`std.terminal.key.KIND_BYTE`](terminal/key.md#keykind).
-
-```mach
-pub val KIND_BYTE:    KeyKind = 1
-```
-
-### KIND_SPECIAL
-
-Forwards [`std.terminal.key.KIND_SPECIAL`](terminal/key.md#keykind).
-
-```mach
-pub val KIND_SPECIAL: KeyKind = 2
-```
-
-### Special
-
-Forwards [`std.terminal.key.Special`](terminal/key.md#special).
-
-```mach
-pub def Special: u8
-```
-
-a special (non-byte) key
-
-### KEY_UP
-
-Forwards [`std.terminal.key.KEY_UP`](terminal/key.md#special).
-
-```mach
-pub val KEY_UP:    Special = 0
-```
-
-### KEY_DOWN
-
-Forwards [`std.terminal.key.KEY_DOWN`](terminal/key.md#special).
-
-```mach
-pub val KEY_DOWN:  Special = 1
-```
-
-### KEY_LEFT
-
-Forwards [`std.terminal.key.KEY_LEFT`](terminal/key.md#special).
-
-```mach
-pub val KEY_LEFT:  Special = 2
-```
-
-### KEY_RIGHT
-
-Forwards [`std.terminal.key.KEY_RIGHT`](terminal/key.md#special).
-
-```mach
-pub val KEY_RIGHT: Special = 3
-```
-
-### Key
-
-Forwards [`std.terminal.key.Key`](terminal/key.md#key).
-
-```mach
-pub rec Key {
-    kind:    KeyKind;
-    byte:    u8;
-    special: Special;
-}
-```
-
-a single decoded key event
-
-### key_none
-
-Forwards [`std.terminal.key.key_none`](terminal/key.md#key_none).
-
-```mach
-pub fun key_none() Key
-```
-
-a Key meaning nothing was waiting
-
-### key_byte
-
-Forwards [`std.terminal.key.key_byte`](terminal/key.md#key_byte).
-
-```mach
-pub fun key_byte(b: u8) Key
-```
-
-a Key holding an ordinary byte
-
-### key_special
-
-Forwards [`std.terminal.key.key_special`](terminal/key.md#key_special).
-
-```mach
-pub fun key_special(s: Special) Key
-```
-
-a Key holding a special (non-byte) key
-
-### is_none
-
-Forwards [`std.terminal.key.is_none`](terminal/key.md#is_none).
-
-```mach
-pub fun is_none(k: Key) bool
-```
-
-whether no key was waiting
-
-### is_byte
-
-Forwards [`std.terminal.key.is_byte`](terminal/key.md#is_byte).
-
-```mach
-pub fun is_byte(k: Key) bool
-```
-
-whether the key is an ordinary byte
-
-### is_special
-
-Forwards [`std.terminal.key.is_special`](terminal/key.md#is_special).
-
-```mach
-pub fun is_special(k: Key) bool
-```
-
-whether the key is a special (non-byte) key
-
-### TermError
-
-Forwards [`std.terminal.error.TermError`](terminal/error.md#termerror).
-
-```mach
-pub tag TermError: u8 {
-    native: std.io.error.Error;
-}
-```
-
-outcomes (from std.terminal.error)
-
-### Operation
-
-Forwards [`std.terminal.error.Operation`](terminal/error.md#operation).
-
-```mach
-pub def Operation: err[TermError]
-```
-
-the outcome of a mode or queue control call
-
-### Poll
-
-Forwards [`std.terminal.error.Poll`](terminal/error.md#poll).
-
-```mach
-pub def Poll: res[opt[std.terminal.key.Key], TermError]
-```
-
-the outcome of one poll: a waiting key, absence when the queue is empty, or
-the native read failure
-
-### code
-
-Forwards [`std.terminal.error.code`](terminal/error.md#code).
-
-```mach
-pub fun code(e: TermError) i64
-```
-
-the native code behind a terminal failure
-
-### is_terminal
-
-Forwards the first of these whose condition holds:
-
-- [`std.terminal.linux.is_terminal`](terminal/linux.md#is_terminal), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.linux`
-- [`std.terminal.darwin.is_terminal`](terminal/darwin.md#is_terminal), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.darwin`
-- [`std.terminal.windows.is_terminal`](terminal/windows.md#is_terminal), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.windows`
-
-```mach
-pub fun is_terminal(fd: usize) bool
-```
-
-whether a descriptor is a terminal, as os.stdout() or any other handle
-
-a pipe, a file or a closed descriptor reads false. on windows a terminal is a
-console handle, so a pty that is not a console reads false
-
-### enable_raw
-
-Forwards the first of these whose condition holds:
-
-- [`std.terminal.linux.enable_raw`](terminal/linux.md#enable_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.linux`
-- [`std.terminal.darwin.enable_raw`](terminal/darwin.md#enable_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.darwin`
-- [`std.terminal.windows.enable_raw`](terminal/windows.md#enable_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.windows`
-
-```mach
-pub fun enable_raw() std.terminal.error.Operation
-```
-
-mode control (per-os backend)
-
-### disable_raw
-
-Forwards the first of these whose condition holds:
-
-- [`std.terminal.linux.disable_raw`](terminal/linux.md#disable_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.linux`
-- [`std.terminal.darwin.disable_raw`](terminal/darwin.md#disable_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.darwin`
-- [`std.terminal.windows.disable_raw`](terminal/windows.md#disable_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.windows`
-
-```mach
-pub fun disable_raw() std.terminal.error.Operation
-```
-
-restore whatever tcgetattr saw before enable_raw ran
-
-safe to call even if raw mode isn't active (no-op). pair with
-`fin { terminal.disable_raw(); }` after a successful enable_raw so the
-terminal comes back even if the caller returns early or panics.
-
-### is_raw
-
-Forwards the first of these whose condition holds:
-
-- [`std.terminal.linux.is_raw`](terminal/linux.md#is_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.linux`
-- [`std.terminal.darwin.is_raw`](terminal/darwin.md#is_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.darwin`
-- [`std.terminal.windows.is_raw`](terminal/windows.md#is_raw), where `capability.HAS_TERMINAL` and `$mach.build.sys == $mach.sys.windows`
-
-```mach
-pub fun is_raw() bool
-```
-
-whether raw mode is currently active
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `KeyKind` | `def` | [`std.terminal.key.KeyKind`](terminal/key.md#keykind) | key representation (from std.terminal.key) |
+| `KIND_NONE` | `val` | [`std.terminal.key.KIND_NONE`](terminal/key.md#constants) | nothing was waiting |
+| `KIND_BYTE` | `val` | [`std.terminal.key.KIND_BYTE`](terminal/key.md#constants) | an ordinary byte, in `byte` |
+| `KIND_SPECIAL` | `val` | [`std.terminal.key.KIND_SPECIAL`](terminal/key.md#constants) | a special key, in `special` |
+| `Special` | `def` | [`std.terminal.key.Special`](terminal/key.md#special) | a special (non-byte) key |
+| `KEY_UP` | `val` | [`std.terminal.key.KEY_UP`](terminal/key.md#constants) |  |
+| `KEY_DOWN` | `val` | [`std.terminal.key.KEY_DOWN`](terminal/key.md#constants) |  |
+| `KEY_LEFT` | `val` | [`std.terminal.key.KEY_LEFT`](terminal/key.md#constants) |  |
+| `KEY_RIGHT` | `val` | [`std.terminal.key.KEY_RIGHT`](terminal/key.md#constants) |  |
+| `Key` | `rec` | [`std.terminal.key.Key`](terminal/key.md#key) | a single decoded key event |
+| `key_none` | `fun` | [`std.terminal.key.key_none`](terminal/key.md#key_none) | a Key meaning nothing was waiting |
+| `key_byte` | `fun` | [`std.terminal.key.key_byte`](terminal/key.md#key_byte) | a Key holding an ordinary byte |
+| `key_special` | `fun` | [`std.terminal.key.key_special`](terminal/key.md#key_special) | a Key holding a special (non-byte) key |
+| `is_none` | `fun` | [`std.terminal.key.is_none`](terminal/key.md#is_none) | whether no key was waiting |
+| `is_byte` | `fun` | [`std.terminal.key.is_byte`](terminal/key.md#is_byte) | whether the key is an ordinary byte |
+| `is_special` | `fun` | [`std.terminal.key.is_special`](terminal/key.md#is_special) | whether the key is a special (non-byte) key |
+| `TermError` | `tag` | [`std.terminal.error.TermError`](terminal/error.md#termerror) | outcomes (from std.terminal.error) |
+| `Operation` | `def` | [`std.terminal.error.Operation`](terminal/error.md#operation) | the outcome of a mode or queue control call |
+| `Poll` | `def` | [`std.terminal.error.Poll`](terminal/error.md#poll) | the outcome of one poll: a waiting key, absence when the queue is empty, or the native read failure |
+| `Measured` | `def` | [`std.terminal.error.Measured`](terminal/error.md#measured) | the outcome of a size query: the visible size, or the native refusal |
+| `Ready` | `def` | [`std.terminal.error.Ready`](terminal/error.md#ready) | the outcome of a wait for input: true when input is ready, false when the wait timed out, or the native refusal |
+| `Transfer` | `def` | [`std.terminal.error.Transfer`](terminal/error.md#transfer) | the outcome of a read or a write: the bytes moved, or the native refusal |
+| `code` | `fun` | [`std.terminal.error.code`](terminal/error.md#code) | the native code behind a terminal failure |
+| `Size` | `rec` | [`std.terminal.size.Size`](terminal/size.md#size) | the cell grid (from std.terminal.size) |
+| `is_terminal` | `fun` | [`std.terminal.linux.is_terminal`](terminal/linux.md#is_terminal), [`std.terminal.darwin.is_terminal`](terminal/darwin.md#is_terminal) or [`std.terminal.windows.is_terminal`](terminal/windows.md#is_terminal) | whether a descriptor is a terminal, as os.stdout() or any other handle |
+| `stdin_is_terminal` | `fun` | [`std.terminal.linux.stdin_is_terminal`](terminal/linux.md#stdin_is_terminal), [`std.terminal.darwin.stdin_is_terminal`](terminal/darwin.md#stdin_is_terminal) or [`std.terminal.windows.stdin_is_terminal`](terminal/windows.md#stdin_is_terminal) | whether standard input or standard output is a terminal |
+| `stdout_is_terminal` | `fun` | [`std.terminal.linux.stdout_is_terminal`](terminal/linux.md#stdout_is_terminal), [`std.terminal.darwin.stdout_is_terminal`](terminal/darwin.md#stdout_is_terminal) or [`std.terminal.windows.stdout_is_terminal`](terminal/windows.md#stdout_is_terminal) | whether standard output is a terminal |
+| `enable_raw` | `fun` | [`std.terminal.linux.enable_raw`](terminal/linux.md#enable_raw), [`std.terminal.darwin.enable_raw`](terminal/darwin.md#enable_raw) or [`std.terminal.windows.enable_raw`](terminal/windows.md#enable_raw) | mode control (per-os backend) |
+| `enable_raw_full` | `fun` | [`std.terminal.linux.enable_raw_full`](terminal/linux.md#enable_raw_full), [`std.terminal.darwin.enable_raw_full`](terminal/darwin.md#enable_raw_full) or [`std.terminal.windows.enable_raw_full`](terminal/windows.md#enable_raw_full) | switch stdin into raw mode for a full-screen program: every key arrives as its bytes |
+| `disable_raw` | `fun` | [`std.terminal.linux.disable_raw`](terminal/linux.md#disable_raw), [`std.terminal.darwin.disable_raw`](terminal/darwin.md#disable_raw) or [`std.terminal.windows.disable_raw`](terminal/windows.md#disable_raw) | restore whatever tcgetattr saw before enable_raw ran |
+| `is_raw` | `fun` | [`std.terminal.linux.is_raw`](terminal/linux.md#is_raw), [`std.terminal.darwin.is_raw`](terminal/darwin.md#is_raw) or [`std.terminal.windows.is_raw`](terminal/windows.md#is_raw) | whether raw mode is currently active |
+| `enable_vt_output` | `fun` | [`std.terminal.linux.enable_vt_output`](terminal/linux.md#enable_vt_output), [`std.terminal.darwin.enable_vt_output`](terminal/darwin.md#enable_vt_output) or [`std.terminal.windows.enable_vt_output`](terminal/windows.md#enable_vt_output) | turn on escape-sequence output: a unix terminal reads them already |
+| `disable_vt_output` | `fun` | [`std.terminal.linux.disable_vt_output`](terminal/linux.md#disable_vt_output), [`std.terminal.darwin.disable_vt_output`](terminal/darwin.md#disable_vt_output) or [`std.terminal.windows.disable_vt_output`](terminal/windows.md#disable_vt_output) | undo enable_vt_output, which changed nothing here |
+| `size` | `fun` | [`std.terminal.linux.size`](terminal/linux.md#size), [`std.terminal.darwin.size`](terminal/darwin.md#size) or [`std.terminal.windows.size`](terminal/windows.md#size) | the full-screen byte stream (per-os backend) |
+| `write_output` | `fun` | [`std.terminal.linux.write_output`](terminal/linux.md#write_output), [`std.terminal.darwin.write_output`](terminal/darwin.md#write_output) or [`std.terminal.windows.write_output`](terminal/windows.md#write_output) | write every byte to standard output, retrying short writes |
 

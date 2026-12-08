@@ -15,18 +15,11 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | [`Capabilities`](#capabilities) | `rec` | which kinds of event the target can deliver |
 | [`Source`](#source) | `rec` | the process's one event source, filled by make or make_runtime |
 
-| On `Kind` | |
-| :--- | :--- |
-| [`SERVICE_STOP`](#kind), [`CONSOLE_CLOSE`](#kind), [`TERMINATE`](#kind), [`INTERRUPT`](#kind), [`RELOAD`](#kind) | |
-
-| On `Capabilities` | |
-| :--- | :--- |
-| [`capabilities`](#capabilities-1) | which kinds of event this target delivers |
-
-| On `Source` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | claim the process's event source with its own wait queue |
 | [`make_runtime`](#make_runtime) | the source must close before the runtime whose queue it borrows |
+| [`capabilities`](#capabilities-1) | which kinds of event this target delivers |
 | [`notify_service_stop`](#notify_service_stop) | windows service handlers call this for stop, shutdown, or preshutdown control |
 | [`next`](#next) | events are coalesced by kind and drained in service-to-reload priority order |
 | [`begin_runtime_drain`](#begin_runtime_drain) | begin the graceful close of a runtime in answer to a termination event |
@@ -36,21 +29,25 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 
 ---
 
-## Kind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `SERVICE_STOP` | `Kind` | `0` |  |
+| `CONSOLE_CLOSE` | `Kind` | `1` |  |
+| `TERMINATE` | `Kind` | `2` |  |
+| `INTERRUPT` | `Kind` | `3` |  |
+| `RELOAD` | `Kind` | `4` |  |
+
+## Types
+
+### Kind
 
 ```mach
 pub def Kind: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `SERVICE_STOP` | `0` |  |
-| `CONSOLE_CLOSE` | `1` |  |
-| `TERMINATE` | `2` |  |
-| `INTERRUPT` | `3` |  |
-| `RELOAD` | `4` |  |
-
-## Event
+### Event
 
 ```mach
 pub rec Event {
@@ -64,7 +61,7 @@ one lifecycle event, as next drains it
 | :--- | :--- | :--- |
 | `kind` | `Kind` | which event |
 
-## Capabilities
+### Capabilities
 
 ```mach
 pub rec Capabilities {
@@ -86,19 +83,7 @@ which kinds of event the target can deliver
 | `console_close` | `bool` | CONSOLE_CLOSE is delivered |
 | `service_stop` | `bool` | SERVICE_STOP is delivered |
 
-### capabilities
-
-```mach
-pub fun capabilities() Capabilities
-```
-
-which kinds of event this target delivers
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | reload on posix, console_close and service_stop on windows, terminate and interrupt on both |
-
-## Source
+### Source
 
 ```mach
 pub rec Source {
@@ -119,6 +104,8 @@ the process's one event source, filled by make or make_runtime
 | `runtime` | `*std.io.runtime.Runtime` | the runtime the source is attached to, or nil |
 | `registration` | `std.io.runtime.SourceToken` | the source's registration with that runtime |
 | `registered` | `bool` | registration is live |
+
+## Functions
 
 ### make
 
@@ -144,6 +131,18 @@ the source must close before the runtime whose queue it borrows
 an event that becomes pending ends the runtime's wait with zero completions,
 as a caller wake does: the caller drains with next after every wait return,
 the same as after the standalone wait
+
+### capabilities
+
+```mach
+pub fun capabilities() Capabilities
+```
+
+which kinds of event this target delivers
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | reload on posix, console_close and service_stop on windows, terminate and interrupt on both |
 
 ### notify_service_stop
 

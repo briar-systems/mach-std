@@ -18,23 +18,25 @@ Source: [`src/compat/sha1.mach`](../../../src/compat/sha1.mach)
 | :--- | :--- | :--- |
 | [`State`](#state) | `rec` | a running SHA-1 computation, made by `make` and finished by `final` |
 
-| On `State` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | initialize a new SHA-1 state with the standard IV |
 | [`update`](#update) | feed data into the hash state |
 | [`final`](#final) | finalize the hash and write the 20-byte digest |
-
-| Functions | |
-| :--- | :--- |
 | [`hash`](#hash) | compute the SHA-1 digest of a byte buffer in one call |
-
-| Constants | |
-| :--- | :--- |
-| [`DIGEST_SIZE`](#constants), [`BLOCK_SIZE`](#constants) | |
 
 ---
 
-## State
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `DIGEST_SIZE` | `usize` | `20` |  |
+| `BLOCK_SIZE` | `usize` | `64` |  |
+
+## Types
+
+### State
 
 ```mach
 pub rec State {
@@ -61,6 +63,8 @@ a running SHA-1 computation, made by `make` and finished by `final`
 | `buf` | `[64]u8` | input bytes waiting for a full block |
 | `buf_len` | `usize` | number of bytes held in buf |
 | `total` | `u64` | number of input bytes fed so far |
+
+## Functions
 
 ### make
 
@@ -101,8 +105,6 @@ finalize the hash and write the 20-byte digest
 | `s` | pointer to hash state |
 | `digest` | pointer to 20-byte output buffer |
 
-## Functions
-
 ### hash
 
 ```mach
@@ -116,11 +118,4 @@ compute the SHA-1 digest of a byte buffer in one call
 | `data` | pointer to input bytes |
 | `len` | number of bytes to hash |
 | `digest` | pointer to 20-byte output buffer |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `DIGEST_SIZE` | `usize` | `20` |  |
-| `BLOCK_SIZE` | `usize` | `64` |  |
 

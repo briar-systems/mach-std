@@ -11,11 +11,7 @@ Source: [`src/system/file_identity.mach`](../../../src/system/file_identity.mach
 | [`Access`](#access) | `def` | maximum access authorized while retaining identity, never a required upgrade |
 | [`Identity`](#identity) | `rec` | opaque to filesystem callers, native producers initialize every byte |
 
-| On `Access` | |
-| :--- | :--- |
-| [`METADATA_ONLY`](#access), [`READ_AUTHORIZED`](#access) | |
-
-| On `Identity` | |
+| Functions | |
 | :--- | :--- |
 | [`equal`](#equal) | compare two identities byte for byte |
 | [`lasting`](#lasting) | whether an identity names its file for as long as the file exists |
@@ -23,15 +19,24 @@ Source: [`src/system/file_identity.mach`](../../../src/system/file_identity.mach
 | [`decode`](#decode) | only the complete current representation is accepted |
 | [`native`](#native) | build an identity from a backend's volume and file numbers |
 
-| Constants | |
-| :--- | :--- |
-| [`LINUX_LOCAL`](#constants), [`DARWIN_LOCAL`](#constants), [`WINDOWS_LOCAL`](#constants), [`WASI_LOCAL`](#constants) | |
-| [`WINDOWS_ENTRY`](#constants) | a windows volume with no stable file id, such as fat or exfat: the volume serial and the 64-bit file index, which names the file's directory entry |
-| [`TEXT_CAPACITY`](#constants) | |
-
 ---
 
-## Access
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `METADATA_ONLY` | `Access` | `0` |  |
+| `READ_AUTHORIZED` | `Access` | `1` |  |
+| `LINUX_LOCAL` | `u8` | `1` |  |
+| `DARWIN_LOCAL` | `u8` | `2` |  |
+| `WINDOWS_LOCAL` | `u8` | `3` |  |
+| `WASI_LOCAL` | `u8` | `4` |  |
+| `WINDOWS_ENTRY` | `u8` | `5` | a windows volume with no stable file id, such as fat or exfat: the volume serial and the 64-bit file index, which names the file's directory entry |
+| `TEXT_CAPACITY` | `usize` | `83` |  |
+
+## Types
+
+### Access
 
 ```mach
 pub def Access: u8
@@ -39,12 +44,7 @@ pub def Access: u8
 
 maximum access authorized while retaining identity, never a required upgrade
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `METADATA_ONLY` | `0` |  |
-| `READ_AUTHORIZED` | `1` |  |
-
-## Identity
+### Identity
 
 ```mach
 pub rec Identity {
@@ -61,6 +61,8 @@ except for WINDOWS_LOCAL, whose file id is 128 bits
 | Field | Type | |
 | :--- | :--- | :--- |
 | `representation` | `[41]u8` | the 41 identity bytes |
+
+## Functions
 
 ### equal
 
@@ -140,15 +142,4 @@ build an identity from a backend's volume and file numbers
 | `volume` | volume or device number |
 | `file` | file number within the volume |
 | **returns** | the identity, every other byte zero |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `LINUX_LOCAL` | `u8` | `1` |  |
-| `DARWIN_LOCAL` | `u8` | `2` |  |
-| `WINDOWS_LOCAL` | `u8` | `3` |  |
-| `WASI_LOCAL` | `u8` | `4` |  |
-| `WINDOWS_ENTRY` | `u8` | `5` | a windows volume with no stable file id, such as fat or exfat: the volume serial and the 64-bit file index, which names the file's directory entry |
-| `TEXT_CAPACITY` | `usize` | `83` |  |
 
