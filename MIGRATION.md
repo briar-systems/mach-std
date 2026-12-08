@@ -166,11 +166,11 @@ Every spawn and exec, in `std.process.exec` and `std.system.os` alike, takes the
 ```toml
 [dep.json]
 git = "https://github.com/briar-systems/mach-json"
-ref = "branch/dev"
+version = "^0.1.1"
 
 [dep.toml]
 git = "https://github.com/briar-systems/mach-toml"
-ref = "branch/dev"
+version = "^0.1.0"
 ```
 
 | 9.x | 10.0.0 |
@@ -196,11 +196,11 @@ The SHA-2 and Keccak hashes leave std for the mach-crypto package, and the check
 ```toml
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
-ref = "branch/dev"
+version = "^0.30.1"
 
 [dep.deflate]
 git = "https://github.com/briar-systems/mach-deflate"
-ref = "branch/dev"
+version = "^0.1.1"
 ```
 
 | 9.x | 10.0.0 |
