@@ -33,6 +33,12 @@ $if (capability.HAS_IO_QUEUE && capability.HAS_PROCESS) {
         use native_os: std.system.os.windows;
         #[library("kernel32")]
         ext fun SetConsoleCtrlHandler(handler: usize, add: i32) i32;
+        #[library("kernel32")]
+        ext fun CreateEventW(attributes: ptr, manual: i32, initial: i32, name: ptr) isize;
+        #[library("kernel32")]
+        ext fun SetEvent(event: isize) i32;
+        #[library("kernel32")]
+        ext fun CloseHandle(handle: isize) i32;
     }
     $or {
         $error("std.process.events: unsupported target");
@@ -48,6 +54,8 @@ pub val CONSOLE_CLOSE: Kind = 1;
 pub val TERMINATE:     Kind = 2;
 pub val INTERRUPT:     Kind = 3;
 pub val RELOAD:        Kind = 4;
+# the terminal was resized, delivered only once watch_resize asks for it
+pub val RESIZE: Kind = 5;
 
 # one lifecycle event, as next drains it
 # ---
@@ -63,12 +71,14 @@ pub rec Event {
 # reload:        RELOAD is delivered
 # console_close: CONSOLE_CLOSE is delivered
 # service_stop:  SERVICE_STOP is delivered
+# resize:        RESIZE is delivered once watch_resize asks for it
 pub rec Capabilities {
     terminate:     bool;
     interrupt:     bool;
     reload:        bool;
     console_close: bool;
     service_stop:  bool;
+    resize:        bool;
 }
 
 # the process's one event source, filled by make or make_runtime
@@ -96,6 +106,10 @@ val BIT_CONSOLE_CLOSE: usize = 2;
 val BIT_TERMINATE:     usize = 4;
 val BIT_INTERRUPT:     usize = 8;
 val BIT_RELOAD:        usize = 16;
+val BIT_RESIZE:        usize = 32;
+
+# the posix signal a terminal resize raises, the same number on linux and darwin
+val SIGWINCH: usize = 28;
 
 # the signal handler reads and writes these, so they are words, whose atomics
 # take no lock on any target (std.sync.atomic)
@@ -106,6 +120,11 @@ var global_handlers:    usize = 0;
 var global_queue:       usize = 0;
 var global_owned_queue: os.IoQueue;
 var global_native:      [12]usize;
+# the action SIGWINCH had before watch_resize, and whether it is watched
+var global_resize_native: [4]usize;
+var global_resize:        usize = 0;
+# windows: the auto-reset event every event signals, the waitable a wait watches
+var global_wake_event: usize = 0;
 
 fun source_open(source: *Source) bool {
     if (source == nil || atomic.load_word(?global_state) != STATE_OPEN) { ret false; }
@@ -123,6 +142,7 @@ fun event_bit(code: i32) usize {
         if (code == 1)  { ret BIT_RELOAD; }
         if (code == 2)  { ret BIT_INTERRUPT; }
         if (code == 15) { ret BIT_TERMINATE; }
+        if (code == 28) { ret BIT_RESIZE; }
         ret 0;
     }
 }
@@ -137,6 +157,17 @@ fun publish_bit(bit: usize) bool {
     ret false;
 }
 
+# wake the configured wait queue, and on windows signal the waitable event
+fun wake_waiters() i64 {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        val event: usize = atomic.load_word(?global_wake_event);
+        if (event != 0) { SetEvent(event::isize); }
+    }
+    val queue: usize = atomic.load_word(?global_queue);
+    if (queue != 0) { ret os.io_queue_wake(queue::*os.IoQueue); }
+    ret 0;
+}
+
 # native handlers only publish bits and wake the configured wait queue
 fun native_event(code: i32) i32 {
     if (atomic.load_word(?global_state) != STATE_OPEN) { ret 0; }
@@ -147,10 +178,7 @@ fun native_event(code: i32) i32 {
     }
     val bit: usize = event_bit(code);
     if (bit != 0) {
-        if (publish_bit(bit)) {
-            val queue: usize = atomic.load_word(?global_queue);
-            if (queue != 0) { os.io_queue_wake(queue::*os.IoQueue); }
-        }
+        if (publish_bit(bit)) { wake_waiters(); }
     }
     atomic.fetch_sub_word(?global_handlers, 1);
     if (bit != 0) { ret 1; }
@@ -309,16 +337,121 @@ fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
     val generation: usize = atomic.fetch_add_word(?global_generation, 1) + 1;
     source.generation = generation;
     source.owns_queue = owned;
+    atomic.store_word(?global_resize, 0);
+    $if ($mach.build.sys == $mach.sys.windows) {
+        val event: isize = CreateEventW(nil, 0, 0, nil);
+        if (event == 0) {
+            atomic.store_word(?global_queue, 0);
+            ret windows.last_error();
+        }
+        atomic.store_word(?global_wake_event, event::usize);
+    }
     atomic.store_word(?global_state, STATE_OPEN);
     val installed: i64 = native_install();
     if (installed < 0) {
         atomic.store_word(?global_state, STATE_CLOSING);
         for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
         atomic.store_word(?global_queue, 0);
+        close_wake_event();
         atomic.store_word(?global_state, STATE_IDLE);
         ret installed;
     }
     ret 0;
+}
+
+# windows: close the waitable event, once no handler can signal it
+fun close_wake_event() {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        val event: usize = atomic.load_word(?global_wake_event);
+        atomic.store_word(?global_wake_event, 0);
+        if (event != 0) { CloseHandle(event::isize); }
+    }
+}
+
+# the action SIGWINCH takes while it is watched: the event handler, restarting what it
+# interrupts, since a resize is no reason for a read to fail
+fun resize_install() i64 {
+    $if ($mach.build.sys == $mach.sys.linux) {
+        var syscall_number: usize = 134;
+        var mask_index:     usize = 2;
+        var flags:          usize = 0x10000000;
+        var restorer:       usize = 0;
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            syscall_number = 13;
+            mask_index     = 3;
+            flags          = 0x10000000 | 0x04000000;
+            restorer       = linux_sigreturn::usize;
+        }
+        $or ($mach.build.arch == $mach.arch.aarch64) {
+            mask_index = 3;
+        }
+        var action: [4]usize;
+        action[0]          = native_event::usize;
+        action[1]          = flags;
+        action[2]          = restorer;
+        action[3]          = 0;
+        action[mask_index] = 1 << (SIGWINCH - 1);
+        ret linux.syscall4(syscall_number, SIGWINCH, (?action[0])::usize, (?global_resize_native[0])::usize, 8);
+    }
+    $or ($mach.build.sys == $mach.sys.darwin) {
+        # struct sigaction: the handler, then a 32-bit mask and 32-bit flags, SA_RESTART 2
+        var action: [2]usize;
+        action[0] = native_event::usize;
+        action[1] = (1 << (SIGWINCH - 1)) | (2 << 32);
+        if (libsystem.sigaction(SIGWINCH::i32, ?action[0], ?global_resize_native[0]) != 0) { ret libsystem.fail_errno(); }
+        ret 0;
+    }
+    $or {
+        ret 0;
+    }
+}
+
+fun resize_restore() i64 {
+    $if ($mach.build.sys == $mach.sys.linux) {
+        var syscall_number: usize = 134;
+        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 13; }
+        ret linux.syscall4(syscall_number, SIGWINCH, (?global_resize_native[0])::usize, 0, 8);
+    }
+    $or ($mach.build.sys == $mach.sys.darwin) {
+        if (libsystem.sigaction(SIGWINCH::i32, ?global_resize_native[0], nil) != 0) { ret libsystem.fail_errno(); }
+        ret 0;
+    }
+    $or {
+        ret 0;
+    }
+}
+
+# deliver RESIZE when the terminal is resized, from now until close. a source delivers it only
+# once asked, since a caller that ends on any event would otherwise end on a resize
+# ---
+# source: the open source
+# ret:    ok, also when already watched; CLOSED for a source that is not the open owner,
+#         UNSUPPORTED where capabilities says resize is not delivered, or the native failure
+pub fun watch_resize(source: *Source) err[io_error.Error] {
+    if (!source_open(source))                  { ret refusal(io_error.CLOSED, io_error.OP_CREATE); }
+    if (!capabilities().resize)                { ret refusal(io_error.UNSUPPORTED, io_error.OP_CREATE); }
+    if (atomic.load_word(?global_resize) != 0) { ret err[io_error.Error].ok{}; }
+    val installed: i64 = resize_install();
+    if (installed < 0) { ret failure(installed, io_error.OP_CREATE); }
+    atomic.store_word(?global_resize, 1);
+    ret err[io_error.Error].ok{};
+}
+
+# what a wait can watch beside its own objects to end when an event is pending: on posix the
+# source's wait queue, readable once an event wakes it, which `wait(source, 0)` harvests; on
+# windows an event signalled for each event and reset by the wait it ends
+# ---
+# source: the open source
+# ret:    the waitable, borrowed until close, or CLOSED for a source that is not the open owner
+pub fun waitable(source: *Source) res[os.Waitable, io_error.Error] {
+    if (!source_open(source)) { ret res[os.Waitable, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_WAIT)}; }
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret res[os.Waitable, io_error.Error].ok{os.Waitable{native: atomic.load_word(?global_wake_event)}};
+    }
+    $or {
+        val queue: *os.IoQueue = atomic.load_word(?global_queue)::*os.IoQueue;
+        ret res[os.Waitable, io_error.Error].ok{os.Waitable{native: queue.handle}};
+    }
 }
 
 fun failure(code: i64, operation: io_error.Operation) err[io_error.Error] {
@@ -407,13 +540,15 @@ pub fun make_runtime(source: *Source, runtime: *io_runtime.Runtime) err[io_error
 
 # which kinds of event this target delivers
 # ---
-# ret: reload on posix, console_close and service_stop on windows, terminate and interrupt on both
+# ret: reload and resize on posix, console_close and service_stop on windows, terminate and
+#      interrupt on both. a windows console reports a resize in its own input, which a
+#      terminal wait ends on
 pub fun capabilities() Capabilities {
     $if ($mach.build.sys == $mach.sys.windows) {
-        ret Capabilities{terminate: true, interrupt: true, reload: false, console_close: true, service_stop: true};
+        ret Capabilities{terminate: true, interrupt: true, reload: false, console_close: true, service_stop: true, resize: false};
     }
     $or {
-        ret Capabilities{terminate: true, interrupt: true, reload: true, console_close: false, service_stop: false};
+        ret Capabilities{terminate: true, interrupt: true, reload: true, console_close: false, service_stop: false, resize: true};
     }
 }
 
@@ -422,11 +557,8 @@ pub fun notify_service_stop(source: *Source) err[io_error.Error] {
     $if ($mach.build.sys == $mach.sys.windows) {
         if (!source_open(source)) { ret refusal(io_error.CLOSED, io_error.OP_WAKE); }
         if (publish_bit(BIT_SERVICE_STOP)) {
-            val queue: usize = atomic.load_word(?global_queue);
-            if (queue != 0) {
-                val woken: i64 = os.io_queue_wake(queue::*os.IoQueue);
-                if (woken < 0) { ret failure(woken, io_error.OP_WAKE); }
-            }
+            val woken: i64 = wake_waiters();
+            if (woken < 0) { ret failure(woken, io_error.OP_WAKE); }
         }
         ret err[io_error.Error].ok{};
     }
@@ -449,7 +581,7 @@ fun taken(kind: Kind) res[opt[Event], io_error.Error] {
     ret res[opt[Event], io_error.Error].ok{opt[Event].some{Event{kind: kind}}};
 }
 
-# events are coalesced by kind and drained in service-to-reload priority order
+# events are coalesced by kind and drained in service-to-resize priority order
 # ---
 # ret: the next pending event, absent when none is pending, or CLOSED for a
 #      source that is not the open owner
@@ -462,6 +594,7 @@ pub fun next(source: *Source) res[opt[Event], io_error.Error] {
     if (take_bit(BIT_TERMINATE))     { ret taken(TERMINATE); }
     if (take_bit(BIT_INTERRUPT))     { ret taken(INTERRUPT); }
     if (take_bit(BIT_RELOAD))        { ret taken(RELOAD); }
+    if (take_bit(BIT_RESIZE))        { ret taken(RESIZE); }
     ret res[opt[Event], io_error.Error].ok{opt[Event].none{}};
 }
 
@@ -515,9 +648,15 @@ pub fun close(source: *Source) err[io_error.Error] {
     if (!source_open(source)) { ret refusal(io_error.CLOSED, io_error.OP_CLOSE); }
     var expected: usize = STATE_OPEN;
     if (!atomic.cas_word(?global_state, ?expected, STATE_CLOSING)) { ret refusal(io_error.BUSY, io_error.OP_CLOSE); }
-    val restored: i64 = native_restore();
+    var restored: i64 = native_restore();
+    if (atomic.load_word(?global_resize) != 0) {
+        val unwatched: i64 = resize_restore();
+        if (unwatched < 0 && restored == 0) { restored = unwatched; }
+        atomic.store_word(?global_resize, 0);
+    }
     for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
     atomic.store_word(?global_queue, 0);
+    close_wake_event();
     atomic.store_word(?global_pending, 0);
     var queue_result: i64 = 0;
     if (source.owns_queue) { queue_result = os.io_queue_close(?global_owned_queue); }
@@ -665,6 +804,43 @@ test process_events__native_delivery_wakes_a_standalone_source {
     }
     if (!closed(?source)) { ret 7; }
     ret 0;
+}
+
+test process_events__resize_is_delivered_only_once_watched {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    var source: Source;
+    if (!ok_err(make(?source))) { ret 1; }
+    if (!waitable_ok(?source)) {
+        close(?source);
+        ret 2;
+    }
+    # unwatched, a resize is the default action's, ignored, and nothing is pending
+    if (native_raise(28) < 0 || waited_pending(?source, 0)) {
+        close(?source);
+        ret 3;
+    }
+    if (!ok_err(watch_resize(?source)) || !ok_err(watch_resize(?source))) {
+        close(?source);
+        ret 4;
+    }
+    if (native_raise(28) < 0 || !waited_pending(?source, -1)) {
+        close(?source);
+        ret 5;
+    }
+    if (!next_is(?source, RESIZE)) {
+        close(?source);
+        ret 6;
+    }
+    if (!closed(?source)) { ret 7; }
+    ret 0;
+}
+
+#[testing]
+fun waitable_ok(source: *Source) bool {
+    val res_waitable: res[os.Waitable, io_error.Error] = waitable(source);
+    ret sel res_waitable.ok;
 }
 
 test process_events__native_delivery_wakes_the_standard_runtime {
