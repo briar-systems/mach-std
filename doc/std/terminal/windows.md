@@ -22,7 +22,7 @@ backend cannot be built or tested on a non-windows host.
 
 Source: [`src/terminal/windows.mach`](../../../src/terminal/windows.mach)
 
-Uses types from [`std.terminal.error`](error.md).
+Uses types from [`std.system.os`](../system/os.md), [`std.terminal.error`](error.md).
 
 | Functions | |
 | :--- | :--- |
@@ -37,6 +37,7 @@ Uses types from [`std.terminal.error`](error.md).
 | [`poll_key`](#poll_key) | read one key-event record without blocking |
 | [`size`](#size) | the visible size of the console standard output writes to |
 | [`wait_input`](#wait_input) | wait until standard input has bytes to read, or the timeout passes |
+| [`wait_input_with`](#wait_input_with) | wait until standard input has bytes to read, `wake` is signalled, or the timeout passes, as wait_input waits |
 | [`read_input`](#read_input) | read the input bytes waiting on standard input without blocking |
 | [`write_output`](#write_output) | write every byte to standard output |
 | [`enable_vt_output`](#enable_vt_output) | turn on escape-sequence processing and utf-8 output on the standard output console |
@@ -190,13 +191,29 @@ pub fun wait_input(timeout_ms: i64) std.terminal.error.Ready
 wait until standard input has bytes to read, or the timeout passes
 
 the console signals its handle for every input event, so a wait woken by a
-key release, a focus change, a mouse move or a resize consumes those events
-and waits again for the rest of the timeout.
+key release, a focus change or a mouse move consumes those events and waits
+again for the rest of the timeout. a resize ends the wait, so the caller
+reads the new size.
 
 | Parameter | |
 | :--- | :--- |
 | `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
-| **returns** | true when input is ready, false when the wait timed out, or the native console failure |
+| **returns** | true when input is ready, false when the wait timed out or the console was resized, or the native console failure |
+
+### wait_input_with
+
+```mach
+pub fun wait_input_with(wake: std.system.os.Waitable, timeout_ms: i64) std.terminal.error.Ready
+```
+
+wait until standard input has bytes to read, `wake` is signalled, or the timeout passes, as
+wait_input waits
+
+| Parameter | |
+| :--- | :--- |
+| `wake` | a handle that ends the wait once signalled |
+| `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
+| **returns** | true when input is ready, false when the wait was woken, timed out or the console was resized, or the native console failure |
 
 ### read_input
 

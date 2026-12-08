@@ -12,6 +12,7 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | :--- | :--- | :--- |
 | [`Timespec`](#timespec) | `rec` | seconds and nanoseconds from a clock source |
 | [`IoVector`](#iovector) | `rec` | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
+| [`Waitable`](#waitable) | `rec` | a native object a wait can watch beside others: a descriptor polled for reading on posix, a handle a wait is signalled through on windows |
 | [`IoQueue`](#ioqueue) | `rec` | native wait queue state owned by the portable completion runtime |
 | [`ThreadBlock`](#threadblock) | `rec` | the per-thread block std installs for each thread it runs |
 | [`DirectoryEntry`](#directoryentry) | `rec` | the name is borrowed until the next cursor operation, including eof or failure |
@@ -110,6 +111,21 @@ and as wasi's ciovec
 | :--- | :--- | :--- |
 | `data` | `*u8` | start of the buffer |
 | `length` | `usize` | its size in bytes |
+
+### Waitable
+
+```mach
+pub rec Waitable {
+    native: usize;
+}
+```
+
+a native object a wait can watch beside others: a descriptor polled for reading on posix, a
+handle a wait is signalled through on windows
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `native` | `usize` | the descriptor or the handle |
 
 ### IoQueue
 

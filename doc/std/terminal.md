@@ -39,7 +39,7 @@ re-exported here.
 
 Source: [`src/terminal.mach`](../../src/terminal.mach)
 
-Uses types from [`std.terminal.error`](terminal/error.md).
+Uses types from [`std.system.os`](system/os.md), [`std.terminal.error`](terminal/error.md).
 
 | Functions | |
 | :--- | :--- |
@@ -49,6 +49,7 @@ Uses types from [`std.terminal.error`](terminal/error.md).
 | [`poll_key`](#poll_key) | read one key without blocking |
 | [`poll_key_decoded`](#poll_key_decoded) | poll_key, which already decodes arrows on windows |
 | [`wait_input`](#wait_input) | wait until input is ready to read, or the timeout passes |
+| [`wait_input_with`](#wait_input_with) | wait until input is ready to read, `wake` is ready, or the timeout passes, as wait_input waits |
 | [`read_input`](#read_input) | read the input bytes waiting without blocking |
 
 ---
@@ -128,6 +129,22 @@ the wait reads as a timeout.
 | :--- | :--- |
 | `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
 | **returns** | true when input is ready, false when the wait timed out, or the native refusal |
+
+### wait_input_with
+
+```mach
+pub fun wait_input_with(wake: std.system.os.Waitable, timeout_ms: i64) std.terminal.error.Ready
+```
+
+wait until input is ready to read, `wake` is ready, or the timeout passes, as wait_input
+waits. a caller watching more than the terminal, such as std.process.events.waitable, waits
+with no timeout and comes round when either is ready
+
+| Parameter | |
+| :--- | :--- |
+| `wake` | a descriptor polled for reading on posix, a handle on windows |
+| `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
+| **returns** | true when input is ready, false when the wait was woken or timed out, or the native refusal |
 
 ### read_input
 

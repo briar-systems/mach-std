@@ -754,6 +754,7 @@ it, otherwise the name of its kind
 | :--- | :--- | :--- | :--- |
 | `Timespec` | `rec` | [`std.system.os.shared.Timespec`](os/shared.md#timespec) | abstract types |
 | `IoQueue` | `rec` | [`std.system.os.shared.IoQueue`](os/shared.md#ioqueue) | native wait queue state owned by the portable completion runtime |
+| `Waitable` | `rec` | [`std.system.os.shared.Waitable`](os/shared.md#waitable) | a native object a wait can watch beside others: a descriptor polled for reading on posix, a handle a wait is signalled through on windows |
 | `NativePath` | `rec` | [`std.system.os.shared.NativePath`](os/shared.md#nativepath) | a whole path in native units, nul-terminated, as native_path gives it |
 | `IoVector` | `rec` | [`std.system.os.shared.IoVector`](os/shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
 | `stat_t` | `rec` | [`std.system.os.linux.shared.stat_t`](os/linux/shared.md#stat_t), [`std.system.os.darwin.shared.stat_t`](os/darwin/shared.md#stat_t), [`std.system.os.windows.shared.stat_t`](os/windows/shared.md#stat_t) or [`std.system.os.wasi.preview1.stat_t`](os/wasi/preview1.md#stat_t) | kernel ABI types |

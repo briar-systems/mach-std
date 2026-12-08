@@ -8,7 +8,7 @@ raw-mode state is process-global and is not thread-safe.
 
 Source: [`src/terminal/darwin.mach`](../../../src/terminal/darwin.mach)
 
-Uses types from [`std.terminal.error`](error.md).
+Uses types from [`std.system.os`](../system/os.md), [`std.terminal.error`](error.md).
 
 | Functions | |
 | :--- | :--- |
@@ -23,6 +23,7 @@ Uses types from [`std.terminal.error`](error.md).
 | [`stdout_is_terminal`](#stdout_is_terminal) | whether standard output is a terminal |
 | [`size`](#size) | the size of the terminal standard output writes to |
 | [`wait_input`](#wait_input) | wait until standard input has bytes to read, or the timeout passes |
+| [`wait_input_with`](#wait_input_with) | wait until standard input has bytes to read, `wake` is readable, or the timeout passes |
 | [`read_input`](#read_input) | read the input bytes waiting on standard input without blocking |
 | [`write_output`](#write_output) | write every byte to standard output, retrying short writes |
 | [`enable_vt_output`](#enable_vt_output) | turn on escape-sequence output: a unix terminal reads them already |
@@ -173,6 +174,23 @@ comes round and looks again.
 | :--- | :--- |
 | `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
 | **returns** | true when input is ready, false when the wait timed out, or the native refusal (EIO once the terminal has hung up) |
+
+### wait_input_with
+
+```mach
+pub fun wait_input_with(wake: std.system.os.Waitable, timeout_ms: i64) std.terminal.error.Ready
+```
+
+wait until standard input has bytes to read, `wake` is readable, or the timeout passes
+
+a wake and a signal read as a timeout, so the caller's loop comes round and
+looks again.
+
+| Parameter | |
+| :--- | :--- |
+| `wake` | a descriptor that ends the wait once readable |
+| `timeout_ms` | milliseconds to wait at most, 0 to only look, negative to wait without limit |
+| **returns** | true when input is ready, false when the wait was woken or timed out, or the native refusal |
 
 ### read_input
 
