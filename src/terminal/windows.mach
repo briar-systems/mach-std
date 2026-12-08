@@ -7,7 +7,13 @@
 # arrive as a distinct virtual-key code, so this backend decodes them in
 # poll_key and the parent's poll_key_decoded is a passthrough here.
 #
-# raw-mode state is a single process-global toggle and is not thread-safe. this
+# full raw mode reads the console as a byte stream instead: with
+# ENABLE_VIRTUAL_TERMINAL_INPUT the console encodes every key as the same utf-8
+# and escape sequences a unix terminal sends, read here as utf-16 key events and
+# converted by std.terminal.wide. output goes through WriteConsoleW from utf-8
+# the same way, after enable_vt_output turns on escape-sequence processing.
+#
+# raw-mode and vt state are process-global toggles and are not thread-safe. this
 # backend cannot be built or tested on a non-windows host.
 
 use std.types.bool.bool;
@@ -20,6 +26,8 @@ use std.types.size.usize;
 use io_error: std.io.error;
 use terr:     std.terminal.error;
 use std.terminal.key;
+use dims: std.terminal.size;
+use std.terminal.wide;
 
 $if ($mach.build.sys == $mach.sys.windows) {
     use std.system.os;
@@ -29,7 +37,8 @@ $or {
     $error("std.terminal.windows needs the windows target");
 }
 
-val STD_INPUT_HANDLE: u32 = (0 - 10)::i32::u32;
+val STD_INPUT_HANDLE:  u32 = (0 - 10)::i32::u32;
+val STD_OUTPUT_HANDLE: u32 = (0 - 11)::i32::u32;
 
 #[library("kernel32")]
 ext fun GetStdHandle(p0: u32) isize;
@@ -41,9 +50,42 @@ ext fun SetConsoleMode(p0: isize, p1: u32) i32;
 ext fun GetNumberOfConsoleInputEvents(p0: isize, p1: *u32) i32;
 #[library("kernel32")]
 ext fun ReadConsoleInputA(p0: isize, p1: *InputRecord, p2: u32, p3: *u32) i32;
+#[library("kernel32")]
+ext fun ReadConsoleInputW(p0: isize, p1: *InputRecordW, p2: u32, p3: *u32) i32;
+#[library("kernel32")]
+ext fun PeekConsoleInputW(p0: isize, p1: *InputRecordW, p2: u32, p3: *u32) i32;
+#[library("kernel32")]
+ext fun GetConsoleScreenBufferInfo(p0: isize, p1: *ScreenBufferInfo) i32;
+#[library("kernel32")]
+ext fun WaitForSingleObject(p0: isize, p1: u32) u32;
+#[library("kernel32")]
+ext fun WriteConsoleW(p0: isize, p1: *u16, p2: u32, p3: *u32, p4: ptr) i32;
+#[library("kernel32")]
+ext fun WriteFile(p0: isize, p1: *u8, p2: u32, p3: *u32, p4: ptr) i32;
+#[library("kernel32")]
+ext fun GetConsoleOutputCP() u32;
+#[library("kernel32")]
+ext fun SetConsoleOutputCP(p0: u32) i32;
+#[library("kernel32")]
+ext fun GetTickCount64() u64;
 
-val ENABLE_LINE_INPUT: u32 = 0x0002;
-val ENABLE_ECHO_INPUT: u32 = 0x0004;
+val ENABLE_PROCESSED_INPUT:        u32 = 0x0001;
+val ENABLE_LINE_INPUT:             u32 = 0x0002;
+val ENABLE_ECHO_INPUT:             u32 = 0x0004;
+val ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
+val ENABLE_PROCESSED_OUTPUT:            u32 = 0x0001;
+val ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+val CP_UTF8:      u32 = 65001;
+val INFINITE:     u32 = 0xFFFFFFFF;
+val WAIT_TIMEOUT: u32 = 0x00000102;
+val WAIT_FAILED:  u32 = 0xFFFFFFFF;
+val VK_MENU:      u16 = 0x12;
+
+val BATCH:   usize = 16; # input records read or peeked per console call
+val SPILL:   usize = 256; # bytes of converted input held for the next read
+val STAGING: usize = 512; # utf-16 units written per WriteConsoleW
 
 val KEY_EVENT: u16 = 0x0001;
 
@@ -72,15 +114,70 @@ rec InputRecord {
     key_event:  KeyEventRecord;
 }
 
+# Win32's KEY_EVENT_RECORD with the whole utf-16 unit of its char union
+rec KeyEventRecordW {
+    key_down:          i32; # BOOL
+    repeat_count:      u16;
+    virtual_key_code:  u16;
+    virtual_scan_code: u16;
+    unicode_char:      u16;
+    control_key_state: u32;
+}
+
+# Win32's INPUT_RECORD read through ReadConsoleInputW, the same 20 bytes
+rec InputRecordW {
+    event_type: u16;
+    _pad:       u16;
+    key_event:  KeyEventRecordW;
+}
+
+# Win32's CONSOLE_SCREEN_BUFFER_INFO: COORD, COORD, WORD, SMALL_RECT, COORD, 22 bytes
+rec ScreenBufferInfo {
+    size_x:     i16;
+    size_y:     i16;
+    cursor_x:   i16;
+    cursor_y:   i16;
+    attributes: u16;
+    left:       i16;
+    top:        i16;
+    right:      i16;
+    bottom:     i16;
+    max_x:      i16;
+    max_y:      i16;
+}
+
 var _handle:     isize = 0;
 var _saved_mode: u32   = 0;
 var _raw_active: bool  = false;
+
+var _out_handle:     isize = 0;
+var _saved_out_mode: u32   = 0;
+var _saved_cp:       u32   = 0;
+var _vt_active:      bool  = false;
+
+# converted input past what the last read had room for, and a high surrogate
+# a read ended on
+var _spill:     [SPILL]u8;
+var _spill_at:  usize = 0;
+var _spill_len: usize = 0;
+var _carry:     u16   = 0;
 
 fun handle() isize {
     if (_handle == 0) {
         _handle = GetStdHandle(STD_INPUT_HANDLE);
     }
     ret _handle;
+}
+
+fun out_handle() isize {
+    if (_out_handle == 0) {
+        _out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    }
+    ret _out_handle;
+}
+
+fun failure(op: io_error.Operation) terr.TermError {
+    ret terr.TermError.native{os.error(sys.last_error(), op)};
 }
 
 # whether raw mode is currently active
@@ -106,6 +203,22 @@ pub fun is_terminal(fd: usize) bool {
     ret GetConsoleMode(sys.native_handle(fd::isize::i32), ?mode) != 0;
 }
 
+# whether standard input is a console
+# ---
+# ret: the standard input handle's console mode can be read
+pub fun stdin_is_terminal() bool {
+    var mode: u32 = 0;
+    ret GetConsoleMode(handle(), ?mode) != 0;
+}
+
+# whether standard output is a console
+# ---
+# ret: the standard output handle's console mode can be read
+pub fun stdout_is_terminal() bool {
+    var mode: u32 = 0;
+    ret GetConsoleMode(out_handle(), ?mode) != 0;
+}
+
 # switch stdin into raw mode -- same semantics as terminal.linux.enable_raw:
 # no line buffering, no local echo. windows has no VMIN/VTIME equivalent;
 # non-blocking polling comes from checking GetNumberOfConsoleInputEvents before
@@ -113,16 +226,37 @@ pub fun is_terminal(fd: usize) bool {
 # ---
 # ret: ok, or the native refusal (EINVAL when stdin is not a console)
 pub fun enable_raw() terr.Operation {
+    ret enter_raw(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT, 0);
+}
+
+# switch stdin into full raw mode -- same semantics as
+# terminal.linux.enable_raw_full: the console stops handling ctrl-c itself and
+# encodes every key as utf-8 and escape sequences (ENABLE_VIRTUAL_TERMINAL_INPUT),
+# the byte stream read_input reads.
+# ---
+# ret: ok, or the native refusal: stdin is not a console, or a console too old
+#      for virtual-terminal input
+pub fun enable_raw_full() terr.Operation {
+    ret enter_raw(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT);
+}
+
+# save the input mode and apply a raw one
+# ---
+# clear: the mode bits to turn off
+# set:   the mode bits to turn on
+# ret:   ok, or the native refusal
+fun enter_raw(clear: u32, set: u32) terr.Operation {
     if (_raw_active) { ret terr.Operation.ok{}; }
 
     val h:   isize = handle();
     val got: i32   = GetConsoleMode(h, ?_saved_mode);
-    if (got == 0) { ret terr.Operation.err{terr.TermError.native{os.error(sys.last_error(), io_error.OP_OPTION)}}; }
+    if (got == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
 
-    val raw_mode: u32 = _saved_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
-    val set:      i32 = SetConsoleMode(h, raw_mode);
-    if (set == 0) { ret terr.Operation.err{terr.TermError.native{os.error(sys.last_error(), io_error.OP_OPTION)}}; }
+    val raw_mode: u32 = (_saved_mode & ~clear) | set;
+    if (SetConsoleMode(h, raw_mode) == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
 
+    _carry      = 0;
+    _spill_len  = 0;
     _raw_active = true;
     ret terr.Operation.ok{};
 }
@@ -179,6 +313,222 @@ pub fun poll_key() terr.Poll {
     ret nothing();
 }
 
+# the visible size of the console standard output writes to
+# ---
+# ret: the window's columns and rows, or the native refusal when stdout is not a console
+pub fun size() terr.Measured {
+    var info: ScreenBufferInfo;
+    if (GetConsoleScreenBufferInfo(out_handle(), ?info) == 0) { ret terr.Measured.err{failure(io_error.OP_OPTION)}; }
+    val cols: i32 = info.right::i32 - info.left::i32 + 1;
+    val rows: i32 = info.bottom::i32 - info.top::i32 + 1;
+    ret terr.Measured.ok{dims.Size{cols: cols::u16, rows: rows::u16}};
+}
+
+# whether an input record becomes bytes when read: a key press carrying a
+# char, or the char an alt-numpad code delivers on the release of alt
+# ---
+# ev:  the record
+# ret: it carries text
+fun is_text(ev: *InputRecordW) bool {
+    if (ev.event_type != KEY_EVENT || ev.key_event.unicode_char == 0) { ret false; }
+    ret ev.key_event.key_down != 0 || ev.key_event.virtual_key_code == VK_MENU;
+}
+
+# wait until standard input has bytes to read, or the timeout passes
+#
+# the console signals its handle for every input event, so a wait woken by a
+# key release, a focus change, a mouse move or a resize consumes those events
+# and waits again for the rest of the timeout.
+# ---
+# timeout_ms: milliseconds to wait at most, 0 to only look, negative to wait without limit
+# ret:        true when input is ready, false when the wait timed out, or the
+#             native console failure
+pub fun wait_input(timeout_ms: i64) terr.Ready {
+    if (_spill_len > 0) { ret terr.Ready.ok{true}; }
+
+    val h:     isize = handle();
+    val start: u64   = GetTickCount64();
+    for {
+        var wait: u32 = INFINITE;
+        if (timeout_ms >= 0) {
+            val spent: u64 = GetTickCount64() - start;
+            if (spent >= timeout_ms::u64) { wait = 0; }
+            or                            { wait = (timeout_ms::u64 - spent)::u32; }
+        }
+
+        val r: u32 = WaitForSingleObject(h, wait);
+        if (r == WAIT_FAILED)  { ret terr.Ready.err{failure(io_error.OP_WAIT)}; }
+        if (r == WAIT_TIMEOUT) { ret terr.Ready.ok{false}; }
+
+        var recs: [BATCH]InputRecordW;
+        var n:    u32 = 0;
+        if (PeekConsoleInputW(h, ?recs[0], BATCH::u32, ?n) == 0) { ret terr.Ready.err{failure(io_error.OP_WAIT)}; }
+        var i: u32 = 0;
+        for (i < n) {
+            if (is_text(?recs[i])) { ret terr.Ready.ok{true}; }
+            i = i + 1;
+        }
+
+        # nothing that reads as text: drop what was peeked and wait on
+        var got: u32 = 0;
+        if (n > 0 && ReadConsoleInputW(h, ?recs[0], n, ?got) == 0) { ret terr.Ready.err{failure(io_error.OP_WAIT)}; }
+        if (wait == 0)                                             { ret terr.Ready.ok{false}; }
+    }
+}
+
+# move converted bytes to the caller's buffer, holding what does not fit
+# ---
+# bytes: the converted bytes
+# n:     how many
+# buf:   the caller's buffer
+# cap:   its room
+# w:     bytes already in it, advanced
+fun emit(bytes: *u8, n: usize, buf: *u8, cap: usize, w: *usize) {
+    var i: usize = 0;
+    for (i < n) {
+        if (@w < cap) {
+            buf[@w] = bytes[i];
+            @w      = @w + 1;
+        }
+        or (_spill_at + _spill_len < SPILL) {
+            _spill[_spill_at + _spill_len] = bytes[i];
+            _spill_len                     = _spill_len + 1;
+        }
+        i = i + 1;
+    }
+}
+
+# read the input bytes waiting on standard input without blocking
+#
+# reads the console's key events as utf-16 and converts them to utf-8, so in
+# full raw mode the bytes are the ones a unix terminal sends. a key repeated
+# past the room in buf is held for the next read, up to a few hundred bytes.
+# ---
+# buf: receives the bytes
+# cap: the room in buf
+# ret: the bytes read, 0 when none were waiting, or the native console failure
+pub fun read_input(buf: *u8, cap: usize) terr.Transfer {
+    var w: usize = 0;
+    for (w < cap && _spill_len > 0) {
+        buf[w]     = _spill[_spill_at];
+        w          = w + 1;
+        _spill_at  = _spill_at + 1;
+        _spill_len = _spill_len - 1;
+    }
+    if (_spill_len == 0) { _spill_at = 0; }
+
+    val h: isize = handle();
+    for (w < cap) {
+        var pending: u32 = 0;
+        if (GetNumberOfConsoleInputEvents(h, ?pending) == 0) { ret terr.Transfer.err{failure(io_error.OP_READ)}; }
+        if (pending == 0)                                    { brk; }
+
+        var want: u32 = pending;
+        if (want > BATCH::u32) { want = BATCH::u32; }
+        var recs: [BATCH]InputRecordW;
+        var got:  u32 = 0;
+        if (ReadConsoleInputW(h, ?recs[0], want, ?got) == 0) { ret terr.Transfer.err{failure(io_error.OP_READ)}; }
+
+        var i: u32 = 0;
+        for (i < got) {
+            val ev: *InputRecordW = ?recs[i];
+            if (is_text(ev)) {
+                var bytes: [4]u8;
+                var times: u16 = ev.key_event.repeat_count;
+                if (times == 0) { times = 1; }
+                for (times > 0) {
+                    val n: usize = wide.to_utf8(?ev.key_event.unicode_char, 1, ?_carry, ?bytes[0]);
+                    emit(?bytes[0], n, buf, cap, ?w);
+                    times = times - 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    ret terr.Transfer.ok{w};
+}
+
+# write every byte to standard output
+#
+# a console takes the bytes as utf-8 converted to utf-16 for WriteConsoleW,
+# whatever its code page. anything else, a file or a pipe, takes them as they are.
+# ---
+# buf: the utf-8 bytes
+# n:   how many
+# ret: n, or the native write failure
+pub fun write_output(buf: *u8, n: usize) terr.Transfer {
+    val h:    isize = out_handle();
+    var mode: u32   = 0;
+    var done: usize = 0;
+    if (GetConsoleMode(h, ?mode) == 0) {
+        for (done < n) {
+            var chunk: usize = n - done;
+            if (chunk > 0x40000000) { chunk = 0x40000000; }
+            var wrote: u32 = 0;
+            if (WriteFile(h, ?buf[done], chunk::u32, ?wrote, nil) == 0) { ret terr.Transfer.err{failure(io_error.OP_WRITE)}; }
+            done = done + wrote::usize;
+        }
+        ret terr.Transfer.ok{n};
+    }
+
+    var units: [STAGING]u16;
+    for (done < n) {
+        var used:  usize = 0;
+        val count: usize = wide.from_utf8(?buf[done], n - done, ?units[0], STAGING, ?used);
+        var sent:  usize = 0;
+        for (sent < count) {
+            var wrote: u32 = 0;
+            if (WriteConsoleW(h, ?units[sent], (count - sent)::u32, ?wrote, nil) == 0) { ret terr.Transfer.err{failure(io_error.OP_WRITE)}; }
+            sent = sent + wrote::usize;
+        }
+        done = done + used;
+    }
+    ret terr.Transfer.ok{n};
+}
+
+# turn on escape-sequence processing and utf-8 output on the standard output console
+#
+# the mode and code page it replaced are restored by disable_vt_output, and
+# calling it twice is a no-op. a console that refuses
+# ENABLE_VIRTUAL_TERMINAL_PROCESSING predates windows 10 and cannot draw
+# escape sequences, so that refusal is the error.
+# ---
+# ret: ok, or the native refusal: stdout is not a console, or the console is too old
+pub fun enable_vt_output() terr.Operation {
+    if (_vt_active) { ret terr.Operation.ok{}; }
+
+    val h: isize = out_handle();
+    if (GetConsoleMode(h, ?_saved_out_mode) == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
+    val mode: u32 = _saved_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    if (SetConsoleMode(h, mode) == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
+
+    _saved_cp = GetConsoleOutputCP();
+    if (SetConsoleOutputCP(CP_UTF8) == 0) {
+        val e: terr.TermError = failure(io_error.OP_OPTION);
+        SetConsoleMode(h, _saved_out_mode);
+        ret terr.Operation.err{e};
+    }
+
+    _vt_active = true;
+    ret terr.Operation.ok{};
+}
+
+# restore the output mode and code page enable_vt_output replaced
+#
+# safe to call when enable_vt_output never ran (no-op).
+# ---
+# ret: ok, or the native refusal; vt output stays active after a refusal
+pub fun disable_vt_output() terr.Operation {
+    if (!_vt_active) { ret terr.Operation.ok{}; }
+
+    if (SetConsoleMode(out_handle(), _saved_out_mode) == 0)   { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
+    if (_saved_cp != 0 && SetConsoleOutputCP(_saved_cp) == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
+
+    _vt_active = false;
+    ret terr.Operation.ok{};
+}
+
 fun nothing() terr.Poll {
     ret terr.Poll.ok{opt[key.Key].none{}};
 }
@@ -188,7 +538,9 @@ fun waiting(k: key.Key) terr.Poll {
 }
 
 test input_record__layout {
-    if ($size_of(KeyEventRecord) != 16) { ret 1; }
-    if ($size_of(InputRecord) != 20)    { ret 2; }
+    if ($size_of(KeyEventRecord) != 16)                                                  { ret 1; }
+    if ($size_of(InputRecord) != 20)                                                     { ret 2; }
+    if ($size_of(InputRecordW) != 20 || $offset_of(KeyEventRecordW, unicode_char) != 10) { ret 3; }
+    if ($size_of(ScreenBufferInfo) != 22 || $offset_of(ScreenBufferInfo, left) != 10)    { ret 4; }
     ret 0;
 }
