@@ -1,6 +1,6 @@
 # Contributing
 
-Bug reports and feature requests are welcome as GitHub issues. To contribute code, fork the repository and open a pull request against `dev`.
+Bug reports and feature requests are welcome as GitHub issues. To contribute code, fork the repository and open a pull request against `main`. Pull requests squash merge, so the pull request title is the conventional commit.
 
 ## Versioning
 
@@ -12,7 +12,7 @@ The public API is every public declaration in the shipped modules under `src`. T
 - A compatible addition or public API deprecation increments the minor version.
 - A compatible bug fix increments the patch version.
 
-A published version's source and tag are immutable, and a release tag must match `mach.toml`. Each release documents the compiler and targets it supports. A change that invalidates an existing supported combination needs a major release. Version compatibility never silently moves an application's dependency pin.
+A published version's source and tag are immutable, and a release tag must sit on `main` and match `mach.toml`. Each release documents the compiler and targets it supports. A change that invalidates an existing supported combination needs a major release. Version compatibility never silently moves an application's dependency pin.
 
 ## Naming
 
