@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.6.0] - 2026-12-08
+
+### Added
+
+- `std.terminal` has the primitives a full-screen program needs, on one contract across linux, darwin and windows: `stdin_is_terminal` and `stdout_is_terminal`, `size` (the cell grid of the terminal stdout writes to), `wait_input` (a wait for input with a millisecond timeout) and `wait_input_with` (which also ends on an `os.Waitable`, and on a windows console resize), `read_input` (the waiting input as utf-8 with VT escape sequences, without blocking), `write_output` (every byte to stdout, through `WriteConsoleW` on a windows console), `enable_raw_full` (raw mode in which signal, flow-control and literal-next keys arrive as bytes) and `enable_vt_output` and `disable_vt_output` (escape-sequence processing and the utf-8 code page on a windows console, a no-op on unix). `std.terminal.wide` holds the utf-16 conversions (#1198).
+- `std.process.events` delivers a terminal resize once a caller asks with `watch_resize`, and `waitable` names what a wait can watch beside its own objects to end on a pending event, as `os.Waitable` (#1198).
+
+### Fixed
+
+- `is_terminal` on windows asks the console about the handle behind a descriptor, through the new `os.native_handle`, in place of std's descriptor index, which read every descriptor as not a terminal (#1198).
+
 ## [10.5.0] - 2026-12-01
 
 ### Added
