@@ -13,7 +13,9 @@ Source: [`src/types/size.mach`](../../../src/types/size.mach)
 
 ---
 
-## usize
+## Types
+
+### usize
 
 Declared by the first of these arms whose condition holds.
 
@@ -44,7 +46,7 @@ pub def usize: u64
 unsigned integer for an unknown pointer width
 default to 64-bit size
 
-## isize
+### isize
 
 Declared by the first of these arms whose condition holds.
 

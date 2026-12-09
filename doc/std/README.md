@@ -28,7 +28,7 @@ Version 10.5.0.
 | [`simd/`](simd/README.md) |  |
 | [`sync/`](sync/README.md) |  |
 | [`system/`](system/README.md) |  |
-| [`terminal/`](terminal/README.md) | terminal keyboard input: raw single-key polling for game loops |
+| [`terminal/`](terminal/README.md) | terminal control: raw mode, single-key polling, and the byte stream a full-screen program draws with |
 | [`text/`](text/README.md) |  |
 | [`types/`](types/README.md) |  |
 
@@ -46,5 +46,5 @@ Version 10.5.0.
 | [`print`](print.md) | formatted output to stdout/stderr |
 | [`rand`](rand.md) | pseudorandom number generation (xoshiro256**) |
 | [`runtime`](runtime.md) | program entrypoint contract |
-| [`terminal`](terminal.md) | terminal keyboard input: raw single-key polling for game loops |
+| [`terminal`](terminal.md) | terminal control: raw mode, single-key polling, and the byte stream a full-screen program draws with |
 

@@ -69,7 +69,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.hasher`](.
 | :--- | :--- | :--- |
 | [`ErrorKind`](#errorkind) | `def` | what went wrong |
 | [`Op`](#op) | `def` | which step failed, so a caller can say where without this module having to build a sentence |
-| [`Error`](#error-1) | `rec` | a publication failure |
+| [`Error`](#error) | `rec` | a publication failure |
 | [`EntryProbe`](#entryprobe) | `rec` | what a name under a root currently refers to |
 | [`Claim`](#claim) | `rec` | planned reservations remain owned by the session until its workers have joined |
 | [`Worker`](#worker) | `rec` | a worker's admission under a held lock, which keeps recovery and unlock refused |
@@ -86,30 +86,15 @@ Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.hasher`](.
 | [`Descent`](#descent) | `rec` | a root at the deepest existing ancestor of a path, and what was missing |
 | [`NativeDescent`](#nativedescent) | `rec` | a descent whose names are in native units |
 
-| On `ErrorKind` | |
+| Functions | |
 | :--- | :--- |
-| [`CONTAINMENT`](#errorkind) | a name was not a single path component, or a walk left the root |
-| [`PRECONDITION`](#errorkind) | the destination did not satisfy the precondition asked for at commit |
-| [`DURABILITY`](#errorkind) | a required durability level could not be achieved |
-| [`LOCK_HELD`](#errorkind) | the root is already claimed, by another process or by this one |
-| [`CONFLICT`](#errorkind) | the destination changed underneath in a way the operation cannot absorb |
-| [`REJECTED`](#errorkind) | a validator rejected the staged content |
-| [`INVALID`](#errorkind) | the caller misused the interface: a spent transaction, a nil argument |
-| [`MEMORY`](#errorkind) | an allocation failed |
-| [`IO`](#errorkind) | the operating system refused, and `code` carries the errno |
-| [`ENTROPY`](#errorkind) | entropy for a staging name was unavailable |
-| [`UNSUPPORTED`](#errorkind) | the backend cannot provide the requested contract |
-| [`error`](#error) | an error with no native code behind it |
-
-| On `Op` | |
-| :--- | :--- |
-| [`OP_ROOT_OPEN`](#op), [`OP_LOCK`](#op), [`OP_PREPARE`](#op), [`OP_VALIDATE`](#op), [`OP_COMMIT`](#op), [`OP_ABORT`](#op), [`OP_RECOVER`](#op), [`OP_REMOVE`](#op) | |
+| [`error`](#error-1) | an error with no native code behind it |
 | [`io_error`](#io_error) | the error for a native code an operating system call returned |
-
-| On `Error` | |
-| :--- | :--- |
 | [`error_message`](#error_message) | a stable description of the failure kind |
 | [`error_op_name`](#error_op_name) | a stable name for the step that failed |
+| [`identity_equal`](#identity_equal) | whether two identities name the same object |
+| [`identity_encode`](#identity_encode) | encode an identity as hex text |
+| [`identity_decode`](#identity_decode) | decode an identity from text identity_encode produced |
 | [`root_open`](#root_open) | open a publication root |
 | [`root_open_native`](#root_open_native) | root_open for a base and rel in native units, the walk done in them |
 | [`root_open_with_home`](#root_open_with_home) | open a publication root whose control files live under `home` |
@@ -118,23 +103,13 @@ Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.hasher`](.
 | [`root_open_child`](#root_open_child) | derive an independently owned root from a held directory capability the caller keeps parent alive and reserves leaf across derivation and use no ancestor pathname is reconstructed and a symlink leaf is refused a child of a homed root is homed at `home/leaf`, created when absent |
 | [`root_open_child_native`](#root_open_child_native) | root_open_child for a leaf in native units |
 | [`root_dnit`](#root_dnit) | release a publication root |
+| [`root_fd`](#root_fd) | the descriptor behind a root, for callers that must reach the operating system directly |
+| [`root_home_fd`](#root_home_fd) | the directory holding the root's lock sentinel, claims and backups: the root itself unless it was opened with a home |
 | [`root_identity`](#root_identity) | the identity of the root directory itself |
-| [`entry_identity`](#entry_identity) | identity is separate from presence and type, and may be unsupported |
-| [`entry_identity_native`](#entry_identity_native) | entry_identity for a leaf in native units |
-| [`entry_read_all`](#entry_read_all) | read a whole small file under a root into a caller-provided buffer |
-| [`entry_read_all_native`](#entry_read_all_native) | entry_read_all for a leaf in native units |
-| [`lock`](#lock) | an exclusive claim on a publication root |
-| [`unlock`](#unlock) | live borrowers and active recovery refuse release without closing anything |
-| [`recover`](#recover) | requires the supplied coordinator lock and no live claims or workers admission remains closed when any recovery or claims initialization step fails |
-| [`recover_native`](#recover_native) | recover for a leaf in native units, nil or empty to resolve no backup |
-
-| On `EntryProbe` | |
-| :--- | :--- |
 | [`entry_probe`](#entry_probe) | describe a name under a root |
 | [`entry_probe_native`](#entry_probe_native) | entry_probe for a leaf in native units |
-
-| On `Claim` | |
-| :--- | :--- |
+| [`entry_identity`](#entry_identity) | identity is separate from presence and type, and may be unsupported |
+| [`entry_identity_native`](#entry_identity_native) | entry_identity for a leaf in native units |
 | [`entry_rename`](#entry_rename) | both distinct reservations are borrowed before native effects begin |
 | [`entry_rename_alias`](#entry_rename_alias) | a native same-entry rename may preserve the existing on-disk spelling |
 | [`entry_rename_alias_native`](#entry_rename_alias_native) | entry_rename_alias for a spelling in native units |
@@ -142,43 +117,21 @@ Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.hasher`](.
 | [`entry_rmdir_if_empty`](#entry_rmdir_if_empty) | absent and nonempty directories remain successful cleanup no-ops |
 | [`root_remove_tree`](#root_remove_tree) | remove a tree under a root, by a path relative to it |
 | [`entry_make_dir`](#entry_make_dir) | create a directory under a root |
+| [`entry_read_all`](#entry_read_all) | read a whole small file under a root into a caller-provided buffer |
+| [`entry_read_all_native`](#entry_read_all_native) | entry_read_all for a leaf in native units |
+| [`coordinator_entry`](#coordinator_entry) | whether name is one of the root's coordinator entries, the lock sentinel or the claims directory |
+| [`lock`](#lock) | an exclusive claim on a publication root |
+| [`unlock`](#unlock) | live borrowers and active recovery refuse release without closing anything |
+| [`borrow_worker`](#borrow_worker) | admit a worker under a lock whose claims are initialized |
+| [`release_worker`](#release_worker) | end a worker's admission |
 | [`claim`](#claim-1) | reserves one complete destination spelling before workers or staging are admitted |
 | [`claim_native`](#claim_native) | claim for a leaf in native units, reserved by those units in the claims directory |
 | [`claim_leaf`](#claim_leaf) | borrowed until successful alias rename or release, stable during active use |
 | [`claim_leaf_native`](#claim_leaf_native) | claim_leaf in native units, never nil for a live claim |
 | [`claim_dnit`](#claim_dnit) | release refuses copied owners and active borrowers without changing their claim |
-
-| On `Worker` | |
-| :--- | :--- |
-| [`borrow_worker`](#borrow_worker) | admit a worker under a lock whose claims are initialized |
-| [`release_worker`](#release_worker) | end a worker's admission |
-
-| On `Durability` | |
-| :--- | :--- |
-| [`DUR_NONE`](#durability) | order nothing; the destination appears when the operating system gets to it |
-| [`DUR_FILE`](#durability) | flush the content, so a destination that survives a crash is complete |
-| [`DUR_FULL`](#durability) | also flush the directory, so the destination's existence survives a crash |
-
-| On `DurabilityRequest` | |
-| :--- | :--- |
 | [`durability_none`](#durability_none) | a request for no barriers |
 | [`durability_file`](#durability_file) | a request for file content barriers |
 | [`durability_full`](#durability_full) | a request for content barriers and a parent directory flush after rename |
-
-| On `Precondition` | |
-| :--- | :--- |
-| [`PRE_REPLACE`](#precondition) | replace without retaining or comparing an existing destination |
-| [`PRE_SAME_OBJECT`](#precondition) | retain the prior object, or require continued absence when initially absent |
-| [`PRE_ABSENT`](#precondition) | the destination must not exist |
-
-| On `EntryKind` | |
-| :--- | :--- |
-| [`ENTRY_FILE`](#entrykind) | a single regular file, written through a writer |
-| [`ENTRY_DIR`](#entrykind) | a single empty directory |
-| [`ENTRY_SUBTREE`](#entrykind) | a directory and everything beneath it, built privately and moved in whole |
-
-| On `Transaction` | |
-| :--- | :--- |
 | [`transaction_len`](#transaction_len) | the size of what a transaction stages |
 | [`transaction_kind`](#transaction_kind) | what a transaction publishes |
 | [`transaction_prior_identity`](#transaction_prior_identity) | the identity the destination had when prepare ran |
@@ -191,56 +144,65 @@ Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.hasher`](.
 | [`commit_with_backup`](#commit_with_backup) | consume a prepared file while retaining its original for a caller-owned journal requires same-object preparation, including initial absence, and a distinct absent backup claim under the same lock |
 | [`commit`](#commit) | consumes the prepared transaction using its preparation-time policy a failure after rename reports an error without claiming publication rolled back |
 | [`abort`](#abort) | discard the staged content without publishing it |
-| [`prepare_subtree`](#prepare_subtree) | prepare a subtree publication |
-| [`prepare_dir`](#prepare_dir) | prepare an empty directory publication |
-| [`commit_replacing_owned`](#commit_replacing_owned) | consumes even invalid replacement requests and never recovers a live session the destination may be temporarily absent between the backup and publication renames |
-| [`commit_replacing_owned_native`](#commit_replacing_owned_native) | commit_replacing_owned with an owns callback that takes each path relative to the target in native units, joined with `/`, so a tree holding a name with no UTF-8 spelling can be replaced |
-
-| On `Entry` | |
-| :--- | :--- |
 | [`entry_file`](#entry_file) | an inventory item for a regular file |
 | [`entry_dir`](#entry_dir) | an inventory item for a directory |
 | [`entry_file_native`](#entry_file_native) | entry_file for a canonical path in native units, borrowed until the inventory is released |
 | [`entry_dir_native`](#entry_dir_native) | entry_dir for a canonical path in native units, borrowed until the inventory is released |
-
-| On `Inventory` | |
-| :--- | :--- |
 | [`inventory_init`](#inventory_init) | an empty inventory |
 | [`inventory_dnit`](#inventory_dnit) | release an inventory and the native paths it converted |
 | [`inventory_push`](#inventory_push) | add an item, refusing a path that is not canonical or that repeats one already added |
-
-| On `Descent` | |
-| :--- | :--- |
+| [`prepare_subtree`](#prepare_subtree) | prepare a subtree publication |
+| [`prepare_dir`](#prepare_dir) | prepare an empty directory publication |
+| [`commit_replacing_owned`](#commit_replacing_owned) | consumes even invalid replacement requests and never recovers a live session the destination may be temporarily absent between the backup and publication renames |
+| [`commit_replacing_owned_native`](#commit_replacing_owned_native) | commit_replacing_owned with an owns callback that takes each path relative to the target in native units, joined with `/`, so a tree holding a name with no UTF-8 spelling can be replaced |
+| [`recover`](#recover) | requires the supplied coordinator lock and no live claims or workers admission remains closed when any recovery or claims initialization step fails |
+| [`recover_native`](#recover_native) | recover for a leaf in native units, nil or empty to resolve no backup |
 | [`descend`](#descend) | find where an existing tree stops along `rel` |
-| [`descent_dnit`](#descent_dnit) | release a descent and everything it allocated |
-
-| On `NativeDescent` | |
-| :--- | :--- |
 | [`descend_native`](#descend_native) | descend for a base and rel in native units, the walk done in them |
+| [`descent_dnit`](#descent_dnit) | release a descent and everything it allocated |
 | [`native_descent_dnit`](#native_descent_dnit) | release a native descent and everything it allocated |
-
-| Functions | |
-| :--- | :--- |
-| [`identity_equal`](#identity_equal) | whether two identities name the same object |
-| [`identity_encode`](#identity_encode) | encode an identity as hex text |
-| [`identity_decode`](#identity_decode) | decode an identity from text identity_encode produced |
-| [`root_fd`](#root_fd) | the descriptor behind a root, for callers that must reach the operating system directly |
-| [`root_home_fd`](#root_home_fd) | the directory holding the root's lock sentinel, claims and backups: the root itself unless it was opened with a home |
-| [`coordinator_entry`](#coordinator_entry) | whether name is one of the root's coordinator entries, the lock sentinel or the claims directory |
-
-| Constants | |
-| :--- | :--- |
-| [`IDENTITY_TEXT_CAPACITY`](#constants) | the buffer size identity_encode needs for an encoded identity |
-| [`LOCK_LEAF`](#constants) | the sentinel file a root lock is taken on |
-| [`STAGING_TAG`](#constants) | the prefix on every entry this module creates while a transaction is in flight |
-
-| Forwards | |
-| :--- | :--- |
-| [`Identity`](#identity), [`METADATA_ONLY`](#metadata_only), [`READ_AUTHORIZED`](#read_authorized), [`Root`](#root), [`Lock`](#lock-1) | |
 
 ---
 
-## ErrorKind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `CONTAINMENT` | `ErrorKind` | `1` | a name was not a single path component, or a walk left the root |
+| `PRECONDITION` | `ErrorKind` | `2` | the destination did not satisfy the precondition asked for at commit |
+| `DURABILITY` | `ErrorKind` | `3` | a required durability level could not be achieved |
+| `LOCK_HELD` | `ErrorKind` | `4` | the root is already claimed, by another process or by this one |
+| `CONFLICT` | `ErrorKind` | `5` | the destination changed underneath in a way the operation cannot absorb |
+| `REJECTED` | `ErrorKind` | `6` | a validator rejected the staged content |
+| `INVALID` | `ErrorKind` | `7` | the caller misused the interface: a spent transaction, a nil argument |
+| `MEMORY` | `ErrorKind` | `8` | an allocation failed |
+| `IO` | `ErrorKind` | `9` | the operating system refused, and `code` carries the errno |
+| `ENTROPY` | `ErrorKind` | `10` | entropy for a staging name was unavailable |
+| `UNSUPPORTED` | `ErrorKind` | `11` | the backend cannot provide the requested contract |
+| `OP_ROOT_OPEN` | `Op` | `0` |  |
+| `OP_LOCK` | `Op` | `1` |  |
+| `OP_PREPARE` | `Op` | `2` |  |
+| `OP_VALIDATE` | `Op` | `3` |  |
+| `OP_COMMIT` | `Op` | `4` |  |
+| `OP_ABORT` | `Op` | `5` |  |
+| `OP_RECOVER` | `Op` | `6` |  |
+| `OP_REMOVE` | `Op` | `7` |  |
+| `IDENTITY_TEXT_CAPACITY` | `usize` | `identities.TEXT_CAPACITY` | the buffer size identity_encode needs for an encoded identity |
+| `LOCK_LEAF` | `str` | `".mach-txn-lock"` | the sentinel file a root lock is taken on |
+| `DUR_NONE` | `Durability` | `0` | order nothing; the destination appears when the operating system gets to it |
+| `DUR_FILE` | `Durability` | `1` | flush the content, so a destination that survives a crash is complete |
+| `DUR_FULL` | `Durability` | `2` | also flush the directory, so the destination's existence survives a crash |
+| `PRE_REPLACE` | `Precondition` | `0` | replace without retaining or comparing an existing destination |
+| `PRE_SAME_OBJECT` | `Precondition` | `1` | retain the prior object, or require continued absence when initially absent |
+| `PRE_ABSENT` | `Precondition` | `2` | the destination must not exist |
+| `ENTRY_FILE` | `EntryKind` | `0` | a single regular file, written through a writer |
+| `ENTRY_DIR` | `EntryKind` | `1` | a single empty directory |
+| `ENTRY_SUBTREE` | `EntryKind` | `2` | a directory and everything beneath it, built privately and moved in whole |
+| `STAGING_TAG` | `str` | `".machtxn."` | the prefix on every entry this module creates while a transaction is in flight |
+
+## Types
+
+### ErrorKind
 
 ```mach
 pub def ErrorKind: u8
@@ -249,35 +211,7 @@ pub def ErrorKind: u8
 what went wrong. the set is closed: every failure this module reports is one
 of these, and no variant carries a message the caller has to parse.
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `CONTAINMENT` | `1` | a name was not a single path component, or a walk left the root |
-| `PRECONDITION` | `2` | the destination did not satisfy the precondition asked for at commit |
-| `DURABILITY` | `3` | a required durability level could not be achieved |
-| `LOCK_HELD` | `4` | the root is already claimed, by another process or by this one |
-| `CONFLICT` | `5` | the destination changed underneath in a way the operation cannot absorb |
-| `REJECTED` | `6` | a validator rejected the staged content |
-| `INVALID` | `7` | the caller misused the interface: a spent transaction, a nil argument |
-| `MEMORY` | `8` | an allocation failed |
-| `IO` | `9` | the operating system refused, and `code` carries the errno |
-| `ENTROPY` | `10` | entropy for a staging name was unavailable |
-| `UNSUPPORTED` | `11` | the backend cannot provide the requested contract |
-
-### error
-
-```mach
-pub fun error(kind: ErrorKind, op: Op) Error
-```
-
-an error with no native code behind it
-
-| Parameter | |
-| :--- | :--- |
-| `kind` | what went wrong |
-| `op` | the step that failed |
-| **returns** | the error, with code and cleanup_code 0 |
-
-## Op
+### Op
 
 ```mach
 pub def Op: u8
@@ -286,32 +220,7 @@ pub def Op: u8
 which step failed, so a caller can say where without this module having to
 build a sentence.
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `OP_ROOT_OPEN` | `0` |  |
-| `OP_LOCK` | `1` |  |
-| `OP_PREPARE` | `2` |  |
-| `OP_VALIDATE` | `3` |  |
-| `OP_COMMIT` | `4` |  |
-| `OP_ABORT` | `5` |  |
-| `OP_RECOVER` | `6` |  |
-| `OP_REMOVE` | `7` |  |
-
-### io_error
-
-```mach
-pub fun io_error(op: Op, code: i64) Error
-```
-
-the error for a native code an operating system call returned
-
-| Parameter | |
-| :--- | :--- |
-| `op` | the step that failed |
-| `code` | the negative native code |
-| **returns** | UNSUPPORTED when the code is classified unsupported, IO otherwise, keeping code |
-
-## Error
+### Error
 
 ```mach
 pub rec Error {
@@ -332,6 +241,283 @@ a publication failure
 | `op` | `Op` | the step that failed |
 | `code` | `i64` | the native code behind it, 0 when none |
 | `cleanup_code` | `i64` | the first independent cleanup failure, 0 when none |
+
+### EntryProbe
+
+```mach
+pub rec EntryProbe {
+    present:      bool;
+    is_regular:   bool;
+    is_directory: bool;
+}
+```
+
+what a name under a root currently refers to
+
+probing through the root's descriptor rather than through a path is what
+makes the answer trustworthy: it describes an entry in the directory the
+capability was granted over, and cannot be redirected by an ancestor that
+changed since.
+
+### Claim
+
+```mach
+pub rec Claim {
+    address:     usize;
+    owner:       *Lock;
+    leaf:        str;
+    name:        *Unit;
+    alloc:       *std.allocator.Allocator;
+    reservation: std.filesystem.transaction.ownership.Borrow;
+    gate:        std.sync.mutex.Mutex;
+    active:      bool;
+    closing:     bool;
+}
+```
+
+planned reservations remain owned by the session until its workers have joined
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `leaf` | `str` | the reserved name spelled in UTF-8, nil when it has no UTF-8 spelling |
+| `name` | `*Unit` | the reserved name in native units |
+
+### Worker
+
+```mach
+pub rec Worker {
+    admission: std.filesystem.transaction.ownership.Borrow;
+}
+```
+
+a worker's admission under a held lock, which keeps recovery and unlock refused
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `admission` | `std.filesystem.transaction.ownership.Borrow` | the lock borrow the worker holds until release_worker |
+
+### Durability
+
+```mach
+pub def Durability: u8
+```
+
+how much of a publication must reach stable storage before commit reports
+success
+
+### DurabilityRequest
+
+```mach
+pub rec DurabilityRequest {
+    level: Durability;
+    # when true a failed barrier fails its preparation or commit step
+    required: bool;
+}
+```
+
+the durability preparation asks for
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `level` | `Durability` | the barriers to run |
+| `required` | `bool` | whether a failed barrier is an error |
+
+### Precondition
+
+```mach
+pub def Precondition: u8
+```
+
+what the destination must look like at commit for the publication to be
+allowed to land
+
+### PrepareOptions
+
+```mach
+pub rec PrepareOptions {
+    precondition: Precondition;
+    # omitted fields retain the zero-valued metadata-only access contract
+    prior_access: std.system.file_identity.Access;
+    # file-only final permission mode, independent of the process umask
+    # false keeps ordinary creation permissions, unsupported backends refuse true
+    exact_mode: bool;
+    durability: DurabilityRequest;
+}
+```
+
+selected before any destination observation or staging work
+
+### EntryKind
+
+```mach
+pub def EntryKind: u8
+```
+
+what a transaction publishes
+
+### Transaction
+
+```mach
+pub rec Transaction {
+    address:         usize;
+    state:           u8;
+    destination:     *Claim;
+    dirfd:           usize;
+    homefd:          usize;
+    leaf:            *Unit;
+    staging_name:    str;
+    staging:         std.system.os.NativePath;
+    staging_fd:      usize;
+    prior_fd:        usize;
+    kind:            EntryKind;
+    had_prior:       bool;
+    prior:           Identity;
+    len:             usize;
+    alloc:           *std.allocator.Allocator;
+    options:         PrepareOptions;
+    content_flushed: bool;
+}
+```
+
+one publication in flight
+
+created in final storage and consumed by commit or abort
+the original staging descriptor remains owned for validation and observations
+leaf is the destination claim's native name. staging_name is the staging
+entry's name, and staging the same name in native units
+
+### Outcome
+
+```mach
+pub rec Outcome {
+    committed: bool;
+    # the durability that was reached, which may be less than was requested
+    achieved: Durability;
+    # true when less was reached than was requested and the request allowed it
+    shortfall: bool;
+}
+```
+
+what a commit actually achieved
+
+### BackupOutcome
+
+```mach
+pub rec BackupOutcome {
+    consumed:        bool;
+    prior_moved:     bool;
+    published:       bool;
+    achieved:        Durability;
+    shortfall:       bool;
+    failure:         err[Error];
+    cleanup_failure: err[Error];
+    # owned by the caller with the transaction allocator, nil after successful cleanup
+    staging_residue: str;
+}
+```
+
+exact effects of a caller-journaled file publication, including failure
+
+### Entry
+
+```mach
+pub rec Entry {
+    rel:    str;
+    kind:   EntryKind;
+    data:   *u8;
+    len:    usize;
+    mode:   i32;
+    native: std.system.os.NativePath;
+}
+```
+
+one item in a subtree about to be published
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `rel` | `str` | canonical path relative to the subtree root, in UTF-8, or nil for an entry named in native units |
+| `native` | `std.system.os.NativePath` | the same path in native units. entry_file_native and entry_dir_native borrow it, inventory_push converts rel into it once, and inventory_dnit releases it |
+
+### Inventory
+
+```mach
+pub rec Inventory {
+    entries: Vector[Entry];
+}
+```
+
+the complete contents of a subtree to publish
+
+collected up front so the whole shape is known before anything is written,
+which is what lets a subtree be built privately and moved into place in one
+step rather than appearing a file at a time.
+
+### Descent
+
+```mach
+pub rec Descent {
+    # a capability over the deepest directory that already exists
+    root: Root;
+    # the first component under `root` that does not exist, a single component
+    first_missing: str;
+    # the rest of the requested path below `first_missing`, possibly empty
+    remainder: str;
+}
+```
+
+a root at the deepest existing ancestor of a path, and what was missing
+
+publishing `a/b/c` when `a` does not exist yet must create `a`, `a/b` and
+`a/b/c` together: a reader must never see a half-built `a`. `descend` finds
+where the existing tree stops, so the caller can stage the entire missing
+chain privately and publish it with one rename of `first_missing`.
+
+### NativeDescent
+
+```mach
+pub rec NativeDescent {
+    root:          Root;
+    first_missing: *Unit;
+    remainder:     *Unit;
+}
+```
+
+a descent whose names are in native units
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `first_missing` | `*Unit` | the first missing component under root, one component |
+| `remainder` | `*Unit` | the rest of the requested path below it, or nil |
+
+## Functions
+
+### error
+
+```mach
+pub fun error(kind: ErrorKind, op: Op) Error
+```
+
+an error with no native code behind it
+
+| Parameter | |
+| :--- | :--- |
+| `kind` | what went wrong |
+| `op` | the step that failed |
+| **returns** | the error, with code and cleanup_code 0 |
+
+### io_error
+
+```mach
+pub fun io_error(op: Op, code: i64) Error
+```
+
+the error for a native code an operating system call returned
+
+| Parameter | |
+| :--- | :--- |
+| `op` | the step that failed |
+| `code` | the negative native code |
+| **returns** | UNSUPPORTED when the code is classified unsupported, IO otherwise, keeping code |
 
 ### error_message
 
@@ -362,6 +548,49 @@ a stable name for the step that failed
 | :--- | :--- |
 | `e` | the error to describe |
 | **returns** | a non-empty name for `e.op` |
+
+### identity_equal
+
+```mach
+pub fun identity_equal(a: Identity, b: Identity) bool
+```
+
+whether two identities name the same object
+
+| Parameter | |
+| :--- | :--- |
+| `a` | one identity |
+| `b` | the other |
+| **returns** | true when both are valid and equal, false when either is malformed |
+
+### identity_encode
+
+```mach
+pub fun identity_encode(value: Identity, out: *u8, capacity: usize) bool
+```
+
+encode an identity as hex text
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the identity |
+| `out` | destination buffer |
+| `capacity` | its size in bytes, at least IDENTITY_TEXT_CAPACITY |
+| **returns** | false for a nil out, a short buffer or a malformed identity, leaving out untouched |
+
+### identity_decode
+
+```mach
+pub fun identity_decode(text: str, out: *Identity) bool
+```
+
+decode an identity from text identity_encode produced
+
+| Parameter | |
+| :--- | :--- |
+| `text` | the encoded identity |
+| `out` | receives the identity |
+| **returns** | false for text that is not one complete valid identity, leaving out untouched |
 
 ### root_open
 
@@ -454,6 +683,24 @@ release a publication root
 idempotent: a second call is a no-op, so a caller may release on every exit
 path without tracking whether it already did.
 
+### root_fd
+
+```mach
+pub fun root_fd(r: *Root) usize
+```
+
+the descriptor behind a root, for callers that must reach the operating
+system directly. the root retains ownership; do not close it.
+
+### root_home_fd
+
+```mach
+pub fun root_home_fd(r: *Root) usize
+```
+
+the directory holding the root's lock sentinel, claims and backups: the
+root itself unless it was opened with a home. the root retains ownership.
+
 ### root_identity
 
 ```mach
@@ -461,107 +708,6 @@ pub fun root_identity(r: *Root) res[Identity, Error]
 ```
 
 the identity of the root directory itself
-
-### entry_identity
-
-```mach
-pub fun entry_identity(r: *Root, leaf: str) res[opt[Identity], Error]
-```
-
-identity is separate from presence and type, and may be unsupported
-
-### entry_identity_native
-
-```mach
-pub fun entry_identity_native(r: *Root, leaf: *Unit) res[opt[Identity], Error]
-```
-
-entry_identity for a leaf in native units
-
-### entry_read_all
-
-```mach
-pub fun entry_read_all(r: *Root, leaf: str, out: *u8,
-    out_cap: usize) res[opt[usize], Error]
-```
-
-read a whole small file under a root into a caller-provided buffer
-
-for the fixed-size records a caller keeps beside its own data, where the
-expected size is known and anything larger is corruption rather than a file
-to grow a buffer for. the leaf is never followed: a symlink is refused with
-CONTAINMENT, and anything else that is not a regular file with INVALID.
-
-| Parameter | |
-| :--- | :--- |
-| `out` | destination buffer |
-| `out_cap` | its capacity; a file larger than this is refused, not truncated |
-| **returns** | the byte count, or none when the file does not exist |
-
-### entry_read_all_native
-
-```mach
-pub fun entry_read_all_native(r: *Root, leaf: *Unit, out: *u8,
-    out_cap: usize) res[opt[usize], Error]
-```
-
-entry_read_all for a leaf in native units
-
-### lock
-
-```mach
-pub fun lock(out: *Lock, r: *Root) err[Error]
-```
-
-an exclusive claim on a publication root
-
-while held, no other process can take the same claim. the operating system
-releases it when this process exits, whether it exits cleanly, is killed, or
-crashes, so a claim can never outlive its holder and be mistaken for a live
-writer.
-acquire without waiting, keeping the root alive until unlock
-
-### unlock
-
-```mach
-pub fun unlock(held: *Lock) err[Error]
-```
-
-live borrowers and active recovery refuse release without closing anything
-
-### recover
-
-```mach
-pub fun recover(alloc: *std.allocator.Allocator, held: *Lock, leaf: str) res[usize, Error]
-```
-
-requires the supplied coordinator lock and no live claims or workers
-admission remains closed when any recovery or claims initialization step fails
-
-### recover_native
-
-```mach
-pub fun recover_native(alloc: *std.allocator.Allocator, held: *Lock, leaf: *Unit) res[usize, Error]
-```
-
-recover for a leaf in native units, nil or empty to resolve no backup
-
-## EntryProbe
-
-```mach
-pub rec EntryProbe {
-    present:      bool;
-    is_regular:   bool;
-    is_directory: bool;
-}
-```
-
-what a name under a root currently refers to
-
-probing through the root's descriptor rather than through a path is what
-makes the answer trustworthy: it describes an entry in the directory the
-capability was granted over, and cannot be redirected by an ancestor that
-changed since.
 
 ### entry_probe
 
@@ -589,28 +735,21 @@ pub fun entry_probe_native(r: *Root, leaf: *Unit) res[EntryProbe, Error]
 
 entry_probe for a leaf in native units
 
-## Claim
+### entry_identity
 
 ```mach
-pub rec Claim {
-    address:     usize;
-    owner:       *Lock;
-    leaf:        str;
-    name:        *Unit;
-    alloc:       *std.allocator.Allocator;
-    reservation: std.filesystem.transaction.ownership.Borrow;
-    gate:        std.sync.mutex.Mutex;
-    active:      bool;
-    closing:     bool;
-}
+pub fun entry_identity(r: *Root, leaf: str) res[opt[Identity], Error]
 ```
 
-planned reservations remain owned by the session until its workers have joined
+identity is separate from presence and type, and may be unsupported
 
-| Field | Type | |
-| :--- | :--- | :--- |
-| `leaf` | `str` | the reserved name spelled in UTF-8, nil when it has no UTF-8 spelling |
-| `name` | `*Unit` | the reserved name in native units |
+### entry_identity_native
+
+```mach
+pub fun entry_identity_native(r: *Root, leaf: *Unit) res[opt[Identity], Error]
+```
+
+entry_identity for a leaf in native units
 
 ### entry_rename
 
@@ -703,6 +842,97 @@ create a directory under a root
 | :--- | :--- |
 | **returns** | true when this call created it, false when it already existed |
 
+### entry_read_all
+
+```mach
+pub fun entry_read_all(r: *Root, leaf: str, out: *u8,
+    out_cap: usize) res[opt[usize], Error]
+```
+
+read a whole small file under a root into a caller-provided buffer
+
+for the fixed-size records a caller keeps beside its own data, where the
+expected size is known and anything larger is corruption rather than a file
+to grow a buffer for. the leaf is never followed: a symlink is refused with
+CONTAINMENT, and anything else that is not a regular file with INVALID.
+
+| Parameter | |
+| :--- | :--- |
+| `out` | destination buffer |
+| `out_cap` | its capacity; a file larger than this is refused, not truncated |
+| **returns** | the byte count, or none when the file does not exist |
+
+### entry_read_all_native
+
+```mach
+pub fun entry_read_all_native(r: *Root, leaf: *Unit, out: *u8,
+    out_cap: usize) res[opt[usize], Error]
+```
+
+entry_read_all for a leaf in native units
+
+### coordinator_entry
+
+```mach
+pub fun coordinator_entry(name: str) bool
+```
+
+whether name is one of the root's coordinator entries, the lock sentinel or the claims directory
+
+| Parameter | |
+| :--- | :--- |
+| `name` | a leaf name |
+| **returns** | true for LOCK_LEAF or the claims directory name |
+
+### lock
+
+```mach
+pub fun lock(out: *Lock, r: *Root) err[Error]
+```
+
+an exclusive claim on a publication root
+
+while held, no other process can take the same claim. the operating system
+releases it when this process exits, whether it exits cleanly, is killed, or
+crashes, so a claim can never outlive its holder and be mistaken for a live
+writer.
+acquire without waiting, keeping the root alive until unlock
+
+### unlock
+
+```mach
+pub fun unlock(held: *Lock) err[Error]
+```
+
+live borrowers and active recovery refuse release without closing anything
+
+### borrow_worker
+
+```mach
+pub fun borrow_worker(out: *Worker, held: *Lock) err[Error]
+```
+
+admit a worker under a lock whose claims are initialized
+
+| Parameter | |
+| :--- | :--- |
+| `out` | the worker to fill, at its final address |
+| `held` | the lock |
+| **returns** | ok, or INVALID when the lock is not admitting |
+
+### release_worker
+
+```mach
+pub fun release_worker(worker: *Worker) err[Error]
+```
+
+end a worker's admission
+
+| Parameter | |
+| :--- | :--- |
+| `worker` | the admitted worker |
+| **returns** | ok, INVALID for a nil, copied or released worker |
+
 ### claim
 
 ```mach
@@ -745,79 +975,6 @@ pub fun claim_dnit(destination: *Claim) err[Error]
 
 release refuses copied owners and active borrowers without changing their claim
 
-## Worker
-
-```mach
-pub rec Worker {
-    admission: std.filesystem.transaction.ownership.Borrow;
-}
-```
-
-a worker's admission under a held lock, which keeps recovery and unlock refused
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `admission` | `std.filesystem.transaction.ownership.Borrow` | the lock borrow the worker holds until release_worker |
-
-### borrow_worker
-
-```mach
-pub fun borrow_worker(out: *Worker, held: *Lock) err[Error]
-```
-
-admit a worker under a lock whose claims are initialized
-
-| Parameter | |
-| :--- | :--- |
-| `out` | the worker to fill, at its final address |
-| `held` | the lock |
-| **returns** | ok, or INVALID when the lock is not admitting |
-
-### release_worker
-
-```mach
-pub fun release_worker(worker: *Worker) err[Error]
-```
-
-end a worker's admission
-
-| Parameter | |
-| :--- | :--- |
-| `worker` | the admitted worker |
-| **returns** | ok, INVALID for a nil, copied or released worker |
-
-## Durability
-
-```mach
-pub def Durability: u8
-```
-
-how much of a publication must reach stable storage before commit reports
-success
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `DUR_NONE` | `0` | order nothing; the destination appears when the operating system gets to it |
-| `DUR_FILE` | `1` | flush the content, so a destination that survives a crash is complete |
-| `DUR_FULL` | `2` | also flush the directory, so the destination's existence survives a crash |
-
-## DurabilityRequest
-
-```mach
-pub rec DurabilityRequest {
-    level: Durability;
-    # when true a failed barrier fails its preparation or commit step
-    required: bool;
-}
-```
-
-the durability preparation asks for
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `level` | `Durability` | the barriers to run |
-| `required` | `bool` | whether a failed barrier is an error |
-
 ### durability_none
 
 ```mach
@@ -855,82 +1012,6 @@ a request for content barriers and a parent directory flush after rename
 | :--- | :--- |
 | `required` | whether a failed barrier is an error |
 | **returns** | the DUR_FULL request |
-
-## Precondition
-
-```mach
-pub def Precondition: u8
-```
-
-what the destination must look like at commit for the publication to be
-allowed to land
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `PRE_REPLACE` | `0` | replace without retaining or comparing an existing destination |
-| `PRE_SAME_OBJECT` | `1` | retain the prior object, or require continued absence when initially absent |
-| `PRE_ABSENT` | `2` | the destination must not exist |
-
-## PrepareOptions
-
-```mach
-pub rec PrepareOptions {
-    precondition: Precondition;
-    # omitted fields retain the zero-valued metadata-only access contract
-    prior_access: std.system.file_identity.Access;
-    # file-only final permission mode, independent of the process umask
-    # false keeps ordinary creation permissions, unsupported backends refuse true
-    exact_mode: bool;
-    durability: DurabilityRequest;
-}
-```
-
-selected before any destination observation or staging work
-
-## EntryKind
-
-```mach
-pub def EntryKind: u8
-```
-
-what a transaction publishes
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ENTRY_FILE` | `0` | a single regular file, written through a writer |
-| `ENTRY_DIR` | `1` | a single empty directory |
-| `ENTRY_SUBTREE` | `2` | a directory and everything beneath it, built privately and moved in whole |
-
-## Transaction
-
-```mach
-pub rec Transaction {
-    address:         usize;
-    state:           u8;
-    destination:     *Claim;
-    dirfd:           usize;
-    homefd:          usize;
-    leaf:            *Unit;
-    staging_name:    str;
-    staging:         std.system.os.NativePath;
-    staging_fd:      usize;
-    prior_fd:        usize;
-    kind:            EntryKind;
-    had_prior:       bool;
-    prior:           Identity;
-    len:             usize;
-    alloc:           *std.allocator.Allocator;
-    options:         PrepareOptions;
-    content_flushed: bool;
-}
-```
-
-one publication in flight
-
-created in final storage and consumed by commit or abort
-the original staging descriptor remains owned for validation and observations
-leaf is the destination claim's native name. staging_name is the staging
-entry's name, and staging the same name in native units
 
 ### transaction_len
 
@@ -1102,6 +1183,90 @@ the destination is never touched. the transaction is spent afterwards.
 | :--- | :--- |
 | **returns** | none on success; an error means residue may remain, which a later `recover` will remove |
 
+### entry_file
+
+```mach
+pub fun entry_file(rel: str, data: *u8, len: usize, mode: i32) Entry
+```
+
+an inventory item for a regular file
+
+| Parameter | |
+| :--- | :--- |
+| `rel` | canonical path relative to the subtree root, in UTF-8 |
+| `data` | the file's content, borrowed until prepare_subtree returns |
+| `len` | its length in bytes |
+| `mode` | permission bits for the file |
+| **returns** | the entry, its native path converted by inventory_push |
+
+### entry_dir
+
+```mach
+pub fun entry_dir(rel: str, mode: i32) Entry
+```
+
+an inventory item for a directory
+
+| Parameter | |
+| :--- | :--- |
+| `rel` | canonical path relative to the subtree root, in UTF-8 |
+| `mode` | permission bits for the directory |
+| **returns** | the entry, its native path converted by inventory_push |
+
+### entry_file_native
+
+```mach
+pub fun entry_file_native(rel: *Unit, data: *u8, len: usize, mode: i32) Entry
+```
+
+entry_file for a canonical path in native units, borrowed until the
+inventory is released
+
+### entry_dir_native
+
+```mach
+pub fun entry_dir_native(rel: *Unit, mode: i32) Entry
+```
+
+entry_dir for a canonical path in native units, borrowed until the
+inventory is released
+
+### inventory_init
+
+```mach
+pub fun inventory_init(alloc: *std.allocator.Allocator) Inventory
+```
+
+an empty inventory
+
+| Parameter | |
+| :--- | :--- |
+| `alloc` | allocator for its entries, released by inventory_dnit |
+| **returns** | the inventory |
+
+### inventory_dnit
+
+```mach
+pub fun inventory_dnit(inv: *Inventory) err[std.allocator.Error]
+```
+
+release an inventory and the native paths it converted
+
+| Parameter | |
+| :--- | :--- |
+| `inv` | the inventory |
+| **returns** | ok, or the allocator's failure releasing the entries |
+
+### inventory_push
+
+```mach
+pub fun inventory_push(inv: *Inventory, e: Entry) err[Error]
+```
+
+add an item, refusing a path that is not canonical or that repeats one
+already added. a UTF-8 path is converted here, once, so every path in the
+inventory is held and compared in native units
+
 ### prepare_subtree
 
 ```mach
@@ -1161,175 +1326,22 @@ commit_replacing_owned with an owns callback that takes each path relative to
 the target in native units, joined with `/`, so a tree holding a name with no
 UTF-8 spelling can be replaced
 
-## Outcome
+### recover
 
 ```mach
-pub rec Outcome {
-    committed: bool;
-    # the durability that was reached, which may be less than was requested
-    achieved: Durability;
-    # true when less was reached than was requested and the request allowed it
-    shortfall: bool;
-}
+pub fun recover(alloc: *std.allocator.Allocator, held: *Lock, leaf: str) res[usize, Error]
 ```
 
-what a commit actually achieved
+requires the supplied coordinator lock and no live claims or workers
+admission remains closed when any recovery or claims initialization step fails
 
-## BackupOutcome
+### recover_native
 
 ```mach
-pub rec BackupOutcome {
-    consumed:        bool;
-    prior_moved:     bool;
-    published:       bool;
-    achieved:        Durability;
-    shortfall:       bool;
-    failure:         err[Error];
-    cleanup_failure: err[Error];
-    # owned by the caller with the transaction allocator, nil after successful cleanup
-    staging_residue: str;
-}
+pub fun recover_native(alloc: *std.allocator.Allocator, held: *Lock, leaf: *Unit) res[usize, Error]
 ```
 
-exact effects of a caller-journaled file publication, including failure
-
-## Entry
-
-```mach
-pub rec Entry {
-    rel:    str;
-    kind:   EntryKind;
-    data:   *u8;
-    len:    usize;
-    mode:   i32;
-    native: std.system.os.NativePath;
-}
-```
-
-one item in a subtree about to be published
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `rel` | `str` | canonical path relative to the subtree root, in UTF-8, or nil for an entry named in native units |
-| `native` | `std.system.os.NativePath` | the same path in native units. entry_file_native and entry_dir_native borrow it, inventory_push converts rel into it once, and inventory_dnit releases it |
-
-### entry_file
-
-```mach
-pub fun entry_file(rel: str, data: *u8, len: usize, mode: i32) Entry
-```
-
-an inventory item for a regular file
-
-| Parameter | |
-| :--- | :--- |
-| `rel` | canonical path relative to the subtree root, in UTF-8 |
-| `data` | the file's content, borrowed until prepare_subtree returns |
-| `len` | its length in bytes |
-| `mode` | permission bits for the file |
-| **returns** | the entry, its native path converted by inventory_push |
-
-### entry_dir
-
-```mach
-pub fun entry_dir(rel: str, mode: i32) Entry
-```
-
-an inventory item for a directory
-
-| Parameter | |
-| :--- | :--- |
-| `rel` | canonical path relative to the subtree root, in UTF-8 |
-| `mode` | permission bits for the directory |
-| **returns** | the entry, its native path converted by inventory_push |
-
-### entry_file_native
-
-```mach
-pub fun entry_file_native(rel: *Unit, data: *u8, len: usize, mode: i32) Entry
-```
-
-entry_file for a canonical path in native units, borrowed until the
-inventory is released
-
-### entry_dir_native
-
-```mach
-pub fun entry_dir_native(rel: *Unit, mode: i32) Entry
-```
-
-entry_dir for a canonical path in native units, borrowed until the
-inventory is released
-
-## Inventory
-
-```mach
-pub rec Inventory {
-    entries: Vector[Entry];
-}
-```
-
-the complete contents of a subtree to publish
-
-collected up front so the whole shape is known before anything is written,
-which is what lets a subtree be built privately and moved into place in one
-step rather than appearing a file at a time.
-
-### inventory_init
-
-```mach
-pub fun inventory_init(alloc: *std.allocator.Allocator) Inventory
-```
-
-an empty inventory
-
-| Parameter | |
-| :--- | :--- |
-| `alloc` | allocator for its entries, released by inventory_dnit |
-| **returns** | the inventory |
-
-### inventory_dnit
-
-```mach
-pub fun inventory_dnit(inv: *Inventory) err[std.allocator.Error]
-```
-
-release an inventory and the native paths it converted
-
-| Parameter | |
-| :--- | :--- |
-| `inv` | the inventory |
-| **returns** | ok, or the allocator's failure releasing the entries |
-
-### inventory_push
-
-```mach
-pub fun inventory_push(inv: *Inventory, e: Entry) err[Error]
-```
-
-add an item, refusing a path that is not canonical or that repeats one
-already added. a UTF-8 path is converted here, once, so every path in the
-inventory is held and compared in native units
-
-## Descent
-
-```mach
-pub rec Descent {
-    # a capability over the deepest directory that already exists
-    root: Root;
-    # the first component under `root` that does not exist, a single component
-    first_missing: str;
-    # the rest of the requested path below `first_missing`, possibly empty
-    remainder: str;
-}
-```
-
-a root at the deepest existing ancestor of a path, and what was missing
-
-publishing `a/b/c` when `a` does not exist yet must create `a`, `a/b` and
-`a/b/c` together: a reader must never see a half-built `a`. `descend` finds
-where the existing tree stops, so the caller can stage the entire missing
-chain privately and publish it with one rename of `first_missing`.
+recover for a leaf in native units, nil or empty to resolve no backup
 
 ### descend
 
@@ -1349,31 +1361,6 @@ checked without following symlinks, exactly as `root_open` does.
 | `rel` | canonical relative path beneath `base` |
 | **returns** | true when out owns the first missing location, false when all of rel exists failure retains the primary cause and first cleanup error, with no new descent |
 
-### descent_dnit
-
-```mach
-pub fun descent_dnit(alloc: *std.allocator.Allocator, d: *Descent) err[Error]
-```
-
-release a descent and everything it allocated
-
-## NativeDescent
-
-```mach
-pub rec NativeDescent {
-    root:          Root;
-    first_missing: *Unit;
-    remainder:     *Unit;
-}
-```
-
-a descent whose names are in native units
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `first_missing` | `*Unit` | the first missing component under root, one component |
-| `remainder` | `*Unit` | the rest of the requested path below it, or nil |
-
 ### descend_native
 
 ```mach
@@ -1381,6 +1368,14 @@ pub fun descend_native(out: *NativeDescent, alloc: *std.allocator.Allocator, bas
 ```
 
 descend for a base and rel in native units, the walk done in them
+
+### descent_dnit
+
+```mach
+pub fun descent_dnit(alloc: *std.allocator.Allocator, d: *Descent) err[Error]
+```
+
+release a descent and everything it allocated
 
 ### native_descent_dnit
 
@@ -1390,163 +1385,13 @@ pub fun native_descent_dnit(alloc: *std.allocator.Allocator, d: *NativeDescent) 
 
 release a native descent and everything it allocated
 
-## Functions
-
-### identity_equal
-
-```mach
-pub fun identity_equal(a: Identity, b: Identity) bool
-```
-
-whether two identities name the same object
-
-| Parameter | |
-| :--- | :--- |
-| `a` | one identity |
-| `b` | the other |
-| **returns** | true when both are valid and equal, false when either is malformed |
-
-### identity_encode
-
-```mach
-pub fun identity_encode(value: Identity, out: *u8, capacity: usize) bool
-```
-
-encode an identity as hex text
-
-| Parameter | |
-| :--- | :--- |
-| `value` | the identity |
-| `out` | destination buffer |
-| `capacity` | its size in bytes, at least IDENTITY_TEXT_CAPACITY |
-| **returns** | false for a nil out, a short buffer or a malformed identity, leaving out untouched |
-
-### identity_decode
-
-```mach
-pub fun identity_decode(text: str, out: *Identity) bool
-```
-
-decode an identity from text identity_encode produced
-
-| Parameter | |
-| :--- | :--- |
-| `text` | the encoded identity |
-| `out` | receives the identity |
-| **returns** | false for text that is not one complete valid identity, leaving out untouched |
-
-### root_fd
-
-```mach
-pub fun root_fd(r: *Root) usize
-```
-
-the descriptor behind a root, for callers that must reach the operating
-system directly. the root retains ownership; do not close it.
-
-### root_home_fd
-
-```mach
-pub fun root_home_fd(r: *Root) usize
-```
-
-the directory holding the root's lock sentinel, claims and backups: the
-root itself unless it was opened with a home. the root retains ownership.
-
-### coordinator_entry
-
-```mach
-pub fun coordinator_entry(name: str) bool
-```
-
-whether name is one of the root's coordinator entries, the lock sentinel or the claims directory
-
-| Parameter | |
-| :--- | :--- |
-| `name` | a leaf name |
-| **returns** | true for LOCK_LEAF or the claims directory name |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `IDENTITY_TEXT_CAPACITY` | `usize` | `identities.TEXT_CAPACITY` | the buffer size identity_encode needs for an encoded identity |
-| `LOCK_LEAF` | `str` | `".mach-txn-lock"` | the sentinel file a root lock is taken on |
-| `STAGING_TAG` | `str` | `".machtxn."` | the prefix on every entry this module creates while a transaction is in flight |
-
 ## Forwards
 
-### Identity
-
-Forwards [`std.system.file_identity.Identity`](../system/file_identity.md#identity).
-
-```mach
-pub rec Identity {
-    representation: [41]u8;
-}
-```
-
-opaque to filesystem callers, native producers initialize every byte
-
-byte 0 is the backend, bytes 1 to 16 are zero, bytes 17 to 24 hold the
-volume and 25 to 32 the file number, little-endian. bytes 33 to 40 are zero
-except for WINDOWS_LOCAL, whose file id is 128 bits
-
-### METADATA_ONLY
-
-Forwards [`std.system.file_identity.METADATA_ONLY`](../system/file_identity.md#access).
-
-```mach
-pub val METADATA_ONLY:   Access = 0
-```
-
-### READ_AUTHORIZED
-
-Forwards [`std.system.file_identity.READ_AUTHORIZED`](../system/file_identity.md#access).
-
-```mach
-pub val READ_AUTHORIZED: Access = 1
-```
-
-### Root
-
-Forwards [`std.filesystem.transaction.ownership.Root`](transaction/ownership.md#root), only where `capability.HAS_FILES && capability.HAS_PAGES && capability.HAS_THREADS`.
-
-```mach
-pub rec Root {
-    dirfd: usize;
-    # the control directory holding the lock sentinel, claims and backups:
-    # os.INVALID_HANDLE when the root directory is its own home, closed at destruction
-    # only when derivation opened it
-    home_fd:    usize;
-    home_owned: bool;
-    address:    usize;
-    gate:       std.sync.mutex.Mutex;
-    claimed:    bool;
-}
-```
-
-initialized owners stay at their original address until destruction
-
-### Lock
-
-Forwards [`std.filesystem.transaction.ownership.Lock`](transaction/ownership.md#lock), only where `capability.HAS_FILES && capability.HAS_PAGES && capability.HAS_THREADS`.
-
-```mach
-pub rec Lock {
-    fd:          usize;
-    claims_fd:   usize;
-    address:     usize;
-    root:        *Root;
-    gate:        std.sync.mutex.Mutex;
-    borrowers:   usize;
-    initialized: bool;
-    recovering:  bool;
-    closing:     bool;
-}
-```
-
-the exclusive claim on a root, held through a locked sentinel file
-
-an acquired lock stays at its original address until it is released
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Identity` | `rec` | [`std.system.file_identity.Identity`](../system/file_identity.md#identity) | opaque to filesystem callers, native producers initialize every byte |
+| `METADATA_ONLY` | `val` | [`std.system.file_identity.METADATA_ONLY`](../system/file_identity.md#constants) |  |
+| `READ_AUTHORIZED` | `val` | [`std.system.file_identity.READ_AUTHORIZED`](../system/file_identity.md#constants) |  |
+| `Root` | `rec` | [`std.filesystem.transaction.ownership.Root`](transaction/ownership.md#root) | initialized owners stay at their original address until destruction |
+| `Lock` | `rec` | [`std.filesystem.transaction.ownership.Lock`](transaction/ownership.md#lock) | the exclusive claim on a root, held through a locked sentinel file |
 

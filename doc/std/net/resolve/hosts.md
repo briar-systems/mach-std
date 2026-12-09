@@ -12,14 +12,16 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 | :--- | :--- | :--- |
 | [`Lookup`](#lookup) | `rec` | one in-progress hosts lookup accumulating matches in file order |
 
-| On `Lookup` | |
+| Functions | |
 | :--- | :--- |
 | [`scan_line`](#scan_line) | fold one hosts line into the lookup |
 | [`collect`](#collect) | collect every hosts-file address for the lookup's hostname, in file order |
 
 ---
 
-## Lookup
+## Types
+
+### Lookup
 
 ```mach
 pub rec Lookup {
@@ -44,6 +46,8 @@ one in-progress hosts lookup accumulating matches in file order
 | `count` | `usize` | matches written so far |
 | `canonical` | `*u8` | first name of the first matching line, nul-terminated; empty until a line matches. nil to skip collection |
 | `canonical_capacity` | `usize` | bytes available at canonical |
+
+## Functions
 
 ### scan_line
 

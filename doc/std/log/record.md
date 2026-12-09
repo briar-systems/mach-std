@@ -16,7 +16,7 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | [`NowFun`](#nowfun) | `def` | a clock source samples the current time or reports why it could not |
 | [`ClockError`](#clockerror) | `tag` | every way a sample can fail |
 | [`Sample`](#sample) | `def` | the outcome of one sample, normalized to the clock's precision |
-| [`Clock`](#clock-1) | `rec` | the clock context is borrowed and must outlive every logger using it |
+| [`Clock`](#clock) | `rec` | the clock context is borrowed and must outlive every logger using it |
 | [`FieldKind`](#fieldkind) | `def` |  |
 | [`Bytes`](#bytes) | `rec` | a borrowed run of bytes |
 | [`Field`](#field) | `rec` | keys and borrowed string or byte values must outlive record encoding |
@@ -26,37 +26,13 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | [`EncodeStatus`](#encodestatus) | `tag` | the outcome of one encoding |
 | [`Encoded`](#encoded) | `rec` | len is the bytes emitted; required is the full record's size whenever the record was valid enough to measure, zero otherwise |
 
-| On `Level` | |
+| Functions | |
 | :--- | :--- |
-| [`DEBUG`](#level), [`INFO`](#level), [`WARN`](#level), [`ERROR`](#level), [`OFF`](#level) | |
-| [`level_name`](#level_name) | the name a level renders as in a record |
-
-| On `Precision` | |
-| :--- | :--- |
-| [`PRECISION_SECONDS`](#precision), [`PRECISION_MILLIS`](#precision), [`PRECISION_MICROS`](#precision), [`PRECISION_NANOS`](#precision) | |
 | [`system_clock`](#system_clock) | a clock reading the system time, with no context |
-| [`record_at`](#record_at) | build a record stamped with a given time, truncated to the precision |
-
-| On `ClockOwnership` | |
-| :--- | :--- |
-| [`CLOCK_CONTEXT_NONE`](#clockownership), [`CLOCK_CONTEXT_BORROWED`](#clockownership) | |
-
-| On `NowFun` | |
-| :--- | :--- |
-| [`clock`](#clock) | a clock over a caller's source, borrowing its context |
-
-| On `Clock` | |
-| :--- | :--- |
+| [`clock`](#clock-1) | a clock over a caller's source, borrowing its context |
 | [`clock_valid`](#clock_valid) | tell whether a clock can be sampled |
 | [`clock_now`](#clock_now) | sample the clock; a failed clock is never zero time |
-
-| On `FieldKind` | |
-| :--- | :--- |
-| [`FIELD_I64`](#fieldkind), [`FIELD_U64`](#fieldkind), [`FIELD_BOOL`](#fieldkind), [`FIELD_BYTES`](#fieldkind), [`FIELD_STRING`](#fieldkind), [`FIELD_ERROR`](#fieldkind) | |
-| [`FIELD_TEXT`](#fieldkind) | length-delimited text, rendered and escaped like FIELD_STRING |
-
-| On `Field` | |
-| :--- | :--- |
+| [`record_at`](#record_at) | build a record stamped with a given time, truncated to the precision |
 | [`field_i64`](#field_i64) | a field carrying a signed integer |
 | [`field_u64`](#field_u64) | a field carrying an unsigned integer |
 | [`field_bool`](#field_bool) | a field carrying a boolean |
@@ -64,60 +40,218 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | [`field_string`](#field_string) | a field carrying a terminated string, rendered quoted |
 | [`field_text`](#field_text) | borrowed text with an explicit length, for a view that carries no terminator |
 | [`field_error`](#field_error) | a field carrying an io error |
-
-| On `Record` | |
-| :--- | :--- |
+| [`level_name`](#level_name) | the name a level renders as in a record |
 | [`encode`](#encode) | encode one record into caller-owned storage |
-
-| On `OversizePolicy` | |
-| :--- | :--- |
-| [`OVERSIZE_REJECT`](#oversizepolicy), [`OVERSIZE_TRUNCATE`](#oversizepolicy) | |
-
-| Constants | |
-| :--- | :--- |
-| [`MAX_RECORD_BYTES`](#constants), [`MIN_TRUNCATED_BYTES`](#constants) | |
 
 ---
 
-## Level
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_RECORD_BYTES` | `usize` | `8192` |  |
+| `MIN_TRUNCATED_BYTES` | `usize` | `15` |  |
+| `DEBUG` | `Level` | `0` |  |
+| `INFO` | `Level` | `1` |  |
+| `WARN` | `Level` | `2` |  |
+| `ERROR` | `Level` | `3` |  |
+| `OFF` | `Level` | `4` |  |
+| `PRECISION_SECONDS` | `Precision` | `0` |  |
+| `PRECISION_MILLIS` | `Precision` | `1` |  |
+| `PRECISION_MICROS` | `Precision` | `2` |  |
+| `PRECISION_NANOS` | `Precision` | `3` |  |
+| `CLOCK_CONTEXT_NONE` | `ClockOwnership` | `0` |  |
+| `CLOCK_CONTEXT_BORROWED` | `ClockOwnership` | `1` |  |
+| `FIELD_I64` | `FieldKind` | `0` |  |
+| `FIELD_U64` | `FieldKind` | `1` |  |
+| `FIELD_BOOL` | `FieldKind` | `2` |  |
+| `FIELD_BYTES` | `FieldKind` | `3` |  |
+| `FIELD_STRING` | `FieldKind` | `4` |  |
+| `FIELD_ERROR` | `FieldKind` | `5` |  |
+| `FIELD_TEXT` | `FieldKind` | `6` | length-delimited text, rendered and escaped like FIELD_STRING |
+| `OVERSIZE_REJECT` | `OversizePolicy` | `0` |  |
+| `OVERSIZE_TRUNCATE` | `OversizePolicy` | `1` |  |
+
+## Types
+
+### Level
 
 ```mach
 pub def Level: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `DEBUG` | `0` |  |
-| `INFO` | `1` |  |
-| `WARN` | `2` |  |
-| `ERROR` | `3` |  |
-| `OFF` | `4` |  |
-
-### level_name
-
-```mach
-pub fun level_name(level: Level) str
-```
-
-the name a level renders as in a record
-
-| Parameter | |
-| :--- | :--- |
-| `level` | the level to name |
-| **returns** | DEBUG, INFO, WARN, ERROR or OFF, or INVALID for any other value |
-
-## Precision
+### Precision
 
 ```mach
 pub def Precision: u8
 ```
 
-| Name | Value | |
+### ClockOwnership
+
+```mach
+pub def ClockOwnership: u8
+```
+
+### NowFun
+
+```mach
+pub def NowFun: fun(ptr) std.chrono.time.Clock
+```
+
+a clock source samples the current time or reports why it could not
+
+### ClockError
+
+```mach
+pub tag ClockError: u8 {
+    invalid;
+    read: std.io.error.Error;
+}
+```
+
+every way a sample can fail
+
+| Case | Payload | |
 | :--- | :--- | :--- |
-| `PRECISION_SECONDS` | `0` |  |
-| `PRECISION_MILLIS` | `1` |  |
-| `PRECISION_MICROS` | `2` |  |
-| `PRECISION_NANOS` | `3` |  |
+| `invalid` |  | the clock has no source, an unknown precision or an ownership that does not match its context |
+| `read` | `std.io.error.Error` | the source refused; payload is its native failure |
+
+### Sample
+
+```mach
+pub def Sample: res[Time, ClockError]
+```
+
+the outcome of one sample, normalized to the clock's precision
+
+### Clock
+
+```mach
+pub rec Clock {
+    ctx:       ptr;
+    fn_now:    NowFun;
+    precision: Precision;
+    ownership: ClockOwnership;
+}
+```
+
+the clock context is borrowed and must outlive every logger using it
+
+### FieldKind
+
+```mach
+pub def FieldKind: u8
+```
+
+### Bytes
+
+```mach
+pub rec Bytes {
+    data: *u8;
+    len:  usize;
+}
+```
+
+a borrowed run of bytes
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `data` | `*u8` | the first byte, nil only when len is zero |
+| `len` | `usize` | the byte count |
+
+### Field
+
+```mach
+pub rec Field {
+    key:   str;
+    kind:  FieldKind;
+    value: uni {
+        i64_value: i64;
+        u64_value: u64;
+        bool_value: bool;
+        bytes_value: Bytes;
+        string_value: str;
+        error_value: std.io.error.Error;
+        text_value: Bytes;
+    };
+}
+```
+
+keys and borrowed string or byte values must outlive record encoding
+
+### Record
+
+```mach
+pub rec Record {
+    timestamp:   Time;
+    precision:   Precision;
+    level:       Level;
+    message:     str;
+    fields:      *Field;
+    field_count: usize;
+}
+```
+
+the timestamp is owned by value while message and fields are borrowed
+
+### OversizePolicy
+
+```mach
+pub def OversizePolicy: u8
+```
+
+### EncodeError
+
+```mach
+pub tag EncodeError: u8 {
+    invalid;
+    buffer: usize;
+    limit;
+}
+```
+
+every way an encoding can fail; nothing is emitted on any of them
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `invalid` |  | the record, policy, limit or buffer arguments are not encodable |
+| `buffer` | `usize` | the caller's buffer cannot hold the encoding; payload is the bytes the full record needs |
+| `limit` |  | the truncation limit is below MIN_TRUNCATED_BYTES |
+
+### EncodeStatus
+
+```mach
+pub tag EncodeStatus: u8 {
+    encoded;
+    truncated;
+    rejected;
+    failed: EncodeError;
+}
+```
+
+the outcome of one encoding
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `encoded` |  | the full record was emitted |
+| `truncated` |  | whole leading tokens and a truncated=true marker were emitted |
+| `rejected` |  | the record exceeds the limit under OVERSIZE_REJECT; nothing was emitted and Encoded.required carries its size |
+| `failed` | `EncodeError` | the encoding could not proceed |
+
+### Encoded
+
+```mach
+pub rec Encoded {
+    status:   EncodeStatus;
+    len:      usize;
+    required: usize;
+}
+```
+
+len is the bytes emitted; required is the full record's size whenever the
+record was valid enough to measure, zero otherwise
+
+## Functions
 
 ### system_clock
 
@@ -134,43 +268,6 @@ a clock reading the system time, with no context
 | `precision` | the resolution samples are truncated to |
 | **returns** | the clock |
 
-### record_at
-
-```mach
-pub fun record_at(timestamp: Time, precision: Precision, level: Level, message: str, fields: *Field, field_count: usize) Record
-```
-
-build a record stamped with a given time, truncated to the precision
-
-| Parameter | |
-| :--- | :--- |
-| `timestamp` | the record's time |
-| `precision` | the resolution the time is truncated to and rendered at |
-| `level` | the record's level |
-| `message` | the message, borrowed until the record is encoded |
-| `fields` | the fields, borrowed until the record is encoded |
-| `field_count` | how many fields are at fields |
-| **returns** | the record, not validated here (encode checks it) |
-
-## ClockOwnership
-
-```mach
-pub def ClockOwnership: u8
-```
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `CLOCK_CONTEXT_NONE` | `0` |  |
-| `CLOCK_CONTEXT_BORROWED` | `1` |  |
-
-## NowFun
-
-```mach
-pub def NowFun: fun(ptr) std.chrono.time.Clock
-```
-
-a clock source samples the current time or reports why it could not
-
 ### clock
 
 ```mach
@@ -185,43 +282,6 @@ a clock over a caller's source, borrowing its context
 | `fn_now` | the source sampled for the current time |
 | `precision` | the resolution samples are truncated to |
 | **returns** | the clock, not checked here (see clock_valid) |
-
-## ClockError
-
-```mach
-pub tag ClockError: u8 {
-    invalid;
-    read: std.io.error.Error;
-}
-```
-
-every way a sample can fail
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `invalid` |  | the clock has no source, an unknown precision or an ownership that does not match its context |
-| `read` | `std.io.error.Error` | the source refused; payload is its native failure |
-
-## Sample
-
-```mach
-pub def Sample: res[Time, ClockError]
-```
-
-the outcome of one sample, normalized to the clock's precision
-
-## Clock
-
-```mach
-pub rec Clock {
-    ctx:       ptr;
-    fn_now:    NowFun;
-    precision: Precision;
-    ownership: ClockOwnership;
-}
-```
-
-the clock context is borrowed and must outlive every logger using it
 
 ### clock_valid
 
@@ -244,57 +304,23 @@ pub fun clock_now(c: *Clock) Sample
 
 sample the clock; a failed clock is never zero time
 
-## FieldKind
+### record_at
 
 ```mach
-pub def FieldKind: u8
+pub fun record_at(timestamp: Time, precision: Precision, level: Level, message: str, fields: *Field, field_count: usize) Record
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `FIELD_I64` | `0` |  |
-| `FIELD_U64` | `1` |  |
-| `FIELD_BOOL` | `2` |  |
-| `FIELD_BYTES` | `3` |  |
-| `FIELD_STRING` | `4` |  |
-| `FIELD_ERROR` | `5` |  |
-| `FIELD_TEXT` | `6` | length-delimited text, rendered and escaped like FIELD_STRING |
+build a record stamped with a given time, truncated to the precision
 
-## Bytes
-
-```mach
-pub rec Bytes {
-    data: *u8;
-    len:  usize;
-}
-```
-
-a borrowed run of bytes
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `data` | `*u8` | the first byte, nil only when len is zero |
-| `len` | `usize` | the byte count |
-
-## Field
-
-```mach
-pub rec Field {
-    key:   str;
-    kind:  FieldKind;
-    value: uni {
-        i64_value: i64;
-        u64_value: u64;
-        bool_value: bool;
-        bytes_value: Bytes;
-        string_value: str;
-        error_value: std.io.error.Error;
-        text_value: Bytes;
-    };
-}
-```
-
-keys and borrowed string or byte values must outlive record encoding
+| Parameter | |
+| :--- | :--- |
+| `timestamp` | the record's time |
+| `precision` | the resolution the time is truncated to and rendered at |
+| `level` | the record's level |
+| `message` | the message, borrowed until the record is encoded |
+| `fields` | the fields, borrowed until the record is encoded |
+| `field_count` | how many fields are at fields |
+| **returns** | the record, not validated here (encode checks it) |
 
 ### field_i64
 
@@ -389,20 +415,18 @@ a field carrying an io error
 | `value` | the error, copied into the field |
 | **returns** | the field |
 
-## Record
+### level_name
 
 ```mach
-pub rec Record {
-    timestamp:   Time;
-    precision:   Precision;
-    level:       Level;
-    message:     str;
-    fields:      *Field;
-    field_count: usize;
-}
+pub fun level_name(level: Level) str
 ```
 
-the timestamp is owned by value while message and fields are borrowed
+the name a level renders as in a record
+
+| Parameter | |
+| :--- | :--- |
+| `level` | the level to name |
+| **returns** | DEBUG, INFO, WARN, ERROR or OFF, or INVALID for any other value |
 
 ### encode
 
@@ -414,73 +438,4 @@ encode one record into caller-owned storage
 
 reject emits no bytes. truncate retains whole leading tokens and appends
 truncated=true, so the result remains a complete logfmt line.
-
-## OversizePolicy
-
-```mach
-pub def OversizePolicy: u8
-```
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `OVERSIZE_REJECT` | `0` |  |
-| `OVERSIZE_TRUNCATE` | `1` |  |
-
-## EncodeError
-
-```mach
-pub tag EncodeError: u8 {
-    invalid;
-    buffer: usize;
-    limit;
-}
-```
-
-every way an encoding can fail; nothing is emitted on any of them
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `invalid` |  | the record, policy, limit or buffer arguments are not encodable |
-| `buffer` | `usize` | the caller's buffer cannot hold the encoding; payload is the bytes the full record needs |
-| `limit` |  | the truncation limit is below MIN_TRUNCATED_BYTES |
-
-## EncodeStatus
-
-```mach
-pub tag EncodeStatus: u8 {
-    encoded;
-    truncated;
-    rejected;
-    failed: EncodeError;
-}
-```
-
-the outcome of one encoding
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `encoded` |  | the full record was emitted |
-| `truncated` |  | whole leading tokens and a truncated=true marker were emitted |
-| `rejected` |  | the record exceeds the limit under OVERSIZE_REJECT; nothing was emitted and Encoded.required carries its size |
-| `failed` | `EncodeError` | the encoding could not proceed |
-
-## Encoded
-
-```mach
-pub rec Encoded {
-    status:   EncodeStatus;
-    len:      usize;
-    required: usize;
-}
-```
-
-len is the bytes emitted; required is the full record's size whenever the
-record was valid enough to measure, zero otherwise
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MAX_RECORD_BYTES` | `usize` | `8192` |  |
-| `MIN_TRUNCATED_BYTES` | `usize` | `15` |  |
 

@@ -21,9 +21,20 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`ExitWatch`](#exitwatch) | `rec` | a child's end watched on a wait queue: the queue's wait returns once the child ends, with no polling, alongside whatever else the queue watches (the process's events, std.process.events.queue, wake it too) |
 | [`Supervised`](#supervised) | `rec` | how a supervised child ended |
 
-| On `Child` | |
+| Functions | |
 | :--- | :--- |
+| [`retained`](#retained) | the child an error still owns: pid zero when none was retained |
+| [`error_message`](#error_message) | a rendering of the error for diagnostics |
+| [`run`](#run) | spawn a process and wait for it to exit |
+| [`run_native`](#run_native) | spawn a process from native units and wait for it to exit (see spawn_native) |
+| [`run_shell`](#run_shell) | run a command through the host command interpreter, from `cwd` |
 | [`spawn_shell`](#spawn_shell) | start a command through the host command interpreter, from `cwd` |
+| [`output`](#output-1) | run a process and collect its complete standard output |
+| [`output_native`](#output_native) | run a process from native units and collect its stdout, as output does (see spawn_native) |
+| [`spawn_options`](#spawn_options) | the options of a plain spawn: this process's directory, every stream inherited, and this process's group |
+| [`spawn_with_options`](#spawn_with_options) | start a process without waiting, as `options` describes |
+| [`native_spawn_options`](#native_spawn_options) | the native options of a plain spawn, as spawn_options gives them |
+| [`spawn_native_with_options`](#spawn_native_with_options) | start a process without waiting, from an executable, arguments, environment and working directory in std.runtime.native units, as `options` describes |
 | [`spawn_native`](#spawn_native) | start a process from native units without waiting (see spawn_native_with_options) |
 | [`spawn`](#spawn) | start a process without waiting |
 | [`spawn_redirected`](#spawn_redirected) | start a process without waiting, with its stdout and/or stderr bound to caller-supplied descriptors, stdin inherited (see SpawnOptions) |
@@ -39,43 +50,9 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`wait`](#wait) | wait for a child process to exit |
 | [`try_wait`](#try_wait) | reap a child if it has already exited, without blocking |
 | [`watch_exit`](#watch_exit) | watch the end of `child` on `queue` |
-| [`wait_within`](#wait_within) | run a child to completion under a cancellation scope, terminating its whole group if the scope ends first |
-
-| On `Error` | |
-| :--- | :--- |
-| [`retained`](#retained) | the child an error still owns: pid zero when none was retained |
-| [`error_message`](#error_message) | a rendering of the error for diagnostics |
-| [`run`](#run) | spawn a process and wait for it to exit |
-| [`run_native`](#run_native) | spawn a process from native units and wait for it to exit (see spawn_native) |
-| [`run_shell`](#run_shell) | run a command through the host command interpreter, from `cwd` |
-| [`resolve`](#resolve) | resolve a user-named program to a spawnable path using PATH |
-| [`resolve_in`](#resolve_in) | resolve a program name against a caller-supplied search list |
-
-| On `Reaped` | |
-| :--- | :--- |
-| [`wait_any`](#wait_any) | block until any child of this process exits |
-
-| On `Output` | |
-| :--- | :--- |
-| [`output`](#output-1) | run a process and collect its complete standard output |
-| [`output_native`](#output_native) | run a process from native units and collect its stdout, as output does (see spawn_native) |
-
-| On `SpawnOptions` | |
-| :--- | :--- |
-| [`spawn_options`](#spawn_options) | the options of a plain spawn: this process's directory, every stream inherited, and this process's group |
-| [`spawn_with_options`](#spawn_with_options) | start a process without waiting, as `options` describes |
-
-| On `NativeSpawnOptions` | |
-| :--- | :--- |
-| [`native_spawn_options`](#native_spawn_options) | the native options of a plain spawn, as spawn_options gives them |
-| [`spawn_native_with_options`](#spawn_native_with_options) | start a process without waiting, from an executable, arguments, environment and working directory in std.runtime.native units, as `options` describes |
-
-| On `ExitWatch` | |
-| :--- | :--- |
 | [`unwatch_exit`](#unwatch_exit) | release a watch watch_exit made, whether or not it fired; a second call releases nothing |
-
-| Functions | |
-| :--- | :--- |
+| [`wait_any`](#wait_any) | block until any child of this process exits |
+| [`wait_within`](#wait_within) | run a child to completion under a cancellation scope, terminating its whole group if the scope ends first |
 | [`exited`](#exited) | check if the process exited normally |
 | [`code`](#code) | get the exit code of a normally exited process |
 | [`signaled`](#signaled) | check if the process was killed by a signal |
@@ -84,16 +61,14 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`stop_signal`](#stop_signal) | get the signal number that stopped the process |
 | [`continued`](#continued) | check if a stopped process was continued |
 | [`exit`](#exit) | terminate the current process |
-
-| Forwards | |
-| :--- | :--- |
-| [`ExitStatus`](#exitstatus), [`PROCESS_EXITED`](#process_exited), [`PROCESS_SIGNALED`](#process_signaled), [`PROCESS_STOPPED`](#process_stopped), [`PROCESS_CONTINUED`](#process_continued) | |
-| [`Environment`](#environment) | the environment a spawn hands its child, given or inherited |
-| [`NativeEnvironment`](#nativeenvironment) | |
+| [`resolve`](#resolve) | resolve a user-named program to a spawnable path using PATH |
+| [`resolve_in`](#resolve_in) | resolve a program name against a caller-supplied search list |
 
 ---
 
-## Child
+## Types
+
+### Child
 
 ```mach
 pub rec Child {
@@ -108,6 +83,271 @@ handle to a spawned child process
 | :--- | :--- | :--- |
 | `pid` | `i64` | process id of the child |
 | `pgid` | `i64` | 0 if the child was not placed in its own group (see SpawnOptions.grouped); otherwise the group token needed to signal the whole group - on linux/darwin this is the posix process group id (pgid == pid, since the child is its own group's leader); on windows it is a tracked group token backed by the retained child process |
+
+### Failure
+
+```mach
+pub rec Failure {
+    kind:        std.io.error.Kind;
+    code:        i64;
+    native_code: u32;
+    operation:   u8;
+    child:       Child;
+}
+```
+
+a failed process operation
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `std.io.error.Kind` | the portable classification |
+| `code` | `i64` | the native code behind the failure, zero when the refusal is this module's own |
+| `native_code` | `u32` | the exact windows GetLastError; zero on posix |
+| `operation` | `u8` | the os.PROCESS_OP_* stage that failed |
+| `child` | `Child` | the unreaped child transferred to the caller, pid zero for none |
+
+### OutputFailure
+
+```mach
+pub rec OutputFailure {
+    read:  ReadError;
+    child: Child;
+    wait:  opt[std.system.os.ProcessWaitError];
+}
+```
+
+the drain of a captured child's output failed
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `read` | `ReadError` | the reader's failure, with the bytes delivered before it |
+| `child` | `Child` | the unreaped child transferred to the caller when the wait that followed the drain failed too, pid zero when the wait reaped it |
+| `wait` | `opt[std.system.os.ProcessWaitError]` | that wait's native failure, absent when the wait succeeded |
+
+### Error
+
+```mach
+pub tag Error: u8 {
+    native: Failure;
+    output: OutputFailure;
+    alloc:  std.allocator.Error;
+    env:    std.process.env.EnvError;
+    empty_name;
+    unset;
+    not_found;
+    ungrouped;
+    unsupported;
+    query: std.io.error.Error;
+}
+```
+
+why a process operation failed
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `native` | `Failure` | a spawn, pipe, wait, status query, close or termination refused by the platform; the child it retains is the caller's to wait for again, or to terminate first, before releasing ownership |
+| `output` | `OutputFailure` | the capture drain failed (the wait's outcome is inside) |
+| `alloc` | `std.allocator.Error` | an owned path copy was refused |
+| `env` | `std.process.env.EnvError` | the PATH read failed |
+| `empty_name` |  | the program name is empty |
+| `unset` |  | PATH is not set |
+| `not_found` |  | the name is on no directory of the search list |
+| `ungrouped` |  | the child was not spawned into a group, so no group can be signalled |
+| `unsupported` |  | process groups do not exist on this platform |
+| `query` | `std.io.error.Error` | the name was found nowhere, and at least one candidate could not be examined (the last such failure); the search continues past a refused query the way execvp does, so a hit still wins |
+
+### Reaped
+
+```mach
+pub rec Reaped {
+    child:  Child;
+    status: ExitStatus;
+}
+```
+
+a child reaped by wait_any
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `child` | `Child` | the reaped child's handle |
+| `status` | `ExitStatus` | its exit status |
+
+### Output
+
+```mach
+pub rec Output {
+    status: ExitStatus;
+    bytes:  Vector[u8];
+}
+```
+
+result of running a child process and collecting its stdout
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `status` | `ExitStatus` | exit status of the child process |
+| `bytes` | `Vector[u8]` | the child's complete stdout, owned by the caller's allocator |
+
+### SpawnOptions
+
+```mach
+pub rec SpawnOptions {
+    cwd:     str;
+    stdin:   usize;
+    stdout:  usize;
+    stderr:  usize;
+    grouped: bool;
+}
+```
+
+how spawn_with_options starts a child, spawn_options giving the defaults
+
+the working directory is applied in the child after the fork and before the
+exec, so this process's own directory is never disturbed and two spawns into
+different directories cannot race. the parent keeps ownership of every
+redirected handle: close it after the child exits, or right after the spawn
+to let a pipe's read end see end-of-file.
+
+a grouped child leads a new process group (a job object on windows), so
+terminate_group later reaches the whole tree at once. a caller whose child
+may spawn children of its own, such as a shell running a compiler, wants
+this: terminate_child would leave the grandchildren orphaned and running.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `cwd` | `str` | directory to run in, or empty to inherit this process's |
+| `stdin` | `usize` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
+| `stdout` | `usize` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
+| `stderr` | `usize` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
+| `grouped` | `bool` | place the child as the leader of its own new process group |
+
+### NativeSpawnOptions
+
+```mach
+pub rec NativeSpawnOptions {
+    cwd:     *Unit;
+    stdin:   usize;
+    stdout:  usize;
+    stderr:  usize;
+    grouped: bool;
+}
+```
+
+how spawn_native_with_options starts a child: SpawnOptions with the working
+directory in native units
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `cwd` | `*Unit` | nul-terminated directory to run in, or nil or empty to inherit |
+| `stdin` | `usize` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
+| `stdout` | `usize` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
+| `stderr` | `usize` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
+| `grouped` | `bool` | place the child as the leader of its own new process group |
+
+### ExitWatch
+
+```mach
+pub rec ExitWatch {
+    child:    Child;
+    resource: i64;
+}
+```
+
+a child's end watched on a wait queue: the queue's wait returns once the
+child ends, with no polling, alongside whatever else the queue watches (the
+process's events, std.process.events.queue, wake it too)
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `child` | `Child` | the watched child |
+| `resource` | `i64` | the native registration unwatch_exit releases, -1 when the child had already ended and there was nothing to register |
+
+### Supervised
+
+```mach
+pub rec Supervised {
+    status: ExitStatus;
+    # true when the deadline or a cancellation ended it rather than the child
+    # finishing on its own
+    terminated: bool;
+    # the reason the scope carried when it ended, ACTIVE when the child won
+    reason: std.sync.cancel.Reason;
+}
+```
+
+how a supervised child ended
+
+## Functions
+
+### retained
+
+```mach
+pub fun retained(error: Error) Child
+```
+
+the child an error still owns: pid zero when none was retained. do not
+discard an error while it owns a child; wait for it or terminate it first
+
+### error_message
+
+```mach
+pub fun error_message(error: Error) str
+```
+
+a rendering of the error for diagnostics
+
+### run
+
+```mach
+pub fun run(pathname: str, argv: **u8, envp: std.system.os.Environment) res[ExitStatus, Error]
+```
+
+spawn a process and wait for it to exit
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| **returns** | exit status, or an error retaining an unreaped child |
+
+### run_native
+
+```mach
+pub fun run_native(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment) res[ExitStatus, Error]
+```
+
+spawn a process from native units and wait for it to exit (see spawn_native)
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | exit status, or an error retaining an unreaped child |
+
+### run_shell
+
+```mach
+pub fun run_shell(command: str, cwd: str, envp: std.system.os.Environment) res[ExitStatus, Error]
+```
+
+run a command through the host command interpreter, from `cwd`
+
+The interpreter and its command-line conventions are the platform's, not the
+caller's: posix hands `sh -c <command>` straight to execve, while windows
+resolves %ComSpec% and emits `"<comspec>" /s /c "<command verbatim>"`. That
+split matters because a command line's encoding is a property of the program
+being spawned - the CRT argv convention every other spawn here uses is not
+what cmd.exe parses, so a caller assembling its own shell invocation would
+have to know which convention applies and would get it wrong.
+
+`cwd` is applied in the child, so the caller's own working directory is
+untouched and the directory never enters the command line.
+
+| Parameter | |
+| :--- | :--- |
+| `command` | the command line to run |
+| `cwd` | working directory for the child, or nil to inherit |
+| `envp` | the child's environment, given entries or inherited |
+| **returns** | exit status, or an error retaining an unreaped child |
 
 ### spawn_shell
 
@@ -125,6 +365,99 @@ the same interpreter and conventions as run_shell, without waiting
 | `cwd` | working directory for the child, or nil to inherit |
 | `envp` | the child's environment, given entries or inherited |
 | **returns** | the running child, or the refusal |
+
+### output
+
+```mach
+pub fun output(a: *std.allocator.Allocator, pathname: str, argv: **u8, envp: std.system.os.Environment) res[Output, Error]
+```
+
+run a process and collect its complete standard output
+
+spawns the child with stdout bound to a pipe and drains it to end-of-file
+through std.io.reader.read_all over the pipe's read end, so output of any length is
+captured and the child never blocks on a full pipe. a wait is attempted even
+when the drain fails, and a failed wait returns the remaining child owner.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the captured output |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| **returns** | the exit status and captured stdout, or an error |
+
+### output_native
+
+```mach
+pub fun output_native(a: *std.allocator.Allocator, pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment) res[Output, Error]
+```
+
+run a process from native units and collect its stdout, as output does (see
+spawn_native)
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the exit status and captured stdout, or an error |
+
+### spawn_options
+
+```mach
+pub fun spawn_options() SpawnOptions
+```
+
+the options of a plain spawn: this process's directory, every stream
+inherited, and this process's group
+
+### spawn_with_options
+
+```mach
+pub fun spawn_with_options(pathname: str, argv: **u8, envp: std.system.os.Environment, options: SpawnOptions) res[Child, Error]
+```
+
+start a process without waiting, as `options` describes
+
+every spawn of this module that takes UTF-8 arguments is this one with some
+options set, apart from the windows spawn_shell, which builds its own line.
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `options` | directory, stream redirections and grouping (see SpawnOptions) |
+| **returns** | child handle, whose pgid names the group when grouped, or the spawn failure |
+
+### native_spawn_options
+
+```mach
+pub fun native_spawn_options() NativeSpawnOptions
+```
+
+the native options of a plain spawn, as spawn_options gives them
+
+### spawn_native_with_options
+
+```mach
+pub fun spawn_native_with_options(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment, options: NativeSpawnOptions) res[Child, Error]
+```
+
+start a process without waiting, from an executable, arguments, environment
+and working directory in std.runtime.native units, as `options` describes
+
+the units reach the kernel unchanged: bytes on linux and darwin, valid UTF-8
+or not, and UTF-16 on windows, where an unpaired surrogate launches, starts
+in or reaches the child as given. an argument read from std.runtime.native
+passes to a child exactly. spawn_with_options is this call for UTF-8, and on
+windows it converts each string once and runs this
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | nul-terminated path to executable |
+| `argv` | null-terminated array of nul-terminated arguments |
+| `envp` | the child's environment, given native entries or inherited |
+| `options` | directory, stream redirections and grouping |
+| **returns** | child handle, whose pgid names the group when grouped, or the spawn failure |
 
 ### spawn_native
 
@@ -397,6 +730,42 @@ the two still wakes the queue
 | `context` | the nonzero context the queue's event carries |
 | **returns** | the watch, or the native refusal, which keeps the child with the caller |
 
+### unwatch_exit
+
+```mach
+pub fun unwatch_exit(queue: *std.system.os.IoQueue, watch: *ExitWatch) err[Error]
+```
+
+release a watch watch_exit made, whether or not it fired; a second call
+releases nothing
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the native refusal, which leaves the child with the caller |
+
+### wait_any
+
+```mach
+pub fun wait_any() res[Reaped, Error]
+```
+
+block until any child of this process exits
+
+POSIX wait(-1) semantics on every platform (the windows layer emulates the
+-1 pid by waiting across its tracked child handles). the returned pair
+identifies which child was reaped and how it exited, so a caller juggling
+several children can map the exit back to its work item. errs when there is
+no child to wait for.
+
+serialize waits on the same child, and wait_any with all waits and termination
+an error without a selected child leaves every existing child owner with its caller
+
+an interrupting signal is retried rather than reported, as in wait.
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the reaped child and its exit status, or a typed wait error |
+
 ### wait_within
 
 ```mach
@@ -425,457 +794,6 @@ guarantee, not a silent one: prefer a grouped spawn when the child may spawn.
 | `child` | child handle, ideally from a grouped spawn |
 | `scope` | the scope whose deadline or cancellation bounds the child |
 | **returns** | how it ended, or a typed error retaining any unreaped child |
-
-## Failure
-
-```mach
-pub rec Failure {
-    kind:        std.io.error.Kind;
-    code:        i64;
-    native_code: u32;
-    operation:   u8;
-    child:       Child;
-}
-```
-
-a failed process operation
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `kind` | `std.io.error.Kind` | the portable classification |
-| `code` | `i64` | the native code behind the failure, zero when the refusal is this module's own |
-| `native_code` | `u32` | the exact windows GetLastError; zero on posix |
-| `operation` | `u8` | the os.PROCESS_OP_* stage that failed |
-| `child` | `Child` | the unreaped child transferred to the caller, pid zero for none |
-
-## OutputFailure
-
-```mach
-pub rec OutputFailure {
-    read:  ReadError;
-    child: Child;
-    wait:  opt[std.system.os.ProcessWaitError];
-}
-```
-
-the drain of a captured child's output failed
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `read` | `ReadError` | the reader's failure, with the bytes delivered before it |
-| `child` | `Child` | the unreaped child transferred to the caller when the wait that followed the drain failed too, pid zero when the wait reaped it |
-| `wait` | `opt[std.system.os.ProcessWaitError]` | that wait's native failure, absent when the wait succeeded |
-
-## Error
-
-```mach
-pub tag Error: u8 {
-    native: Failure;
-    output: OutputFailure;
-    alloc:  std.allocator.Error;
-    env:    std.process.env.EnvError;
-    empty_name;
-    unset;
-    not_found;
-    ungrouped;
-    unsupported;
-    query: std.io.error.Error;
-}
-```
-
-why a process operation failed
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `native` | `Failure` | a spawn, pipe, wait, status query, close or termination refused by the platform; the child it retains is the caller's to wait for again, or to terminate first, before releasing ownership |
-| `output` | `OutputFailure` | the capture drain failed (the wait's outcome is inside) |
-| `alloc` | `std.allocator.Error` | an owned path copy was refused |
-| `env` | `std.process.env.EnvError` | the PATH read failed |
-| `empty_name` |  | the program name is empty |
-| `unset` |  | PATH is not set |
-| `not_found` |  | the name is on no directory of the search list |
-| `ungrouped` |  | the child was not spawned into a group, so no group can be signalled |
-| `unsupported` |  | process groups do not exist on this platform |
-| `query` | `std.io.error.Error` | the name was found nowhere, and at least one candidate could not be examined (the last such failure); the search continues past a refused query the way execvp does, so a hit still wins |
-
-### retained
-
-```mach
-pub fun retained(error: Error) Child
-```
-
-the child an error still owns: pid zero when none was retained. do not
-discard an error while it owns a child; wait for it or terminate it first
-
-### error_message
-
-```mach
-pub fun error_message(error: Error) str
-```
-
-a rendering of the error for diagnostics
-
-### run
-
-```mach
-pub fun run(pathname: str, argv: **u8, envp: std.system.os.Environment) res[ExitStatus, Error]
-```
-
-spawn a process and wait for it to exit
-
-| Parameter | |
-| :--- | :--- |
-| `pathname` | path to executable |
-| `argv` | null-terminated argument array |
-| `envp` | the child's environment, given entries or inherited |
-| **returns** | exit status, or an error retaining an unreaped child |
-
-### run_native
-
-```mach
-pub fun run_native(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment) res[ExitStatus, Error]
-```
-
-spawn a process from native units and wait for it to exit (see spawn_native)
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | exit status, or an error retaining an unreaped child |
-
-### run_shell
-
-```mach
-pub fun run_shell(command: str, cwd: str, envp: std.system.os.Environment) res[ExitStatus, Error]
-```
-
-run a command through the host command interpreter, from `cwd`
-
-The interpreter and its command-line conventions are the platform's, not the
-caller's: posix hands `sh -c <command>` straight to execve, while windows
-resolves %ComSpec% and emits `"<comspec>" /s /c "<command verbatim>"`. That
-split matters because a command line's encoding is a property of the program
-being spawned - the CRT argv convention every other spawn here uses is not
-what cmd.exe parses, so a caller assembling its own shell invocation would
-have to know which convention applies and would get it wrong.
-
-`cwd` is applied in the child, so the caller's own working directory is
-untouched and the directory never enters the command line.
-
-| Parameter | |
-| :--- | :--- |
-| `command` | the command line to run |
-| `cwd` | working directory for the child, or nil to inherit |
-| `envp` | the child's environment, given entries or inherited |
-| **returns** | exit status, or an error retaining an unreaped child |
-
-### resolve
-
-```mach
-pub fun resolve(a: *std.allocator.Allocator, name: str) res[str, Error]
-```
-
-resolve a user-named program to a spawnable path using PATH
-
-none of the spawn entry points searches PATH: execve resolves nothing, and
-the windows layer passes a non-NULL lpApplicationName. a caller spawning a
-program the USER names rather than a fixed path resolves it here first.
-
-PATH is the only source. the current directory is never consulted, so a
-binary committed into a working tree cannot shadow the real tool.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the result |
-| `name` | program name, bare or already pathed |
-| **returns** | an owned spawnable path (extent is its length plus the terminator, released with text.string.str_free), or the failure |
-
-### resolve_in
-
-```mach
-pub fun resolve_in(a: *std.allocator.Allocator, name: str, search: str) res[str, Error]
-```
-
-resolve a program name against a caller-supplied search list
-
-the search policy, with the environment read left to `resolve`. a caller with
-its own list - a configured toolchain directory, a sandbox - searches it here
-without going through PATH, and the policy stays testable without a way to
-set an environment variable.
-
-`search` is PATH-shaped and is NOT modified: entries separated by `;` on
-windows and `:` elsewhere. an EMPTY entry is skipped rather than treated as
-the current directory, which is the whole point of this function existing -
-letting the OS search would put the working directory ahead of the real tool
-on windows.
-
-a name that already spells a path is returned unresolved and unprobed. the
-result is owned by the caller in BOTH cases, so the free is unconditional.
-returning the borrowed argument for pathed names would make ownership depend
-on the value, which is how a caller ends up leaking one path and double
-freeing the other.
-
-a refused copy anywhere in the walk is the allocator's error, never a
-directory silently skipped: a search that could not look everywhere does
-not get to answer `not_found`.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the result |
-| `name` | program name, bare or already pathed |
-| `search` | PATH-shaped list of directories, searched in order |
-| **returns** | an owned spawnable path, or the failure |
-
-## Reaped
-
-```mach
-pub rec Reaped {
-    child:  Child;
-    status: ExitStatus;
-}
-```
-
-a child reaped by wait_any
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `child` | `Child` | the reaped child's handle |
-| `status` | `ExitStatus` | its exit status |
-
-### wait_any
-
-```mach
-pub fun wait_any() res[Reaped, Error]
-```
-
-block until any child of this process exits
-
-POSIX wait(-1) semantics on every platform (the windows layer emulates the
--1 pid by waiting across its tracked child handles). the returned pair
-identifies which child was reaped and how it exited, so a caller juggling
-several children can map the exit back to its work item. errs when there is
-no child to wait for.
-
-serialize waits on the same child, and wait_any with all waits and termination
-an error without a selected child leaves every existing child owner with its caller
-
-an interrupting signal is retried rather than reported, as in wait.
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the reaped child and its exit status, or a typed wait error |
-
-## Output
-
-```mach
-pub rec Output {
-    status: ExitStatus;
-    bytes:  Vector[u8];
-}
-```
-
-result of running a child process and collecting its stdout
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `status` | `ExitStatus` | exit status of the child process |
-| `bytes` | `Vector[u8]` | the child's complete stdout, owned by the caller's allocator |
-
-### output
-
-```mach
-pub fun output(a: *std.allocator.Allocator, pathname: str, argv: **u8, envp: std.system.os.Environment) res[Output, Error]
-```
-
-run a process and collect its complete standard output
-
-spawns the child with stdout bound to a pipe and drains it to end-of-file
-through std.io.reader.read_all over the pipe's read end, so output of any length is
-captured and the child never blocks on a full pipe. a wait is attempted even
-when the drain fails, and a failed wait returns the remaining child owner.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the captured output |
-| `pathname` | path to executable |
-| `argv` | null-terminated argument array |
-| `envp` | the child's environment, given entries or inherited |
-| **returns** | the exit status and captured stdout, or an error |
-
-### output_native
-
-```mach
-pub fun output_native(a: *std.allocator.Allocator, pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment) res[Output, Error]
-```
-
-run a process from native units and collect its stdout, as output does (see
-spawn_native)
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the exit status and captured stdout, or an error |
-
-## SpawnOptions
-
-```mach
-pub rec SpawnOptions {
-    cwd:     str;
-    stdin:   usize;
-    stdout:  usize;
-    stderr:  usize;
-    grouped: bool;
-}
-```
-
-how spawn_with_options starts a child, spawn_options giving the defaults
-
-the working directory is applied in the child after the fork and before the
-exec, so this process's own directory is never disturbed and two spawns into
-different directories cannot race. the parent keeps ownership of every
-redirected handle: close it after the child exits, or right after the spawn
-to let a pipe's read end see end-of-file.
-
-a grouped child leads a new process group (a job object on windows), so
-terminate_group later reaches the whole tree at once. a caller whose child
-may spawn children of its own, such as a shell running a compiler, wants
-this: terminate_child would leave the grandchildren orphaned and running.
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `cwd` | `str` | directory to run in, or empty to inherit this process's |
-| `stdin` | `usize` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
-| `stdout` | `usize` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
-| `stderr` | `usize` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
-| `grouped` | `bool` | place the child as the leader of its own new process group |
-
-### spawn_options
-
-```mach
-pub fun spawn_options() SpawnOptions
-```
-
-the options of a plain spawn: this process's directory, every stream
-inherited, and this process's group
-
-### spawn_with_options
-
-```mach
-pub fun spawn_with_options(pathname: str, argv: **u8, envp: std.system.os.Environment, options: SpawnOptions) res[Child, Error]
-```
-
-start a process without waiting, as `options` describes
-
-every spawn of this module that takes UTF-8 arguments is this one with some
-options set, apart from the windows spawn_shell, which builds its own line.
-
-| Parameter | |
-| :--- | :--- |
-| `pathname` | path to executable |
-| `argv` | null-terminated argument array |
-| `envp` | the child's environment, given entries or inherited |
-| `options` | directory, stream redirections and grouping (see SpawnOptions) |
-| **returns** | child handle, whose pgid names the group when grouped, or the spawn failure |
-
-## NativeSpawnOptions
-
-```mach
-pub rec NativeSpawnOptions {
-    cwd:     *Unit;
-    stdin:   usize;
-    stdout:  usize;
-    stderr:  usize;
-    grouped: bool;
-}
-```
-
-how spawn_native_with_options starts a child: SpawnOptions with the working
-directory in native units
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `cwd` | `*Unit` | nul-terminated directory to run in, or nil or empty to inherit |
-| `stdin` | `usize` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
-| `stdout` | `usize` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
-| `stderr` | `usize` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
-| `grouped` | `bool` | place the child as the leader of its own new process group |
-
-### native_spawn_options
-
-```mach
-pub fun native_spawn_options() NativeSpawnOptions
-```
-
-the native options of a plain spawn, as spawn_options gives them
-
-### spawn_native_with_options
-
-```mach
-pub fun spawn_native_with_options(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment, options: NativeSpawnOptions) res[Child, Error]
-```
-
-start a process without waiting, from an executable, arguments, environment
-and working directory in std.runtime.native units, as `options` describes
-
-the units reach the kernel unchanged: bytes on linux and darwin, valid UTF-8
-or not, and UTF-16 on windows, where an unpaired surrogate launches, starts
-in or reaches the child as given. an argument read from std.runtime.native
-passes to a child exactly. spawn_with_options is this call for UTF-8, and on
-windows it converts each string once and runs this
-
-| Parameter | |
-| :--- | :--- |
-| `pathname` | nul-terminated path to executable |
-| `argv` | null-terminated array of nul-terminated arguments |
-| `envp` | the child's environment, given native entries or inherited |
-| `options` | directory, stream redirections and grouping |
-| **returns** | child handle, whose pgid names the group when grouped, or the spawn failure |
-
-## ExitWatch
-
-```mach
-pub rec ExitWatch {
-    child:    Child;
-    resource: i64;
-}
-```
-
-a child's end watched on a wait queue: the queue's wait returns once the
-child ends, with no polling, alongside whatever else the queue watches (the
-process's events, std.process.events.queue, wake it too)
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `child` | `Child` | the watched child |
-| `resource` | `i64` | the native registration unwatch_exit releases, -1 when the child had already ended and there was nothing to register |
-
-### unwatch_exit
-
-```mach
-pub fun unwatch_exit(queue: *std.system.os.IoQueue, watch: *ExitWatch) err[Error]
-```
-
-release a watch watch_exit made, whether or not it fired; a second call
-releases nothing
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the native refusal, which leaves the child with the caller |
-
-## Supervised
-
-```mach
-pub rec Supervised {
-    status: ExitStatus;
-    # true when the deadline or a cancellation ended it rather than the child
-    # finishing on its own
-    terminated: bool;
-    # the reason the scope carried when it ended, ACTIVE when the child won
-    reason: std.sync.cancel.Reason;
-}
-```
-
-how a supervised child ended
-
-## Functions
 
 ### exited
 
@@ -981,84 +899,72 @@ terminate the current process
 | :--- | :--- |
 | `code` | exit code |
 
+### resolve
+
+```mach
+pub fun resolve(a: *std.allocator.Allocator, name: str) res[str, Error]
+```
+
+resolve a user-named program to a spawnable path using PATH
+
+none of the spawn entry points searches PATH: execve resolves nothing, and
+the windows layer passes a non-NULL lpApplicationName. a caller spawning a
+program the USER names rather than a fixed path resolves it here first.
+
+PATH is the only source. the current directory is never consulted, so a
+binary committed into a working tree cannot shadow the real tool.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| `name` | program name, bare or already pathed |
+| **returns** | an owned spawnable path (extent is its length plus the terminator, released with text.string.str_free), or the failure |
+
+### resolve_in
+
+```mach
+pub fun resolve_in(a: *std.allocator.Allocator, name: str, search: str) res[str, Error]
+```
+
+resolve a program name against a caller-supplied search list
+
+the search policy, with the environment read left to `resolve`. a caller with
+its own list - a configured toolchain directory, a sandbox - searches it here
+without going through PATH, and the policy stays testable without a way to
+set an environment variable.
+
+`search` is PATH-shaped and is NOT modified: entries separated by `;` on
+windows and `:` elsewhere. an EMPTY entry is skipped rather than treated as
+the current directory, which is the whole point of this function existing -
+letting the OS search would put the working directory ahead of the real tool
+on windows.
+
+a name that already spells a path is returned unresolved and unprobed. the
+result is owned by the caller in BOTH cases, so the free is unconditional.
+returning the borrowed argument for pathed names would make ownership depend
+on the value, which is how a caller ends up leaking one path and double
+freeing the other.
+
+a refused copy anywhere in the walk is the allocator's error, never a
+directory silently skipped: a search that could not look everywhere does
+not get to answer `not_found`.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| `name` | program name, bare or already pathed |
+| `search` | PATH-shaped list of directories, searched in order |
+| **returns** | an owned spawnable path, or the failure |
+
 ## Forwards
 
-### ExitStatus
-
-Forwards [`std.system.os.ProcessStatus`](../system/os.md#processstatus), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub rec ProcessStatus {
-    kind:        u8;
-    code:        u32;
-    signal:      i32;
-    core_dumped: bool;
-}
-```
-
-one observed change in a child's state
-
-### PROCESS_EXITED
-
-Forwards [`std.system.os.PROCESS_EXITED`](../system/os.md#process_exited), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub val PROCESS_EXITED:    u8 = 1
-```
-
-a process state observation, with a full native windows exit code
-
-### PROCESS_SIGNALED
-
-Forwards [`std.system.os.PROCESS_SIGNALED`](../system/os.md#process_signaled), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub val PROCESS_SIGNALED:  u8 = 2
-```
-
-### PROCESS_STOPPED
-
-Forwards [`std.system.os.PROCESS_STOPPED`](../system/os.md#process_stopped), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub val PROCESS_STOPPED:   u8 = 3
-```
-
-### PROCESS_CONTINUED
-
-Forwards [`std.system.os.PROCESS_CONTINUED`](../system/os.md#process_continued), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub val PROCESS_CONTINUED: u8 = 4
-```
-
-### Environment
-
-Forwards [`std.system.os.Environment`](../system/os.md#environment), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub def Environment: EnvironmentOf[u8]
-```
-
-the environment a spawn hands its child, given or inherited
-
-Environment.inherit{} is the one way to pass this process's environment on.
-the child gets it in native units with no conversion: CreateProcessW's NULL
-environment on windows, the envp the kernel gave this process on linux and
-darwin, so a variable with no UTF-8 spelling reaches the child as it is.
-Environment.given{envp} hands the child exactly the NAME=value entries of a
-nil-terminated array, and a nil array is refused with an INVALID error.
-NativeEnvironment is the native spawns' form, its entries in
-std.runtime.native units
-
-### NativeEnvironment
-
-Forwards [`std.system.os.NativeEnvironment`](../system/os.md#nativeenvironment), only where `capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS`.
-
-```mach
-pub def NativeEnvironment: EnvironmentOf[Unit]
-```
-
-the environment of a native spawn, its entries in std.runtime.native units.
-on linux and darwin the units are bytes, so it is Environment itself
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `ExitStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](../system/os/shared.md#processstatus) | one observed change in a child's state |
+| `PROCESS_EXITED` | `val` | [`std.system.os.shared.PROCESS_EXITED`](../system/os/shared.md#constants) | a process state observation, with a full native windows exit code |
+| `PROCESS_SIGNALED` | `val` | [`std.system.os.shared.PROCESS_SIGNALED`](../system/os/shared.md#constants) |  |
+| `PROCESS_STOPPED` | `val` | [`std.system.os.shared.PROCESS_STOPPED`](../system/os/shared.md#constants) |  |
+| `PROCESS_CONTINUED` | `val` | [`std.system.os.shared.PROCESS_CONTINUED`](../system/os/shared.md#constants) |  |
+| `Environment` | `def` | [`std.system.os.shared.Environment`](../system/os/shared.md#environment) | the environment a spawn hands its child, given or inherited |
+| `NativeEnvironment` | `def` | [`std.system.os.shared.NativeEnvironment`](../system/os/shared.md#nativeenvironment) | the environment of a native spawn, its entries in std.runtime.native units |
 

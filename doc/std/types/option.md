@@ -35,7 +35,9 @@ Source: [`src/types/option.mach`](../../../src/types/option.mach)
 
 ---
 
-## opt
+## Types
+
+### opt
 
 ```mach
 pub tag opt[T]: u8 { none; some: T; }

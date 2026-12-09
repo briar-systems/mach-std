@@ -34,26 +34,19 @@ Source: [`src/runtime/windows/cmdline.mach`](../../../../src/runtime/windows/cmd
 | [`WideSize`](#widesize) | `rec` | the storage a command line splits into as UTF-16 |
 | [`Joined`](#joined) | `tag` | how joining arguments into a command line ended |
 
-| On `Size` | |
-| :--- | :--- |
-| [`measure`](#measure) | measure the storage a command line splits into as UTF-8 |
-
-| On `WideSize` | |
-| :--- | :--- |
-| [`measure_wide`](#measure_wide) | measure the storage a command line splits into as UTF-16 |
-
-| On `Joined` | |
-| :--- | :--- |
-| [`join`](#join) | join UTF-16 arguments into a command line that measure_wide and fill_wide split back into the same units |
-
 | Functions | |
 | :--- | :--- |
+| [`measure`](#measure) | measure the storage a command line splits into as UTF-8 |
 | [`fill`](#fill) | split a command line into UTF-8 arguments |
+| [`measure_wide`](#measure_wide) | measure the storage a command line splits into as UTF-16 |
 | [`fill_wide`](#fill_wide) | split a command line into UTF-16 arguments that keep the line's code units |
+| [`join`](#join) | join UTF-16 arguments into a command line that measure_wide and fill_wide split back into the same units |
 
 ---
 
-## Size
+## Types
+
+### Size
 
 ```mach
 pub rec Size {
@@ -69,20 +62,7 @@ the storage a command line splits into as UTF-8
 | `count` | `usize` | number of arguments |
 | `bytes` | `usize` | UTF-8 bytes of every argument, each terminator included |
 
-### measure
-
-```mach
-pub fun measure(line: *u16) Size
-```
-
-measure the storage a command line splits into as UTF-8
-
-| Parameter | |
-| :--- | :--- |
-| `line` | the command line, nul-terminated UTF-16 |
-| **returns** | the argument count and their UTF-8 bytes |
-
-## WideSize
+### WideSize
 
 ```mach
 pub rec WideSize {
@@ -98,20 +78,7 @@ the storage a command line splits into as UTF-16
 | `count` | `usize` | number of arguments |
 | `units` | `usize` | UTF-16 code units of every argument, each terminator included |
 
-### measure_wide
-
-```mach
-pub fun measure_wide(line: *u16) WideSize
-```
-
-measure the storage a command line splits into as UTF-16
-
-| Parameter | |
-| :--- | :--- |
-| `line` | the command line, nul-terminated UTF-16 |
-| **returns** | the argument count and their code units |
-
-## Joined
+### Joined
 
 ```mach
 pub tag Joined: u8 {
@@ -128,6 +95,62 @@ how joining arguments into a command line ended
 | `unrepresentable` |  | the program name holds a double quote, which its rule cannot carry |
 | `overflow` |  | the line and its terminator do not fit |
 | `done` | `usize` | the units written, the terminator excluded |
+
+## Functions
+
+### measure
+
+```mach
+pub fun measure(line: *u16) Size
+```
+
+measure the storage a command line splits into as UTF-8
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the command line, nul-terminated UTF-16 |
+| **returns** | the argument count and their UTF-8 bytes |
+
+### fill
+
+```mach
+pub fun fill(line: *u16, argv: **u8, bytes: *u8)
+```
+
+split a command line into UTF-8 arguments
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the command line, nul-terminated UTF-16 |
+| `argv` | room for measure's count plus one, given the arguments and a closing nil |
+| `bytes` | room for measure's bytes, given the arguments' UTF-8 |
+
+### measure_wide
+
+```mach
+pub fun measure_wide(line: *u16) WideSize
+```
+
+measure the storage a command line splits into as UTF-16
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the command line, nul-terminated UTF-16 |
+| **returns** | the argument count and their code units |
+
+### fill_wide
+
+```mach
+pub fun fill_wide(line: *u16, argv: **u16, units: *u16)
+```
+
+split a command line into UTF-16 arguments that keep the line's code units
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the command line, nul-terminated UTF-16 |
+| `argv` | room for measure_wide's count plus one, given the arguments and a closing nil |
+| `units` | room for measure_wide's units, given the arguments' code units |
 
 ### join
 
@@ -151,34 +174,4 @@ surrogate included, is copied unchanged
 | `buf` | destination, nul-terminated on success |
 | `cap` | size of buf in units |
 | **returns** | the units written, or why the line could not be joined (buf is then unspecified) |
-
-## Functions
-
-### fill
-
-```mach
-pub fun fill(line: *u16, argv: **u8, bytes: *u8)
-```
-
-split a command line into UTF-8 arguments
-
-| Parameter | |
-| :--- | :--- |
-| `line` | the command line, nul-terminated UTF-16 |
-| `argv` | room for measure's count plus one, given the arguments and a closing nil |
-| `bytes` | room for measure's bytes, given the arguments' UTF-8 |
-
-### fill_wide
-
-```mach
-pub fun fill_wide(line: *u16, argv: **u16, units: *u16)
-```
-
-split a command line into UTF-16 arguments that keep the line's code units
-
-| Parameter | |
-| :--- | :--- |
-| `line` | the command line, nul-terminated UTF-16 |
-| `argv` | room for measure_wide's count plus one, given the arguments and a closing nil |
-| `units` | room for measure_wide's units, given the arguments' code units |
 

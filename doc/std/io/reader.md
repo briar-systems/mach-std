@@ -26,13 +26,10 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 | [`ReadFun`](#readfun) | `def` | read callback type |
 | [`Reader`](#reader) | `rec` | generic read interface |
 
-| On `ReadError` | |
+| Functions | |
 | :--- | :--- |
 | [`native_failure`](#native_failure) | a native failure as a read error |
 | [`advance`](#advance) | add the bytes delivered by earlier calls to the error's progress |
-
-| On `Reader` | |
-| :--- | :--- |
 | [`read`](#read) | read up to len bytes into buf |
 | [`read_exact`](#read_exact) | read exactly len bytes into buf |
 | [`read_all`](#read_all) | read until EOF into a fresh vector |
@@ -40,7 +37,9 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 
 ---
 
-## ReadFailure
+## Types
+
+### ReadFailure
 
 ```mach
 pub rec ReadFailure {
@@ -51,7 +50,7 @@ pub rec ReadFailure {
 
 a native failure and the bytes delivered before it
 
-## ReadError
+### ReadError
 
 ```mach
 pub tag ReadError: u8 {
@@ -70,6 +69,39 @@ every way a read can fail
 | `would_block` | `usize` | the source stalled (EAGAIN); payload is the bytes delivered first |
 | `native` | `ReadFailure` | the source failed; payload carries the failure and the bytes delivered before it |
 | `alloc` | `std.allocator.Error` | growth was refused (read_all, read_str); nothing is delivered and the caller's allocator is exactly as it was |
+
+### ReadFun
+
+```mach
+pub def ReadFun: fun(ptr, *u8, usize) res[usize, ReadError]
+```
+
+read callback type
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `ptr` |  | opaque context passed to the read callback |
+| `buf` |  | buffer to read into |
+| `len` |  | maximum number of bytes to read, never zero |
+| `ret` |  | bytes delivered (zero at the end of the stream) or the failure |
+
+### Reader
+
+```mach
+pub rec Reader {
+    ctx:     ptr;
+    fn_read: ReadFun;
+}
+```
+
+generic read interface
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `ctx` | `ptr` | opaque context passed to the read callback |
+| `fn_read` | `ReadFun` | read callback (ctx, buf, len) -> res[usize, ReadError] |
+
+## Functions
 
 ### native_failure
 
@@ -92,37 +124,6 @@ pub fun advance(error: ReadError, delivered: usize) ReadError
 ```
 
 add the bytes delivered by earlier calls to the error's progress
-
-## ReadFun
-
-```mach
-pub def ReadFun: fun(ptr, *u8, usize) res[usize, ReadError]
-```
-
-read callback type
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `ptr` |  | opaque context passed to the read callback |
-| `buf` |  | buffer to read into |
-| `len` |  | maximum number of bytes to read, never zero |
-| `ret` |  | bytes delivered (zero at the end of the stream) or the failure |
-
-## Reader
-
-```mach
-pub rec Reader {
-    ctx:     ptr;
-    fn_read: ReadFun;
-}
-```
-
-generic read interface
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `ctx` | `ptr` | opaque context passed to the read callback |
-| `fn_read` | `ReadFun` | read callback (ctx, buf, len) -> res[usize, ReadError] |
 
 ### read
 

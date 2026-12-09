@@ -18,25 +18,21 @@ Source: [`src/chrono/format.mach`](../../../src/chrono/format.mach)
 | [`Fraction`](#fraction) | `tag` | how a writer spells the fraction of a second, which RFC 3339 leaves to it |
 | [`StampRead`](#stampread) | `rec` | a value read and the bytes it took |
 
-| On `Fraction` | |
-| :--- | :--- |
-| [`rfc3339`](#rfc3339) | write a Datetime as RFC 3339 into a buffer |
-| [`rfc3339_time`](#rfc3339_time) | write a TimeOfDay as RFC 3339 partial-time into a buffer |
-| [`rfc3339_local`](#rfc3339_local) | write a LocalDatetime as RFC 3339 full-date and partial-time into a buffer |
-
-| On `StampRead` | |
-| :--- | :--- |
-| [`read_rfc3339`](#read_rfc3339) | read the RFC 3339 date or time value at the start of a span |
-
 | Functions | |
 | :--- | :--- |
+| [`rfc3339`](#rfc3339) | write a Datetime as RFC 3339 into a buffer |
 | [`rfc3339_date`](#rfc3339_date) | write a Date as RFC 3339 full-date into a buffer |
+| [`rfc3339_time`](#rfc3339_time) | write a TimeOfDay as RFC 3339 partial-time into a buffer |
+| [`rfc3339_local`](#rfc3339_local) | write a LocalDatetime as RFC 3339 full-date and partial-time into a buffer |
+| [`read_rfc3339`](#read_rfc3339) | read the RFC 3339 date or time value at the start of a span |
 | [`rfc2822`](#rfc2822) | write a Datetime as RFC 2822 into a buffer |
 | [`unix_sec`](#unix_sec) | write seconds as decimal Unix timestamp into a buffer |
 
 ---
 
-## ReadError
+## Types
+
+### ReadError
 
 ```mach
 pub tag ReadError: u8 {
@@ -52,7 +48,7 @@ every way reading a date or time can fail
 | `syntax` | `usize` | the byte at the payload offset is not what the grammar allows there: a missing digit, separator or offset, or the text ends early |
 | `range` | `usize` | the field starting at the payload offset is outside its range: a month past 12, a day past its month's length, an hour past 23, a minute past 59, a second past 60, or a second of 60 where no leap second can fall |
 
-## Stamp
+### Stamp
 
 ```mach
 pub tag Stamp: u8 {
@@ -72,7 +68,7 @@ a date or time value in one of the forms RFC 3339 builds
 | `local` | `LocalDatetime` | full-date, separator, partial-time: a local datetime (ISO 8601's form without an offset) |
 | `datetime` | `Datetime` | date-time: a datetime with its offset |
 
-## Fraction
+### Fraction
 
 ```mach
 pub tag Fraction: u8 {
@@ -89,6 +85,24 @@ how a writer spells the fraction of a second, which RFC 3339 leaves to it
 | `shortest` |  | the fewest digits that hold nsec exactly, none for a whole second: what reads back to the same value |
 | `digits` | `u8` | exactly this many digits, 0 to 9, nsec past them truncated and zeros written, so every value has one width |
 | `digits_unless_whole` | `u8` | this many digits as `digits` writes them, and none when they are all zero |
+
+### StampRead
+
+```mach
+pub rec StampRead {
+    stamp: Stamp;
+    size:  usize;
+}
+```
+
+a value read and the bytes it took
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `stamp` | `Stamp` | the value read |
+| `size` | `usize` | bytes of the span it took |
+
+## Functions
 
 ### rfc3339
 
@@ -111,6 +125,23 @@ keeps every digit of nsec
 | `buf` | output buffer (at least 36 bytes) |
 | `len` | buffer length |
 | **returns** | bytes written (excluding null terminator), 0 if buffer too small, the year is outside [0, 9999], the offset is not a whole number of minutes, the fraction asks for more than 9 digits, or dt is not valid (datetime_is_valid) |
+
+### rfc3339_date
+
+```mach
+pub fun rfc3339_date(d: Date, buf: *u8, len: usize) usize
+```
+
+write a Date as RFC 3339 full-date into a buffer
+
+output: YYYY-MM-DD
+
+| Parameter | |
+| :--- | :--- |
+| `d` | date to format |
+| `buf` | output buffer (at least 11 bytes) |
+| `len` | buffer length |
+| **returns** | bytes written (excluding null terminator), 0 if buffer too small, the year is outside [0, 9999], or d is not valid (date_is_valid) |
 
 ### rfc3339_time
 
@@ -149,22 +180,6 @@ it, and no offset
 | `len` | buffer length |
 | **returns** | bytes written (excluding null terminator), 0 if buffer too small, the year is outside [0, 9999], the fraction asks for more than 9 digits, or ldt is not valid (local_datetime_is_valid) |
 
-## StampRead
-
-```mach
-pub rec StampRead {
-    stamp: Stamp;
-    size:  usize;
-}
-```
-
-a value read and the bytes it took
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `stamp` | `Stamp` | the value read |
-| `size` | `usize` | bytes of the span it took |
-
 ### read_rfc3339
 
 ```mach
@@ -189,25 +204,6 @@ normalized.
 | `s` | the span's bytes |
 | `len` | the span's length |
 | **returns** | the value and the bytes it took, or the failure positioned in the span |
-
-## Functions
-
-### rfc3339_date
-
-```mach
-pub fun rfc3339_date(d: Date, buf: *u8, len: usize) usize
-```
-
-write a Date as RFC 3339 full-date into a buffer
-
-output: YYYY-MM-DD
-
-| Parameter | |
-| :--- | :--- |
-| `d` | date to format |
-| `buf` | output buffer (at least 11 bytes) |
-| `len` | buffer length |
-| **returns** | bytes written (excluding null terminator), 0 if buffer too small, the year is outside [0, 9999], or d is not valid (date_is_valid) |
 
 ### rfc2822
 

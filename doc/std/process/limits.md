@@ -19,10 +19,6 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 | [`raise_open_files`](#raise_open_files) | raise the soft open-file limit as far as this process may, leaving the hard limit unchanged |
 | [`locked_memory`](#locked_memory) | read the locked-memory limit in bytes |
 
-| Forwards | |
-| :--- | :--- |
-| [`FileLimit`](#filelimit), [`MemoryLimit`](#memorylimit), [`LIMIT_UNLIMITED`](#limit_unlimited) | |
-
 ---
 
 ## Functions
@@ -82,43 +78,9 @@ read the locked-memory limit in bytes
 
 ## Forwards
 
-### FileLimit
-
-Forwards [`std.system.os.FileLimit`](../system/os.md#filelimit).
-
-```mach
-pub rec FileLimit {
-    soft:    u64;
-    hard:    u64;
-    ceiling: u64;
-}
-```
-
-the open-file limit. soft is the limit in force, hard its ceiling for an
-unprivileged raise, and ceiling the highest soft value this process may set,
-which the implementation fills and a set ignores
-
-### MemoryLimit
-
-Forwards [`std.system.os.MemoryLimit`](../system/os.md#memorylimit).
-
-```mach
-pub rec MemoryLimit {
-    soft: u64;
-    hard: u64;
-}
-```
-
-the locked-memory limit in bytes. soft is the limit in force and hard its
-ceiling for an unprivileged raise
-
-### LIMIT_UNLIMITED
-
-Forwards [`std.system.os.LIMIT_UNLIMITED`](../system/os.md#limit_unlimited).
-
-```mach
-pub val LIMIT_UNLIMITED: u64 = 0xffffffffffffffff
-```
-
-a limit with no bound
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](../system/os/shared.md#filelimit) | the open-file limit |
+| `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](../system/os/shared.md#memorylimit) | the locked-memory limit in bytes |
+| `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](../system/os/shared.md#constants) | a limit with no bound |
 

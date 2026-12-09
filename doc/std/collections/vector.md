@@ -13,7 +13,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`VectorError`](#vectorerror) | `tag` | a refused vector operation |
 | [`Vector`](#vector) | `rec` | Resizable vector backed by an Allocator |
 
-| On `Vector` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | create an empty vector using the provided allocator |
 | [`dnit`](#dnit) | free the backing buffer and reset the vector fields |
@@ -39,7 +39,9 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## VectorError
+## Types
+
+### VectorError
 
 ```mach
 pub tag VectorError: u8 {
@@ -55,7 +57,7 @@ a refused vector operation
 | `alloc` | `std.allocator.Error` | the allocator refused a growth, which left the vector as it was |
 | `bounds` |  | an index or length lies past what the vector holds, nothing changed |
 
-## Vector
+### Vector
 
 ```mach
 pub rec Vector[T] {
@@ -74,6 +76,8 @@ Resizable vector backed by an Allocator
 | `data` | `*T` | pointer to the backing array |
 | `len` | `usize` | number of elements in the vector |
 | `cap` | `usize` | allocated capacity of the backing array |
+
+## Functions
 
 ### init
 

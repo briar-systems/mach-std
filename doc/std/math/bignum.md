@@ -14,7 +14,7 @@ Source: [`src/math/bignum.mach`](../../../src/math/bignum.mach)
 | :--- | :--- | :--- |
 | [`Big`](#big) | `rec` | a fixed-capacity unsigned big integer |
 
-| On `Big` | |
+| Functions | |
 | :--- | :--- |
 | [`zero`](#zero) | set b to zero |
 | [`norm`](#norm) | drop leading-zero limbs so n is exact |
@@ -32,13 +32,17 @@ Source: [`src/math/bignum.mach`](../../../src/math/bignum.mach)
 | [`mul_pow10`](#mul_pow10) | b = b * 10^k |
 | [`bitlen`](#bitlen) | number of significant bits (0 when b == 0) |
 
-| Constants | |
-| :--- | :--- |
-| [`LIMBS`](#constants) | the limb capacity of a Big |
-
 ---
 
-## Big
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `LIMBS` | `usize` | `128` | the limb capacity of a Big |
+
+## Types
+
+### Big
 
 ```mach
 pub rec Big {
@@ -48,6 +52,8 @@ pub rec Big {
 ```
 
 a fixed-capacity unsigned big integer
+
+## Functions
 
 ### zero
 
@@ -168,10 +174,4 @@ pub fun bitlen(b: *Big) usize
 ```
 
 number of significant bits (0 when b == 0)
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `LIMBS` | `usize` | `128` | the limb capacity of a Big |
 

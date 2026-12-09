@@ -48,8 +48,14 @@ Uses types from [`std.io.error`](../io/error.md).
 | :--- | :--- | :--- |
 | [`Borrow`](#borrow) | `rec` | a handle to welded storage lent to the borrow table, not an address |
 
-| On `Borrow` | |
+| Functions | |
 | :--- | :--- |
+| [`typed_aligned`](#typed_aligned) | whether a typed pointer sits on an alignment boundary, read without turning the address into an integer the secrecy rules would refuse |
+| [`accept_unlocked`](#accept_unlocked) | accept secret storage the host cannot lock, on a host whose contract says it cannot (std.system.os.SECRET_LOCKS false) |
+| [`allocate`](#allocate) | allocate one zero-initialized secret-welded byte region |
+| [`deallocate`](#deallocate) | wipe and release one secret-welded byte region |
+| [`allocate_typed`](#allocate_typed) | allocate a zero-initialized typed region without changing T's secrecy shape |
+| [`deallocate_typed`](#deallocate_typed) | wipe and release a typed region without changing T's secrecy shape |
 | [`borrow_span`](#borrow_span) | resolve a span inside a live borrow |
 | [`borrow_acquire`](#borrow_acquire) | lend welded storage to a handle |
 | [`borrow_release`](#borrow_release) | return a borrow; the storage is neither wiped nor released, it was never owned |
@@ -60,22 +66,17 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`borrow_drain`](#borrow_drain) | copy welded bytes out of a span of a borrow |
 | [`borrow_copy`](#borrow_copy) | copy between two borrows without either pointer leaving the boundary |
 
-| Functions | |
-| :--- | :--- |
-| [`typed_aligned`](#typed_aligned) | whether a typed pointer sits on an alignment boundary, read without turning the address into an integer the secrecy rules would refuse |
-| [`accept_unlocked`](#accept_unlocked) | accept secret storage the host cannot lock, on a host whose contract says it cannot (std.system.os.SECRET_LOCKS false) |
-| [`allocate`](#allocate) | allocate one zero-initialized secret-welded byte region |
-| [`deallocate`](#deallocate) | wipe and release one secret-welded byte region |
-| [`allocate_typed`](#allocate_typed) | allocate a zero-initialized typed region without changing T's secrecy shape |
-| [`deallocate_typed`](#deallocate_typed) | wipe and release a typed region without changing T's secrecy shape |
-
-| Constants | |
-| :--- | :--- |
-| [`ALIGN`](#constants) | the alignment every allocation starts on, whatever its size |
-
 ---
 
-## Borrow
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ALIGN` | `usize` | `os.SECRET_ALIGN` | the alignment every allocation starts on, whatever its size |
+
+## Types
+
+### Borrow
 
 ```mach
 pub rec Borrow {
@@ -90,6 +91,89 @@ a handle to welded storage lent to the borrow table, not an address
 | :--- | :--- | :--- |
 | `index` | `u32` | the entry's slot in the table |
 | `generation` | `u32` | the slot's generation when the borrow was acquired, so a handle outlived by its release names no later borrow of the same slot |
+
+## Functions
+
+### typed_aligned
+
+```mach
+pub fun typed_aligned[T](data: *T, alignment: usize) bool
+```
+
+whether a typed pointer sits on an alignment boundary, read without turning
+the address into an integer the secrecy rules would refuse
+
+| Parameter | |
+| :--- | :--- |
+| `alignment` | a power of two |
+
+### accept_unlocked
+
+```mach
+pub fun accept_unlocked()
+```
+
+accept secret storage the host cannot lock, on a host whose contract says it
+cannot (std.system.os.SECRET_LOCKS false). until a program calls this, such a
+host refuses every allocation as UNSUPPORTED with operation OP_LOCK. on a host
+that locks, a refused lock still fails the allocation: this never downgrades
+it
+
+### allocate
+
+```mach
+pub fun allocate(size: usize, out: **^u8) err[std.io.error.Error]
+```
+
+allocate one zero-initialized secret-welded byte region
+
+| Parameter | |
+| :--- | :--- |
+| `size` | number of addressable bytes |
+| `out` | receives the logical span owner, nil for zero size, untouched on failure |
+| **returns** | ok, or the refusal: INVALID for a nil out, UNSUPPORTED with OP_LOCK on a host that cannot lock before accept_unlocked, the host's lock refusal with OP_LOCK, or the native mapping error |
+
+### deallocate
+
+```mach
+pub fun deallocate(data: *^u8, size: usize) err[std.io.error.Error]
+```
+
+wipe and release one secret-welded byte region
+
+| Parameter | |
+| :--- | :--- |
+| `data` | allocation returned by allocate |
+| `size` | original nonzero allocation size |
+| **returns** | ok after the wipe and release. INVALID for a nil data or zero size (not both), with nothing written and the caller still owning any storage unwiped. otherwise the native error, with the storage wiped and still owned by the caller |
+
+### allocate_typed
+
+```mach
+pub fun allocate_typed[T](count: usize, out: **T) err[std.io.error.Error]
+```
+
+allocate a zero-initialized typed region without changing T's secrecy shape
+
+| Parameter | |
+| :--- | :--- |
+| `count` | number of T values |
+| `out` | receives the aligned typed owner, nil for zero count, untouched on failure |
+| **returns** | ok, or the refusal: INVALID for a nil out or a zero-sized T, RANGE for a count whose geometry overflows, and otherwise as allocate |
+
+### deallocate_typed
+
+```mach
+pub fun deallocate_typed[T](data: *T, count: usize) err[std.io.error.Error]
+```
+
+wipe and release a typed region without changing T's secrecy shape
+
+| Parameter | |
+| :--- | :--- |
+| `data` | allocation returned by allocate_typed[T] |
+| `count` | original element count |
+| **returns** | ok after the wipe and release. INVALID for a nil data or zero count (not both), a zero-sized T, an overflowing count, a misaligned data, or a header that does not match count, with nothing written and the caller still owning live, unwiped storage to release with the correct count. otherwise the native error, with every element wiped and the storage still owned by the caller |
 
 ### borrow_span
 
@@ -206,93 +290,4 @@ overlap-safe one
 | Parameter | |
 | :--- | :--- |
 | **returns** | ok, CLOSED for a dead handle, INVALID for a span outside either borrow |
-
-## Functions
-
-### typed_aligned
-
-```mach
-pub fun typed_aligned[T](data: *T, alignment: usize) bool
-```
-
-whether a typed pointer sits on an alignment boundary, read without turning
-the address into an integer the secrecy rules would refuse
-
-| Parameter | |
-| :--- | :--- |
-| `alignment` | a power of two |
-
-### accept_unlocked
-
-```mach
-pub fun accept_unlocked()
-```
-
-accept secret storage the host cannot lock, on a host whose contract says it
-cannot (std.system.os.SECRET_LOCKS false). until a program calls this, such a
-host refuses every allocation as UNSUPPORTED with operation OP_LOCK. on a host
-that locks, a refused lock still fails the allocation: this never downgrades
-it
-
-### allocate
-
-```mach
-pub fun allocate(size: usize, out: **^u8) err[std.io.error.Error]
-```
-
-allocate one zero-initialized secret-welded byte region
-
-| Parameter | |
-| :--- | :--- |
-| `size` | number of addressable bytes |
-| `out` | receives the logical span owner, nil for zero size, untouched on failure |
-| **returns** | ok, or the refusal: INVALID for a nil out, UNSUPPORTED with OP_LOCK on a host that cannot lock before accept_unlocked, the host's lock refusal with OP_LOCK, or the native mapping error |
-
-### deallocate
-
-```mach
-pub fun deallocate(data: *^u8, size: usize) err[std.io.error.Error]
-```
-
-wipe and release one secret-welded byte region
-
-| Parameter | |
-| :--- | :--- |
-| `data` | allocation returned by allocate |
-| `size` | original nonzero allocation size |
-| **returns** | ok after the wipe and release. INVALID for a nil data or zero size (not both), with nothing written and the caller still owning any storage unwiped. otherwise the native error, with the storage wiped and still owned by the caller |
-
-### allocate_typed
-
-```mach
-pub fun allocate_typed[T](count: usize, out: **T) err[std.io.error.Error]
-```
-
-allocate a zero-initialized typed region without changing T's secrecy shape
-
-| Parameter | |
-| :--- | :--- |
-| `count` | number of T values |
-| `out` | receives the aligned typed owner, nil for zero count, untouched on failure |
-| **returns** | ok, or the refusal: INVALID for a nil out or a zero-sized T, RANGE for a count whose geometry overflows, and otherwise as allocate |
-
-### deallocate_typed
-
-```mach
-pub fun deallocate_typed[T](data: *T, count: usize) err[std.io.error.Error]
-```
-
-wipe and release a typed region without changing T's secrecy shape
-
-| Parameter | |
-| :--- | :--- |
-| `data` | allocation returned by allocate_typed[T] |
-| `count` | original element count |
-| **returns** | ok after the wipe and release. INVALID for a nil data or zero count (not both), a zero-sized T, an overflowing count, a misaligned data, or a header that does not match count, with nothing written and the caller still owning live, unwiped storage to release with the correct count. otherwise the native error, with every element wiped and the storage still owned by the caller |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ALIGN` | `usize` | `os.SECRET_ALIGN` | the alignment every allocation starts on, whatever its size |
 

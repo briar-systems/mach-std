@@ -12,9 +12,8 @@ Source: [`src/chrono/duration.mach`](../../../src/chrono/duration.mach)
 | :--- | :--- | :--- |
 | [`Duration`](#duration) | `def` | elapsed time in nanoseconds |
 
-| On `Duration` | |
+| Functions | |
 | :--- | :--- |
-| [`NANOSECOND`](#duration), [`MICROSECOND`](#duration), [`MILLISECOND`](#duration), [`SECOND`](#duration), [`MINUTE`](#duration), [`HOUR`](#duration) | |
 | [`duration_nsec`](#duration_nsec) | return the duration as nanoseconds |
 | [`duration_usec`](#duration_usec) | return the duration as microseconds |
 | [`duration_msec`](#duration_msec) | return the duration as milliseconds |
@@ -26,7 +25,20 @@ Source: [`src/chrono/duration.mach`](../../../src/chrono/duration.mach)
 
 ---
 
-## Duration
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `NANOSECOND` | `Duration` | `1` |  |
+| `MICROSECOND` | `Duration` | `1000` |  |
+| `MILLISECOND` | `Duration` | `1000000` |  |
+| `SECOND` | `Duration` | `1000000000` |  |
+| `MINUTE` | `Duration` | `60 * SECOND` |  |
+| `HOUR` | `Duration` | `60 * MINUTE` |  |
+
+## Types
+
+### Duration
 
 ```mach
 pub def Duration: i64
@@ -34,14 +46,7 @@ pub def Duration: i64
 
 elapsed time in nanoseconds
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `NANOSECOND` | `1` |  |
-| `MICROSECOND` | `1000` |  |
-| `MILLISECOND` | `1000000` |  |
-| `SECOND` | `1000000000` |  |
-| `MINUTE` | `60 * SECOND` |  |
-| `HOUR` | `60 * MINUTE` |  |
+## Functions
 
 ### duration_nsec
 

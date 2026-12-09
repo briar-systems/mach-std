@@ -14,7 +14,9 @@ Source: [`src/runtime/native/view.mach`](../../../../src/runtime/native/view.mac
 
 ---
 
-## Unit
+## Types
+
+### Unit
 
 Declared by the first of these arms whose condition holds.
 
@@ -32,7 +34,7 @@ pub def Unit: u8
 
 one unit of a native argument: a UTF-16 code unit on windows, a byte elsewhere
 
-## Args
+### Args
 
 ```mach
 pub rec Args {
@@ -48,7 +50,7 @@ the process arguments in native units
 | `count` | `usize` | number of arguments, the program name included |
 | `argv` | `**Unit` | the arguments, each nul-terminated, and a closing nil |
 
-## NativeName
+### NativeName
 
 ```mach
 pub rec NativeName {

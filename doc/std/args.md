@@ -39,68 +39,54 @@ Source: [`src/args.mach`](../../src/args.mach)
 | Type | | |
 | :--- | :--- | :--- |
 | [`Args`](#args) | `rec` | the process arguments, borrowed from main's argc and argv |
-| [`Cursor`](#cursor-1) | `rec` | an iterator over arguments |
+| [`Cursor`](#cursor) | `rec` | an iterator over arguments |
 | [`Flag`](#flag) | `rec` | one flag |
 | [`Command`](#command) | `rec` | one command, a program's root or a command nested under another to any depth |
 | [`Refused`](#refused) | `rec` | where a token was refused |
 | [`Refusal`](#refusal) | `tag` | why parse refused the user's command line |
 | [`Parsed`](#parsed) | `rec` | a command line read against a root command |
 | [`Hit`](#hit) | `rec` | what one option was given |
-| [`Values`](#values-1) | `rec` | a walk over one flag's occurrences, in argument order |
+| [`Values`](#values) | `rec` | a walk over one flag's occurrences, in argument order |
 | [`Event`](#event) | `tag` | one step of a parsed line, in argument order |
-| [`Walk`](#walk-1) | `rec` | a walk over a parsed line's operands and options in argument order, for a program whose options apply where they stand among its operands |
+| [`Walk`](#walk) | `rec` | a walk over a parsed line's operands and options in argument order, for a program whose options apply where they stand among its operands |
 
-| On `Args` | |
+| Functions | |
 | :--- | :--- |
 | [`of`](#of) | view main's argc and argv |
 | [`count`](#count) | the number of arguments, the program name included |
 | [`get`](#get) | the argument at an index |
-| [`cursor`](#cursor) | iterate arguments from an index |
-
-| On `Cursor` | |
-| :--- | :--- |
+| [`cursor`](#cursor-1) | iterate arguments from an index |
 | [`next`](#next) | take the next argument |
-
-| On `Flag` | |
-| :--- | :--- |
 | [`takes_value`](#takes_value) | whether a flag takes a value |
-
-| On `Command` | |
-| :--- | :--- |
 | [`subcommand`](#subcommand) | the command nested under a command that a word names, by its name or one of its aliases |
 | [`parse`](#parse) | read a command line against a root command |
-
-| On `Parsed` | |
-| :--- | :--- |
 | [`command_at`](#command_at) | the command at a depth of the matched path |
 | [`occurrences`](#occurrences) | how many times a flag occurred, under either spelling |
 | [`given`](#given) | whether a flag occurred, negated or not |
 | [`latest`](#latest) | the last occurrence of a flag |
 | [`on`](#on) | whether a flag is on: it occurred and its last occurrence was not negated |
 | [`value`](#value) | the value of a flag's last occurrence, nil when it had none or the flag did not occur |
-| [`values`](#values) | walk a flag's occurrences, each as the line gave it, a negated or bare one with a nil value |
-| [`walk`](#walk) | walk a parsed line |
+| [`values`](#values-1) | walk a flag's occurrences, each as the line gave it, a negated or bare one with a nil value |
+| [`next_value`](#next_value) | take the flag's next occurrence |
+| [`walk`](#walk-1) | walk a parsed line |
+| [`step`](#step) | take the next event of a walk |
 | [`operand_count`](#operand_count) | the number of operands the line gave |
 | [`operand`](#operand) | an operand, as given |
 | [`rest`](#rest) | the arguments after a passthrough command's `--`, as given, empty when there are none |
 | [`separator`](#separator) | the index of the `--` that ended the flags, or the argument count when none did |
 | [`describe`](#describe) | write a refusal's message, the sentence a program reports it with, without a trailing newline |
 
-| On `Values` | |
-| :--- | :--- |
-| [`next_value`](#next_value) | take the flag's next occurrence |
-
-| On `Walk` | |
-| :--- | :--- |
-| [`step`](#step) | take the next event of a walk |
-
-| Constants | |
-| :--- | :--- |
-| [`OPERANDS_ANY`](#constants) | the operand_max of a command that takes any number of operands |
-
 ---
 
-## Args
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `OPERANDS_ANY` | `usize` | `0xffffffff` | the operand_max of a command that takes any number of operands |
+
+## Types
+
+### Args
 
 ```mach
 pub rec Args {
@@ -115,6 +101,213 @@ the process arguments, borrowed from main's argc and argv
 | :--- | :--- | :--- |
 | `argc` | `usize` | number of arguments, the program name included |
 | `argv` | `**u8` | the arguments, each a null-terminated string |
+
+### Cursor
+
+```mach
+pub rec Cursor {
+    args: Args;
+    at:   usize;
+}
+```
+
+an iterator over arguments
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `args` | `Args` | the arguments being walked |
+| `at` | `usize` | index of the next argument |
+
+### Flag
+
+```mach
+pub rec Flag {
+    long:      str;
+    short:     u8;
+    value:     str;
+    repeat:    bool;
+    negatable: bool;
+    help:      str;
+}
+```
+
+one flag. a flag is its own identity: parse records the flag an option matched, and a program
+asks for it by address, so one flag listed by several commands reads as one
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `long` | `str` | the long spelling without its dashes, `out` for `--out`, nil for none |
+| `short` | `u8` | the short spelling's byte, `o` for `-o`, 0 for none |
+| `value` | `str` | the placeholder of the value the flag takes, as help prints it, nil or empty for a flag that takes none |
+| `repeat` | `bool` | the flag is meant to occur more than once. parse accepts any number of occurrences of every flag, a single read answers the last, and help marks a repeating flag |
+| `negatable` | `bool` | the long spelling also answers to `--no-` and the rest of it, an occurrence that reads as off and takes no value |
+| `help` | `str` | one-line help text, nil or empty for none |
+
+### Command
+
+```mach
+pub rec Command {
+    name:        str;
+    aliases:     Slice[str];
+    help:        str;
+    usage:       str;
+    flags:       Slice[*Flag];
+    commands:    Slice[*Command];
+    operand_min: usize;
+    operand_max: usize;
+    passthrough: bool;
+}
+```
+
+one command, a program's root or a command nested under another to any depth
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `name` | `str` | the command word. the root's is the program name refusals and help spell |
+| `aliases` | `Slice[str]` | other words for the command |
+| `help` | `str` | help text for the command, nil or empty for none |
+| `usage` | `str` | the operand grammar help prints after the command words, nil or empty for none |
+| `flags` | `Slice[*Flag]` | the flags read while the command is the one matched so far |
+| `commands` | `Slice[*Command]` | the commands nested under it. a word in the operand place names one of them |
+| `operand_min` | `usize` | fewest operands the command takes |
+| `operand_max` | `usize` | most operands the command takes, OPERANDS_ANY for no bound |
+| `passthrough` | `bool` | the arguments after `--` are neither flags nor operands but the rest, returned as given. without it they are operands |
+
+### Refused
+
+```mach
+pub rec Refused {
+    idx:   usize;
+    at:    usize;
+    tok:   str;
+    depth: usize;
+}
+```
+
+where a token was refused
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `idx` | `usize` | argument index of the token |
+| `at` | `usize` | byte offset of the refused character in a short cluster, 0 for the whole token |
+| `tok` | `str` | the token |
+| `depth` | `usize` | the depth of the command the token was read against, 0 the root |
+
+### Refusal
+
+```mach
+pub tag Refusal: u8 {
+    unknown_flag:    Refused;
+    missing_value:   Refused;
+    unknown_command: Refused;
+    operands:        usize;
+}
+```
+
+why parse refused the user's command line. describe writes its message
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `unknown_flag` | `Refused` | an option names no flag of the command it was read against |
+| `missing_value` | `Refused` | a flag that takes a value ends the line with no value after it |
+| `unknown_command` | `Refused` | a word in a command's operand place names none of its nested commands |
+| `operands` | `usize` | the matched command's operand count is outside its bounds, by the count given |
+
+### Parsed
+
+```mach
+pub rec Parsed {
+    args:    Args;
+    root:    *Command;
+    command: *Command;
+    depth:   usize;
+    sep:     usize;
+    rest:    usize;
+    refusal: opt[Refusal];
+}
+```
+
+a command line read against a root command. it keeps no copy of the arguments, which every
+query reads again, so the arguments and the commands outlive it
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `args` | `Args` | the arguments, the program name at 0 |
+| `root` | `*Command` | the root command |
+| `command` | `*Command` | the command matched, the last of the path from the root |
+| `depth` | `usize` | the number of command words matched below the root |
+| `sep` | `usize` | index of the `--` that ended the flags, the argument count when none did |
+| `rest` | `usize` | index of the first argument after a passthrough command's `--`, the argument count when there is none |
+| `refusal` | `opt[Refusal]` | the first way the line is refused in argument order, an operand count last, none when it is read whole |
+
+### Hit
+
+```mach
+pub rec Hit {
+    flag:  *Flag;
+    idx:   usize;
+    at:    usize;
+    on:    bool;
+    value: str;
+}
+```
+
+what one option was given
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `flag` | `*Flag` | the flag the option names |
+| `idx` | `usize` | argument index of the option |
+| `at` | `usize` | byte offset of its character in a short cluster, 0 for a long option |
+| `on` | `bool` | false only for a negated flag |
+| `value` | `str` | the value given, nil when none was |
+
+### Values
+
+```mach
+pub rec Values {
+    scan: Scan;
+    flag: *Flag;
+}
+```
+
+a walk over one flag's occurrences, in argument order
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scan` | `Scan` | the scan of the parsed line |
+| `flag` | `*Flag` | the flag walked |
+
+### Event
+
+```mach
+pub tag Event: u8 {
+    done;
+    operand: usize;
+    hit:     Hit;
+}
+```
+
+one step of a parsed line, in argument order
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `done` |  | no arguments remain |
+| `operand` | `usize` | an operand, by argument index |
+| `hit` | `Hit` | an option, a flag that takes a value with nothing after it giving a nil value |
+
+### Walk
+
+```mach
+pub rec Walk {
+    scan: Scan;
+}
+```
+
+a walk over a parsed line's operands and options in argument order, for a program whose options
+apply where they stand among its operands. command words and refused tokens are skipped
+
+## Functions
 
 ### of
 
@@ -166,22 +359,6 @@ iterate arguments from an index
 | `start` | index of the first argument to yield, 1 to skip the program name |
 | **returns** | the cursor |
 
-## Cursor
-
-```mach
-pub rec Cursor {
-    args: Args;
-    at:   usize;
-}
-```
-
-an iterator over arguments
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `args` | `Args` | the arguments being walked |
-| `at` | `usize` | index of the next argument |
-
 ### next
 
 ```mach
@@ -195,31 +372,6 @@ take the next argument
 | `c` | the cursor |
 | **returns** | the argument, or none when they are exhausted |
 
-## Flag
-
-```mach
-pub rec Flag {
-    long:      str;
-    short:     u8;
-    value:     str;
-    repeat:    bool;
-    negatable: bool;
-    help:      str;
-}
-```
-
-one flag. a flag is its own identity: parse records the flag an option matched, and a program
-asks for it by address, so one flag listed by several commands reads as one
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `long` | `str` | the long spelling without its dashes, `out` for `--out`, nil for none |
-| `short` | `u8` | the short spelling's byte, `o` for `-o`, 0 for none |
-| `value` | `str` | the placeholder of the value the flag takes, as help prints it, nil or empty for a flag that takes none |
-| `repeat` | `bool` | the flag is meant to occur more than once. parse accepts any number of occurrences of every flag, a single read answers the last, and help marks a repeating flag |
-| `negatable` | `bool` | the long spelling also answers to `--no-` and the rest of it, an occurrence that reads as off and takes no value |
-| `help` | `str` | one-line help text, nil or empty for none |
-
 ### takes_value
 
 ```mach
@@ -227,36 +379,6 @@ pub fun takes_value(f: *Flag) bool
 ```
 
 whether a flag takes a value
-
-## Command
-
-```mach
-pub rec Command {
-    name:        str;
-    aliases:     Slice[str];
-    help:        str;
-    usage:       str;
-    flags:       Slice[*Flag];
-    commands:    Slice[*Command];
-    operand_min: usize;
-    operand_max: usize;
-    passthrough: bool;
-}
-```
-
-one command, a program's root or a command nested under another to any depth
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `name` | `str` | the command word. the root's is the program name refusals and help spell |
-| `aliases` | `Slice[str]` | other words for the command |
-| `help` | `str` | help text for the command, nil or empty for none |
-| `usage` | `str` | the operand grammar help prints after the command words, nil or empty for none |
-| `flags` | `Slice[*Flag]` | the flags read while the command is the one matched so far |
-| `commands` | `Slice[*Command]` | the commands nested under it. a word in the operand place names one of them |
-| `operand_min` | `usize` | fewest operands the command takes |
-| `operand_max` | `usize` | most operands the command takes, OPERANDS_ANY for no bound |
-| `passthrough` | `bool` | the arguments after `--` are neither flags nor operands but the rest, returned as given. without it they are operands |
 
 ### subcommand
 
@@ -289,73 +411,6 @@ the commands are taken as the program wrote them
 | `spec` | the root command, which outlives the result |
 | `a` | the arguments, the program name at 0, which outlive the result |
 | **returns** | the line read, its refusal none when it was read whole |
-
-## Refused
-
-```mach
-pub rec Refused {
-    idx:   usize;
-    at:    usize;
-    tok:   str;
-    depth: usize;
-}
-```
-
-where a token was refused
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `idx` | `usize` | argument index of the token |
-| `at` | `usize` | byte offset of the refused character in a short cluster, 0 for the whole token |
-| `tok` | `str` | the token |
-| `depth` | `usize` | the depth of the command the token was read against, 0 the root |
-
-## Refusal
-
-```mach
-pub tag Refusal: u8 {
-    unknown_flag:    Refused;
-    missing_value:   Refused;
-    unknown_command: Refused;
-    operands:        usize;
-}
-```
-
-why parse refused the user's command line. describe writes its message
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `unknown_flag` | `Refused` | an option names no flag of the command it was read against |
-| `missing_value` | `Refused` | a flag that takes a value ends the line with no value after it |
-| `unknown_command` | `Refused` | a word in a command's operand place names none of its nested commands |
-| `operands` | `usize` | the matched command's operand count is outside its bounds, by the count given |
-
-## Parsed
-
-```mach
-pub rec Parsed {
-    args:    Args;
-    root:    *Command;
-    command: *Command;
-    depth:   usize;
-    sep:     usize;
-    rest:    usize;
-    refusal: opt[Refusal];
-}
-```
-
-a command line read against a root command. it keeps no copy of the arguments, which every
-query reads again, so the arguments and the commands outlive it
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `args` | `Args` | the arguments, the program name at 0 |
-| `root` | `*Command` | the root command |
-| `command` | `*Command` | the command matched, the last of the path from the root |
-| `depth` | `usize` | the number of command words matched below the root |
-| `sep` | `usize` | index of the `--` that ended the flags, the argument count when none did |
-| `rest` | `usize` | index of the first argument after a passthrough command's `--`, the argument count when there is none |
-| `refusal` | `opt[Refusal]` | the first way the line is refused in argument order, an operand count last, none when it is read whole |
 
 ### command_at
 
@@ -425,6 +480,19 @@ pub fun values(p: *Parsed, flag: *Flag) Values
 
 walk a flag's occurrences, each as the line gave it, a negated or bare one with a nil value
 
+### next_value
+
+```mach
+pub fun next_value(w: *Values) opt[Hit]
+```
+
+take the flag's next occurrence
+
+| Parameter | |
+| :--- | :--- |
+| `w` | the walk |
+| **returns** | the occurrence, or none when the flag occurs no more |
+
 ### walk
 
 ```mach
@@ -432,6 +500,14 @@ pub fun walk(p: *Parsed) Walk
 ```
 
 walk a parsed line
+
+### step
+
+```mach
+pub fun step(w: *Walk) Event
+```
+
+take the next event of a walk
 
 ### operand_count
 
@@ -484,98 +560,4 @@ write a refusal's message, the sentence a program reports it with, without a tra
 | `p` | the parsed line |
 | `w` | where the message is written |
 | **returns** | ok, nothing written when the line has no refusal, or the write that failed |
-
-## Hit
-
-```mach
-pub rec Hit {
-    flag:  *Flag;
-    idx:   usize;
-    at:    usize;
-    on:    bool;
-    value: str;
-}
-```
-
-what one option was given
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `flag` | `*Flag` | the flag the option names |
-| `idx` | `usize` | argument index of the option |
-| `at` | `usize` | byte offset of its character in a short cluster, 0 for a long option |
-| `on` | `bool` | false only for a negated flag |
-| `value` | `str` | the value given, nil when none was |
-
-## Values
-
-```mach
-pub rec Values {
-    scan: Scan;
-    flag: *Flag;
-}
-```
-
-a walk over one flag's occurrences, in argument order
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `scan` | `Scan` | the scan of the parsed line |
-| `flag` | `*Flag` | the flag walked |
-
-### next_value
-
-```mach
-pub fun next_value(w: *Values) opt[Hit]
-```
-
-take the flag's next occurrence
-
-| Parameter | |
-| :--- | :--- |
-| `w` | the walk |
-| **returns** | the occurrence, or none when the flag occurs no more |
-
-## Event
-
-```mach
-pub tag Event: u8 {
-    done;
-    operand: usize;
-    hit:     Hit;
-}
-```
-
-one step of a parsed line, in argument order
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `done` |  | no arguments remain |
-| `operand` | `usize` | an operand, by argument index |
-| `hit` | `Hit` | an option, a flag that takes a value with nothing after it giving a nil value |
-
-## Walk
-
-```mach
-pub rec Walk {
-    scan: Scan;
-}
-```
-
-a walk over a parsed line's operands and options in argument order, for a program whose options
-apply where they stand among its operands. command words and refused tokens are skipped
-
-### step
-
-```mach
-pub fun step(w: *Walk) Event
-```
-
-take the next event of a walk
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `OPERANDS_ANY` | `usize` | `0xffffffff` | the operand_max of a command that takes any number of operands |
 

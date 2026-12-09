@@ -12,7 +12,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | :--- | :--- | :--- |
 | [`Bitset`](#bitset) | `rec` | dynamic bitset storing nbits bits in an array of u64 words |
 
-| On `Bitset` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | create a bitset with all bits cleared |
 | [`dnit`](#dnit) | free the backing word array |
@@ -26,7 +26,9 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## Bitset
+## Types
+
+### Bitset
 
 ```mach
 pub rec Bitset {
@@ -45,6 +47,8 @@ dynamic bitset storing nbits bits in an array of u64 words
 | `words` | `*u64` | pointer to the u64 word array |
 | `nbits` | `usize` | number of bits |
 | `nwords` | `usize` | number of u64 words |
+
+## Functions
 
 ### init
 

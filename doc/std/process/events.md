@@ -15,20 +15,15 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | [`Capabilities`](#capabilities) | `rec` | which kinds of event the target can deliver |
 | [`Source`](#source) | `rec` | the process's one event source, filled by make or make_runtime |
 
-| On `Kind` | |
+| Functions | |
 | :--- | :--- |
-| [`SERVICE_STOP`](#kind), [`CONSOLE_CLOSE`](#kind), [`TERMINATE`](#kind), [`INTERRUPT`](#kind), [`RELOAD`](#kind) | |
-
-| On `Capabilities` | |
-| :--- | :--- |
-| [`capabilities`](#capabilities-1) | which kinds of event this target delivers |
-
-| On `Source` | |
-| :--- | :--- |
+| [`watch_resize`](#watch_resize) | deliver RESIZE when the terminal is resized, from now until close |
+| [`waitable`](#waitable) | what a wait can watch beside its own objects to end when an event is pending: on posix the source's wait queue, readable once an event wakes it, which `wait(source, 0)` harvests; on windows an event signalled for each event and reset by the wait it ends |
 | [`make`](#make) | claim the process's event source with its own wait queue |
 | [`make_runtime`](#make_runtime) | the source must close before the runtime whose queue it borrows |
+| [`capabilities`](#capabilities-1) | which kinds of event this target delivers |
 | [`notify_service_stop`](#notify_service_stop) | windows service handlers call this for stop, shutdown, or preshutdown control |
-| [`next`](#next) | events are coalesced by kind and drained in service-to-reload priority order |
+| [`next`](#next) | events are coalesced by kind and drained in service-to-resize priority order |
 | [`begin_runtime_drain`](#begin_runtime_drain) | begin the graceful close of a runtime in answer to a termination event |
 | [`wait`](#wait) | standalone sources may wait directly, runtime-attached sources use runtime wait |
 | [`queue`](#queue) | the wait queue a standalone source waits on and every event wakes, so a caller can watch more on it (a child's end, std.process.exec.watch_exit) and have `wait` return for either |
@@ -36,21 +31,26 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 
 ---
 
-## Kind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `SERVICE_STOP` | `Kind` | `0` |  |
+| `CONSOLE_CLOSE` | `Kind` | `1` |  |
+| `TERMINATE` | `Kind` | `2` |  |
+| `INTERRUPT` | `Kind` | `3` |  |
+| `RELOAD` | `Kind` | `4` |  |
+| `RESIZE` | `Kind` | `5` | the terminal was resized, delivered only once watch_resize asks for it |
+
+## Types
+
+### Kind
 
 ```mach
 pub def Kind: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `SERVICE_STOP` | `0` |  |
-| `CONSOLE_CLOSE` | `1` |  |
-| `TERMINATE` | `2` |  |
-| `INTERRUPT` | `3` |  |
-| `RELOAD` | `4` |  |
-
-## Event
+### Event
 
 ```mach
 pub rec Event {
@@ -64,7 +64,7 @@ one lifecycle event, as next drains it
 | :--- | :--- | :--- |
 | `kind` | `Kind` | which event |
 
-## Capabilities
+### Capabilities
 
 ```mach
 pub rec Capabilities {
@@ -73,6 +73,7 @@ pub rec Capabilities {
     reload:        bool;
     console_close: bool;
     service_stop:  bool;
+    resize:        bool;
 }
 ```
 
@@ -85,20 +86,9 @@ which kinds of event the target can deliver
 | `reload` | `bool` | RELOAD is delivered |
 | `console_close` | `bool` | CONSOLE_CLOSE is delivered |
 | `service_stop` | `bool` | SERVICE_STOP is delivered |
+| `resize` | `bool` | RESIZE is delivered once watch_resize asks for it |
 
-### capabilities
-
-```mach
-pub fun capabilities() Capabilities
-```
-
-which kinds of event this target delivers
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | reload on posix, console_close and service_stop on windows, terminate and interrupt on both |
-
-## Source
+### Source
 
 ```mach
 pub rec Source {
@@ -119,6 +109,37 @@ the process's one event source, filled by make or make_runtime
 | `runtime` | `*std.io.runtime.Runtime` | the runtime the source is attached to, or nil |
 | `registration` | `std.io.runtime.SourceToken` | the source's registration with that runtime |
 | `registered` | `bool` | registration is live |
+
+## Functions
+
+### watch_resize
+
+```mach
+pub fun watch_resize(source: *Source) err[std.io.error.Error]
+```
+
+deliver RESIZE when the terminal is resized, from now until close. a source delivers it only
+once asked, since a caller that ends on any event would otherwise end on a resize
+
+| Parameter | |
+| :--- | :--- |
+| `source` | the open source |
+| **returns** | ok, also when already watched; CLOSED for a source that is not the open owner, UNSUPPORTED where capabilities says resize is not delivered, or the native failure |
+
+### waitable
+
+```mach
+pub fun waitable(source: *Source) res[std.system.os.Waitable, std.io.error.Error]
+```
+
+what a wait can watch beside its own objects to end when an event is pending: on posix the
+source's wait queue, readable once an event wakes it, which `wait(source, 0)` harvests; on
+windows an event signalled for each event and reset by the wait it ends
+
+| Parameter | |
+| :--- | :--- |
+| `source` | the open source |
+| **returns** | the waitable, borrowed until close, or CLOSED for a source that is not the open owner |
 
 ### make
 
@@ -145,6 +166,18 @@ an event that becomes pending ends the runtime's wait with zero completions,
 as a caller wake does: the caller drains with next after every wait return,
 the same as after the standalone wait
 
+### capabilities
+
+```mach
+pub fun capabilities() Capabilities
+```
+
+which kinds of event this target delivers
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | reload and resize on posix, console_close and service_stop on windows, terminate and interrupt on both. a windows console reports a resize in its own input, which a terminal wait ends on |
+
 ### notify_service_stop
 
 ```mach
@@ -159,7 +192,7 @@ windows service handlers call this for stop, shutdown, or preshutdown control
 pub fun next(source: *Source) res[opt[Event], std.io.error.Error]
 ```
 
-events are coalesced by kind and drained in service-to-reload priority order
+events are coalesced by kind and drained in service-to-resize priority order
 
 | Parameter | |
 | :--- | :--- |

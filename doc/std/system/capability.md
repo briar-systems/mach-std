@@ -47,17 +47,6 @@ layer it does not have.
 
 Source: [`src/system/capability.mach`](../../../src/system/capability.mach)
 
-| Constants | |
-| :--- | :--- |
-| [`HOSTED`](#constants) | std.system.os resolves on this target: its core group is present |
-| [`HAS_PAGES`](#constants), [`HAS_CLOCK`](#constants), [`HAS_ENTROPY`](#constants), [`HAS_THREADS`](#constants), [`HAS_FILES`](#constants), [`HAS_IO_QUEUE`](#constants), [`HAS_SOCKETS`](#constants), [`HAS_PROCESS`](#constants) | |
-| [`REUSE_PORT_BALANCES`](#constants) | SO_REUSEPORT spreads a port's connections and datagrams across the sockets bound to it |
-| [`HAS_FILE_MODES`](#constants) | the files group's stat reports permission bits and set_mode changes them |
-| [`HAS_TERMINAL`](#constants) | the target has terminal control: whether a descriptor is a terminal, raw mode and single-key polls |
-| [`HAS_CPU_FEATURES`](#constants) | std.system.os fills std.system.cpu.features.Features on this target |
-
----
-
 ## Constants
 
 | Name | Type | Value | |

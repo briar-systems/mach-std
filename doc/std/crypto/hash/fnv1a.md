@@ -18,13 +18,15 @@ Source: [`src/crypto/hash/fnv1a.mach`](../../../../src/crypto/hash/fnv1a.mach)
 | [`step_u32`](#step_u32) | fold a 32-bit value into the running hash, byte by byte (little-endian) |
 | [`step_bytes`](#step_bytes) | fold a run of bytes into the running hash, in order |
 
-| Constants | |
-| :--- | :--- |
-| [`FNV_PRIME`](#constants) | FNV-1a 64-bit prime |
-| [`FNV_OFFSET`](#constants) | FNV-1a 64-bit offset basis |
-| [`FNV_INIT`](#constants) | |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `FNV_PRIME` | `u64` | `1099511628211` | FNV-1a 64-bit prime |
+| `FNV_OFFSET` | `u64` | `14695981039346656037` | FNV-1a 64-bit offset basis |
+| `FNV_INIT` | `u64` | `FNV_OFFSET` |  |
 
 ## Functions
 
@@ -70,12 +72,4 @@ fold a run of bytes into the running hash, in order
 | `p` | bytes to fold in; may be nil when n is 0 |
 | `n` | number of bytes |
 | **returns** | updated hash |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `FNV_PRIME` | `u64` | `1099511628211` | FNV-1a 64-bit prime |
-| `FNV_OFFSET` | `u64` | `14695981039346656037` | FNV-1a 64-bit offset basis |
-| `FNV_INIT` | `u64` | `FNV_OFFSET` |  |
 

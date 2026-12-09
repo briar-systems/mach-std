@@ -9,597 +9,105 @@ where a program names it
 
 Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 
-| Forwards | |
-| :--- | :--- |
-| [`bool`](#bool), [`result`](#result), [`option`](#option), [`error`](#error), [`char`](#char), [`size`](#size), [`string`](#string), [`view`](#view), [`path`](#path), [`slice`](#slice), [`vector`](#vector), [`map`](#map), [`natural`](#natural), [`sort`](#sort), [`set`](#set), [`bitset`](#bitset), [`deque`](#deque), [`heap`](#heap), [`allocator`](#allocator), [`arena`](#arena), [`bump`](#bump), [`fixed`](#fixed) | |
-| [`allocator_heap`](#allocator_heap) | `heap` is taken by the binary heap in collections |
-| [`page`](#page), [`testing`](#testing), [`memory`](#memory), [`memory_table`](#memory_table), [`memory_buffers`](#memory_buffers), [`writer`](#writer), [`reader`](#reader), [`handle`](#handle), [`io_error`](#io_error), [`file`](#file), [`io_runtime`](#io_runtime), [`io_lifecycle`](#io_lifecycle), [`filesystem`](#filesystem), [`fs_transaction`](#fs_transaction), [`math`](#math), [`float`](#float), [`bits`](#bits), [`bignum`](#bignum), [`nat`](#nat), [`ieee`](#ieee), [`select`](#select), [`reduce`](#reduce), [`shuffle`](#shuffle), [`saturate`](#saturate), [`gather`](#gather), [`matmul`](#matmul), [`floats`](#floats), [`format`](#format), [`derive`](#derive), [`print`](#print), [`args`](#args), [`args_help`](#args_help), [`input`](#input), [`terminal`](#terminal), [`runtime`](#runtime), [`native`](#native), [`stack`](#stack), [`parse`](#parse), [`utf8`](#utf8), [`duration`](#duration), [`time`](#time), [`date`](#date), [`chrono_format`](#chrono_format), [`hex`](#hex), [`leb128`](#leb128), [`binary`](#binary), [`sha1`](#sha1), [`ct`](#ct), [`hasher`](#hasher), [`siphash`](#siphash), [`crypto_rand`](#crypto_rand), [`rand`](#rand), [`env`](#env), [`exec`](#exec), [`events`](#events), [`ip`](#ip), [`socket`](#socket), [`tcp`](#tcp), [`udp`](#udp), [`dns`](#dns), [`resolve`](#resolve), [`async`](#async), [`local`](#local), [`async_local`](#async_local), [`atomic`](#atomic), [`condition`](#condition), [`once`](#once), [`semaphore`](#semaphore), [`channel`](#channel), [`cancel`](#cancel), [`thread`](#thread), [`worker_pool`](#worker_pool), [`mutex`](#mutex), [`log`](#log) | |
-
----
-
 ## Forwards
 
-### bool
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.bool`](../types/bool.md).
-
-### result
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.result`](../types/result.md).
-
-### option
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.option`](../types/option.md).
-
-### error
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.error`](../types/error.md).
-
-### char
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.char`](../types/char.md).
-
-### size
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.size`](../types/size.md).
-
-### string
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.string`](../types/string.md).
-
-### view
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.view`](../types/view.md).
-
-### path
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.types.path`](../types/path.md).
-
-### slice
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.slice`](../collections/slice.md).
-
-### vector
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.vector`](../collections/vector.md).
-
-### map
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.map`](../collections/map.md).
-
-### natural
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.natural`](../collections/natural.md).
-
-### sort
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.sort`](../collections/sort.md).
-
-### set
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.set`](../collections/set.md).
-
-### bitset
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.bitset`](../collections/bitset.md).
-
-### deque
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.deque`](../collections/deque.md).
-
-### heap
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.collections.heap`](../collections/heap.md).
-
-### allocator
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator`](../allocator.md).
-
-### arena
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator.arena`](../allocator/arena.md).
-
-### bump
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator.bump`](../allocator/bump.md).
-
-### fixed
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator.fixed`](../allocator/fixed.md).
-
-### allocator_heap
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator.heap`](../allocator/heap.md).
-
-`heap` is taken by the binary heap in collections
-
-### page
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator.page`](../allocator/page.md).
-
-### testing
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.allocator.testing`](../allocator/testing.md).
-
-### memory
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.memory`](../memory.md).
-
-### memory_table
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.memory.table`](../memory/table.md).
-
-### memory_buffers
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.memory.buffers`](../memory/buffers.md).
-
-### writer
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.io.writer`](../io/writer.md).
-
-### reader
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.io.reader`](../io/reader.md).
-
-### handle
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.io.handle`](../io/handle.md).
-
-### io_error
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.io.error`](../io/error.md).
-
-### file
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.io.file`](../io/file.md).
-
-### io_runtime
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.io.runtime`](../io/runtime.md).
-
-### io_lifecycle
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.io.lifecycle`](../io/lifecycle.md).
-
-### filesystem
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.filesystem`](../filesystem.md).
-
-### fs_transaction
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.filesystem.transaction`](../filesystem/transaction.md).
-
-### math
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.math`](../math.md).
-
-### float
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.math.float`](../math/float.md).
-
-### bits
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.math.bits`](../math/bits.md).
-
-### bignum
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.math.bignum`](../math/bignum.md).
-
-### nat
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.math.bignum.nat`](../math/bignum/nat.md).
-
-### ieee
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.math.ieee`](../math/ieee.md).
-
-### select
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.select`](../simd/select.md).
-
-### reduce
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.reduce`](../simd/reduce.md).
-
-### shuffle
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.shuffle`](../simd/shuffle.md).
-
-### saturate
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.saturate`](../simd/saturate.md).
-
-### gather
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.gather`](../simd/gather.md).
-
-### matmul
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.matmul`](../simd/matmul.md).
-
-### floats
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.simd.floats`](../simd/floats.md).
-
-### format
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.format`](../format.md).
-
-### derive
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.derive`](../derive.md).
-
-### print
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.print`](../print.md).
-
-### args
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.args`](../args.md).
-
-### args_help
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.args.help`](../args/help.md).
-
-### input
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.input`](../input.md).
-
-### terminal
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_TERMINAL`: [`std.terminal`](../terminal.md).
-
-### runtime
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.runtime`](../runtime.md).
-
-### native
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.runtime.native`](../runtime/native.md).
-
-### stack
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.runtime.stack`](../runtime/stack.md).
-
-### parse
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.text.parse`](../text/parse.md).
-
-### utf8
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.text.utf8`](../text/utf8.md).
-
-### duration
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.chrono.duration`](../chrono/duration.md).
-
-### time
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.chrono.time`](../chrono/time.md).
-
-### date
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.chrono.date`](../chrono/date.md).
-
-### chrono_format
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.chrono.format`](../chrono/format.md).
-
-### hex
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.encoding.hex`](../encoding/hex.md).
-
-### leb128
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.encoding.leb128`](../encoding/leb128.md).
-
-### binary
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.encoding.binary`](../encoding/binary.md).
-
-### sha1
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.compat.sha1`](../compat/sha1.md).
-
-### ct
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.crypto.ct`](../crypto/ct.md).
-
-### hasher
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.crypto.hash.hasher`](../crypto/hash/hasher.md).
-
-### siphash
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.crypto.hash.siphash`](../crypto/hash/siphash.md).
-
-### crypto_rand
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.crypto.rand`](../crypto/rand.md).
-
-### rand
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.rand`](../rand.md).
-
-### env
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.process.env`](../process/env.md).
-
-### exec
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.process.exec`](../process/exec.md).
-
-### events
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_IO_QUEUE`: [`std.process.events`](../process/events.md).
-
-### ip
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.ip`](../net/ip.md).
-
-### socket
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.socket`](../net/socket.md).
-
-### tcp
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.tcp`](../net/tcp.md).
-
-### udp
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.udp`](../net/udp.md).
-
-### dns
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.dns`](../net/dns.md).
-
-### resolve
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.resolve`](../net/resolve.md).
-
-### async
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.async`](../net/async.md).
-
-### local
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.local`](../net/local.md).
-
-### async_local
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_SOCKETS`: [`std.net.async.local`](../net/async/local.md).
-
-### atomic
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.sync.atomic`](../sync/atomic.md).
-
-### condition
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.condition`](../sync/condition.md).
-
-### once
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.once`](../sync/once.md).
-
-### semaphore
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.semaphore`](../sync/semaphore.md).
-
-### channel
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.channel`](../sync/channel.md).
-
-### cancel
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.cancel`](../sync/cancel.md).
-
-### thread
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.thread`](../sync/thread.md).
-
-### worker_pool
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.sync.worker_pool`](../sync/worker_pool.md).
-
-### mutex
-
-Forwards the first of these whose condition holds, and they differ.
-
-Otherwise: [`std.sync.mutex`](../sync/mutex.md).
-
-### log
-
-Forwards the first of these whose condition holds, and they differ.
-
-Where `capability.HAS_THREADS`: [`std.log`](../log.md).
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `bool` | `module` | [`std.types.bool`](../types/bool.md) |  |
+| `result` | `module` | [`std.types.result`](../types/result.md) | the canonical result tag: res[T, E] |
+| `option` | `module` | [`std.types.option`](../types/option.md) | the canonical option tag: opt[T] |
+| `error` | `module` | [`std.types.error`](../types/error.md) | the canonical error tag: err[E] |
+| `char` | `module` | [`std.types.char`](../types/char.md) | ascii character classification and case conversion over single bytes |
+| `size` | `module` | [`std.types.size`](../types/size.md) | pointer-width-sized integer types |
+| `string` | `module` | [`std.types.string`](../types/string.md) | null-terminated string queries and allocating constructors |
+| `view` | `module` | [`std.types.view`](../types/view.md) | a length-counted view over a sub-range of a larger buffer |
+| `path` | `module` | [`std.types.path`](../types/path.md) | path manipulation helpers |
+| `slice` | `module` | [`std.collections.slice`](../collections/slice.md) | slice over a contiguous sequence of elements |
+| `vector` | `module` | [`std.collections.vector`](../collections/vector.md) | resizable dynamic array backed by an allocator |
+| `map` | `module` | [`std.collections.map`](../collections/map.md) | generic hash map, open addressing with linear probing over control bytes |
+| `natural` | `module` | [`std.collections.natural`](../collections/natural.md) | the natural order, equality and hash of a type, resolved at compile time |
+| `sort` | `module` | [`std.collections.sort`](../collections/sort.md) | in-place sorting, searching, and array utilities |
+| `set` | `module` | [`std.collections.set`](../collections/set.md) | hash set backed by Map |
+| `bitset` | `module` | [`std.collections.bitset`](../collections/bitset.md) | dynamic bitset backed by allocator |
+| `deque` | `module` | [`std.collections.deque`](../collections/deque.md) | double-ended queue (ring buffer) |
+| `heap` | `module` | [`std.collections.heap`](../collections/heap.md) | binary heap (priority queue) |
+| `allocator` | `module` | [`std.allocator`](../allocator.md) | generic allocator interface and utilities |
+| `arena` | `module` | [`std.allocator.arena`](../allocator/arena.md) | arena allocator implementation |
+| `bump` | `module` | [`std.allocator.bump`](../allocator/bump.md) | brk-based bump allocator |
+| `fixed` | `module` | [`std.allocator.fixed`](../allocator/fixed.md) | fixed-buffer bump allocator |
+| `allocator_heap` | `module` | [`std.allocator.heap`](../allocator/heap.md) | `heap` is taken by the binary heap in collections |
+| `page` | `module` | [`std.allocator.page`](../allocator/page.md) | page allocator adapter |
+| `testing` | `module` | [`std.allocator.testing`](../allocator/testing.md) | an allocator built to make memory bugs fail loudly in tests |
+| `memory` | `module` | [`std.memory`](../memory.md) | low-level memory operations for raw and typed buffers |
+| `memory_table` | `module` | [`std.memory.table`](../memory/table.md) | chunked element storage whose live elements never move |
+| `memory_buffers` | `module` | [`std.memory.buffers`](../memory/buffers.md) | on-demand buffers with caller-declared size classes, byte budgets and wake-ups |
+| `writer` | `module` | [`std.io.writer`](../io/writer.md) | generic writer interface |
+| `reader` | `module` | [`std.io.reader`](../io/reader.md) | generic reader interface |
+| `handle` | `module` | [`std.io.handle`](../io/handle.md) | opaque native-width resource handles |
+| `io_error` | `module` | [`std.io.error`](../io/error.md) | normalized I/O errors with target detail and operation context |
+| `file` | `module` | [`std.io.file`](../io/file.md) | bounded asynchronous and handle-relative file operations |
+| `io_runtime` | `module` | [`std.io.runtime`](../io/runtime.md) | bounded portable operation-completion ownership |
+| `io_lifecycle` | `module` | [`std.io.lifecycle`](../io/lifecycle.md) | shared resource close and drain state |
+| `filesystem` | `module` | [`std.filesystem`](../filesystem.md) | filesystem access over the platform namespace |
+| `fs_transaction` | `module` | [`std.filesystem.transaction`](../filesystem/transaction.md) | cooperative filesystem publication with explicit session ownership |
+| `math` | `module` | [`std.math`](../math.md) | integer math utilities |
+| `float` | `module` | [`std.math.float`](../math/float.md) | scalar floating-point math: roots, roundings, the sign, bounds and transcendentals |
+| `bits` | `module` | [`std.math.bits`](../math/bits.md) | bit manipulation utilities |
+| `bignum` | `module` | [`std.math.bignum`](../math/bignum.md) | fixed-capacity big integer |
+| `nat` | `module` | [`std.math.bignum.nat`](../math/bignum/nat.md) | unsigned big integer over caller storage |
+| `ieee` | `module` | [`std.math.ieee`](../math/ieee.md) | ieee 754 binary interchange formats as data |
+| `select` | `module` | [`std.simd.select`](../simd/select.md) | lane-wise select / blend over the seeded 128-bit vector types |
+| `reduce` | `module` | [`std.simd.reduce`](../simd/reduce.md) | horizontal reductions over the seeded 128-bit vector types |
+| `shuffle` | `module` | [`std.simd.shuffle`](../simd/shuffle.md) | lane shuffles and broadcast over the seeded 128-bit vector types |
+| `saturate` | `module` | [`std.simd.saturate`](../simd/saturate.md) | saturating (clamping) arithmetic over the seeded vector types |
+| `gather` | `module` | [`std.simd.gather`](../simd/gather.md) | gather / scatter over the seeded 128-bit vector types |
+| `matmul` | `module` | [`std.simd.matmul`](../simd/matmul.md) | widening integer dot products and matrix multiplication |
+| `floats` | `module` | [`std.simd.floats`](../simd/floats.md) | lanewise float math over the 128-bit float vector types, f32x4 and f64x2 |
+| `format` | `module` | [`std.format`](../format.md) | formatting primitives |
+| `derive` | `module` | [`std.derive`](../derive.md) | generic derive helpers over a record's fields |
+| `print` | `module` | [`std.print`](../print.md) | formatted output to stdout/stderr |
+| `args` | `module` | [`std.args`](../args.md) | command-line arguments as views, and a parser that reads them against declared commands |
+| `args_help` | `module` | [`std.args.help`](../args/help.md) | a neutral help page rendered from the records std.args reads a command line against |
+| `input` | `module` | [`std.input`](../input.md) | line input from stdin |
+| `terminal` | `module` | [`std.terminal`](../terminal.md) | terminal control: raw mode, single-key polling, and the byte stream a full-screen program draws with |
+| `runtime` | `module` | [`std.runtime`](../runtime.md) | program entrypoint contract |
+| `native` | `module` | [`std.runtime.native`](../runtime/native.md) | the process arguments as the host passed them, before any conversion |
+| `stack` | `module` | [`std.runtime.stack`](../runtime/stack.md) | the stack left on the calling thread |
+| `parse` | `module` | [`std.text.parse`](../text/parse.md) | number parsing utilities |
+| `utf8` | `module` | [`std.text.utf8`](../text/utf8.md) | UTF-8 encoding, decoding, and validation |
+| `duration` | `module` | [`std.chrono.duration`](../chrono/duration.md) | elapsed time representation and conversion |
+| `time` | `module` | [`std.chrono.time`](../chrono/time.md) | wall-clock time and monotonic instants with nanosecond precision |
+| `date` | `module` | [`std.chrono.date`](../chrono/date.md) | calendar date and datetime types with civil date math |
+| `chrono_format` | `module` | [`std.chrono.format`](../chrono/format.md) | date and time formatting and reading |
+| `hex` | `module` | [`std.encoding.hex`](../encoding/hex.md) | hexadecimal encoding and decoding |
+| `leb128` | `module` | [`std.encoding.leb128`](../encoding/leb128.md) | little-endian base 128 variable-length integers |
+| `binary` | `module` | [`std.encoding.binary`](../encoding/binary.md) | binary encoding with explicit byte order |
+| `sha1` | `module` | [`std.compat.sha1`](../compat/sha1.md) | SHA-1, for interop with formats that name it |
+| `ct` | `module` | [`std.crypto.ct`](../crypto/ct.md) | constant-time primitives over `^` secrets |
+| `hasher` | `module` | [`std.crypto.hash.hasher`](../crypto/hash/hasher.md) | caller-supplied running digest |
+| `siphash` | `module` | [`std.crypto.hash.siphash`](../crypto/hash/siphash.md) | keyed SipHash-2-4, a short-input pseudorandom function |
+| `crypto_rand` | `module` | [`std.crypto.rand`](../crypto/rand.md) | cryptographic random number generation |
+| `rand` | `module` | [`std.rand`](../rand.md) | pseudorandom number generation (xoshiro256**) |
+| `env` | `module` | [`std.process.env`](../process/env.md) | environment variable access |
+| `exec` | `module` | [`std.process.exec`](../process/exec.md) | process spawning and management |
+| `events` | `module` | [`std.process.events`](../process/events.md) | portable process lifecycle events |
+| `ip` | `module` | [`std.net.ip`](../net/ip.md) | IP address types and utilities |
+| `socket` | `module` | [`std.net.socket`](../net/socket.md) | portable socket creation, options, and endpoint queries |
+| `tcp` | `module` | [`std.net.tcp`](../net/tcp.md) | TCP socket operations |
+| `udp` | `module` | [`std.net.udp`](../net/udp.md) | UDP socket operations |
+| `dns` | `module` | [`std.net.dns`](../net/dns.md) | DNS hostname resolution |
+| `resolve` | `module` | [`std.net.resolve`](../net/resolve.md) | bounded asynchronous system name resolution |
+| `async` | `module` | [`std.net.async`](../net/async.md) | portable bounded asynchronous TCP and UDP |
+| `local` | `module` | [`std.net.local`](../net/local.md) | portable local byte-stream descriptors and endpoint ownership |
+| `async_local` | `module` | [`std.net.async.local`](../net/async/local.md) | portable bounded asynchronous local byte streams |
+| `atomic` | `module` | [`std.sync.atomic`](../sync/atomic.md) | atomic operations for lock-free programming |
+| `condition` | `module` | [`std.sync.condition`](../sync/condition.md) | condition variable over a generation word |
+| `once` | `module` | [`std.sync.once`](../sync/once.md) | exactly-once initialization with sticky failure |
+| `semaphore` | `module` | [`std.sync.semaphore`](../sync/semaphore.md) | bounded counting semaphore |
+| `channel` | `module` | [`std.sync.channel`](../sync/channel.md) | bounded caller-owned multi-producer multi-consumer channel |
+| `cancel` | `module` | [`std.sync.cancel`](../sync/cancel.md) | caller-owned hierarchical cancellation |
+| `thread` | `module` | [`std.sync.thread`](../sync/thread.md) | thread creation and resource ownership |
+| `worker_pool` | `module` | [`std.sync.worker_pool`](../sync/worker_pool.md) | bounded caller-owned worker pool |
+| `mutex` | `module` | [`std.sync.mutex`](../sync/mutex.md) | sleeping mutual exclusion lock |
+| `log` | `module` | [`std.log`](../log.md) | atomic structured logging with explicit record and sink contracts |
 

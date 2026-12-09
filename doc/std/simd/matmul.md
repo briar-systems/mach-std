@@ -49,7 +49,7 @@ Source: [`src/simd/matmul.mach`](../../../src/simd/matmul.mach)
 | :--- | :--- | :--- |
 | [`Error`](#error) | `tag` | terms: a sum would have more terms than the element type's TERMS_* bound size:  rows * inner, inner * cols or rows * cols does not fit usize |
 
-| On `Error` | |
+| Functions | |
 | :--- | :--- |
 | [`dot_i8`](#dot_i8) | exact dot product of two i8 sequences, accumulated in i32 |
 | [`dot_u8`](#dot_u8) | exact dot product of two u8 sequences, accumulated in u32 |
@@ -60,16 +60,20 @@ Source: [`src/simd/matmul.mach`](../../../src/simd/matmul.mach)
 | [`matmul_i16`](#matmul_i16) | exact product of two i16 matrices into i64, accumulated in i64 |
 | [`matmul_u16`](#matmul_u16) | exact product of two u16 matrices into u64, accumulated in u64 |
 
-| Constants | |
-| :--- | :--- |
-| [`TERMS_I8`](#constants) | the most i8 products an i32 sum holds exactly |
-| [`TERMS_U8`](#constants) | the most u8 products a u32 sum holds exactly |
-| [`TERMS_I16`](#constants) | the most i16 products an i64 sum holds exactly |
-| [`TERMS_U16`](#constants) | the most u16 products a u64 sum holds exactly |
-
 ---
 
-## Error
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `TERMS_I8` | `u64` | `131071` | the most i8 products an i32 sum holds exactly |
+| `TERMS_U8` | `u64` | `66051` | the most u8 products a u32 sum holds exactly |
+| `TERMS_I16` | `u64` | `8589934591` | the most i16 products an i64 sum holds exactly |
+| `TERMS_U16` | `u64` | `4295098371` | the most u16 products a u64 sum holds exactly |
+
+## Types
+
+### Error
 
 ```mach
 pub tag Error: u8 {
@@ -80,6 +84,8 @@ pub tag Error: u8 {
 
 terms: a sum would have more terms than the element type's TERMS_* bound
 size:  rows * inner, inner * cols or rows * cols does not fit usize
+
+## Functions
 
 ### dot_i8
 
@@ -215,13 +221,4 @@ exact product of two u16 matrices into u64, accumulated in u64
 | `inner` | columns of a and rows of b, at most TERMS_U16 |
 | `cols` | columns of b and out |
 | **returns** | ok, or `Error.terms` or `Error.size` with out untouched |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `TERMS_I8` | `u64` | `131071` | the most i8 products an i32 sum holds exactly |
-| `TERMS_U8` | `u64` | `66051` | the most u8 products a u32 sum holds exactly |
-| `TERMS_I16` | `u64` | `8589934591` | the most i16 products an i64 sum holds exactly |
-| `TERMS_U16` | `u64` | `4295098371` | the most u16 products a u64 sum holds exactly |
 

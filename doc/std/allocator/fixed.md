@@ -19,7 +19,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | :--- | :--- | :--- |
 | [`FixedState`](#fixedstate) | `rec` | fixed-buffer bump allocator state |
 
-| On `FixedState` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | initialize a fixed-buffer Allocator over a caller-provided buffer |
 | [`reset`](#reset) | reclaim every allocation at once by rewinding to the start of the buffer |
@@ -27,7 +27,9 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## FixedState
+## Types
+
+### FixedState
 
 ```mach
 pub rec FixedState {
@@ -44,6 +46,8 @@ fixed-buffer bump allocator state
 | `buffer` | `*u8` | caller-provided backing buffer |
 | `capacity` | `usize` | capacity of buffer in bytes |
 | `offset` | `usize` | bytes consumed so far (including alignment padding) |
+
+## Functions
 
 ### make
 

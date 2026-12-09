@@ -16,7 +16,7 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`F32ParseWork`](#f32parsework) | `def` |  |
 | [`F64ParseWork`](#f64parsework) | `def` |  |
 
-| On `ParseError` | |
+| Functions | |
 | :--- | :--- |
 | [`parse_u64`](#parse_u64) | parse an unsigned 64-bit integer prefix from a string |
 | [`parse_u64_exact`](#parse_u64_exact) | parse an unsigned 64-bit integer from a string, requiring full consumption |
@@ -34,6 +34,8 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_i256_exact`](#parse_i256_exact) | parse an signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does |
 | [`parse_i512`](#parse_i512) | parse an signed 512-bit integer prefix from a string, as parse_i64 does |
 | [`parse_i512_exact`](#parse_i512_exact) | parse an signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_float_work`](#parse_float_work) | the u32 words of work storage parse_float needs for format f |
+| [`parse_float`](#parse_float) | parse a float of any ieee.Format row from the first `len` bytes of `s` |
 | [`parse_f64`](#parse_f64) | parse a 64-bit floating point number prefix from a string |
 | [`parse_f64_len`](#parse_f64_len) | parse a 64-bit floating point number prefix from the first `len` bytes of `s` |
 | [`parse_f64_exact`](#parse_f64_exact) | parse a 64-bit floating point number from a string, requiring full consumption |
@@ -53,17 +55,11 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_f16_hex_len`](#parse_f16_hex_len) | parse a 16-bit C99 hex float prefix from the first `len` bytes of `s` |
 | [`parse_f16_hex_exact`](#parse_f16_hex_exact) | parse a 16-bit C99 hex float from a string, requiring full consumption |
 
-| On `Radix` | |
-| :--- | :--- |
-| [`parse_float`](#parse_float) | parse a float of any ieee.Format row from the first `len` bytes of `s` |
-
-| Functions | |
-| :--- | :--- |
-| [`parse_float_work`](#parse_float_work) | the u32 words of work storage parse_float needs for format f |
-
 ---
 
-## ParseError
+## Types
+
+### ParseError
 
 ```mach
 pub tag ParseError: u8 {
@@ -82,6 +78,46 @@ every way a number parse can fail
 | `syntax` | `usize` | the byte at the payload offset is not part of a valid number |
 | `overflow` | `usize` | the value does not fit; payload is the offset at which the overflow was detected |
 | `base` | `u8` | the requested base is outside 2..36; payload is that base |
+
+### Radix
+
+```mach
+pub tag Radix: u8 {
+    decimal;
+    hex;
+}
+```
+
+which literal form a float parse reads
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `decimal` |  | digits with an optional point and an optional `e` exponent |
+| `hex` |  | a C99 hex float, `0x` or `0X` then hex digits with an optional point and an optional `p` exponent |
+
+### F16ParseWork
+
+```mach
+pub def F16ParseWork:  [PARSE_BIGNUMS * ieee.F16_LIMBS]u32
+```
+
+parse_float work storage for each row, a u32 array a caller declares and
+passes as ?work[0]: PARSE_BIGNUMS bignums of the row's limbs, the length
+parse_float_work gives
+
+### F32ParseWork
+
+```mach
+pub def F32ParseWork:  [PARSE_BIGNUMS * ieee.F32_LIMBS]u32
+```
+
+### F64ParseWork
+
+```mach
+pub def F64ParseWork:  [PARSE_BIGNUMS * ieee.F64_LIMBS]u32
+```
+
+## Functions
 
 ### parse_u64
 
@@ -320,6 +356,43 @@ parse an signed 512-bit integer from a string, requiring full consumption, as pa
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
 | **returns** | the parsed value, or the error |
+
+### parse_float_work
+
+```mach
+pub fun parse_float_work(f: std.math.ieee.Format) usize
+```
+
+the u32 words of work storage parse_float needs for format f
+
+| Parameter | |
+| :--- | :--- |
+| `f` | the format a parse rounds into |
+| **returns** | the words, PARSE_BIGNUMS bignums of ieee.bignum_limbs(f) limbs |
+
+### parse_float
+
+```mach
+pub fun parse_float(f: std.math.ieee.Format, radix: Radix, s: str, len: usize, whole: bool, work: *u32) res[u128, ParseError]
+```
+
+parse a float of any ieee.Format row from the first `len` bytes of `s`
+
+the one parse every width and radix runs. accepts an optional sign, then `inf`,
+`nan`, or a literal of the given radix, with `_` separators between digits.
+both radices round to nearest, ties to even, at the format's own precision,
+into the subnormal range and to inf. a sign before `nan` is ignored. a decimal
+parse never reads hex: `0x1p3` is the decimal 0 followed by a stray `x`.
+
+| Parameter | |
+| :--- | :--- |
+| `f` | the format to round into |
+| `radix` | the literal form to read |
+| `s` | the bytes to parse |
+| `len` | the number of bytes available in s |
+| `whole` | require the span be the number exactly, with no leading whitespace or trailing byte; otherwise skip leading whitespace and stop at the first byte that is not part of a float |
+| `work` | storage a decimal parse works in, a row's ParseWork type (F64ParseWork for ieee.F64) or parse_float_work(f) u32 words; a hex parse never touches it |
+| **returns** | the pattern in the low end, or the failure |
 
 ### parse_f64
 
@@ -592,81 +665,4 @@ parse a 16-bit C99 hex float from a string, requiring full consumption
 | :--- | :--- |
 | `s` | string to parse |
 | **returns** | the parsed value, or an error message |
-
-## Radix
-
-```mach
-pub tag Radix: u8 {
-    decimal;
-    hex;
-}
-```
-
-which literal form a float parse reads
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `decimal` |  | digits with an optional point and an optional `e` exponent |
-| `hex` |  | a C99 hex float, `0x` or `0X` then hex digits with an optional point and an optional `p` exponent |
-
-### parse_float
-
-```mach
-pub fun parse_float(f: std.math.ieee.Format, radix: Radix, s: str, len: usize, whole: bool, work: *u32) res[u128, ParseError]
-```
-
-parse a float of any ieee.Format row from the first `len` bytes of `s`
-
-the one parse every width and radix runs. accepts an optional sign, then `inf`,
-`nan`, or a literal of the given radix, with `_` separators between digits.
-both radices round to nearest, ties to even, at the format's own precision,
-into the subnormal range and to inf. a sign before `nan` is ignored. a decimal
-parse never reads hex: `0x1p3` is the decimal 0 followed by a stray `x`.
-
-| Parameter | |
-| :--- | :--- |
-| `f` | the format to round into |
-| `radix` | the literal form to read |
-| `s` | the bytes to parse |
-| `len` | the number of bytes available in s |
-| `whole` | require the span be the number exactly, with no leading whitespace or trailing byte; otherwise skip leading whitespace and stop at the first byte that is not part of a float |
-| `work` | storage a decimal parse works in, a row's ParseWork type (F64ParseWork for ieee.F64) or parse_float_work(f) u32 words; a hex parse never touches it |
-| **returns** | the pattern in the low end, or the failure |
-
-## F16ParseWork
-
-```mach
-pub def F16ParseWork:  [PARSE_BIGNUMS * ieee.F16_LIMBS]u32
-```
-
-parse_float work storage for each row, a u32 array a caller declares and
-passes as ?work[0]: PARSE_BIGNUMS bignums of the row's limbs, the length
-parse_float_work gives
-
-## F32ParseWork
-
-```mach
-pub def F32ParseWork:  [PARSE_BIGNUMS * ieee.F32_LIMBS]u32
-```
-
-## F64ParseWork
-
-```mach
-pub def F64ParseWork:  [PARSE_BIGNUMS * ieee.F64_LIMBS]u32
-```
-
-## Functions
-
-### parse_float_work
-
-```mach
-pub fun parse_float_work(f: std.math.ieee.Format) usize
-```
-
-the u32 words of work storage parse_float needs for format f
-
-| Parameter | |
-| :--- | :--- |
-| `f` | the format a parse rounds into |
-| **returns** | the words, PARSE_BIGNUMS bignums of ieee.bignum_limbs(f) limbs |
 

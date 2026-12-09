@@ -27,7 +27,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.error`](../../io
 | [`Detached`](#detached) | `rec` | an accepted or connected stream taken out of its driver by detach, owning the socket and nothing of any driver |
 | [`Driver`](#driver) | `rec` | an asynchronous local stream driver: a runtime source over the platform backend |
 
-| On `Driver` | |
+| Functions | |
 | :--- | :--- |
 | [`aliases`](#aliases) | whether a byte range overlaps the driver, its platform backend or its borrowed runtime |
 | [`init`](#init) | the driver starts at the runtime's initial size and grows with it |
@@ -55,7 +55,9 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.error`](../../io
 
 ---
 
-## Listener
+## Types
+
+### Listener
 
 ```mach
 pub rec Listener {
@@ -67,7 +69,7 @@ pub rec Listener {
 
 listener tokens are resolved only by the driver that created them
 
-## Stream
+### Stream
 
 ```mach
 pub rec Stream {
@@ -85,7 +87,7 @@ a stream token, resolved only by the driver that created it
 | `generation` | `u32` | the entry's generation, 0 once the stream was closed or detached |
 | `owner` | `u64` | the instance of the driver that created it |
 
-## Detached
+### Detached
 
 ```mach
 pub rec Detached {
@@ -97,7 +99,7 @@ an accepted or connected stream taken out of its driver by detach, owning the
 socket and nothing of any driver. adopt hands it to a driver, and one never
 adopted is closed with std.net.local.stream_close
 
-## Driver
+### Driver
 
 ```mach
 pub rec Driver {
@@ -137,6 +139,8 @@ an asynchronous local stream driver: a runtime source over the platform backend
 | `cleanup_code` | `i64` | the first native failure while closing at dnit |
 | `instance` | `u64` | this driver's process-unique number, stamped on its tokens |
 | `lock` | `std.sync.mutex.Mutex` | guards the tables and the backend |
+
+## Functions
 
 ### aliases
 

@@ -47,54 +47,17 @@ Source: [`src/system/panic.mach`](../../../src/system/panic.mach)
 | [`install`](#install) | install the program's panic sink |
 | [`panic`](#panic) | write a null-terminated message to stderr and abort |
 
-| Constants | |
-| :--- | :--- |
-| [`PANIC_EXIT`](#constants) | the process exit status a panic terminates with |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `PANIC_EXIT` | `u32` | `255` | the process exit status a panic terminates with |
 
 ## Functions
 
 ### panic_sink
-
-Declared by the first of these arms whose condition holds.
-
-Where `$mach.build.sys == $mach.sys.linux`:
-
-```mach
-#[noreturn]
-pub fun panic_sink(msg: *u8, len: usize)
-```
-
-Where `$mach.build.sys == $mach.sys.darwin`:
-
-```mach
-#[noreturn]
-pub fun panic_sink(msg: *u8, len: usize)
-```
-
-Where `$mach.build.sys == $mach.sys.wasi`:
-
-```mach
-#[noreturn]
-pub fun panic_sink(msg: *u8, len: usize)
-```
-
-Where `$mach.build.sys == $mach.sys.windows`:
-
-```mach
-#[noreturn]
-pub fun panic_sink(msg: *u8, len: usize)
-```
-
-Where `$mach.build.sys == $mach.sys.uefi`:
-
-```mach
-#[noreturn]
-pub fun panic_sink(msg: *u8, len: usize)
-```
-
-Where `$mach.build.sys == $mach.sys.freestanding`:
 
 ```mach
 #[noreturn]
@@ -143,10 +106,4 @@ write a null-terminated message to stderr and abort
 | Parameter | |
 | :--- | :--- |
 | `msg` | pointer to null-terminated error message |
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `PANIC_EXIT` | `u32` | `255` | the process exit status a panic terminates with |
 

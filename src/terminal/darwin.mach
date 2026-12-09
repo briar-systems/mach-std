@@ -12,6 +12,7 @@ use std.types.size.usize;
 use io_error: std.io.error;
 use terr:     std.terminal.error;
 use std.terminal.key;
+use dims: std.terminal.size;
 
 $if ($mach.build.sys == $mach.sys.darwin) {
     use std.system.os;
@@ -53,13 +54,36 @@ pub fun is_raw() bool {
 # ---
 # ret: ok, or the native refusal (ENOTTY when stdin is not a terminal)
 pub fun enable_raw() terr.Operation {
+    ret enter_raw(false);
+}
+
+# switch stdin into full raw mode -- same semantics as
+# terminal.linux.enable_raw_full: signal, flow-control and literal-next keys
+# arrive as bytes, enter as a carriage return, output processing stays on.
+# ---
+# ret: ok, or the native refusal (ENOTTY when stdin is not a terminal)
+pub fun enable_raw_full() terr.Operation {
+    ret enter_raw(true);
+}
+
+# save the settings and apply raw mode, full or not
+# ---
+# full: also pass signal, flow-control and literal-next keys through as bytes
+# ret:  ok, or the native refusal
+fun enter_raw(full: bool) terr.Operation {
     if (_raw_active) { ret terr.Operation.ok{}; }
 
     val got: i32 = ls.tcgetattr(sys.STDIN_FD, ?_saved);
     if (got == -1) { ret terr.Operation.err{terr.TermError.native{os.error(ls.fail_errno(), io_error.OP_OPTION)}}; }
 
     var raw: ls.Termios = _saved;
-    raw.lflag        = raw.lflag & ~(ls.ICANON | ls.ECHO);
+    raw.lflag = raw.lflag & ~(ls.ICANON | ls.ECHO);
+    if (full) {
+        val inputs: u64 = ls.IGNBRK | ls.BRKINT | ls.PARMRK | ls.ISTRIP | ls.INLCR | ls.IGNCR | ls.ICRNL | ls.IXON;
+        raw.iflag = raw.iflag & ~inputs;
+        raw.lflag = raw.lflag & ~(ls.ECHONL | ls.ISIG | ls.IEXTEN);
+        raw.cflag = (raw.cflag & ~(ls.CSIZE | ls.PARENB)) | ls.CS8;
+    }
     raw.cc[ls.VMIN]  = 0;
     raw.cc[ls.VTIME] = 0;
 
@@ -101,9 +125,134 @@ pub fun poll_key() terr.Poll {
     ret terr.Poll.ok{opt[key.Key].some{key.key_byte(b)}};
 }
 
+# whether standard input is a terminal
+# ---
+# ret: tcgetattr succeeds on stdin
+pub fun stdin_is_terminal() bool {
+    ret is_terminal(sys.STDIN_FD::isize::usize);
+}
+
+# whether standard output is a terminal
+# ---
+# ret: tcgetattr succeeds on stdout
+pub fun stdout_is_terminal() bool {
+    ret is_terminal(sys.STDOUT_FD::isize::usize);
+}
+
+# the size of the terminal standard output writes to
+# ---
+# ret: its columns and rows, or the native refusal (ENOTTY when stdout is not a terminal)
+pub fun size() terr.Measured {
+    var ws: ls.Winsize;
+    val r:  i32 = ls.ioctl(sys.STDOUT_FD, ls.TIOCGWINSZ, ?ws);
+    if (r == -1) { ret terr.Measured.err{terr.TermError.native{os.error(ls.fail_errno(), io_error.OP_OPTION)}}; }
+    ret terr.Measured.ok{dims.Size{cols: ws.cols, rows: ws.rows}};
+}
+
+# wait until standard input has bytes to read, or the timeout passes
+#
+# a signal that interrupts the wait reads as a timeout, so the caller's loop
+# comes round and looks again.
+# ---
+# timeout_ms: milliseconds to wait at most, 0 to only look, negative to wait without limit
+# ret:        true when input is ready, false when the wait timed out, or the
+#             native refusal (EIO once the terminal has hung up)
+pub fun wait_input(timeout_ms: i64) terr.Ready {
+    ret wait_fds(-1, timeout_ms);
+}
+
+# wait until standard input has bytes to read, `wake` is readable, or the timeout passes
+#
+# a wake and a signal read as a timeout, so the caller's loop comes round and
+# looks again.
+# ---
+# wake:       a descriptor that ends the wait once readable
+# timeout_ms: milliseconds to wait at most, 0 to only look, negative to wait without limit
+# ret:        true when input is ready, false when the wait was woken or timed out, or the
+#             native refusal
+pub fun wait_input_with(wake: os.Waitable, timeout_ms: i64) terr.Ready {
+    ret wait_fds(wake.native::i64, timeout_ms);
+}
+
+# the wait on standard input and, unless negative, the descriptor `wake`
+fun wait_fds(wake: i64, timeout_ms: i64) terr.Ready {
+    var ms: i32 = -1;
+    if (timeout_ms >= 0x7fffffff) { ms = 0x7fffffff; }
+    or (timeout_ms >= 0)          { ms = timeout_ms::i32; }
+
+    var pfd: [2]ls.PollFd;
+    pfd[0] = ls.PollFd{fd: sys.STDIN_FD, events: ls.POLLIN, revents: 0};
+    pfd[1] = ls.PollFd{fd: wake::i32, events: ls.POLLIN, revents: 0};
+    var n: u32 = 1;
+    if (wake >= 0) { n = 2; }
+    val r: i32 = ls.poll(?pfd[0], n, ms);
+    if (r == -1) {
+        val e: i64 = ls.fail_errno();
+        if (e == sys.EINTR) { ret terr.Ready.ok{false}; }
+        ret terr.Ready.err{terr.TermError.native{os.error(e, io_error.OP_WAIT)}};
+    }
+    if (r == 0)                            { ret terr.Ready.ok{false}; }
+    if ((pfd[0].revents & ls.POLLIN) != 0) { ret terr.Ready.ok{true}; }
+    if ((pfd[0].revents & (ls.POLLERR | ls.POLLHUP | ls.POLLNVAL)) != 0) {
+        ret terr.Ready.err{terr.TermError.native{os.error(sys.EIO, io_error.OP_WAIT)}};
+    }
+    ret terr.Ready.ok{false};
+}
+
+# read the input bytes waiting on standard input without blocking
+#
+# requires raw mode, whose zero VMIN and VTIME make an empty queue read 0.
+# ---
+# buf: receives the bytes
+# cap: the room in buf
+# ret: the bytes read, 0 when none were waiting, or the native read failure
+pub fun read_input(buf: *u8, cap: usize) terr.Transfer {
+    if (cap == 0) { ret terr.Transfer.ok{0}; }
+    val n: i64 = sys.read(sys.STDIN_FD, buf, cap);
+    if (n == sys.EAGAIN) { ret terr.Transfer.ok{0}; }
+    if (n < 0)           { ret terr.Transfer.err{terr.TermError.native{os.error(n, io_error.OP_READ)}}; }
+    ret terr.Transfer.ok{n::usize};
+}
+
+# write every byte to standard output, retrying short writes
+# ---
+# buf: the bytes
+# n:   how many
+# ret: n, or the native write failure
+pub fun write_output(buf: *u8, n: usize) terr.Transfer {
+    var done: usize = 0;
+    for (done < n) {
+        val w: i64 = sys.write(sys.STDOUT_FD, ?buf[done], n - done);
+        # a nonblocking stdout that is full waits until it drains
+        if (w == sys.EAGAIN) {
+            var pfd: ls.PollFd = ls.PollFd{fd: sys.STDOUT_FD, events: ls.POLLOUT, revents: 0};
+            ls.poll(?pfd, 1, -1);
+            cnt;
+        }
+        if (w < 0) { ret terr.Transfer.err{terr.TermError.native{os.error(w, io_error.OP_WRITE)}}; }
+        done = done + w::usize;
+    }
+    ret terr.Transfer.ok{n};
+}
+
+# turn on escape-sequence output: a unix terminal reads them already
+# ---
+# ret: ok
+pub fun enable_vt_output() terr.Operation {
+    ret terr.Operation.ok{};
+}
+
+# undo enable_vt_output, which changed nothing here
+# ---
+# ret: ok
+pub fun disable_vt_output() terr.Operation {
+    ret terr.Operation.ok{};
+}
+
 test termios__lp64_layout {
     if ($size_of(ls.Termios) != 72 || $align_of(ls.Termios) != 8)                 { ret 1; }
     if ($offset_of(ls.Termios, cc) != 32 || $offset_of(ls.Termios, ispeed) != 56) { ret 2; }
     if ($offset_of(ls.Termios, ospeed) != 64)                                     { ret 3; }
+    if ($size_of(ls.Winsize) != 8 || $size_of(ls.PollFd) != 8)                    { ret 4; }
     ret 0;
 }

@@ -14,7 +14,7 @@ Source: [`src/allocator.mach`](../../src/allocator.mach)
 | [`Error`](#error) | `tag` | why an allocation request or a release did not complete |
 | [`Allocator`](#allocator) | `rec` | backend-agnostic allocator interface |
 
-| On `Allocator` | |
+| Functions | |
 | :--- | :--- |
 | [`reclaims`](#reclaims) | whether memory given back to a is available to a later allocation from it |
 | [`allocate_raw`](#allocate_raw) | allocate raw bytes using this allocator |
@@ -27,7 +27,9 @@ Source: [`src/allocator.mach`](../../src/allocator.mach)
 
 ---
 
-## Error
+## Types
+
+### Error
 
 ```mach
 pub tag Error: u8 {
@@ -50,7 +52,7 @@ reads as a refused request.
 | `invalid` |  | a nil allocator, an alignment that is zero or not a power of two, or another call that violates the interface contract |
 | `release` | `i64` | the backend reported a negative native code while releasing storage |
 
-## Allocator
+### Allocator
 
 ```mach
 pub rec Allocator {
@@ -79,6 +81,8 @@ when the peak returns
 | `fn_reallocate` | `fun(ptr, ptr, usize, usize, usize) opt[ptr]` | reallocate (ctx, p, old_size, new_size, align) -> some(ptr), or none when refused. new_size is never 0, since reallocate_raw frees that case through fn_deallocate. |
 | `fn_deallocate` | `fun(ptr, ptr, usize, usize) i64` | deallocate (ctx, p, size, align) -> i64 (0 on success, negative backend native code on failure). |
 | `retains` | `bool` | memory given back is never reused, zero for an allocator that reclaims |
+
+## Functions
 
 ### reclaims
 

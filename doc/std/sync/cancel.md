@@ -34,18 +34,15 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.mutex`](mutex
 | [`Registration`](#registration) | `rec` | a caller-owned slot that ties a cancellation callback to a scope |
 | [`Scope`](#scope) | `rec` | a caller-owned node in a cancellation tree, fixed in memory once made |
 
-| On `Registration` | |
-| :--- | :--- |
-| [`registration_make`](#registration_make) | initialization is valid before first attachment or after terminal completion |
-| [`finish`](#finish) | this must be the completion hook's final registration operation |
-| [`unregister`](#unregister) | completion wins only while the registration remains owned by its scope |
-
-| On `Scope` | |
+| Functions | |
 | :--- | :--- |
 | [`make_root`](#make_root) | scopes are fixed in memory and own no target handle or allocation callers stop starting new calls before reclaiming a destroyed scope |
 | [`make_child`](#make_child) | child deadlines inherit the earliest absolute monotonic ancestor deadline |
+| [`registration_make`](#registration_make) | initialization is valid before first attachment or after terminal completion |
 | [`attach`](#attach) | successful registration is the ownership linearization point |
 | [`attach_with_completion`](#attach_with_completion) | completion publishes external work and must call finish under its lifetime lock |
+| [`finish`](#finish) | this must be the completion hook's final registration operation |
+| [`unregister`](#unregister) | completion wins only while the registration remains owned by its scope |
 | [`cancel`](#cancel) | cancel a scope and its whole subtree, running each claimed callback |
 | [`timeout`](#timeout) | time a scope and its whole subtree out, running each claimed callback |
 | [`expire`](#expire) | callers without a runtime may drive absolute deadlines explicitly |
@@ -57,7 +54,9 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.mutex`](mutex
 
 ---
 
-## Reason
+## Types
+
+### Reason
 
 ```mach
 pub tag Reason: u8 { active; cancelled; timed_out; destroyed; invalid; }
@@ -73,7 +72,7 @@ why a scope is no longer active, or that it still is
 | `destroyed` |  | the scope was destroyed, or the call reached a destroyed scope |
 | `invalid` |  | the call was refused (nil operands, a registration in use) |
 
-## StateError
+### StateError
 
 ```mach
 pub tag StateError: u8 { invalid; destroyed; busy; }
@@ -87,7 +86,7 @@ a refused scope or registration operation
 | `destroyed` |  | the scope (or the parent) has already been destroyed |
 | `busy` |  | destruction refused while children, registrations, waiters, running callbacks or in-flight callers remain |
 
-## Deadline
+### Deadline
 
 ```mach
 pub rec Deadline {
@@ -103,31 +102,31 @@ the effective absolute monotonic deadline of a scope
 | `at` | `std.chrono.time.Instant` | the earliest deadline along the ancestor chain |
 | `owner` | `*Scope` | the scope that declared it, borrowed from the tree |
 
-## CancelFun
+### CancelFun
 
 ```mach
 pub def CancelFun: fun(ptr, Reason)
 ```
 
-## Transition
+### Transition
 
 ```mach
 pub def Transition:    res[bool, StateError]
 ```
 
-## Operation
+### Operation
 
 ```mach
 pub def Operation:     err[StateError]
 ```
 
-## DeadlineQuery
+### DeadlineQuery
 
 ```mach
 pub def DeadlineQuery: res[opt[Deadline], StateError]
 ```
 
-## Registration
+### Registration
 
 ```mach
 pub rec Registration {
@@ -159,46 +158,7 @@ prepare it with registration_make, then attach it. the fields are internal.
 | `reason` | `i64` | state the claiming cancel moved the scope to |
 | `state` | `i64` | lifecycle state of the registration, changed atomically |
 
-### registration_make
-
-```mach
-pub fun registration_make(registration: *Registration) Operation
-```
-
-initialization is valid before first attachment or after terminal completion
-
-| Parameter | |
-| :--- | :--- |
-| `registration` | storage to reset to the unused state |
-| **returns** | ok, or invalid for nil |
-
-### finish
-
-```mach
-pub fun finish(registration: *Registration) Transition
-```
-
-this must be the completion hook's final registration operation
-
-| Parameter | |
-| :--- | :--- |
-| `registration` | registration whose completion hook is running |
-| **returns** | true when this call completed a cancelled registration, false when the registration was not awaiting completion, invalid for nil |
-
-### unregister
-
-```mach
-pub fun unregister(registration: *Registration) Transition
-```
-
-completion wins only while the registration remains owned by its scope
-
-| Parameter | |
-| :--- | :--- |
-| `registration` | registration to detach from its scope |
-| **returns** | true when this call detached the registration, false when cancellation already claimed it (the completion hook owns it), invalid for nil |
-
-## Scope
+### Scope
 
 ```mach
 pub rec Scope {
@@ -239,6 +199,8 @@ are internal.
 | `callback_count` | `i64` | claimed callbacks still running, kept on the root |
 | `lock` | `std.sync.mutex.Mutex` | guards state, registrations and the children's sibling links |
 
+## Functions
+
 ### make_root
 
 ```mach
@@ -276,6 +238,19 @@ a child made under a parent that already left active starts in the same state
 | `deadline` | absolute monotonic deadline of the child, or none |
 | **returns** | ok, invalid for nil operands, scope equal to parent or a malformed deadline, destroyed when the parent has been destroyed |
 
+### registration_make
+
+```mach
+pub fun registration_make(registration: *Registration) Operation
+```
+
+initialization is valid before first attachment or after terminal completion
+
+| Parameter | |
+| :--- | :--- |
+| `registration` | storage to reset to the unused state |
+| **returns** | ok, or invalid for nil |
+
 ### attach
 
 ```mach
@@ -308,6 +283,32 @@ completion publishes external work and must call finish under its lifetime lock
 | `completion` | hook run right after callback, it must end with finish |
 | `context` | caller pointer passed to both hooks |
 | **returns** | as attach, and invalid for a nil completion |
+
+### finish
+
+```mach
+pub fun finish(registration: *Registration) Transition
+```
+
+this must be the completion hook's final registration operation
+
+| Parameter | |
+| :--- | :--- |
+| `registration` | registration whose completion hook is running |
+| **returns** | true when this call completed a cancelled registration, false when the registration was not awaiting completion, invalid for nil |
+
+### unregister
+
+```mach
+pub fun unregister(registration: *Registration) Transition
+```
+
+completion wins only while the registration remains owned by its scope
+
+| Parameter | |
+| :--- | :--- |
+| `registration` | registration to detach from its scope |
+| **returns** | true when this call detached the registration, false when cancellation already claimed it (the completion hook owns it), invalid for nil |
 
 ### cancel
 

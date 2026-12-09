@@ -12,7 +12,7 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` | parsed resolver policy with glibc-compatible defaults and caps |
 
-| On `Config` | |
+| Functions | |
 | :--- | :--- |
 | [`defaults`](#defaults) | reset config to the default policy with no nameservers or search domains |
 | [`search_domain`](#search_domain) | the search domain slot at index |
@@ -20,13 +20,20 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 | [`finish`](#finish) | a configuration with no reachable nameserver falls back to loopback, matching every mainstream resolver's behavior |
 | [`load`](#load) | load the target resolver policy from /etc/resolv.conf |
 
-| Constants | |
-| :--- | :--- |
-| [`DNS_PORT`](#constants), [`MAX_NAMESERVERS`](#constants), [`MAX_SEARCH`](#constants), [`MAX_NAME`](#constants) | |
-
 ---
 
-## Config
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `DNS_PORT` | `u16` | `53` |  |
+| `MAX_NAMESERVERS` | `usize` | `3` |  |
+| `MAX_SEARCH` | `usize` | `6` |  |
+| `MAX_NAME` | `usize` | `254` |  |
+
+## Types
+
+### Config
 
 ```mach
 pub rec Config {
@@ -53,6 +60,8 @@ parsed resolver policy with glibc-compatible defaults and caps
 | `timeout_ms` | `u64` | per-request wait before the next server is tried, within the lookup's scope |
 | `attempts` | `u32` | full passes over the nameserver list |
 | `rotate` | `bool` | start each lookup at a different server |
+
+## Functions
 
 ### defaults
 
@@ -108,13 +117,4 @@ load the target resolver policy from /etc/resolv.conf
 a missing file is the defaults; a file that cannot be opened, read or
 closed is the failure, with the defaults and whatever was parsed before
 the failure left in `config`.
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `DNS_PORT` | `u16` | `53` |  |
-| `MAX_NAMESERVERS` | `usize` | `3` |  |
-| `MAX_SEARCH` | `usize` | `6` |  |
-| `MAX_NAME` | `usize` | `254` |  |
 

@@ -13,7 +13,7 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.mutex`](mutex
 | [`Condition`](#condition) | `rec` | a condition variable, paired by the caller with one mutex |
 | [`WaitStatus`](#waitstatus) | `tag` | the outcome of a timed wait |
 
-| On `Condition` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | conditions are unfair and callers must always wait in a predicate loop target waits may wake spuriously and signal may be observed by any waiter predicate access and notification must use the same caller-owned mutex failure while holding the paired mutex does not poison the condition conditions own no target handle and may be discarded only without waiters |
 | [`wait`](#wait) | generation closes the race between releasing the mutex and sleeping |
@@ -24,7 +24,9 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.mutex`](mutex
 
 ---
 
-## Condition
+## Types
+
+### Condition
 
 ```mach
 pub rec Condition {
@@ -39,6 +41,23 @@ a condition variable, paired by the caller with one mutex
 | :--- | :--- | :--- |
 | `generation` | `i64` | bumped by every signal and broadcast, the word waiters sleep on |
 | `waiters` | `i64` | number of threads currently inside wait or wait_until |
+
+### WaitStatus
+
+```mach
+pub tag WaitStatus: u8 { invalid; failed: i64; timed_out; notified; }
+```
+
+the outcome of a timed wait
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `invalid` |  | a nil condition or mutex, or a deadline outside the target range |
+| `failed` | `i64` | the native wait refused, with its negative code |
+| `timed_out` |  | the absolute deadline passed before a notification |
+| `notified` |  | woken by signal, broadcast or a spurious target wakeup |
+
+## Functions
 
 ### make
 
@@ -124,19 +143,4 @@ this diagnostic result is stale as soon as it is returned
 | :--- | :--- |
 | `c` | condition to read |
 | **returns** | number of threads inside wait or wait_until |
-
-## WaitStatus
-
-```mach
-pub tag WaitStatus: u8 { invalid; failed: i64; timed_out; notified; }
-```
-
-the outcome of a timed wait
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `invalid` |  | a nil condition or mutex, or a deadline outside the target range |
-| `failed` | `i64` | the native wait refused, with its negative code |
-| `timed_out` |  | the absolute deadline passed before a notification |
-| `notified` |  | woken by signal, broadcast or a spurious target wakeup |
 

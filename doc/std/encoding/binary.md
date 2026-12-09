@@ -30,24 +30,17 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`Checkpoint`](#checkpoint) | `def` | a logical position captured for explicit rollback |
 | [`EncodeError`](#encodeerror) | `tag` | every way a write, patch, alignment or reservation can fail |
 | [`DecodeError`](#decodeerror) | `tag` | every way a read, skip, alignment or checkpoint can fail |
-| [`Encoder`](#encoder-1) | `rec` | growable byte sequence with a fixed byte order |
-| [`Builder`](#builder-1) | `rec` | fixed-capacity byte builder with a transactional reservation lock |
+| [`Encoder`](#encoder) | `rec` | growable byte sequence with a fixed byte order |
+| [`Builder`](#builder) | `rec` | fixed-capacity byte builder with a transactional reservation lock |
 | [`Reservation`](#reservation) | `rec` | unpublished child builder over a reserved parent tail |
-| [`Decoder`](#decoder-1) | `rec` | cursor over existing bytes with a fixed byte order |
-| [`Cursor`](#cursor-1) | `def` | checked borrowed cursor, retained as an alias of Decoder for compatibility |
+| [`Decoder`](#decoder) | `rec` | cursor over existing bytes with a fixed byte order |
+| [`Cursor`](#cursor) | `def` | checked borrowed cursor, retained as an alias of Decoder for compatibility |
 
-| On `Order` | |
+| Functions | |
 | :--- | :--- |
-| [`LITTLE`](#order), [`BIG`](#order) | |
 | [`put_uint`](#put_uint) | write the low sz bytes of v into dst in the given order |
 | [`get_uint`](#get_uint) | read sz bytes from src in the given order into a u64 |
-| [`encoder`](#encoder) | create an empty encoder |
-| [`builder`](#builder) | wrap caller-owned storage as an empty fixed builder |
-| [`decoder`](#decoder) | wrap existing bytes as a decoder positioned at offset 0 |
-| [`cursor`](#cursor) | wrap existing bytes as a checked cursor positioned at offset 0 |
-
-| On `Encoder` | |
-| :--- | :--- |
+| [`encoder`](#encoder-1) | create an empty encoder |
 | [`encoder_dnit`](#encoder_dnit) | release the encoder's buffer and reset it |
 | [`reserve`](#reserve) | ensure capacity for `additional` more bytes |
 | [`write_u8`](#write_u8) | append a u8 |
@@ -61,9 +54,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`patch_u16`](#patch_u16) | overwrite a u16 at an earlier offset in the encoder's byte order |
 | [`patch_u32`](#patch_u32) | overwrite a u32 at an earlier offset in the encoder's byte order |
 | [`patch_u64`](#patch_u64) | overwrite a u64 at an earlier offset in the encoder's byte order |
-
-| On `Builder` | |
-| :--- | :--- |
+| [`builder`](#builder-1) | wrap caller-owned storage as an empty fixed builder |
 | [`builder_remaining`](#builder_remaining) | bytes available after the builder's published prefix |
 | [`builder_write_u8`](#builder_write_u8) | append a u8 atomically |
 | [`builder_write_u16`](#builder_write_u16) | append a u16 in the builder's byte order atomically |
@@ -79,14 +70,10 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`builder_checkpoint`](#builder_checkpoint) | capture the current fixed-builder length for explicit rollback |
 | [`builder_rollback`](#builder_rollback) | restore a prior builder checkpoint without changing backing bytes |
 | [`builder_reserve`](#builder_reserve) | lock capacity for a child field without publishing parent length |
-
-| On `Reservation` | |
-| :--- | :--- |
 | [`builder_commit`](#builder_commit) | publish the completed prefix of a reservation as one logical field |
 | [`reservation_rollback`](#reservation_rollback) | discard an unpublished reservation and unlock its parent |
-
-| On `Decoder` | |
-| :--- | :--- |
+| [`decoder`](#decoder-1) | wrap existing bytes as a decoder positioned at offset 0 |
+| [`cursor`](#cursor-1) | wrap existing bytes as a checked cursor positioned at offset 0 |
 | [`read_u8`](#read_u8) | read a u8 and advance |
 | [`read_u16`](#read_u16) | read a u16 in the decoder's byte order and advance |
 | [`read_u32`](#read_u32) | read a u32 in the decoder's byte order and advance |
@@ -102,7 +89,16 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## Order
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `LITTLE` | `Order` | `0` |  |
+| `BIG` | `Order` | `1` |  |
+
+## Types
+
+### Order
 
 ```mach
 pub def Order: u8
@@ -110,10 +106,167 @@ pub def Order: u8
 
 byte order for multi-byte values
 
-| Name | Value | |
+### Checkpoint
+
+```mach
+pub def Checkpoint: usize
+```
+
+a logical position captured for explicit rollback
+
+### EncodeError
+
+```mach
+pub tag EncodeError: u8 {
+    alloc: std.allocator.Error;
+    overflow;
+    invalid;
+    full:      usize;
+    alignment: usize;
+    reserved;
+    bounds;
+    inactive;
+    stale;
+    busy;
+}
+```
+
+every way a write, patch, alignment or reservation can fail
+
+| Case | Payload | |
 | :--- | :--- | :--- |
-| `LITTLE` | `0` |  |
-| `BIG` | `1` |  |
+| `alloc` | `std.allocator.Error` | the encoder's growth was refused; the encoder is unchanged |
+| `overflow` |  | a length or epoch would not fit usize |
+| `invalid` |  | the encoder or builder is inconsistent (length past capacity, storage missing for a nonzero width, a nil source for nonzero bytes) |
+| `full` | `usize` | the fixed builder lacks room; payload is the bytes available |
+| `alignment` | `usize` | the boundary is not a power of two; payload is the boundary |
+| `reserved` |  | the builder is locked by an active reservation |
+| `bounds` |  | a patch or checkpoint lies outside the published bytes |
+| `inactive` |  | the reservation was already resolved, or never made |
+| `stale` |  | the reservation no longer matches its parent |
+| `busy` |  | the reservation's child still holds a reservation of its own |
+
+### DecodeError
+
+```mach
+pub tag DecodeError: u8 {
+    short: usize;
+    invalid;
+    alignment: usize;
+    bounds;
+    unterminated;
+}
+```
+
+every way a read, skip, alignment or checkpoint can fail
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `short` | `usize` | the request exceeds the bytes remaining; payload is the remaining count |
+| `invalid` |  | the cursor is inconsistent (position past the end, storage missing for pending bytes) |
+| `alignment` | `usize` | the boundary is not a power of two; payload is the boundary |
+| `bounds` |  | a checkpoint lies outside the cursor's past |
+| `unterminated` |  | no null terminator before the end |
+
+### Encoder
+
+```mach
+pub rec Encoder {
+    alloc: *std.allocator.Allocator;
+    order: Order;
+    data:  *u8;
+    len:   usize;
+    cap:   usize;
+}
+```
+
+growable byte sequence with a fixed byte order
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `alloc` | `*std.allocator.Allocator` | allocator for buffer memory |
+| `order` | `Order` | byte order for multi-byte writes |
+| `data` | `*u8` | backing byte array |
+| `len` | `usize` | bytes written |
+| `cap` | `usize` | allocated capacity |
+
+### Builder
+
+```mach
+pub rec Builder {
+    order:    Order;
+    data:     *u8;
+    len:      usize;
+    cap:      usize;
+    reserved: bool;
+    epoch:    usize;
+}
+```
+
+fixed-capacity byte builder with a transactional reservation lock
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `order` | `Order` | byte order for multi-byte writes |
+| `data` | `*u8` | caller-owned backing bytes |
+| `len` | `usize` | logically published bytes |
+| `cap` | `usize` | backing capacity |
+| `reserved` | `bool` | whether a child reservation owns the unpublished tail |
+| `epoch` | `usize` | monotonically increasing reservation identity |
+
+### Reservation
+
+```mach
+pub rec Reservation {
+    parent: *Builder;
+    body:   Builder;
+    start:  usize;
+    limit:  usize;
+    epoch:  usize;
+    active: bool;
+}
+```
+
+unpublished child builder over a reserved parent tail
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `parent` | `*Builder` | parent whose logical length remains unchanged until commit |
+| `body` | `Builder` | fixed child builder bounded to the reservation |
+| `start` | `usize` | parent's logical length when the reservation began |
+| `limit` | `usize` | reserved byte capacity |
+| `epoch` | `usize` | identity used to reject stale reservation handles |
+| `active` | `bool` | whether the reservation can still commit or roll back  an active reservation and its parent must stay at stable addresses. resolve nested reservations before their parents and do not copy active handles. |
+
+### Decoder
+
+```mach
+pub rec Decoder {
+    order: Order;
+    data:  *u8;
+    len:   usize;
+    pos:   usize;
+}
+```
+
+cursor over existing bytes with a fixed byte order
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `order` | `Order` | byte order for multi-byte reads |
+| `data` | `*u8` | byte data |
+| `len` | `usize` | total length in bytes |
+| `pos` | `usize` | current read position |
+
+### Cursor
+
+```mach
+pub def Cursor: Decoder
+```
+
+checked borrowed cursor, retained as an alias of Decoder for compatibility
+
+## Functions
 
 ### put_uint
 
@@ -158,121 +311,6 @@ create an empty encoder
 | `a` | allocator for buffer memory |
 | `order` | byte order for multi-byte writes |
 | **returns** | a new empty Encoder |
-
-### builder
-
-```mach
-pub fun builder(data: *u8, cap: usize, order: Order) Builder
-```
-
-wrap caller-owned storage as an empty fixed builder
-
-### decoder
-
-```mach
-pub fun decoder(data: *u8, len: usize, order: Order) Decoder
-```
-
-wrap existing bytes as a decoder positioned at offset 0
-
-| Parameter | |
-| :--- | :--- |
-| `data` | byte data |
-| `len` | length in bytes |
-| `order` | byte order for multi-byte reads |
-| **returns** | a new Decoder |
-
-### cursor
-
-```mach
-pub fun cursor(data: *u8, len: usize, order: Order) Cursor
-```
-
-wrap existing bytes as a checked cursor positioned at offset 0
-
-## Checkpoint
-
-```mach
-pub def Checkpoint: usize
-```
-
-a logical position captured for explicit rollback
-
-## EncodeError
-
-```mach
-pub tag EncodeError: u8 {
-    alloc: std.allocator.Error;
-    overflow;
-    invalid;
-    full:      usize;
-    alignment: usize;
-    reserved;
-    bounds;
-    inactive;
-    stale;
-    busy;
-}
-```
-
-every way a write, patch, alignment or reservation can fail
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `alloc` | `std.allocator.Error` | the encoder's growth was refused; the encoder is unchanged |
-| `overflow` |  | a length or epoch would not fit usize |
-| `invalid` |  | the encoder or builder is inconsistent (length past capacity, storage missing for a nonzero width, a nil source for nonzero bytes) |
-| `full` | `usize` | the fixed builder lacks room; payload is the bytes available |
-| `alignment` | `usize` | the boundary is not a power of two; payload is the boundary |
-| `reserved` |  | the builder is locked by an active reservation |
-| `bounds` |  | a patch or checkpoint lies outside the published bytes |
-| `inactive` |  | the reservation was already resolved, or never made |
-| `stale` |  | the reservation no longer matches its parent |
-| `busy` |  | the reservation's child still holds a reservation of its own |
-
-## DecodeError
-
-```mach
-pub tag DecodeError: u8 {
-    short: usize;
-    invalid;
-    alignment: usize;
-    bounds;
-    unterminated;
-}
-```
-
-every way a read, skip, alignment or checkpoint can fail
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `short` | `usize` | the request exceeds the bytes remaining; payload is the remaining count |
-| `invalid` |  | the cursor is inconsistent (position past the end, storage missing for pending bytes) |
-| `alignment` | `usize` | the boundary is not a power of two; payload is the boundary |
-| `bounds` |  | a checkpoint lies outside the cursor's past |
-| `unterminated` |  | no null terminator before the end |
-
-## Encoder
-
-```mach
-pub rec Encoder {
-    alloc: *std.allocator.Allocator;
-    order: Order;
-    data:  *u8;
-    len:   usize;
-    cap:   usize;
-}
-```
-
-growable byte sequence with a fixed byte order
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `alloc` | `*std.allocator.Allocator` | allocator for buffer memory |
-| `order` | `Order` | byte order for multi-byte writes |
-| `data` | `*u8` | backing byte array |
-| `len` | `usize` | bytes written |
-| `cap` | `usize` | allocated capacity |
 
 ### encoder_dnit
 
@@ -456,29 +494,13 @@ overwrite a u64 at an earlier offset in the encoder's byte order
 | `v` | value to write |
 | **returns** | bytes written, or the failure |
 
-## Builder
+### builder
 
 ```mach
-pub rec Builder {
-    order:    Order;
-    data:     *u8;
-    len:      usize;
-    cap:      usize;
-    reserved: bool;
-    epoch:    usize;
-}
+pub fun builder(data: *u8, cap: usize, order: Order) Builder
 ```
 
-fixed-capacity byte builder with a transactional reservation lock
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `order` | `Order` | byte order for multi-byte writes |
-| `data` | `*u8` | caller-owned backing bytes |
-| `len` | `usize` | logically published bytes |
-| `cap` | `usize` | backing capacity |
-| `reserved` | `bool` | whether a child reservation owns the unpublished tail |
-| `epoch` | `usize` | monotonically increasing reservation identity |
+wrap caller-owned storage as an empty fixed builder
 
 ### builder_remaining
 
@@ -600,30 +622,6 @@ pub fun builder_reserve(b: *Builder, capacity: usize) res[Reservation, EncodeErr
 
 lock capacity for a child field without publishing parent length
 
-## Reservation
-
-```mach
-pub rec Reservation {
-    parent: *Builder;
-    body:   Builder;
-    start:  usize;
-    limit:  usize;
-    epoch:  usize;
-    active: bool;
-}
-```
-
-unpublished child builder over a reserved parent tail
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `parent` | `*Builder` | parent whose logical length remains unchanged until commit |
-| `body` | `Builder` | fixed child builder bounded to the reservation |
-| `start` | `usize` | parent's logical length when the reservation began |
-| `limit` | `usize` | reserved byte capacity |
-| `epoch` | `usize` | identity used to reject stale reservation handles |
-| `active` | `bool` | whether the reservation can still commit or roll back  an active reservation and its parent must stay at stable addresses. resolve nested reservations before their parents and do not copy active handles. |
-
 ### builder_commit
 
 ```mach
@@ -640,25 +638,28 @@ pub fun reservation_rollback(r: *Reservation) res[usize, EncodeError]
 
 discard an unpublished reservation and unlock its parent
 
-## Decoder
+### decoder
 
 ```mach
-pub rec Decoder {
-    order: Order;
-    data:  *u8;
-    len:   usize;
-    pos:   usize;
-}
+pub fun decoder(data: *u8, len: usize, order: Order) Decoder
 ```
 
-cursor over existing bytes with a fixed byte order
+wrap existing bytes as a decoder positioned at offset 0
 
-| Field | Type | |
-| :--- | :--- | :--- |
-| `order` | `Order` | byte order for multi-byte reads |
-| `data` | `*u8` | byte data |
-| `len` | `usize` | total length in bytes |
-| `pos` | `usize` | current read position |
+| Parameter | |
+| :--- | :--- |
+| `data` | byte data |
+| `len` | length in bytes |
+| `order` | byte order for multi-byte reads |
+| **returns** | a new Decoder |
+
+### cursor
+
+```mach
+pub fun cursor(data: *u8, len: usize, order: Order) Cursor
+```
+
+wrap existing bytes as a checked cursor positioned at offset 0
 
 ### read_u8
 
@@ -803,12 +804,4 @@ bytes remaining between the cursor and the end
 | :--- | :--- |
 | `d` | decoder to query |
 | **returns** | unread byte count |
-
-## Cursor
-
-```mach
-pub def Cursor: Decoder
-```
-
-checked borrowed cursor, retained as an alias of Decoder for compatibility
 

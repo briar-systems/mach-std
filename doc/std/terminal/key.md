@@ -18,26 +18,32 @@ Source: [`src/terminal/key.mach`](../../../src/terminal/key.mach)
 | [`Special`](#special) | `def` | a special (non-byte) key |
 | [`Key`](#key) | `rec` | a single decoded key event |
 
-| On `KeyKind` | |
-| :--- | :--- |
-| [`KIND_NONE`](#keykind), [`KIND_BYTE`](#keykind), [`KIND_SPECIAL`](#keykind) | |
-
-| On `Special` | |
-| :--- | :--- |
-| [`KEY_UP`](#special), [`KEY_DOWN`](#special), [`KEY_LEFT`](#special), [`KEY_RIGHT`](#special) | |
-| [`key_special`](#key_special) | a Key holding a special (non-byte) key |
-
-| On `Key` | |
+| Functions | |
 | :--- | :--- |
 | [`key_none`](#key_none) | a Key meaning nothing was waiting |
 | [`key_byte`](#key_byte) | a Key holding an ordinary byte |
+| [`key_special`](#key_special) | a Key holding a special (non-byte) key |
 | [`is_none`](#is_none) | whether no key was waiting |
 | [`is_byte`](#is_byte) | whether the key is an ordinary byte |
 | [`is_special`](#is_special) | whether the key is a special (non-byte) key |
 
 ---
 
-## KeyKind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `KIND_NONE` | `KeyKind` | `0` | nothing was waiting |
+| `KIND_BYTE` | `KeyKind` | `1` | an ordinary byte, in `byte` |
+| `KIND_SPECIAL` | `KeyKind` | `2` | a special key, in `special` |
+| `KEY_UP` | `Special` | `0` |  |
+| `KEY_DOWN` | `Special` | `1` |  |
+| `KEY_LEFT` | `Special` | `2` |  |
+| `KEY_RIGHT` | `Special` | `3` |  |
+
+## Types
+
+### KeyKind
 
 ```mach
 pub def KeyKind: u8
@@ -45,13 +51,7 @@ pub def KeyKind: u8
 
 which variant a Key holds
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `KIND_NONE` | `0` |  |
-| `KIND_BYTE` | `1` |  |
-| `KIND_SPECIAL` | `2` |  |
-
-## Special
+### Special
 
 ```mach
 pub def Special: u8
@@ -59,22 +59,7 @@ pub def Special: u8
 
 a special (non-byte) key
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `KEY_UP` | `0` |  |
-| `KEY_DOWN` | `1` |  |
-| `KEY_LEFT` | `2` |  |
-| `KEY_RIGHT` | `3` |  |
-
-### key_special
-
-```mach
-pub fun key_special(s: Special) Key
-```
-
-a Key holding a special (non-byte) key
-
-## Key
+### Key
 
 ```mach
 pub rec Key {
@@ -92,6 +77,8 @@ a single decoded key event
 | `byte` | `u8` | the byte value when kind == KIND_BYTE |
 | `special` | `Special` | the special key when kind == KIND_SPECIAL |
 
+## Functions
+
 ### key_none
 
 ```mach
@@ -107,6 +94,14 @@ pub fun key_byte(b: u8) Key
 ```
 
 a Key holding an ordinary byte
+
+### key_special
+
+```mach
+pub fun key_special(s: Special) Key
+```
+
+a Key holding a special (non-byte) key
 
 ### is_none
 

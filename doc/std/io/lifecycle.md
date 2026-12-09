@@ -16,38 +16,40 @@ Uses types from [`std.sync.mutex`](../sync/mutex.md).
 | [`Cause`](#cause) | `def` |  |
 | [`Lifecycle`](#lifecycle) | `rec` | the close and drain state of one shared resource |
 | [`Attachment`](#attachment) | `rec` | one unit of outstanding work held against a lifecycle |
-| [`Snapshot`](#snapshot-1) | `rec` | a consistent copy of a lifecycle's state |
+| [`Snapshot`](#snapshot) | `rec` | a consistent copy of a lifecycle's state |
 | [`CloseResult`](#closeresult) | `rec` | what a close request did |
 
-| On `State` | |
-| :--- | :--- |
-| [`OPEN`](#state), [`CLOSING`](#state), [`CLOSED`](#state) | |
-
-| On `Mode` | |
-| :--- | :--- |
-| [`GRACEFUL`](#mode), [`ABORTIVE`](#mode) | |
-
-| On `Cause` | |
-| :--- | :--- |
-| [`EXPLICIT`](#cause), [`PROCESS_TERMINATION`](#cause), [`DEADLINE`](#cause), [`CANCELLATION`](#cause), [`FAILURE`](#cause) | |
-
-| On `Lifecycle` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | initializes a lifecycle in place; the storage is address-bound from here on |
 | [`attach`](#attach) | initializes an attachment in place against an open lifecycle; the attachment is address-bound until it settles |
+| [`settle`](#settle) | settles an attachment; true when this settlement completed the owner's close |
 | [`begin_close`](#begin_close) | starts or escalates a close |
 | [`begin_process_drain`](#begin_process_drain) | starts a graceful close because the process is terminating |
 | [`fail`](#fail) | starts or escalates to an abortive close because the resource failed |
-| [`snapshot`](#snapshot) | reads a lifecycle's state under its lock |
-
-| On `Attachment` | |
-| :--- | :--- |
-| [`settle`](#settle) | settles an attachment; true when this settlement completed the owner's close |
+| [`snapshot`](#snapshot-1) | reads a lifecycle's state under its lock |
 | [`settle_closed_child`](#settle_closed_child) | settles the parent's attachment for a child that has fully closed; a child still open or draining is busy and the attachment stays active |
 
 ---
 
-## StateError
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `OPEN` | `State` | `0` |  |
+| `CLOSING` | `State` | `1` |  |
+| `CLOSED` | `State` | `2` |  |
+| `GRACEFUL` | `Mode` | `0` |  |
+| `ABORTIVE` | `Mode` | `1` |  |
+| `EXPLICIT` | `Cause` | `0` |  |
+| `PROCESS_TERMINATION` | `Cause` | `1` |  |
+| `DEADLINE` | `Cause` | `2` |  |
+| `CANCELLATION` | `Cause` | `3` |  |
+| `FAILURE` | `Cause` | `4` |  |
+
+## Types
+
+### StateError
 
 ```mach
 pub tag StateError: u8 {
@@ -78,44 +80,25 @@ left exactly as it was.
 | `stale` |  | the object belongs to an earlier generation of its owner |
 | `busy` |  | outstanding work forbids the transition |
 
-## State
+### State
 
 ```mach
 pub def State: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `OPEN` | `0` |  |
-| `CLOSING` | `1` |  |
-| `CLOSED` | `2` |  |
-
-## Mode
+### Mode
 
 ```mach
 pub def Mode: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `GRACEFUL` | `0` |  |
-| `ABORTIVE` | `1` |  |
-
-## Cause
+### Cause
 
 ```mach
 pub def Cause: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `EXPLICIT` | `0` |  |
-| `PROCESS_TERMINATION` | `1` |  |
-| `DEADLINE` | `2` |  |
-| `CANCELLATION` | `3` |  |
-| `FAILURE` | `4` |  |
-
-## Lifecycle
+### Lifecycle
 
 ```mach
 pub rec Lifecycle {
@@ -145,6 +128,70 @@ the storage is address-bound once make has run, since attachments point at it
 | `settled` | `u64` | attachments settled in this generation |
 | `lock` | `std.sync.mutex.Mutex` | guards every field above |
 
+### Attachment
+
+```mach
+pub rec Attachment {
+    owner:      *Lifecycle;
+    generation: u32;
+    sequence:   u64;
+    active:     bool;
+}
+```
+
+one unit of outstanding work held against a lifecycle
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `owner` | `*Lifecycle` | the lifecycle it is attached to, nil once settled |
+| `generation` | `u32` | the owner's generation when it attached |
+| `sequence` | `u64` | the owner's submitted count when it attached |
+| `active` | `bool` | true from attach until settle |
+
+### Snapshot
+
+```mach
+pub rec Snapshot {
+    state:          State;
+    mode:           Mode;
+    cause:          Cause;
+    terminal_cause: Cause;
+    outstanding:    usize;
+}
+```
+
+a consistent copy of a lifecycle's state
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `state` | `State` | where the close stands |
+| `mode` | `Mode` | how the close treats outstanding work |
+| `cause` | `Cause` | why the close started |
+| `terminal_cause` | `Cause` | why the close took its final mode |
+| `outstanding` | `usize` | attachments not yet settled |
+
+### CloseResult
+
+```mach
+pub rec CloseResult {
+    started:   bool;
+    escalated: bool;
+    complete:  bool;
+    snapshot:  Snapshot;
+}
+```
+
+what a close request did
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `started` | `bool` | true when this request moved the lifecycle out of OPEN |
+| `escalated` | `bool` | true when this request turned a graceful close abortive |
+| `complete` | `bool` | true when the lifecycle is CLOSED after the request |
+| `snapshot` | `Snapshot` | the state after the request |
+
+## Functions
+
 ### make
 
 ```mach
@@ -161,6 +208,14 @@ pub fun attach(lifecycle: *Lifecycle, attachment: *Attachment) err[StateError]
 
 initializes an attachment in place against an open lifecycle; the attachment
 is address-bound until it settles
+
+### settle
+
+```mach
+pub fun settle(attachment: *Attachment) res[bool, StateError]
+```
+
+settles an attachment; true when this settlement completed the owner's close
 
 ### begin_close
 
@@ -221,34 +276,6 @@ reads a lifecycle's state under its lock
 | `lifecycle` | the lifecycle to read |
 | **returns** | its state, or a CLOSED, ABORTIVE, FAILURE snapshot when lifecycle is nil |
 
-## Attachment
-
-```mach
-pub rec Attachment {
-    owner:      *Lifecycle;
-    generation: u32;
-    sequence:   u64;
-    active:     bool;
-}
-```
-
-one unit of outstanding work held against a lifecycle
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `owner` | `*Lifecycle` | the lifecycle it is attached to, nil once settled |
-| `generation` | `u32` | the owner's generation when it attached |
-| `sequence` | `u64` | the owner's submitted count when it attached |
-| `active` | `bool` | true from attach until settle |
-
-### settle
-
-```mach
-pub fun settle(attachment: *Attachment) res[bool, StateError]
-```
-
-settles an attachment; true when this settlement completed the owner's close
-
 ### settle_closed_child
 
 ```mach
@@ -257,46 +284,4 @@ pub fun settle_closed_child(attachment: *Attachment, child: *Lifecycle) res[bool
 
 settles the parent's attachment for a child that has fully closed; a child
 still open or draining is busy and the attachment stays active
-
-## Snapshot
-
-```mach
-pub rec Snapshot {
-    state:          State;
-    mode:           Mode;
-    cause:          Cause;
-    terminal_cause: Cause;
-    outstanding:    usize;
-}
-```
-
-a consistent copy of a lifecycle's state
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `state` | `State` | where the close stands |
-| `mode` | `Mode` | how the close treats outstanding work |
-| `cause` | `Cause` | why the close started |
-| `terminal_cause` | `Cause` | why the close took its final mode |
-| `outstanding` | `usize` | attachments not yet settled |
-
-## CloseResult
-
-```mach
-pub rec CloseResult {
-    started:   bool;
-    escalated: bool;
-    complete:  bool;
-    snapshot:  Snapshot;
-}
-```
-
-what a close request did
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `started` | `bool` | true when this request moved the lifecycle out of OPEN |
-| `escalated` | `bool` | true when this request turned a graceful close abortive |
-| `complete` | `bool` | true when the lifecycle is CLOSED after the request |
-| `snapshot` | `Snapshot` | the state after the request |
 

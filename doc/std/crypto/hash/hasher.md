@@ -15,13 +15,15 @@ Source: [`src/crypto/hash/hasher.mach`](../../../../src/crypto/hash/hasher.mach)
 | :--- | :--- | :--- |
 | [`Hasher`](#hasher) | `rec` | a running digest fed by someone else's bytes |
 
-| On `Hasher` | |
+| Functions | |
 | :--- | :--- |
 | [`update`](#update) | feed len bytes at data to the digest |
 
 ---
 
-## Hasher
+## Types
+
+### Hasher
 
 ```mach
 pub rec Hasher {
@@ -36,6 +38,8 @@ a running digest fed by someone else's bytes
 | :--- | :--- | :--- |
 | `ctx` | `ptr` | opaque hash state owned by the caller |
 | `fn_update` | `fun(ptr, *u8, usize)` | folds len bytes at data into the state |
+
+## Functions
 
 ### update
 

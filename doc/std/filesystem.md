@@ -37,10 +37,8 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`TempFile`](#tempfile) | `rec` | a created temporary file and its path |
 | [`NativeTempFile`](#nativetempfile) | `rec` | a created temporary file named in native units |
 
-| On `File` | |
+| Functions | |
 | :--- | :--- |
-| [`STDIN`](#file) | the standard streams, as already-open files |
-| [`STDOUT`](#file), [`STDERR`](#file) | |
 | [`open`](#open) | open a file for reading |
 | [`open_native`](#open_native) | open a file for reading by a name in native units |
 | [`create`](#create) | create or truncate a file for writing |
@@ -55,35 +53,25 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`seek`](#seek) | reposition the file offset |
 | [`reader`](#reader) | adapt a file to an io.Reader (the file must outlive the reader) |
 | [`writer`](#writer) | adapt a file to an io.Writer (the file must outlive the writer) |
-| [`read_secret_of`](#read_secret_of) | read an entire open file straight into secret-welded storage |
-| [`identity_of`](#identity_of) | observations do not retain an object or imply unchanged contents |
-| [`stat_of`](#stat_of) | metadata for an open file |
-
-| On `FsError` | |
-| :--- | :--- |
 | [`read_bytes`](#read_bytes) | read an entire file into an allocated byte buffer |
 | [`read_bytes_native`](#read_bytes_native) | read_bytes for a name in native units |
 | [`read_string`](#read_string) | read an entire file into an allocated, null-terminated string |
 | [`read_string_native`](#read_string_native) | read_string for a name in native units |
+| [`read_secret_of`](#read_secret_of) | read an entire open file straight into secret-welded storage |
+| [`read_secret`](#read_secret) | read an entire file by path straight into secret-welded storage |
+| [`read_secret_native`](#read_secret_native) | read_secret for a name in native units |
 | [`write_bytes`](#write_bytes) | write bytes to a file, creating or truncating it |
 | [`write_bytes_native`](#write_bytes_native) | write_bytes for a name in native units |
 | [`append_bytes`](#append_bytes) | append bytes to the end of a file, creating it when missing |
 | [`append_bytes_native`](#append_bytes_native) | append_bytes for a name in native units |
 | [`replace_bytes_atomic`](#replace_bytes_atomic) | replace a file with complete bytes through a durable sibling temporary |
 | [`replace_bytes_atomic_native`](#replace_bytes_atomic_native) | replace_bytes_atomic for a name in native units |
-| [`read_dir`](#read_dir) | list the entries of a directory, excluding "." and ".." |
-| [`read_dir_native`](#read_dir_native) | read_dir for a directory named in native units, every entry named in them |
-| [`create_dir_all`](#create_dir_all) | create a directory and every missing parent (mkdir -p) |
-| [`create_dir_all_native`](#create_dir_all_native) | create_dir_all for a name in native units, its parents walked in the same units |
-| [`remove_all`](#remove_all) | recursively remove a file, directory tree, or symbolic link (rm -rf) |
-| [`remove_all_native`](#remove_all_native) | remove_all for a name in native units |
-
-| On `Kind` | |
-| :--- | :--- |
-| [`KIND_OTHER`](#kind), [`KIND_FILE`](#kind), [`KIND_DIR`](#kind), [`KIND_SYMLINK`](#kind) | |
-
-| On `Metadata` | |
-| :--- | :--- |
+| [`identity_equal`](#identity_equal) | check whether two identity observations name the same file |
+| [`identity_lasting`](#identity_lasting) | whether an identity names its file for as long as the file exists, false where the volume identifies only a directory entry (fat and exfat on windows), which holds only while the file stays open and unrenamed |
+| [`identity_of`](#identity_of) | observations do not retain an object or imply unchanged contents |
+| [`identity_link`](#identity_link) | the final symlink itself is observed and unsupported domains remain explicit |
+| [`identity_link_native`](#identity_link_native) | identity_link for a name in native units |
+| [`stat_of`](#stat_of) | metadata for an open file |
 | [`metadata`](#metadata-1) | metadata for a path, following a final symbolic link |
 | [`metadata_native`](#metadata_native) | metadata for a name in native units, following a final symbolic link |
 | [`metadata_link`](#metadata_link) | metadata for a path without following a final symbolic link |
@@ -91,36 +79,6 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`meta_is_dir`](#meta_is_dir) | check whether metadata describes a directory |
 | [`meta_is_file`](#meta_is_file) | check whether metadata describes a regular file |
 | [`meta_is_symlink`](#meta_is_symlink) | check whether metadata describes a symbolic link |
-
-| On `SecretBytes` | |
-| :--- | :--- |
-| [`read_secret`](#read_secret) | read an entire file by path straight into secret-welded storage |
-| [`read_secret_native`](#read_secret_native) | read_secret for a name in native units |
-
-| On `Listed` | |
-| :--- | :--- |
-| [`listed_dnit`](#listed_dnit) | release a read_dir result: every name, then the vector |
-
-| On `TempFile` | |
-| :--- | :--- |
-| [`temp_create`](#temp_create) | create a uniquely named temporary file under the OS temp directory |
-| [`temp_path`](#temp_path) | the path of a temporary file |
-| [`temp_close`](#temp_close) | close a temporary file without removing it |
-| [`temp_remove`](#temp_remove) | remove a temporary file from disk |
-| [`temp_close_and_remove`](#temp_close_and_remove) | close and remove a temporary file; both effects run, and a close failure is reported first with the removal's refusal beside it |
-
-| On `NativeTempFile` | |
-| :--- | :--- |
-| [`temp_create_native`](#temp_create_native) | create a uniquely named temporary file under the OS temp directory, named in native units from temp_dir_native, so a temp directory whose path has no UTF-8 spelling still holds it |
-| [`temp_remove_native`](#temp_remove_native) | remove a native temporary file from disk |
-| [`temp_close_and_remove_native`](#temp_close_and_remove_native) | close and remove a native temporary file, as temp_close_and_remove does |
-
-| Functions | |
-| :--- | :--- |
-| [`identity_equal`](#identity_equal) | check whether two identity observations name the same file |
-| [`identity_lasting`](#identity_lasting) | whether an identity names its file for as long as the file exists, false where the volume identifies only a directory entry (fat and exfat on windows), which holds only while the file stays open and unrenamed |
-| [`identity_link`](#identity_link) | the final symlink itself is observed and unsupported domains remain explicit |
-| [`identity_link_native`](#identity_link_native) | identity_link for a name in native units |
 | [`exists`](#exists) | check whether a path exists (as any entry, including a broken symlink) |
 | [`exists_native`](#exists_native) | exists for a name in native units |
 | [`is_file`](#is_file) | check whether a path is an existing regular file (following symlinks) |
@@ -139,18 +97,40 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`rename_native`](#rename_native) | rename or move by names in native units, as rename does |
 | [`symlink`](#symlink) | create a symbolic link at linkpath pointing to target |
 | [`symlink_native`](#symlink_native) | create a symbolic link by names in native units, as symlink does |
+| [`read_dir`](#read_dir) | list the entries of a directory, excluding "." and ".." |
+| [`read_dir_native`](#read_dir_native) | read_dir for a directory named in native units, every entry named in them |
+| [`listed_dnit`](#listed_dnit) | release a read_dir result: every name, then the vector |
 | [`native_names_dnit`](#native_names_dnit) | release a read_dir_native result: every name, then the vector |
-
-| Forwards | |
-| :--- | :--- |
-| [`Identity`](#identity) | |
-| [`IoVector`](#iovector) | one buffer of write_vector's gather list |
-| [`SEEK_SET`](#seek_set) | seek anchors for `seek` |
-| [`SEEK_CUR`](#seek_cur), [`SEEK_END`](#seek_end) | |
+| [`create_dir_all`](#create_dir_all) | create a directory and every missing parent (mkdir -p) |
+| [`create_dir_all_native`](#create_dir_all_native) | create_dir_all for a name in native units, its parents walked in the same units |
+| [`remove_all`](#remove_all) | recursively remove a file, directory tree, or symbolic link (rm -rf) |
+| [`remove_all_native`](#remove_all_native) | remove_all for a name in native units |
+| [`temp_create`](#temp_create) | create a uniquely named temporary file under the OS temp directory |
+| [`temp_create_native`](#temp_create_native) | create a uniquely named temporary file under the OS temp directory, named in native units from temp_dir_native, so a temp directory whose path has no UTF-8 spelling still holds it |
+| [`temp_remove_native`](#temp_remove_native) | remove a native temporary file from disk |
+| [`temp_close_and_remove_native`](#temp_close_and_remove_native) | close and remove a native temporary file, as temp_close_and_remove does |
+| [`temp_path`](#temp_path) | the path of a temporary file |
+| [`temp_close`](#temp_close) | close a temporary file without removing it |
+| [`temp_remove`](#temp_remove) | remove a temporary file from disk |
+| [`temp_close_and_remove`](#temp_close_and_remove) | close and remove a temporary file; both effects run, and a close failure is reported first with the removal's refusal beside it |
 
 ---
 
-## File
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `KIND_OTHER` | `Kind` | `0` |  |
+| `KIND_FILE` | `Kind` | `1` |  |
+| `KIND_DIR` | `Kind` | `2` |  |
+| `KIND_SYMLINK` | `Kind` | `3` |  |
+| `STDIN` | `File` | `File{handle: io_handle.FileHandle{value: 0}}` | the standard streams, as already-open files |
+| `STDOUT` | `File` | `File{handle: io_handle.FileHandle{value: 1}}` |  |
+| `STDERR` | `File` | `File{handle: io_handle.FileHandle{value: 2}}` |  |
+
+## Types
+
+### File
 
 ```mach
 pub rec File {
@@ -160,11 +140,129 @@ pub rec File {
 
 an open file with a native-width opaque handle
 
-| Name | Value | |
+### FsError
+
+```mach
+pub tag FsError: u8 {
+    io:      std.io.error.Error;
+    alloc:   std.allocator.Error;
+    read:    ReadError;
+    write:   WriteError;
+    removal: std.filesystem.removal.Error;
+    exhausted;
+    published: std.io.error.Error;
+}
+```
+
+why a composite filesystem operation refused
+
+| Case | Payload | |
 | :--- | :--- | :--- |
-| `STDIN` | `File{handle: io_handle.FileHandle{value: 0}}` | the standard streams, as already-open files |
-| `STDOUT` | `File{handle: io_handle.FileHandle{value: 1}}` |  |
-| `STDERR` | `File{handle: io_handle.FileHandle{value: 2}}` |  |
+| `io` | `std.io.error.Error` | a native refusal, with its operation and any cleanup failure |
+| `alloc` | `std.allocator.Error` | the allocator refused |
+| `read` | `ReadError` | the content read failed; eof is a file shorter than its size said |
+| `write` | `WriteError` | the content write failed; the payload is the persisted prefix |
+| `removal` | `std.filesystem.removal.Error` | a recursive removal refused, by containment or natively |
+| `exhausted` |  | every candidate temporary name was taken |
+| `published` | `std.io.error.Error` | the replacement is visible, but the directory flush after it failed |
+
+### Kind
+
+```mach
+pub def Kind: u8
+```
+
+what a path resolves to
+
+### Metadata
+
+```mach
+pub rec Metadata {
+    kind:     Kind;
+    size:     usize;
+    mode:     u32;
+    modified: Time;
+    accessed: Time;
+    created:  opt[Time];
+}
+```
+
+portable file metadata
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `Kind` | file, directory, symlink, or other |
+| `size` | `usize` | size in bytes |
+| `mode` | `u32` | raw type and permission bits (POSIX, synthesized on windows), the type alone where capability.HAS_FILE_MODES is false |
+| `modified` | `Time` | last modification time |
+| `accessed` | `Time` | last access time |
+| `created` | `opt[Time]` | birth time when the platform and filesystem record one, else none |
+
+### SecretBytes
+
+Only where `capability.HAS_PAGES`.
+
+```mach
+pub rec SecretBytes {
+    data: *^u8;
+    size: usize;
+}
+```
+
+a file's bytes in secret-welded storage
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `data` | `*^u8` | allocation from std.memory.secret, nil for an empty file |
+| `size` | `usize` | byte count, and the size to release with secret.deallocate |
+
+### Listed
+
+```mach
+pub tag Listed: u8 {
+    name:        str;
+    unspellable: NativeName;
+}
+```
+
+one read_dir entry: its name in UTF-8, or, for an entry with no UTF-8
+spelling, which only a windows directory can hold, its name in native units
+(std.runtime.native.view.NativeName) so the native forms can reach it. each
+is owned by the caller's allocator
+
+### TempFile
+
+```mach
+pub rec TempFile {
+    file: File;
+    path: Path;
+}
+```
+
+a created temporary file and its path
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `file` | `File` | the open handle |
+| `path` | `Path` | the allocated path (freed with the caller's allocator) |
+
+### NativeTempFile
+
+```mach
+pub rec NativeTempFile {
+    file: File;
+    name: *Unit;
+}
+```
+
+a created temporary file named in native units
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `file` | `File` | the open handle |
+| `name` | `*Unit` | the allocated nul-terminated name, freed with the caller's allocator as path.native_len(name) + 1 units |
+
+## Functions
 
 ### open
 
@@ -357,74 +455,6 @@ adapt a file to an io.Writer (the file must outlive the writer)
 | `f` | file to write to |
 | **returns** | a Writer feeding f |
 
-### read_secret_of
-
-Only where `capability.HAS_PAGES`.
-
-```mach
-pub fun read_secret_of(f: File) res[SecretBytes, FsError]
-```
-
-read an entire open file straight into secret-welded storage
-
-stats the handle for its size, allocates welded storage once, and has the
-kernel read into it through std.io.file.secret.read_at, so the bytes never
-pass through public memory. reads are positioned from offset zero, so the
-handle's position neither matters nor moves, and the handle stays open
-for the caller to close. a caller that checks the file before trusting it
-checks and reads this one handle. the caller owns the result and releases
-it with std.memory.secret.deallocate(data, size). the file must support
-positioned reads. a file that shrinks between the stat and the read is
-reported as read{eof} with the bytes that were delivered, and the storage
-is wiped and released before any error returns.
-
-| Parameter | |
-| :--- | :--- |
-| `f` | open file to read |
-| **returns** | the file contents in welded storage, or why they could not be read |
-
-### identity_of
-
-```mach
-pub fun identity_of(f: File) res[Identity, std.io.error.Error]
-```
-
-observations do not retain an object or imply unchanged contents
-
-### stat_of
-
-```mach
-pub fun stat_of(f: File) res[Metadata, std.io.error.Error]
-```
-
-metadata for an open file
-
-## FsError
-
-```mach
-pub tag FsError: u8 {
-    io:      std.io.error.Error;
-    alloc:   std.allocator.Error;
-    read:    ReadError;
-    write:   WriteError;
-    removal: std.filesystem.removal.Error;
-    exhausted;
-    published: std.io.error.Error;
-}
-```
-
-why a composite filesystem operation refused
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `io` | `std.io.error.Error` | a native refusal, with its operation and any cleanup failure |
-| `alloc` | `std.allocator.Error` | the allocator refused |
-| `read` | `ReadError` | the content read failed; eof is a file shorter than its size said |
-| `write` | `WriteError` | the content write failed; the payload is the persisted prefix |
-| `removal` | `std.filesystem.removal.Error` | a recursive removal refused, by containment or natively |
-| `exhausted` |  | every candidate temporary name was taken |
-| `published` | `std.io.error.Error` | the replacement is visible, but the directory flush after it failed |
-
 ### read_bytes
 
 ```mach
@@ -486,6 +516,61 @@ pub fun read_string_native(a: *std.allocator.Allocator, name: *Unit) res[str, Fs
 ```
 
 read_string for a name in native units
+
+### read_secret_of
+
+Only where `capability.HAS_PAGES`.
+
+```mach
+pub fun read_secret_of(f: File) res[SecretBytes, FsError]
+```
+
+read an entire open file straight into secret-welded storage
+
+stats the handle for its size, allocates welded storage once, and has the
+kernel read into it through std.io.file.secret.read_at, so the bytes never
+pass through public memory. reads are positioned from offset zero, so the
+handle's position neither matters nor moves, and the handle stays open
+for the caller to close. a caller that checks the file before trusting it
+checks and reads this one handle. the caller owns the result and releases
+it with std.memory.secret.deallocate(data, size). the file must support
+positioned reads. a file that shrinks between the stat and the read is
+reported as read{eof} with the bytes that were delivered, and the storage
+is wiped and released before any error returns.
+
+| Parameter | |
+| :--- | :--- |
+| `f` | open file to read |
+| **returns** | the file contents in welded storage, or why they could not be read |
+
+### read_secret
+
+Only where `capability.HAS_PAGES`.
+
+```mach
+pub fun read_secret(p: Path) res[SecretBytes, FsError]
+```
+
+read an entire file by path straight into secret-welded storage
+
+opens the path, reads it through read_secret_of and closes it. a native
+refusal carries any close failure beside it, and a close failure after a
+complete read releases the storage and is reported as io.
+
+| Parameter | |
+| :--- | :--- |
+| `p` | file path |
+| **returns** | the file contents in welded storage, or why they could not be read |
+
+### read_secret_native
+
+Only where `capability.HAS_PAGES`.
+
+```mach
+pub fun read_secret_native(name: *Unit) res[SecretBytes, FsError]
+```
+
+read_secret for a name in native units
 
 ### write_bytes
 
@@ -584,143 +669,66 @@ destination whose name has no UTF-8 spelling
 | :--- | :--- |
 | `name` | nul-terminated destination name in native units |
 
-### read_dir
+### identity_equal
 
 ```mach
-pub fun read_dir(a: *std.allocator.Allocator, p: Path) res[Vector[Listed], FsError]
+pub fun identity_equal(a: Identity, b: Identity) bool
 ```
 
-list the entries of a directory, excluding "." and ".."
-
-every entry is listed in directory order. an entry with no UTF-8 spelling
-is listed in sequence as unspellable, with its native name, and the listing
-goes on. only a fault of the directory itself fails the listing. the vector
-and every name are owned by the caller and released with listed_dnit, or
-with the whole arena. a failure releases every partial result and reports
-the first refusal, with a cursor or descriptor cleanup failure kept beside it.
+check whether two identity observations name the same file
 
 | Parameter | |
 | :--- | :--- |
-| `a` | allocator for the vector and each name |
-| `p` | directory path |
-| **returns** | the child entries, or why they could not be listed |
+| `a` | first identity |
+| `b` | second identity |
+| **returns** | true when both identities are well formed and every byte matches |
 
-### read_dir_native
+### identity_lasting
 
 ```mach
-pub fun read_dir_native(a: *std.allocator.Allocator, p: *Unit) res[Vector[NativeName], FsError]
+pub fun identity_lasting(value: Identity) bool
 ```
 
-read_dir for a directory named in native units, every entry named in them
+whether an identity names its file for as long as the file exists, false
+where the volume identifies only a directory entry (fat and exfat on
+windows), which holds only while the file stays open and unrenamed
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | the child names, released with native_names_dnit |
+| `value` | the identity |
+| **returns** | true when it outlives the observation that took it |
 
-### create_dir_all
-
-```mach
-pub fun create_dir_all(a: *std.allocator.Allocator, p: Path, mode: i32) err[FsError]
-```
-
-create a directory and every missing parent (mkdir -p)
-
-a directory that already exists is success. when the final creation fails
-and the path is still not a directory, the creation's refusal is reported.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for transient parent paths |
-| `p` | directory path |
-| `mode` | permission bits for created directories |
-| **returns** | ok, or why the directory does not exist |
-
-### create_dir_all_native
+### identity_of
 
 ```mach
-pub fun create_dir_all_native(a: *std.allocator.Allocator, name: *Unit, mode: i32) err[FsError]
+pub fun identity_of(f: File) res[Identity, std.io.error.Error]
 ```
 
-create_dir_all for a name in native units, its parents walked in the same units
+observations do not retain an object or imply unchanged contents
 
-| Parameter | |
-| :--- | :--- |
-| `name` | nul-terminated directory name in native units |
-
-### remove_all
+### identity_link
 
 ```mach
-pub fun remove_all(a: *std.allocator.Allocator, p: Path) err[FsError]
+pub fun identity_link(p: Path) res[Identity, std.io.error.Error]
 ```
 
-recursively remove a file, directory tree, or symbolic link (rm -rf)
+the final symlink itself is observed and unsupported domains remain explicit
 
-directories are removed depth-first. symbolic links are removed as links and
-never followed, so a link pointing outside the tree leaves its target intact.
-a missing path succeeds, making the operation idempotent.
-windows force deletion preserves alias attributes and reports unsupported
-for read-only entries on filesystems without native posix deletion.
-roots and dot entries are refused before mutation, as a removal containment
-refusal.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the owned input and parent paths |
-| `p` | path naming the child entry to remove |
-| **returns** | ok, or why the entry may still exist |
-
-### remove_all_native
+### identity_link_native
 
 ```mach
-pub fun remove_all_native(a: *std.allocator.Allocator, name: *Unit) err[FsError]
+pub fun identity_link_native(name: *Unit) res[Identity, std.io.error.Error]
 ```
 
-remove_all for a name in native units. the parent walk and every name below
-the entry are handled in native units, so a tree holding names with no UTF-8
-spelling is removed whole
+identity_link for a name in native units
 
-| Parameter | |
-| :--- | :--- |
-| `name` | nul-terminated name in native units of the child entry to remove |
-
-## Kind
+### stat_of
 
 ```mach
-pub def Kind: u8
+pub fun stat_of(f: File) res[Metadata, std.io.error.Error]
 ```
 
-what a path resolves to
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `KIND_OTHER` | `0` |  |
-| `KIND_FILE` | `1` |  |
-| `KIND_DIR` | `2` |  |
-| `KIND_SYMLINK` | `3` |  |
-
-## Metadata
-
-```mach
-pub rec Metadata {
-    kind:     Kind;
-    size:     usize;
-    mode:     u32;
-    modified: Time;
-    accessed: Time;
-    created:  opt[Time];
-}
-```
-
-portable file metadata
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `kind` | `Kind` | file, directory, symlink, or other |
-| `size` | `usize` | size in bytes |
-| `mode` | `u32` | raw type and permission bits (POSIX, synthesized on windows), the type alone where capability.HAS_FILE_MODES is false |
-| `modified` | `Time` | last modification time |
-| `accessed` | `Time` | last access time |
-| `created` | `opt[Time]` | birth time when the platform and filesystem record one, else none |
+metadata for an open file
 
 ### metadata
 
@@ -787,235 +795,6 @@ pub fun meta_is_symlink(m: *Metadata) bool
 ```
 
 check whether metadata describes a symbolic link
-
-## SecretBytes
-
-Only where `capability.HAS_PAGES`.
-
-```mach
-pub rec SecretBytes {
-    data: *^u8;
-    size: usize;
-}
-```
-
-a file's bytes in secret-welded storage
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `data` | `*^u8` | allocation from std.memory.secret, nil for an empty file |
-| `size` | `usize` | byte count, and the size to release with secret.deallocate |
-
-### read_secret
-
-Only where `capability.HAS_PAGES`.
-
-```mach
-pub fun read_secret(p: Path) res[SecretBytes, FsError]
-```
-
-read an entire file by path straight into secret-welded storage
-
-opens the path, reads it through read_secret_of and closes it. a native
-refusal carries any close failure beside it, and a close failure after a
-complete read releases the storage and is reported as io.
-
-| Parameter | |
-| :--- | :--- |
-| `p` | file path |
-| **returns** | the file contents in welded storage, or why they could not be read |
-
-### read_secret_native
-
-Only where `capability.HAS_PAGES`.
-
-```mach
-pub fun read_secret_native(name: *Unit) res[SecretBytes, FsError]
-```
-
-read_secret for a name in native units
-
-## Listed
-
-```mach
-pub tag Listed: u8 {
-    name:        str;
-    unspellable: NativeName;
-}
-```
-
-one read_dir entry: its name in UTF-8, or, for an entry with no UTF-8
-spelling, which only a windows directory can hold, its name in native units
-(std.runtime.native.view.NativeName) so the native forms can reach it. each
-is owned by the caller's allocator
-
-### listed_dnit
-
-```mach
-pub fun listed_dnit(entries: *Vector[Listed])
-```
-
-release a read_dir result: every name, then the vector
-
-## TempFile
-
-```mach
-pub rec TempFile {
-    file: File;
-    path: Path;
-}
-```
-
-a created temporary file and its path
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `file` | `File` | the open handle |
-| `path` | `Path` | the allocated path (freed with the caller's allocator) |
-
-### temp_create
-
-```mach
-pub fun temp_create(a: *std.allocator.Allocator, prefix: str) res[TempFile, FsError]
-```
-
-create a uniquely named temporary file under the OS temp directory
-
-the file is opened O_CREAT|O_EXCL, so the returned path is exclusively owned.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the path |
-| `prefix` | name prefix (e.g. "build" -> "\<tmp>/build_\<hex>") |
-| **returns** | the created temporary file, or why none could be created |
-
-### temp_path
-
-```mach
-pub fun temp_path(tf: *TempFile) Path
-```
-
-the path of a temporary file
-
-### temp_close
-
-```mach
-pub fun temp_close(tf: *TempFile) err[std.io.error.Error]
-```
-
-close a temporary file without removing it
-
-### temp_remove
-
-```mach
-pub fun temp_remove(tf: *TempFile) err[std.io.error.Error]
-```
-
-remove a temporary file from disk
-
-### temp_close_and_remove
-
-```mach
-pub fun temp_close_and_remove(tf: *TempFile) err[std.io.error.Error]
-```
-
-close and remove a temporary file; both effects run, and a close failure is
-reported first with the removal's refusal beside it
-
-## NativeTempFile
-
-```mach
-pub rec NativeTempFile {
-    file: File;
-    name: *Unit;
-}
-```
-
-a created temporary file named in native units
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `file` | `File` | the open handle |
-| `name` | `*Unit` | the allocated nul-terminated name, freed with the caller's allocator as path.native_len(name) + 1 units |
-
-### temp_create_native
-
-```mach
-pub fun temp_create_native(a: *std.allocator.Allocator, prefix: str) res[NativeTempFile, FsError]
-```
-
-create a uniquely named temporary file under the OS temp directory, named in
-native units from temp_dir_native, so a temp directory whose path has no
-UTF-8 spelling still holds it. the file is opened O_CREAT|O_EXCL
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the name |
-| `prefix` | name prefix (e.g. "build" -> "\<tmp>/build_\<hex>") |
-| **returns** | the created temporary file, or why none could be created |
-
-### temp_remove_native
-
-```mach
-pub fun temp_remove_native(tf: *NativeTempFile) err[std.io.error.Error]
-```
-
-remove a native temporary file from disk
-
-### temp_close_and_remove_native
-
-```mach
-pub fun temp_close_and_remove_native(tf: *NativeTempFile) err[std.io.error.Error]
-```
-
-close and remove a native temporary file, as temp_close_and_remove does
-
-## Functions
-
-### identity_equal
-
-```mach
-pub fun identity_equal(a: Identity, b: Identity) bool
-```
-
-check whether two identity observations name the same file
-
-| Parameter | |
-| :--- | :--- |
-| `a` | first identity |
-| `b` | second identity |
-| **returns** | true when both identities are well formed and every byte matches |
-
-### identity_lasting
-
-```mach
-pub fun identity_lasting(value: Identity) bool
-```
-
-whether an identity names its file for as long as the file exists, false
-where the volume identifies only a directory entry (fat and exfat on
-windows), which holds only while the file stays open and unrenamed
-
-| Parameter | |
-| :--- | :--- |
-| `value` | the identity |
-| **returns** | true when it outlives the observation that took it |
-
-### identity_link
-
-```mach
-pub fun identity_link(p: Path) res[Identity, std.io.error.Error]
-```
-
-the final symlink itself is observed and unsupported domains remain explicit
-
-### identity_link_native
-
-```mach
-pub fun identity_link_native(name: *Unit) res[Identity, std.io.error.Error]
-```
-
-identity_link for a name in native units
 
 ### exists
 
@@ -1228,6 +1007,47 @@ create a symbolic link by names in native units, as symlink does
 | `linkpath` | nul-terminated name of the link in native units |
 | **returns** | ok, or the native refusal |
 
+### read_dir
+
+```mach
+pub fun read_dir(a: *std.allocator.Allocator, p: Path) res[Vector[Listed], FsError]
+```
+
+list the entries of a directory, excluding "." and ".."
+
+every entry is listed in directory order. an entry with no UTF-8 spelling
+is listed in sequence as unspellable, with its native name, and the listing
+goes on. only a fault of the directory itself fails the listing. the vector
+and every name are owned by the caller and released with listed_dnit, or
+with the whole arena. a failure releases every partial result and reports
+the first refusal, with a cursor or descriptor cleanup failure kept beside it.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the vector and each name |
+| `p` | directory path |
+| **returns** | the child entries, or why they could not be listed |
+
+### read_dir_native
+
+```mach
+pub fun read_dir_native(a: *std.allocator.Allocator, p: *Unit) res[Vector[NativeName], FsError]
+```
+
+read_dir for a directory named in native units, every entry named in them
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the child names, released with native_names_dnit |
+
+### listed_dnit
+
+```mach
+pub fun listed_dnit(entries: *Vector[Listed])
+```
+
+release a read_dir result: every name, then the vector
+
 ### native_names_dnit
 
 ```mach
@@ -1236,60 +1056,160 @@ pub fun native_names_dnit(names: *Vector[NativeName])
 
 release a read_dir_native result: every name, then the vector
 
+### create_dir_all
+
+```mach
+pub fun create_dir_all(a: *std.allocator.Allocator, p: Path, mode: i32) err[FsError]
+```
+
+create a directory and every missing parent (mkdir -p)
+
+a directory that already exists is success. when the final creation fails
+and the path is still not a directory, the creation's refusal is reported.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for transient parent paths |
+| `p` | directory path |
+| `mode` | permission bits for created directories |
+| **returns** | ok, or why the directory does not exist |
+
+### create_dir_all_native
+
+```mach
+pub fun create_dir_all_native(a: *std.allocator.Allocator, name: *Unit, mode: i32) err[FsError]
+```
+
+create_dir_all for a name in native units, its parents walked in the same units
+
+| Parameter | |
+| :--- | :--- |
+| `name` | nul-terminated directory name in native units |
+
+### remove_all
+
+```mach
+pub fun remove_all(a: *std.allocator.Allocator, p: Path) err[FsError]
+```
+
+recursively remove a file, directory tree, or symbolic link (rm -rf)
+
+directories are removed depth-first. symbolic links are removed as links and
+never followed, so a link pointing outside the tree leaves its target intact.
+a missing path succeeds, making the operation idempotent.
+windows force deletion preserves alias attributes and reports unsupported
+for read-only entries on filesystems without native posix deletion.
+roots and dot entries are refused before mutation, as a removal containment
+refusal.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the owned input and parent paths |
+| `p` | path naming the child entry to remove |
+| **returns** | ok, or why the entry may still exist |
+
+### remove_all_native
+
+```mach
+pub fun remove_all_native(a: *std.allocator.Allocator, name: *Unit) err[FsError]
+```
+
+remove_all for a name in native units. the parent walk and every name below
+the entry are handled in native units, so a tree holding names with no UTF-8
+spelling is removed whole
+
+| Parameter | |
+| :--- | :--- |
+| `name` | nul-terminated name in native units of the child entry to remove |
+
+### temp_create
+
+```mach
+pub fun temp_create(a: *std.allocator.Allocator, prefix: str) res[TempFile, FsError]
+```
+
+create a uniquely named temporary file under the OS temp directory
+
+the file is opened O_CREAT|O_EXCL, so the returned path is exclusively owned.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the path |
+| `prefix` | name prefix (e.g. "build" -> "\<tmp>/build_\<hex>") |
+| **returns** | the created temporary file, or why none could be created |
+
+### temp_create_native
+
+```mach
+pub fun temp_create_native(a: *std.allocator.Allocator, prefix: str) res[NativeTempFile, FsError]
+```
+
+create a uniquely named temporary file under the OS temp directory, named in
+native units from temp_dir_native, so a temp directory whose path has no
+UTF-8 spelling still holds it. the file is opened O_CREAT|O_EXCL
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the name |
+| `prefix` | name prefix (e.g. "build" -> "\<tmp>/build_\<hex>") |
+| **returns** | the created temporary file, or why none could be created |
+
+### temp_remove_native
+
+```mach
+pub fun temp_remove_native(tf: *NativeTempFile) err[std.io.error.Error]
+```
+
+remove a native temporary file from disk
+
+### temp_close_and_remove_native
+
+```mach
+pub fun temp_close_and_remove_native(tf: *NativeTempFile) err[std.io.error.Error]
+```
+
+close and remove a native temporary file, as temp_close_and_remove does
+
+### temp_path
+
+```mach
+pub fun temp_path(tf: *TempFile) Path
+```
+
+the path of a temporary file
+
+### temp_close
+
+```mach
+pub fun temp_close(tf: *TempFile) err[std.io.error.Error]
+```
+
+close a temporary file without removing it
+
+### temp_remove
+
+```mach
+pub fun temp_remove(tf: *TempFile) err[std.io.error.Error]
+```
+
+remove a temporary file from disk
+
+### temp_close_and_remove
+
+```mach
+pub fun temp_close_and_remove(tf: *TempFile) err[std.io.error.Error]
+```
+
+close and remove a temporary file; both effects run, and a close failure is
+reported first with the removal's refusal beside it
+
 ## Forwards
 
-### Identity
-
-Forwards [`std.system.file_identity.Identity`](system/file_identity.md#identity).
-
-```mach
-pub rec Identity {
-    representation: [41]u8;
-}
-```
-
-opaque to filesystem callers, native producers initialize every byte
-
-byte 0 is the backend, bytes 1 to 16 are zero, bytes 17 to 24 hold the
-volume and 25 to 32 the file number, little-endian. bytes 33 to 40 are zero
-except for WINDOWS_LOCAL, whose file id is 128 bits
-
-### IoVector
-
-Forwards [`std.system.os.IoVector`](system/os.md#iovector), only where `capability.HAS_FILES`.
-
-```mach
-pub rec IoVector {
-    data:   *u8;
-    length: usize;
-}
-```
-
-one buffer of write_vector's gather list
-
-### SEEK_SET
-
-Forwards [`std.system.os.SEEK_SET`](system/os.md#seek_set), only where `capability.HAS_FILES`.
-
-```mach
-pub val SEEK_SET: i32 = 0
-```
-
-seek anchors for `seek`
-
-### SEEK_CUR
-
-Forwards [`std.system.os.SEEK_CUR`](system/os.md#seek_cur), only where `capability.HAS_FILES`.
-
-```mach
-pub val SEEK_CUR: i32 = 1
-```
-
-### SEEK_END
-
-Forwards [`std.system.os.SEEK_END`](system/os.md#seek_end), only where `capability.HAS_FILES`.
-
-```mach
-pub val SEEK_END: i32 = 2
-```
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Identity` | `rec` | [`std.system.file_identity.Identity`](system/file_identity.md#identity) | opaque to filesystem callers, native producers initialize every byte |
+| `IoVector` | `rec` | [`std.system.os.shared.IoVector`](system/os/shared.md#iovector) | one buffer of write_vector's gather list |
+| `SEEK_SET` | `val` | [`std.system.os.shared.SEEK_SET`](system/os/shared.md#constants) | seek anchors for `seek` |
+| `SEEK_CUR` | `val` | [`std.system.os.shared.SEEK_CUR`](system/os/shared.md#constants) |  |
+| `SEEK_END` | `val` | [`std.system.os.shared.SEEK_END`](system/os/shared.md#constants) |  |
 

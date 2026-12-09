@@ -37,8 +37,10 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | :--- | :--- | :--- |
 | [`Path`](#path) | `def` | a null-terminated filesystem path |
 
-| On `Path` | |
+| Functions | |
 | :--- | :--- |
+| [`separator`](#separator) | platform path separator character, emitted by construction |
+| [`is_separator`](#is_separator) | check whether c separates path components on the target |
 | [`root`](#root) | borrow the indivisible root prefix without changing its spelling unanchored relative, empty and nil paths have zero length drive-relative paths expose their drive anchor and every view retains p separator-only paths expose one separator rather than an empty UNC share |
 | [`has_separator`](#has_separator) | check whether p contains any path separator |
 | [`is_empty`](#is_empty) | check whether a path is empty or nil |
@@ -53,11 +55,6 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | [`parent`](#parent) | return the parent directory of a path |
 | [`resolve`](#resolve) | resolve p against base: an absolute p is cloned verbatim, a relative p is joined onto base |
 | [`clean`](#clean) | lexically normalize a path: collapse `.`, resolve safe `..`, and squash separator runs, without touching the filesystem (mach#2998, mach-lsp#141) |
-
-| Functions | |
-| :--- | :--- |
-| [`separator`](#separator) | platform path separator character, emitted by construction |
-| [`is_separator`](#is_separator) | check whether c separates path components on the target |
 | [`native_len`](#native_len) | count the units of a native name before its terminator |
 | [`native_is_empty`](#native_is_empty) | check whether a native name is nil or zero-length |
 | [`native_is_root`](#native_is_root) | check whether a native name is exactly a root unit, the rule is_root applies |
@@ -72,13 +69,44 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 
 ---
 
-## Path
+## Types
+
+### Path
 
 ```mach
 pub def Path: str
 ```
 
 a null-terminated filesystem path
+
+## Functions
+
+### separator
+
+```mach
+pub fun separator() u8
+```
+
+platform path separator character, emitted by construction
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the preferred separator byte for the target |
+
+### is_separator
+
+```mach
+pub fun is_separator(c: u8) bool
+```
+
+check whether c separates path components on the target
+
+windows accepts both '/' and '\\'; posix treats only '/' as a separator.
+
+| Parameter | |
+| :--- | :--- |
+| `c` | byte to test |
+| **returns** | true when c is a separator |
 
 ### root
 
@@ -315,35 +343,6 @@ An empty result is spelled `.`, so the return is always a usable path.
 | `a` | allocator for the returned path |
 | `p` | the path to normalize |
 | **returns** | the cleaned path, or the allocator's refusal |
-
-## Functions
-
-### separator
-
-```mach
-pub fun separator() u8
-```
-
-platform path separator character, emitted by construction
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | the preferred separator byte for the target |
-
-### is_separator
-
-```mach
-pub fun is_separator(c: u8) bool
-```
-
-check whether c separates path components on the target
-
-windows accepts both '/' and '\\'; posix treats only '/' as a separator.
-
-| Parameter | |
-| :--- | :--- |
-| `c` | byte to test |
-| **returns** | true when c is a separator |
 
 ### native_len
 

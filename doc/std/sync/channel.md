@@ -16,7 +16,7 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | [`Transition`](#transition) | `def` |  |
 | [`Channel`](#channel) | `rec` | a bounded fifo ring of T over caller storage, guarded by one lock |
 
-| On `Channel` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | channels are unfair, unpoisoned, and own no storage or target handles storage and the channel address remain stable until close and waiter exit |
 | [`try_send`](#try_send) | the caller retains value unless the send succeeds |
@@ -35,7 +35,9 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 
 ---
 
-## Status
+## Types
+
+### Status
 
 ```mach
 pub tag Status[T]: u8 { invalid; sent; received: T; full; empty; closed; timed_out; cancelled; aborted; }
@@ -55,7 +57,7 @@ the outcome of a transfer
 | `cancelled` |  | the scope was cancelled first |
 | `aborted` |  | close_abort transferred every queued value |
 
-## StateError
+### StateError
 
 ```mach
 pub tag StateError: u8 { invalid; destroyed; open; busy; }
@@ -70,19 +72,19 @@ a refused channel state operation
 | `open` |  | destruction refused while the channel is still open |
 | `busy` |  | destruction refused while values, waiters or in-flight callers remain |
 
-## Operation
+### Operation
 
 ```mach
 pub def Operation:  err[StateError]
 ```
 
-## Transition
+### Transition
 
 ```mach
 pub def Transition: res[bool, StateError]
 ```
 
-## Channel
+### Channel
 
 ```mach
 pub rec Channel[T] {
@@ -115,6 +117,8 @@ prepare it with make and release it with dnit. the fields are internal.
 | `lock` | `std.sync.mutex.Mutex` | guards every field above except gate |
 | `readable` | `std.sync.condition.Condition` | signalled when a value is queued or the channel closes |
 | `writable` | `std.sync.condition.Condition` | signalled when a slot frees or the channel closes |
+
+## Functions
 
 ### make
 

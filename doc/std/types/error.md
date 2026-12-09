@@ -36,7 +36,9 @@ Source: [`src/types/error.mach`](../../../src/types/error.mach)
 
 ---
 
-## err
+## Types
+
+### err
 
 ```mach
 pub tag err[E]: u8 { err: E; ok; }

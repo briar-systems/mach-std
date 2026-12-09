@@ -32,11 +32,6 @@ Source: [`src/collections/sort.mach`](../../../src/collections/sort.mach)
 | :--- | :--- | :--- |
 | [`SearchPosition`](#searchposition) | `tag` | where a binary search landed |
 
-| On `SearchPosition` | |
-| :--- | :--- |
-| [`binary_search`](#binary_search) | search a sorted array for a target by the element's natural order |
-| [`binary_search_by`](#binary_search_by) | search a sorted array for a target by a comparator |
-
 | Functions | |
 | :--- | :--- |
 | [`swap`](#swap) | exchange the values at two pointers |
@@ -47,10 +42,14 @@ Source: [`src/collections/sort.mach`](../../../src/collections/sort.mach)
 | [`sort_stable_by`](#sort_stable_by) | stable sort in place by a comparator |
 | [`is_sorted`](#is_sorted) | check if an array is sorted by the element's natural order |
 | [`is_sorted_by`](#is_sorted_by) | check if an array is sorted according to the comparator |
+| [`binary_search`](#binary_search) | search a sorted array for a target by the element's natural order |
+| [`binary_search_by`](#binary_search_by) | search a sorted array for a target by a comparator |
 
 ---
 
-## SearchPosition
+## Types
+
+### SearchPosition
 
 ```mach
 pub tag SearchPosition: u8 {
@@ -71,41 +70,6 @@ than as a match.
 | :--- | :--- | :--- |
 | `insertion` | `usize` | the insertion position for an absent target |
 | `found` | `usize` | the index of a matching element |
-
-### binary_search
-
-```mach
-pub fun binary_search[T](data: *T, len: usize, target: *T) SearchPosition
-```
-
-search a sorted array for a target by the element's natural order
-
-with equal elements present, `found` names the first of them.
-
-| Parameter | |
-| :--- | :--- |
-| `data` | pointer to the sorted array |
-| `len` | number of elements |
-| `target` | pointer to the value to find |
-| **returns** | found{index} for a match, insertion{position} otherwise |
-
-### binary_search_by
-
-```mach
-pub fun binary_search_by[T](data: *T, len: usize, target: *T, cmp: fun(*T, *T) i64) SearchPosition
-```
-
-search a sorted array for a target by a comparator
-
-with equal elements present, `found` names the first of them.
-
-| Parameter | |
-| :--- | :--- |
-| `data` | pointer to the sorted array |
-| `len` | number of elements |
-| `target` | pointer to the value to find |
-| `cmp` | comparator |
-| **returns** | found{index} for a match, insertion{position} otherwise |
 
 ## Functions
 
@@ -230,4 +194,39 @@ check if an array is sorted according to the comparator
 | `len` | number of elements |
 | `cmp` | comparator |
 | **returns** | true if sorted in non-descending order |
+
+### binary_search
+
+```mach
+pub fun binary_search[T](data: *T, len: usize, target: *T) SearchPosition
+```
+
+search a sorted array for a target by the element's natural order
+
+with equal elements present, `found` names the first of them.
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the sorted array |
+| `len` | number of elements |
+| `target` | pointer to the value to find |
+| **returns** | found{index} for a match, insertion{position} otherwise |
+
+### binary_search_by
+
+```mach
+pub fun binary_search_by[T](data: *T, len: usize, target: *T, cmp: fun(*T, *T) i64) SearchPosition
+```
+
+search a sorted array for a target by a comparator
+
+with equal elements present, `found` names the first of them.
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the sorted array |
+| `len` | number of elements |
+| `target` | pointer to the value to find |
+| `cmp` | comparator |
+| **returns** | found{index} for a match, insertion{position} otherwise |
 

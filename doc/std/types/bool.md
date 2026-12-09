@@ -8,22 +8,22 @@ Source: [`src/types/bool.mach`](../../../src/types/bool.mach)
 | :--- | :--- | :--- |
 | [`bool`](#bool) | `def` | boolean type and constants |
 
-| On `bool` | |
-| :--- | :--- |
-| [`true`](#bool), [`false`](#bool) | |
-
 ---
 
-## bool
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `true` | `bool` | `1` |  |
+| `false` | `bool` | `0` |  |
+
+## Types
+
+### bool
 
 ```mach
 pub def bool: u1
 ```
 
 boolean type and constants
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `true` | `1` |  |
-| `false` | `0` |  |
 

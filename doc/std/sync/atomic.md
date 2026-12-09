@@ -51,11 +51,13 @@ Source: [`src/sync/atomic.mach`](../../../src/sync/atomic.mach)
 | [`fence`](#fence) | full memory barrier |
 | [`spin_hint`](#spin_hint) | cpu yield hint for spin loops |
 
-| Constants | |
-| :--- | :--- |
-| [`LOCK_FREE_64`](#constants) | whether the 64-bit operations are lock-free |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `LOCK_FREE_64` | `bool` | `$mach.build.arch != $mach.arch.riscv32` | whether the 64-bit operations are lock-free |
 
 ## Functions
 
@@ -256,10 +258,4 @@ pub fun spin_hint()
 ```
 
 cpu yield hint for spin loops
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `LOCK_FREE_64` | `bool` | `$mach.build.arch != $mach.arch.riscv32` | whether the 64-bit operations are lock-free |
 
