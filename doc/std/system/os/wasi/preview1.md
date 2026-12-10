@@ -64,6 +64,7 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`directory_next`](#directory_next) | read the next entry of a directory |
 | [`directory_dnit`](#directory_dnit) | end an enumeration and release the cursor's buffer |
 | [`getcwd`](#getcwd) | the preview has one directory the program starts in, the root |
+| [`executable_path`](#executable_path) | the preview names no file the program was loaded from |
 | [`capture_process`](#capture_process) | take the arguments and the environment from the host before main, where any reader would otherwise take each on its first use |
 | [`arguments`](#arguments) | the program's arguments |
 | [`argument_total`](#argument_total) | how many arguments the program has |
@@ -579,6 +580,18 @@ pub fun getcwd(buf: *u8, size: usize) i64
 ```
 
 the preview has one directory the program starts in, the root
+
+### executable_path
+
+```mach
+pub fun executable_path(buf: *u8, size: usize) i64
+```
+
+the preview names no file the program was loaded from
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | ENOTSUP |
 
 ### capture_process
 

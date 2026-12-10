@@ -133,6 +133,8 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `pipe` | `fun` | [`std.system.os.wasi.preview1.pipe`](wasi/preview1.md#pipe) | the preview cannot create pipes, so this always fails |
 | `getcwd` | `fun` | [`std.system.os.wasi.preview1.getcwd`](wasi/preview1.md#getcwd) | the preview has one directory the program starts in, the root |
 | `getcwd_native` | `fun` | [`std.system.os.wasi.preview1.getcwd`](wasi/preview1.md#getcwd) | the preview has one directory the program starts in, the root |
+| `executable_path` | `fun` | [`std.system.os.wasi.preview1.executable_path`](wasi/preview1.md#executable_path) | the preview names no file the program was loaded from |
+| `executable_path_native` | `fun` | [`std.system.os.wasi.preview1.executable_path`](wasi/preview1.md#executable_path) | the preview names no file the program was loaded from |
 | `capture_process` | `fun` | [`std.system.os.wasi.preview1.capture_process`](wasi/preview1.md#capture_process) | process |
 | `arguments` | `fun` | [`std.system.os.wasi.preview1.arguments`](wasi/preview1.md#arguments) | the program's arguments |
 | `argument_total` | `fun` | [`std.system.os.wasi.preview1.argument_total`](wasi/preview1.md#argument_total) | how many arguments the program has |

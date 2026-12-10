@@ -190,6 +190,8 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `set_thread_priority` | `fun` | [`std.system.os.linux.shared.set_thread_priority`](linux/shared.md#set_thread_priority) | move the calling thread to a priority level by its nice |
 | `getcwd` | `fun` | [`std.system.os.linux.shared.getcwd`](linux/shared.md#getcwd) | get the current working directory |
 | `getcwd_native` | `fun` | [`std.system.os.linux.shared.getcwd`](linux/shared.md#getcwd) | get the current working directory |
+| `executable_path` | `fun` | [`std.system.os.linux.shared.executable_path`](linux/shared.md#executable_path) | get the absolute path of the running executable |
+| `executable_path_native` | `fun` | [`std.system.os.linux.shared.executable_path`](linux/shared.md#executable_path) | the path is bytes, so its native read is the read itself |
 | `getenv` | `fun` | [`std.system.os.linux.shared.getenv`](linux/shared.md#getenv) | look up an environment variable by name |
 | `environ` | `fun` | [`std.system.os.linux.shared.environ`](linux/shared.md#environ) | pointer to the environment captured by the runtime at program start (null-terminated array of "NAME=value" strings) |
 | `getenv_native` | `fun` | [`std.system.os.linux.shared.getenv`](linux/shared.md#getenv) | the environment is the bytes the kernel passed, so its native reads are the reads themselves |
