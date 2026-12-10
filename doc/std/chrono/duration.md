@@ -22,6 +22,7 @@ Source: [`src/chrono/duration.mach`](../../../src/chrono/duration.mach)
 | [`duration_hour`](#duration_hour) | return the duration as whole hours |
 | [`duration_abs`](#duration_abs) | return the absolute value of d |
 | [`format_duration`](#format_duration) | render d as a compact ASCII human-readable string into buf |
+| [`format_duration_figures`](#format_duration_figures) | render d to three significant figures in the unit that fits it into buf |
 
 ---
 
@@ -146,6 +147,21 @@ pub fun format_duration(d: Duration, buf: *u8, cap: usize) str
 ```
 
 render d as a compact ASCII human-readable string into buf
+
+| Parameter | |
+| :--- | :--- |
+| `d` | duration to render |
+| `buf` | caller-provided byte buffer |
+| `cap` | capacity of buf in bytes |
+| **returns** | buf as a null-terminated str, or nil if cap is insufficient |
+
+### format_duration_figures
+
+```mach
+pub fun format_duration_figures(d: Duration, buf: *u8, cap: usize) str
+```
+
+render d to three significant figures in the unit that fits it into buf
 
 | Parameter | |
 | :--- | :--- |
