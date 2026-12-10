@@ -192,6 +192,8 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `set_thread_priority` | `fun` | [`std.system.os.windows.shared.set_thread_priority`](windows/shared.md#set_thread_priority) | move the calling thread to a priority level by its thread priority |
 | `getcwd` | `fun` | [`std.system.os.windows.shared.getcwd`](windows/shared.md#getcwd) | get the current working directory |
 | `getcwd_native` | `fun` | [`std.system.os.windows.shared.getcwd_native`](windows/shared.md#getcwd_native) | getcwd in UTF-16 units, as the W API gives the path: a directory whose path holds an unpaired surrogate is reported as it is |
+| `executable_path` | `fun` | [`std.system.os.windows.shared.executable_path`](windows/shared.md#executable_path) | get the absolute path of the running executable in UTF-8 |
+| `executable_path_native` | `fun` | [`std.system.os.windows.shared.executable_path_native`](windows/shared.md#executable_path_native) | get the absolute path of the running executable in UTF-16 units, as GetModuleFileNameW gives it: a path that holds an unpaired surrogate is reported as it is |
 | `getenv` | `fun` | [`std.system.os.windows.shared.getenv`](windows/shared.md#getenv) | look up an environment variable by name |
 | `getenv_native` | `fun` | [`std.system.os.windows.shared.getenv_native`](windows/shared.md#getenv_native) | getenv in UTF-16 units: the value is read with GetEnvironmentVariableW and not converted, so one holding an unpaired surrogate reads as it is |
 | `environment_name_compare` | `fun` | [`std.system.os.windows.shared.environment_name_compare`](windows/shared.md#environment_name_compare) | compare complete UTF-8 names, each converted once and compared as environment_name_compare_native compares their units |
