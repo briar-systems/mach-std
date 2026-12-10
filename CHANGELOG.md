@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.7.0] - 2026-12-10
+
+### Added
+
+- `std.chrono.duration.format_duration_figures` renders a `Duration` to three significant figures in the unit `format_duration` picks (`812ns`, `4.21us`, `75.3ms`, `1.24s`, `1.50m`), into a caller's buffer. Figures past the third truncate rather than round. Nanoseconds carry no fraction, from 1000 minutes up the text is whole minutes, and a 16-byte buffer holds every i64 duration (#1204).
+- A format hole takes `>` as explicit right alignment, the default, so `{:>8}` renders like `{:8}` (#1208).
+
+### Changed
+
+- A format hole that does not parse, or a lone `}`, is written out as its own text and formatting goes on past it, where the line used to stop at it. The malformed hole consumes its argument, so later holes still get theirs, and the call still returns `FormatError.syntax` at the first malformed offset. `printlnf` and `eprintlnf` end the line unless the sink failed (#1208).
+
+### Fixed
+
+- `format_duration` renders a duration under a microsecond as `<1us`, where it read `<1ms` (#1203).
+
 ## [10.6.0] - 2026-12-08
 
 ### Added
