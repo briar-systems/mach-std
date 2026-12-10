@@ -173,8 +173,8 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `set_thread_affinity` | `fun` | [`std.system.os.darwin.shared.set_thread_affinity`](darwin/shared.md#set_thread_affinity) | darwin has no hard CPU affinity, so a thread cannot be pinned |
 | `thread_priority` | `fun` | [`std.system.os.darwin.shared.thread_priority`](darwin/shared.md#thread_priority) | the calling thread's priority level |
 | `set_thread_priority` | `fun` | [`std.system.os.darwin.shared.set_thread_priority`](darwin/shared.md#set_thread_priority) | move the calling thread to a priority level by its qos class |
-| `getcwd` | `fun` | [`std.system.os.darwin.shared.getcwd`](darwin/shared.md#getcwd) | get the current working directory |
-| `getcwd_native` | `fun` | [`std.system.os.darwin.shared.getcwd`](darwin/shared.md#getcwd) | get the current working directory |
+| `getcwd` | `fun` | [`std.system.os.darwin.shared.getcwd`](darwin/shared.md#getcwd) | get the current working directory, through getcwd(3), which honours `size` and reports a path that does not fit as ERANGE |
+| `getcwd_native` | `fun` | [`std.system.os.darwin.shared.getcwd`](darwin/shared.md#getcwd) | get the current working directory, through getcwd(3), which honours `size` and reports a path that does not fit as ERANGE |
 | `getenv` | `fun` | [`std.system.os.darwin.shared.getenv`](darwin/shared.md#getenv) | look up an environment variable by name |
 | `environ` | `fun` | [`std.system.os.darwin.shared.environ`](darwin/shared.md#environ) | pointer to the environment captured by the runtime at program start (null-terminated array of "NAME=value" strings) |
 | `getenv_native` | `fun` | [`std.system.os.darwin.shared.getenv`](darwin/shared.md#getenv) | the environment is the bytes the kernel passed, so its native reads are the reads themselves |
