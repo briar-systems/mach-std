@@ -104,7 +104,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`set_thread_affinity`](#set_thread_affinity) | darwin has no hard CPU affinity, so a thread cannot be pinned |
 | [`thread_priority`](#thread_priority) | the calling thread's priority level |
 | [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its qos class |
-| [`getcwd`](#getcwd) | get the current working directory |
+| [`getcwd`](#getcwd) | get the current working directory, through getcwd(3), which honours `size` and reports a path that does not fit as ERANGE |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
 | [`thread_block_enter`](#thread_block_enter) | install block as the calling thread's |
@@ -1608,17 +1608,8 @@ normal is default
 pub fun getcwd(buf: *u8, size: usize) i64
 ```
 
-get the current working directory
-
-this used to be an open(".") + fcntl(F_GETPATH) dance with a MAXPATHLEN
-bounce buffer, because F_GETPATH carries no capacity: XNU writes up to
-MAXPATHLEN bytes into the destination whatever the caller sized it, so the
-result had to be caught in a large scratch and copied out only when it fit.
-
-getcwd(3) TAKES the capacity, so the callee honours `size` itself and a path
-that does not fit comes back as ERANGE from libSystem rather than as an
-overrun this function has to defend against afterwards. the scratch buffer,
-the copy loop, and the F_GETPATH constant all go away with it (#409, #413).
+get the current working directory, through getcwd(3), which honours `size` and
+reports a path that does not fit as ERANGE
 
 | Parameter | |
 | :--- | :--- |

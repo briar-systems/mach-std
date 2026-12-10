@@ -135,7 +135,7 @@ part of the per-arch module's published surface.
 | `set_thread_affinity` | `fun` | [`std.system.os.darwin.shared.set_thread_affinity`](shared.md#set_thread_affinity) | darwin has no hard CPU affinity, so a thread cannot be pinned |
 | `thread_priority` | `fun` | [`std.system.os.darwin.shared.thread_priority`](shared.md#thread_priority) | the calling thread's priority level |
 | `set_thread_priority` | `fun` | [`std.system.os.darwin.shared.set_thread_priority`](shared.md#set_thread_priority) | move the calling thread to a priority level by its qos class |
-| `getcwd` | `fun` | [`std.system.os.darwin.shared.getcwd`](shared.md#getcwd) | get the current working directory |
+| `getcwd` | `fun` | [`std.system.os.darwin.shared.getcwd`](shared.md#getcwd) | get the current working directory, through getcwd(3), which honours `size` and reports a path that does not fit as ERANGE |
 | `getenv` | `fun` | [`std.system.os.darwin.shared.getenv`](shared.md#getenv) | look up an environment variable by name |
 | `fork` | `fun` | [`std.system.os.darwin.shared.fork`](shared.md#fork) | create a child process by duplicating the caller |
 | `vfork` | `fun` | [`std.system.os.darwin.shared.vfork`](shared.md#vfork) | create a child process |
