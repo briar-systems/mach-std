@@ -15,14 +15,17 @@ numeric value, a bool prints 1 or 0. reach for the `{:c}` spec
 to render an integer's low byte as a character.
 
 a hole may carry a spec after `:`, a leading `<` to left-align (pad on the
-right), `x`/`X` for lower/upper hex, `b` for binary, `c` for a low-byte char, a
+right) or `>` to right-align, `x`/`X` for lower/upper hex, `b` for binary, `c` for a low-byte char, a
 decimal minimum width, and a leading `0` to zero-pad rather than space-pad (e.g.
 `{:x}`, `{:b}`, `{:c}`, `{:5}`, `{:<5}`, `{:08x}`). hex and binary render a
 signed integer's two's-complement pattern, at 64 bits for widths up to 64 and
 at its own width for i128, i256 and i512. width pads on the left (right-align)
-by default. `{{` and `}}`
-emit literal braces. a hole/argument count mismatch is an error in either
-direction, and an argument of a type with no rendering is a compile error.
+by default, so `{:>5}` and `{:5}` render alike. `{{` and `}}`
+emit literal braces. a hole that does not parse, or a lone `}`, is written out
+as its own text and the format goes on past it, a malformed hole taking its
+argument with it, and the call reports the first one as a syntax error. a
+hole/argument count mismatch is an error in either direction, and an argument
+of a type with no rendering is a compile error.
 
 every float width writes three ways, each one algorithm over the
 std.math.ieee rows: shortest round-trip decimal (write_f64, write_f32,
@@ -107,7 +110,7 @@ every way a format can fail beyond the writer's own outcome
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `syntax` | `usize` | the format string is malformed; payload is the byte offset of the offending brace or spec |
+| `syntax` | `usize` | the format string is malformed; payload is the byte offset of the first offending brace or spec. the malformed text was written literally and formatting went on past it |
 | `few_holes` | `usize` | more arguments than holes; payload is the offset where the scan ended with an argument still unrendered |
 | `many_holes` | `usize` | more holes than arguments; payload is the offset of the hole no argument fills |
 | `write` | `WriteError` | the sink failed; payload carries the persisted prefix and cause |
@@ -562,8 +565,9 @@ holes are type-directed `{}` matched to args in order: signed/unsigned int ->
 decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
 at its own width. specs:
 `{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
-width (right-align), `{:<N}` left-align. `{{` and `}}` are literal-brace
-escapes. each argument is erased to an Arg where the pack is unrolled, so an
+width (right-align, also `{:>N}`), `{:<N}` left-align. `{{` and `}}` are
+literal-brace escapes. a hole that does not parse, or a lone `}`, is written
+as it stands and the scan goes on, returning syntax at the first one. each argument is erased to an Arg where the pack is unrolled, so an
 argument of a type with no rendering is a compile error, and the format scan
 runs in one function shared by every pack shape.
 
