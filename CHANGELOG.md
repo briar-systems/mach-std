@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.8.3] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8: `mach = ">=7.17.0, <9"`.
+- `std.sync.atomic` declares its operations as mirl intrinsics (`atomic.load`, `atomic.store`, `atomic.add`, `atomic.xchg`, `atomic.cmpxchg` and `fence`, at `seq_cst`) in place of per-architecture inline assembly. The public API is unchanged, and `cas` and `cas_word` still write the found value back through `expected` (#1224).
+
+### Fixed
+
+- The `std.crypto.ct` module header states where a secret multiply builds: anywhere but a `hard` function on a target that does not guarantee its timing (#1223).
+
 ## [10.8.2] - 2026-12-10
 
 ### Fixed
