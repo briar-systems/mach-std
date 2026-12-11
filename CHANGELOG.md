@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.9.0] - 2026-12-11
+
+### Changed
+
+- The compiler range is `^8` (mach#5311).
+
 ## [10.8.3] - 2026-12-11
 
 ### Changed
