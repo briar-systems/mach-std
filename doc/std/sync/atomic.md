@@ -4,33 +4,22 @@
 
 atomic operations for lock-free programming
 
-all operations have sequential-consistency ordering, implemented with
-real per-arch instruction sequences selected at comptime on
-$mach.build.arch:
-  - x86_64: aligned MOV loads and memory XCHG stores implement the
-    load/store pair; LOCK XADD / XCHG / CMPXCHG carry an implicit full barrier
-    for the read-modify-write ops; MFENCE is the standalone full barrier;
-    PAUSE is the spin hint.
-  - aarch64: LDAR / STLR give acquire/release; the LDAXR/STLXR loop with a
-    trailing DMB ISH provides seq-cst read-modify-write; DMB ISH is the
-    standalone full barrier; YIELD is the spin hint.
-  - riscv64: the A extension provides seq-cst read-modify-write via the
-    .aqrl-suffixed AMOs (amoadd/amoswap) and the lr.d/sc.d reservation loop;
-    a plain aligned ld bracketed by full FENCEs is the seq-cst load; FENCE is
-    the standalone full barrier; PAUSE, spelled as its base-I encoding
-    `fence w, 0`, is the spin hint.
-  - riscv32: the A extension's atomics are one word wide, so every 64-bit
-    operation runs under one of a table of word spinlocks, picked by the
-    target's address and taken and released with .aqrl AMOs, which order the
-    plain accesses between them. FENCE is the standalone full barrier and
-    `fence w, 0` (PAUSE) the spin hint.
-  - wasm32: the baseline has no atomics and no second thread, so every
-    operation is the plain access, and the barrier and the hint are nothing.
+every operation has sequential-consistency ordering and is mirl's own atomic
+operation, declared as `#[intrinsic("mirl", "ir", ...)]`: a call is the
+operation, the target's instruction or reservation loop where its selection
+has one. wasm32 without threads has no second thread to order against, and
+mirl lowers each to the plain access there.
+
+riscv32's A extension is one word wide. with Zacas, whose amocas.d compares
+and swaps two words, every 64-bit operation is a compare-and-exchange loop.
+without it every 64-bit operation runs under one of a table of word
+spinlocks, picked by the target's address and taken and released with word
+atomics, which order the plain accesses between them.
 
 the word operations (load_word and the rest, on usize) are one native
-instruction or reservation loop on every target, so they never take a lock.
-state a signal handler touches must be word-sized and use them: a 64-bit
-operation that takes a lock its own thread already holds would spin forever.
+operation on every target, so they never take a lock. state a signal handler
+touches must be word-sized and use them: a 64-bit operation that takes a lock
+its own thread already holds would spin forever.
 
 Source: [`src/sync/atomic.mach`](../../../src/sync/atomic.mach)
 
@@ -57,7 +46,7 @@ Source: [`src/sync/atomic.mach`](../../../src/sync/atomic.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `LOCK_FREE_64` | `bool` | `$mach.build.arch != $mach.arch.riscv32` | whether the 64-bit operations are lock-free |
+| `LOCK_FREE_64` | `bool` | `true` where `$mach.build.arch != $mach.arch.riscv32`; `true` where `$mach.build.ext.zacas == 1`; `false` otherwise | whether the 64-bit operations are lock-free |
 
 ## Functions
 
