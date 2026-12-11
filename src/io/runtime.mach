@@ -457,13 +457,46 @@ fun free_pop(runtime: *Runtime) usize {
     ret index;
 }
 
+# the runtime's tables in the order init makes them, which release undoes
+val TABLE_SLOTS:          usize = 0;
+val TABLE_TIMERS:         usize = 1;
+val TABLE_SOURCES:        usize = 2;
+val TABLE_SOURCE_ROUTES:  usize = 3;
+val TABLE_DEADLINES:      usize = 4;
+val TABLE_DEADLINE_INDEX: usize = 5;
+val TABLE_COUNT:          usize = 6;
+
+fun table_of(runtime: *Runtime, which: usize) *table.Table {
+    if (which == TABLE_SLOTS)         { ret ?runtime.slots; }
+    or (which == TABLE_TIMERS)        { ret ?runtime.timers; }
+    or (which == TABLE_SOURCES)       { ret ?runtime.sources; }
+    or (which == TABLE_SOURCE_ROUTES) { ret ?runtime.source_routes; }
+    or (which == TABLE_DEADLINES)     { ret ?runtime.deadlines; }
+    ret ?runtime.deadline_index;
+}
+
+# make table `which` empty at the size init gives it
+fun table_make(runtime: *Runtime, which: usize, initial: usize) bool {
+    val t: *table.Table = table_of(runtime, which);
+    if (which == TABLE_SLOTS)         { ret table.init(t, ?runtime.allocator, $size_of(Slot), initial); }
+    or (which == TABLE_TIMERS)        { ret table.init(t, ?runtime.allocator, $size_of(TimerEntry), initial); }
+    or (which == TABLE_SOURCES)       { ret table.init(t, ?runtime.allocator, $size_of(Source), SOURCE_INITIAL); }
+    or (which == TABLE_SOURCE_ROUTES) { ret table.init(t, ?runtime.allocator, $size_of(Route), SOURCE_INITIAL); }
+    or (which == TABLE_DEADLINES)     { ret table.init(t, ?runtime.allocator, $size_of(DeadlineRecord), initial); }
+    ret deadline_index_make(t, ?runtime.allocator, initial * 2);
+}
+
+# release the first `made` tables init made, the last made first
+fun tables_release(runtime: *Runtime, made: usize) {
+    var left: usize = made;
+    for (left > 0) {
+        left = left - 1;
+        table.dnit(table_of(runtime, left));
+    }
+}
+
 fun tables_dnit(runtime: *Runtime) {
-    table.dnit(?runtime.deadline_index);
-    table.dnit(?runtime.deadlines);
-    table.dnit(?runtime.source_routes);
-    table.dnit(?runtime.sources);
-    table.dnit(?runtime.timers);
-    table.dnit(?runtime.slots);
+    tables_release(runtime, TABLE_COUNT);
 }
 
 fun deadline_hash(owner: *cancel.Scope, at: time.Instant) usize {
@@ -515,12 +548,20 @@ fun deadline_index_remove(runtime: *Runtime, index: usize) {
     @bucket_at(runtime, hole) = 0;
 }
 
+# an empty deadline index of `buckets` buckets in `t`, every bucket clear
+fun deadline_index_make(t: *table.Table, a: *allocator.Allocator, buckets: usize) bool {
+    if (!table.init(t, a, $size_of(usize), buckets)) { ret false; }
+    memory.raw_zero(t.chunks[0], t.capacity * $size_of(usize));
+    ret true;
+}
+
+# replace the deadline index init made with one of `buckets` buckets holding
+# every live record
 fun deadline_rebuild(runtime: *Runtime, buckets: usize) bool {
     var fresh: table.Table;
-    if (!table.init(?fresh, ?runtime.allocator, $size_of(usize), buckets)) { ret false; }
+    if (!deadline_index_make(?fresh, ?runtime.allocator, buckets)) { ret false; }
     var stale: table.Table = runtime.deadline_index;
     runtime.deadline_index = fresh;
-    memory.raw_zero(runtime.deadline_index.chunks[0], runtime.deadline_index.capacity * $size_of(usize));
     var index: usize = table.pool_touched_from(?runtime.deadline_pool, ?runtime.deadlines, 0);
     for (index != table.NO_INDEX) {
         if (deadline_at(runtime, index).refs > 0) { deadline_index_insert(runtime, index); }
@@ -634,8 +675,13 @@ pub fun init(runtime: *Runtime, a: *allocator.Allocator, initial: usize) err[io_
         ret err[io_error.Error].err{invalid(io_error.OP_CREATE)};
     }
     runtime.allocator = @a;
-    if (!table.init(?runtime.slots, ?runtime.allocator, $size_of(Slot), initial)) {
-        ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
+    var made: usize = 0;
+    for (made < TABLE_COUNT) {
+        if (!table_make(runtime, made, initial)) {
+            tables_release(runtime, made);
+            ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
+        }
+        made = made + 1;
     }
     runtime.source_floor  = 0;
     runtime.deadline_live = 0;
@@ -647,15 +693,8 @@ pub fun init(runtime: *Runtime, a: *allocator.Allocator, initial: usize) err[io_
         runtime.source_live[chunk] = 0;
         chunk                      = chunk + 1;
     }
-    if (!table.init(?runtime.timers, ?runtime.allocator, $size_of(TimerEntry), initial) ||
-        !table.init(?runtime.sources, ?runtime.allocator, $size_of(Source), SOURCE_INITIAL) ||
-        !table.init(?runtime.source_routes, ?runtime.allocator, $size_of(Route), SOURCE_INITIAL) ||
-        !table.init(?runtime.deadlines, ?runtime.allocator, $size_of(DeadlineRecord), initial)) {
-        tables_dnit(runtime);
-        ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
-    }
     table.pool_adopt(?runtime.deadline_pool, ?runtime.deadlines);
-    if (!deadline_rebuild(runtime, initial * 2) || !reserve_timers(runtime, runtime.slots.capacity)) {
+    if (!reserve_timers(runtime, runtime.slots.capacity)) {
         tables_dnit(runtime);
         ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
     }
@@ -2319,6 +2358,38 @@ test runtime__ownership_query_covers_every_backing_allocation {
         settled = settled + res_waited.ok;
     }
     if (!ok_err(dnit(?runtime)) || !aliases(?runtime, ?external[0], 1)) { ret 4; }
+    ret 0;
+}
+
+# init reads no table it has not made: over a record of stale bytes, a refusal
+# at each allocation init makes releases exactly what it made, and the init
+# that gets past them all is released clean
+test runtime__init_over_stale_memory_releases_only_what_it_made {
+    val t: *testing.Testing = os.allocate($size_of(testing.Testing))::*testing.Testing;
+    if (t == nil) { ret 1; }
+    fin { os.deallocate(t::ptr, $size_of(testing.Testing)); }
+    val err_testing_made: err[allocator.Error] = testing.init(t);
+    if (sel err_testing_made.err) { ret 1; }
+    fin { testing.dnit(t); }
+
+    var runtime: Runtime;
+    var offset:  usize = 1;
+    for (offset <= 16) {
+        memory.raw_fill((?runtime)::ptr, 0xff, $size_of(Runtime));
+        testing.fail_at_ordinal(t, testing.attempt_count(t) + offset);
+        val err_made: err[io_error.Error] = init(?runtime, testing.allocator_of(t), 2);
+        testing.clear_failure(t);
+        if (sel err_made.ok) { brk; }
+        if (sel err_made.err) {
+            if (err_made.err.kind != io_error.RESOURCE_EXHAUSTED) { ret 2; }
+        }
+        if (testing.live_count(t) != 0) { ret 3; }
+        offset = offset + 1;
+    }
+    if (offset > 16)               { ret 4; }
+    if (!ok_bool(close(?runtime))) { ret 5; }
+    if (!ok_err(dnit(?runtime)))   { ret 5; }
+    if (!testing.clean(t))         { ret 6; }
     ret 0;
 }
 

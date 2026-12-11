@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `io.runtime.init` no longer releases a deadline index it never made, which crashed on whatever the caller's memory held, and a refused init releases only the tables it made (#1228).
+
 ## [10.9.0] - 2026-12-11
 
 ### Changed
