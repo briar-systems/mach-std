@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.8.1] - 2026-12-10
+
+### Fixed
+
+- The `executable_path` test read its path back after probing with too small a buffer, which on windows overwrote the path, so the test failed there. It now reads the path again after the probes. OS-CONTRACT.md states that a call refused with `ERANGE` leaves the buffer's contents within its size unspecified and writes nothing past it. No library code changed (#1216).
+
 ## [10.8.0] - 2026-12-10
 
 ### Added
