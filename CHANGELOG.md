@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.8.0] - 2026-12-10
+
+### Added
+
+- `std.process.env.executable_path` gives the running executable's absolute path as an owned UTF-8 string, read whole at any length. linux reads `/proc/self/exe` with no libc, darwin resolves `_NSGetExecutablePath` through `realpath`, windows uses `GetModuleFileNameW`, and wasi refuses with `ENOTSUP`. The OS contract gains `executable_path` and `executable_path_native` (#1194).
+
+### Changed
+
+- Every function C, the OS or firmware calls is marked `#[convention("platform")]`: thread entries, signal and console handlers, the ntdll and ws2_32 procedures, the GetAddrInfoExW completion and the UEFI service tables. OS-CONTRACT.md names the convention of every replaceable seam, so a replacement must state the same one. std now requires mach `^7.17`, the first release that accepts the attribute. Under 7.x it changes no code, and it keeps std correct under 8.0, which calls unmarked function types by mach's convention (#1213).
+
 ## [10.7.0] - 2026-12-10
 
 ### Added
