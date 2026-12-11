@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.8.2] - 2026-12-10
+
+### Fixed
+
+- On windows, an absolute path given to an at-function with a real directory handle was refused, or walked as a name under the directory. Every absolute form (drive-rooted, root-relative `\x`, UNC, `\\?\` and `\\.\`) now ignores the directory, as POSIX `openat` does on linux, darwin and wasi. OS-CONTRACT.md states the rule for every host (#1218).
+
 ## [10.8.1] - 2026-12-10
 
 ### Fixed
