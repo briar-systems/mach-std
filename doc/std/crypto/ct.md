@@ -27,10 +27,10 @@ the merges are masked arithmetic, and/or/xor/not over an all-ones mask,
 because there is no operator that selects without branching. that set is
 branch-free on every architecture mach targets, including base RISC-V, which
 has no conditional move at all, and it needs no per-arch assembly. multiply is
-deliberately absent: it is variable-latency on some cores, and sema admits it
-on a secret operand only where the target declares its multiply constant-time
-(the compiler's `doc/language/secrecy.md`), so a primitive built on it would
-not be portable.
+deliberately absent: it is variable-latency on some cores. the compiler admits a
+secret multiply anywhere but in a `hard` function on a target that does not
+guarantee its timing (the compiler's `doc/language/secrecy.md`), so a primitive
+built on it would not run in constant time everywhere it builds.
 
 THE FLAG CONVENTION. comparisons return a secret `^u8` holding 0 or 1, and
 `mask_*` lifts that flag to an all-ones mask of a chosen width. one flag type
