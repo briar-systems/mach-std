@@ -12,5 +12,4 @@ The directory's root module is [`std.memory`](../memory.md).
 | [`linear`](linear.md) | the pages of a wasm linear memory, which only grows |
 | [`secret`](secret.md) | secret-welded storage: allocation and borrows |
 | [`table`](table.md) | chunked element storage whose live elements never move |
-| [`weld`](weld.md) | untyped storage retyped as any T, a T holding a secret included |
 
