@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.11.0] - 2026-12-12
+
+### Added
+
+- `std.system.cpu.Features` on x86_64 reports `avx`, `avx2` and `avx512f`, each only when the processor has it and the OS saves its registers (OSXSAVE and the `xgetbv` state bits). darwin reads `hw.optional.avx512f`, since it enables AVX-512 state lazily (#1254).
+
 ## [10.10.0] - 2026-12-12
 
 ### Added
