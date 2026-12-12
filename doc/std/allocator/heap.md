@@ -16,24 +16,27 @@ only grows, the OS layer keeps what is unmapped for the next map. a member that
 cannot take memory back leaves `fn_release` nil and the core retains spans
 instead of returning them. the core never assumes memory can come back.
 
-a Heap is safe to share between threads: one lock covers the core. a heap
-one thread owns, as one per unit of work, takes the allocator `allocator_owned`
-wires, which takes no lock. while the caller is the only thread of the process
-(thread.alone), the allocator `allocator` wires takes no lock either, since
-nothing can run beside it until it spawns.
+a Heap is safe to share between threads. each thread allocates from class
+spans of its own, through a record of the heap bound on its first request, up
+to BOUND heaps at once: it takes and releases blocks there with plain stores,
+and a block it releases to a span another thread holds is pushed onto that
+span's remote list atomically, which the holder takes back when it runs short.
+the heap's lock covers only what changes hands: a span a thread takes up or
+gives back, blocks that own their span, and the statistics. a heap one thread
+owns, as one per unit of work, takes the allocator `allocator_owned` wires,
+which takes no lock and holds no record.
 
-a thread std started keeps a cache of small blocks for each heap it uses
-through the allocator `allocator` wires, up to BOUND heaps at once, so most of
-its requests and releases there take no lock: a class it has no block of is
-refilled with a batch under one lock, and a class it holds too many of gives a
-batch back. the cache goes back to its heap when the thread ends
-(thread.at_exit), when the thread binds more heaps than it keeps caches for,
-and when the heap is torn down. any other thread std did not start takes the
-lock every time, since nothing would give its cache back when it ends, and until
-std has started a thread (thread.any_started) no request reads the thread's
-bindings at all, so a process that never spawns touches no thread-local. a block a
-cache holds counts as live, and a release is checked against its span as it
-would be under the lock.
+a thread gives its spans back as it ends (thread.arm_exit), when it binds more
+heaps than it keeps records for, and when the heap is torn down. a span still
+holding live blocks then waits for the next thread that needs its class. a
+thread whose end std cannot see, a loader-hosted linux thread whose backend
+arms nothing or any thread before the runtime's thread setup ran
+(thread.locals_ready), holds no record and takes the lock every time. a
+thread that ends without its routine running leaves its spans held: their
+memory is not reused until dnit, and nothing in the heap is corrupted, since
+only the thread that ended could have touched them. a block another thread
+released counts as live until its holder takes it back, and a release is
+checked against its span as it would be under the lock.
 
 it satisfies the std.allocator interface, so it drops in wherever an Allocator
 is taken:
@@ -119,7 +122,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | [`live_bytes`](#live_bytes) | bytes in live blocks, counted as the class size or payload capacity charged for each one rather than the size requested |
 | [`mapped_bytes`](#mapped_bytes) | bytes of the spans obtained from the source and not yet returned, each counted at the size the heap asked for, never at a larger grant |
 | [`peak_mapped_bytes`](#peak_mapped_bytes) | high water mark of mapped_bytes over the heap's life |
-| [`live_blocks`](#live_blocks) | live block count |
+| [`live_blocks`](#live_blocks) | live block count, a snapshot as live_bytes is |
 | [`allocated_blocks`](#allocated_blocks) | blocks handed out over the heap's life, never decremented |
 | [`allocated_bytes`](#allocated_bytes) | bytes handed out over the heap's life, counted as the class size or payload capacity charged for each block as live_bytes counts it, never decremented |
 | [`check`](#check) | verify the heap's own invariants |
@@ -203,8 +206,8 @@ pub rec Heap {
     src:  Source;
     lock: std.sync.mutex.Mutex;
 
-    partial: [32]*Span;
-    full:    [32]*Span;
+    shared:  Local;
+    orphans: [32]*Span;
 
     spans: *Span;
     cache: *Span;
@@ -217,36 +220,35 @@ pub rec Heap {
     mapped: usize;
     peak:   usize;
 
-    taken: [33]usize;
-    given: [33]usize;
+    taken: [32]usize;
+    given: [32]usize;
 
+    large_taken: usize;
+    large_given: usize;
     large_live:  usize;
     large_total: usize;
 
     idx_small: [64]u8;
     idx_mid:   [64]u8;
 
-    id:      usize;
-    caches:  *Cache;
-    spare:   *Cache;
-    records: *Span;
-    carved:  usize;
+    id:     usize;
+    locals: *Local;
 }
 ```
 
 size-class heap state
 
-`partial` holds spans of a class with a block to give, `full` the rest.
-`spans` caches empty class spans for any class, `cache` freed large spans,
-and `large` and `huge` track live spans that own a single block. a heap is
-initialized once and then shared; every field below is under `lock`.
+a thread that may hold spans of its own does so through a record of its own,
+bound on its first request. every other thread, and every request a record
+does not serve, uses the core under `lock`: the heap's own record, spans
+changing hands, spans no record holds and blocks that own their span.
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `src` | `Source` | span source |
-| `lock` | `std.sync.mutex.Mutex` | covers the whole core |
-| `partial` | `[32]*Span` | per class, spans with a free block |
-| `full` | `[32]*Span` | per class, spans with none |
+| `lock` | `std.sync.mutex.Mutex` | covers the core |
+| `shared` | `Local` | the record of every thread that holds none, used under `lock` |
+| `orphans` | `[32]*Span` | per class, spans no record holds that still have live blocks |
 | `spans` | `*Span` | empty class spans held for reuse |
 | `cache` | `*Span` | freed large spans held for reuse |
 | `large` | `*Span` | live spans holding one block reachable by address masking |
@@ -255,17 +257,16 @@ initialized once and then shared; every field below is under `lock`.
 | `budget` | `usize` | byte ceiling for `held` before a span is handed back to the source |
 | `mapped` | `usize` | bytes of the spans obtained from the source and not yet released, each counted at the size the heap uses |
 | `peak` | `usize` | high water mark of `mapped` |
-| `taken` | `[33]usize` | per class, then CLASS_LARGE, blocks handed out over the heap's life |
-| `given` | `[33]usize` | per class, then CLASS_LARGE, blocks returned, so a class's live blocks are its taken less its given and a block costs one count each way |
+| `taken` | `[32]usize` | per class, blocks handed out through records since given back |
+| `given` | `[32]usize` | per class, blocks released through records since given back |
+| `large_taken` | `usize` | blocks that owned their span, handed out |
+| `large_given` | `usize` | blocks that owned their span, released |
 | `large_live` | `usize` | payload bytes of live blocks that own their span |
 | `large_total` | `usize` | payload bytes of every block that owned its span, never decremented |
 | `idx_small` | `[64]u8` | class index for each 16 byte step of a size up to 1024 |
 | `idx_mid` | `[64]u8` | class index for each 128 byte step of a size up to MAX_SMALL |
 | `id` | `usize` | the heap's identity, never shared with another heap of the process |
-| `caches` | `*Cache` | the thread caches bound to the heap |
-| `spare` | `*Cache` | cache records given back, for the next thread that binds |
-| `records` | `*Span` | the span cache records are carved from, nil before the first |
-| `carved` | `usize` | records carved from it |
+| `locals` | `*Local` | the records bound to threads |
 
 ### Region
 
@@ -387,7 +388,8 @@ release every span back to the source and zero the heap state
 
 live blocks are abandoned, so this is a teardown of the whole heap and not a
 way to free one allocation. every span is attempted even when one release
-fails, and the first failure is what is reported.
+fails, and the first failure is what is reported. no thread may be using the
+heap meanwhile.
 
 | Parameter | |
 | :--- | :--- |
@@ -419,7 +421,8 @@ pub fun live_bytes(h: *Heap) usize
 ```
 
 bytes in live blocks, counted as the class size or payload capacity charged
-for each one rather than the size requested
+for each one rather than the size requested. while other threads use the heap
+it is a snapshot that may be off by what they move meanwhile
 
 ### mapped_bytes
 
@@ -444,7 +447,7 @@ high water mark of mapped_bytes over the heap's life
 pub fun live_blocks(h: *Heap) usize
 ```
 
-live block count
+live block count, a snapshot as live_bytes is
 
 ### allocated_blocks
 
@@ -472,8 +475,9 @@ pub fun check(h: *Heap) bool
 verify the heap's own invariants
 
 walks every span the heap holds and checks its header, its position, its
-free list and the accounting totals against what the spans say. intended
-for tests and for a caller that suspects heap corruption.
+free lists and the accounting totals against what the spans say. intended
+for tests and for a caller that suspects heap corruption, while no other
+thread uses the heap.
 
 | Parameter | |
 | :--- | :--- |

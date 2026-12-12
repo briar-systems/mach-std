@@ -10,11 +10,15 @@ builds those. std names no host symbol, so it reaches that creation through
 three link-time defaults, which a backend package replaces with strong
 definitions of the same names. the pairing is unchecked: a replacement takes
 exactly these shapes. all three or none, as a handle only means something to
-the backend that made it. replacement is link time only, so each image that
+the backend that made it. a fourth default, independent of the three, runs a
+routine when a thread the host created ends, and a backend that leaves it in
+place leaves such threads without one. replacement is link time only, so each image that
 carries std and spawns has the backend in its own link. a secret never crosses
 this seam.
 
 Source: [`src/system/os/linux/hosted.mach`](../../../../../src/system/os/linux/hosted.mach)
+
+Uses types from [`std.system.os.shared`](../shared.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -25,6 +29,7 @@ Source: [`src/system/os/linux/hosted.mach`](../../../../../src/system/os/linux/h
 | [`thread_spawn`](#thread_spawn) | create a thread through the backend, or refuse with its answer |
 | [`thread_join`](#thread_join) | wait for a thread thread_spawn made to end |
 | [`thread_detach`](#thread_detach) | give up the handle of a thread thread_spawn made |
+| [`thread_exit_arm`](#thread_exit_arm) | run f(arg) when the calling thread, one the host created, ends |
 
 ---
 
@@ -33,10 +38,12 @@ Source: [`src/system/os/linux/hosted.mach`](../../../../../src/system/os/linux/h
 ### Entry
 
 ```mach
+#[convention("platform")]
 pub def Entry: fun(*u8) *u8
 ```
 
-what a backend starts: the thread runs entry(arg) and exits with its result
+what a backend starts: the thread runs entry(arg) and exits with its result. a backend may be C, so it is called by
+the platform's convention
 
 ## Functions
 
@@ -76,4 +83,12 @@ pub fun thread_detach(native: usize) i64
 ```
 
 give up the handle of a thread thread_spawn made
+
+### thread_exit_arm
+
+```mach
+pub fun thread_exit_arm(f: std.system.os.shared.ExitRoutine, arg: ptr) i64
+```
+
+run f(arg) when the calling thread, one the host created, ends
 

@@ -151,6 +151,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`wait`](#wait) | wait for a tracked child to end and reap it |
 | [`wait_pid`](#wait_pid) | wait with no resource usage |
 | [`thread_block_enter`](#thread_block_enter) | install block as the calling thread's |
+| [`thread_exit_arm`](#thread_exit_arm) | run f(arg) when the calling thread ends, through a fiber-local callback |
 | [`thread_block`](#thread_block) | the calling thread's block, read from its TEB without a system call |
 | [`stack_bounds`](#stack_bounds) | the calling thread's stack bounds, read from its TEB without a system call |
 | [`thread_exit_wipe`](#thread_exit_wipe) | wipe the calling thread's thread-local block as the thread ends |
@@ -2073,6 +2074,22 @@ install block as the calling thread's
 | Parameter | |
 | :--- | :--- |
 | **returns** | 0, or the refusal of TlsAlloc or TlsSetValue |
+
+### thread_exit_arm
+
+```mach
+pub fun thread_exit_arm(f: std.system.os.shared.ExitRoutine, arg: ptr) i64
+```
+
+run f(arg) when the calling thread ends, through a fiber-local callback
+
+the index is allocated once, with the f of the first call as its callback, so
+every call in a process passes the same routine. windows runs it as the thread
+exits, and not for threads ExitProcess ends
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | 0 once armed, or the refusal of FlsAlloc or FlsSetValue |
 
 ### thread_block
 
