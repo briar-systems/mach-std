@@ -33,7 +33,9 @@ slot full. a probe compares control bytes first, so a mismatch is rejected
 without touching the key buffer, and a miss on a full table walks one byte
 per slot. this is the groundwork for matching a group of control bytes at
 once with a vector compare; the byte layout is what that needs and it costs
-nothing to adopt now.
+nothing to adopt now. a pointer key (a `str`) also keeps its full hash in the
+control buffer, after the control bytes, so a control-byte match compares
+hashes before it walks the key, and a growth moves keys without rehashing.
 
 capacity is always a power of two, so the slot for a hash and every probe
 step is a mask rather than a divide. the invariant is asserted where the
