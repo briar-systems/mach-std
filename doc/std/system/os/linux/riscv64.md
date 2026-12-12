@@ -276,6 +276,7 @@ the calling thread's stack bounds, read without a system call
 | `allocate` | `fun` | [`std.system.os.linux.shared.allocate`](shared.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.linux.shared.deallocate`](shared.md#deallocate) | free memory via munmap |
 | `reallocate` | `fun` | [`std.system.os.linux.shared.reallocate`](shared.md#reallocate) | resize a memory region via mremap |
+| `grow` | `fun` | [`std.system.os.linux.shared.grow`](shared.md#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
 | `heap_region_base` | `fun` | [`std.system.os.linux.shared.heap_region_base`](shared.md#heap_region_base) | query the current program break via brk(0) |
 | `heap_region_extend` | `fun` | [`std.system.os.linux.shared.heap_region_extend`](shared.md#heap_region_extend) | set the program break to addr via brk |
 | `protect` | `fun` | [`std.system.os.linux.shared.protect`](shared.md#protect) | change protection on a memory region via mprotect |

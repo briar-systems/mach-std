@@ -21,6 +21,7 @@ Source: [`src/memory/linear.mach`](../../../src/memory/linear.mach)
 | [`allocate`](#allocate) | whole zero-filled pages, kept ones first |
 | [`deallocate`](#deallocate) | keep pages for the next allocate, merged with their neighbours |
 | [`reallocate`](#reallocate) | resize a page allocation, in place when its pages still hold it |
+| [`grow`](#grow) | grow pages in place, into kept pages just past them or past the memory's end |
 | [`heap_region_base`](#heap_region_base) | the first address past what has been handed out |
 | [`heap_region_extend`](#heap_region_extend) | move the region's end up to addr |
 
@@ -74,6 +75,21 @@ pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr
 ```
 
 resize a page allocation, in place when its pages still hold it
+
+### grow
+
+```mach
+pub fun grow(p: ptr, size: usize, new_size: usize) bool
+```
+
+grow pages in place, into kept pages just past them or past the memory's end
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the pages, on a page boundary |
+| `size` | their size in bytes |
+| `new_size` | the size wanted |
+| **returns** | whether the pages now hold new_size, false with them untouched |
 
 ### heap_region_base
 

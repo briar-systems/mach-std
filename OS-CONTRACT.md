@@ -44,7 +44,7 @@ A target that claims a group exports every member listed here. `std.system.os` f
 
 ### pages (`HAS_PAGES`)
 
-`ADVISE_DONT_NEED`, `ADVISE_NORMAL`, `ADVISE_RANDOM`, `ADVISE_SEQUENTIAL`, `ADVISE_WILL_NEED`, `PROT_EXEC`, `PROT_NONE`, `PROT_READ`, `PROT_WRITE`, `SECRET_ALIGN`, `SECRET_LOCKS`, `SecretStatus`, `advise`, `allocate`, `allocate_secret`, `allocate_secret_typed`, `deallocate`, `free_secret`, `free_secret_typed`, `heap_region_base`, `heap_region_extend`, `lock`, `page_size`, `protect`, `reallocate`, `unlock`
+`ADVISE_DONT_NEED`, `ADVISE_NORMAL`, `ADVISE_RANDOM`, `ADVISE_SEQUENTIAL`, `ADVISE_WILL_NEED`, `PROT_EXEC`, `PROT_NONE`, `PROT_READ`, `PROT_WRITE`, `SECRET_ALIGN`, `SECRET_LOCKS`, `SecretStatus`, `advise`, `allocate`, `allocate_secret`, `allocate_secret_typed`, `deallocate`, `free_secret`, `free_secret_typed`, `grow`, `heap_region_base`, `heap_region_extend`, `lock`, `page_size`, `protect`, `reallocate`, `unlock`
 
 ### clock (`HAS_CLOCK`)
 
@@ -197,7 +197,7 @@ The contract is designed so that a user-supplied implementation, for a kernel or
 - **A3, no ambient process model.** Nothing assumes environment variables, a working directory, signals, standard streams or a process table unless it belongs to the group that provides them (process, files).
 - **A4, secret shape.** Primitives that touch secret-welded storage take `*^u8` and never downgrade it. Secret allocations start on `SECRET_ALIGN`, sit between inaccessible guard pages and are locked against paging, kept out of dumps where the host can. An implementation whose `SECRET_LOCKS` is true charges and populates every page of a span before it returns it, reports a refused lock as a failure with `SecretStatus.lock` set, and never serves unlocked storage or storage that can fault later for want of a page. One that cannot lock sets `SECRET_LOCKS` false, and `std.memory.secret` then serves it only after the program's `accept_unlocked`.
 - **A5, no hidden initialization.** The implementation owns its state. std calls no init hook beyond what `std.runtime` or the embedder already runs.
-- **A6, memory.** Pages come back zeroed and page-aligned. `protect`, `lock` and `advise` may be unsupported, and callers accept that.
+- **A6, memory.** Pages come back zeroed and page-aligned. `protect`, `lock` and `advise` may be unsupported, and callers accept that. `grow(p, size, new_size, align)` grows a mapping `allocate` made without copying it, in place or moved whole to a start that is a multiple of `align`, and returns nil with the mapping untouched where it cannot. linux grows in place with `mremap` and otherwise moves the pages with `MREMAP_FIXED` onto an aligned range it reserves. darwin maps the range just past the mapping when it is free. windows `allocate` reserves the power of two at or past four times the size and commits the size asked, so `grow` commits within that reservation. wasi grows into kept pages just past the mapping or past the end of linear memory.
 
 ## Changes from 3.x
 

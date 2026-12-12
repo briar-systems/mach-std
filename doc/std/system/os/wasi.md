@@ -82,6 +82,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `allocate` | `fun` | [`std.memory.linear.allocate`](../../memory/linear.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.wasi.shared.deallocate`](wasi/shared.md#deallocate) | keep pages for the next allocate, merged with their neighbours |
 | `reallocate` | `fun` | [`std.memory.linear.reallocate`](../../memory/linear.md#reallocate) | resize a page allocation, in place when its pages still hold it |
+| `grow` | `fun` | [`std.system.os.wasi.shared.grow`](wasi/shared.md#grow) | grow pages in place, since linear memory never moves a byte |
 | `heap_region_base` | `fun` | [`std.memory.linear.heap_region_base`](../../memory/linear.md#heap_region_base) | the first address past what has been handed out |
 | `heap_region_extend` | `fun` | [`std.memory.linear.heap_region_extend`](../../memory/linear.md#heap_region_extend) | move the region's end up to addr |
 | `protect` | `fun` | [`std.system.os.wasi.shared.protect`](wasi/shared.md#protect) | linear memory has one protection, every page readable and writable |

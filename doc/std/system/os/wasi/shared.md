@@ -17,6 +17,7 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | :--- | :--- |
 | [`code`](#code) | the contract's code for what the host returned |
 | [`error_message`](#error_message) | the native text for a negative code |
+| [`grow`](#grow) | grow pages in place, since linear memory never moves a byte |
 | [`deallocate`](#deallocate) | keep pages for the next allocate, merged with their neighbours |
 | [`map_alignment`](#map_alignment) | the alignment map_file requires of an offset, the wasm page size |
 | [`map_secret`](#map_secret) | storage for span bytes between two pages, which cannot be guarded or locked here |
@@ -125,6 +126,22 @@ pub fun error_message(code: i64) str
 ```
 
 the native text for a negative code
+
+### grow
+
+```mach
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr
+```
+
+grow pages in place, since linear memory never moves a byte
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the pages |
+| `size` | their size |
+| `new_size` | the size wanted |
+| `align` | the alignment a moved start would keep, unused |
+| **returns** | p when grown, or nil with the pages untouched |
 
 ### deallocate
 
