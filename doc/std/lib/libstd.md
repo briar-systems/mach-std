@@ -64,6 +64,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `gather` | `module` | [`std.simd.gather`](../simd/gather.md) | gather / scatter over the seeded 128-bit vector types |
 | `matmul` | `module` | [`std.simd.matmul`](../simd/matmul.md) | widening integer dot products and matrix multiplication |
 | `floats` | `module` | [`std.simd.floats`](../simd/floats.md) | lanewise float math over the 128-bit float vector types, f32x4 and f64x2 |
+| `unit` | `module` | [`std.simd.unit`](../simd/unit.md) | what the build's vector unit computes over the 128-bit lane types |
 | `format` | `module` | [`std.format`](../format.md) | formatting primitives |
 | `derive` | `module` | [`std.derive`](../derive.md) | generic derive helpers over a record's fields |
 | `print` | `module` | [`std.print`](../print.md) | formatted output to stdout/stderr |

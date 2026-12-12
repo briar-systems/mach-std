@@ -11,4 +11,5 @@
 | [`saturate`](saturate.md) | saturating (clamping) arithmetic over the seeded vector types |
 | [`select`](select.md) | lane-wise select / blend over the seeded 128-bit vector types |
 | [`shuffle`](shuffle.md) | lane shuffles and broadcast over the seeded 128-bit vector types |
+| [`unit`](unit.md) | what the build's vector unit computes over the 128-bit lane types |
 
