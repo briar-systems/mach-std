@@ -16,5 +16,6 @@ The directory's root module is [`std.allocator`](../allocator.md).
 | [`fixed`](fixed.md) | fixed-buffer bump allocator |
 | [`heap`](heap.md) | general-purpose size-class heap |
 | [`page`](page.md) | page allocator adapter |
+| [`stack`](stack.md) | reserved, growable stack allocator with mark and release scopes |
 | [`testing`](testing.md) | an allocator built to make memory bugs fail loudly in tests |
 
