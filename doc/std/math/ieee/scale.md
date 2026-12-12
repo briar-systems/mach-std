@@ -3,22 +3,8 @@
 # std.math.ieee.scale
 
 fast correctly rounded float conversions by unrounded scaling
-
-one primitive and one table decide a decimal parse of up to 19 digits, the
-shortest round-trip digits and up to 18 fixed digits for every ieee.Format row
-within binary64's precision and range, the rows covers accepts. the method is
-Russ Cox's "Floating-Point Printing and Parsing Can Be Simple And Fast"
-(https://research.swtch.com/fp): x * 2^e * 10^p is scaled once by a 128-bit
-ceiling of 10^p, leaving the floor of the result with a half bit and an exact
-sticky bit, an unrounded value that any rounding mode reads correctly.
-
-a parse of a narrower row runs binary64's scaling and rounds the unrounded
-result once more at the row's own lsb, which is exact because the sticky bit
-is. the writers run the same scaling over the row's own interval. the tests
-hold every path to the exact conversions, exhaustively for binary16 and
-bfloat16 and at seeded random inputs for binary32 and binary64.
-rows past binary64 and inputs the methods cannot decide go to the exact
-bignum conversions in std.text.parse and std.format.
+adapted from go's src/internal/strconv/uscale.go, bsd-3-clause, notice in scale.LICENSE
+method: russ cox, "floating-point printing and parsing can be simple and fast", https://research.swtch.com/fp
 
 Source: [`src/math/ieee/scale.mach`](../../../../src/math/ieee/scale.mach)
 
@@ -30,9 +16,9 @@ Uses types from [`std.math.ieee`](../ieee.md).
 
 | Functions | |
 | :--- | :--- |
-| [`covers`](#covers) | whether the scaled conversions decide row f: binary64 or narrower in both precision and exponent range |
+| [`covers`](#covers) | whether the scaled conversions decide row f, binary64 or narrower in precision and range |
 | [`parse`](#parse) | the nearest pattern of row f to d * 10^p, ties to even, sign excluded |
-| [`shortest`](#shortest) | the shortest decimal that rounds back to sig * 2^lsb in row f, sig != 0 |
+| [`shortest`](#shortest) | the nearest of the shortest decimals that round back to sig * 2^lsb in row f, sig != 0 |
 | [`fixed`](#fixed) | sig * 2^lsb rounded to n significant digits, ties to even, sig != 0 |
 | [`decimals`](#decimals) | sig * 2^lsb rounded to `places` digits after the point, ties to even |
 
@@ -72,8 +58,7 @@ a decimal d * 10^p
 pub fun covers(f: std.math.ieee.Format) bool
 ```
 
-whether the scaled conversions decide row f: binary64 or narrower in both
-precision and exponent range
+whether the scaled conversions decide row f, binary64 or narrower in precision and range
 
 ### parse
 
@@ -82,10 +67,6 @@ pub fun parse(f: std.math.ieee.Format, d: u64, p: i64) u128
 ```
 
 the nearest pattern of row f to d * 10^p, ties to even, sign excluded
-
-binary64's scaling leaves the value unrounded at binary64's lsb, or its
-subnormal floor, and one rounding at f's lsb finishes it, into f's subnormal
-range and to inf.
 
 | Parameter | |
 | :--- | :--- |
@@ -100,23 +81,15 @@ range and to inf.
 pub fun shortest(f: std.math.ieee.Format, sig: u128, lsb: i64, out: *Decimal) bool
 ```
 
-the shortest decimal that rounds back to sig * 2^lsb in row f, sig != 0
-
-of the shortest, the nearest, ties to an even last digit. d carries no
-trailing zeros. the rounding interval of the value is between one and ten
-units of the decimal place p scales to, so it holds at most one multiple of
-ten, the shortest candidate, unless it also crosses a power of ten and the
-digits below that are as short. that happens only for a value of a few
-significant bits, a deep subnormal or a row of a few bits of precision, and
-is left undecided for the exact writer.
+the nearest of the shortest decimals that round back to sig * 2^lsb in row f, sig != 0
 
 | Parameter | |
 | :--- | :--- |
 | `f` | a row covers accepts |
 | `sig` | the significand, as ieee.value gives it |
 | `lsb` | the exponent of sig's lowest bit |
-| `out` | the digits and the power of ten of the last |
-| **returns** | whether the result is decided |
+| `out` | the digits, no trailing zeros, and the power of ten of the last |
+| **returns** | whether decided, false when equally short digits sit across a power of ten |
 
 ### fixed
 
@@ -141,14 +114,11 @@ pub fun decimals(sig: u128, lsb: i64, places: usize, out: *Decimal) bool
 
 sig * 2^lsb rounded to `places` digits after the point, ties to even
 
-fails, leaving the exact path to it, when the result could need more than
-FIXED_MAX digits.
-
 | Parameter | |
 | :--- | :--- |
 | `sig` | the significand, as ieee.value gives it, binary64's precision or less |
 | `lsb` | the exponent of sig's lowest bit, within binary64's range |
 | `places` | digits after the point |
 | `out` | the value rounded, its last digit at 10^-places, d possibly zero |
-| **returns** | whether the result is decided |
+| **returns** | whether decided, false when it could need more than FIXED_MAX digits |
 

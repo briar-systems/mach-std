@@ -56,7 +56,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `bignum` | `module` | [`std.math.bignum`](../math/bignum.md) | fixed-capacity big integer |
 | `nat` | `module` | [`std.math.bignum.nat`](../math/bignum/nat.md) | unsigned big integer over caller storage |
 | `ieee` | `module` | [`std.math.ieee`](../math/ieee.md) | ieee 754 binary interchange formats as data |
-| `scale` | `module` | [`std.math.ieee.scale`](../math/ieee/scale.md) | fast correctly rounded float conversions by unrounded scaling |
+| `scale` | `module` | [`std.math.ieee.scale`](../math/ieee/scale.md) | fast correctly rounded float conversions by unrounded scaling adapted from go's src/internal/strconv/uscale.go, bsd-3-clause, notice in scale.LICENSE method: russ cox, "floating-point printing and parsing can be simple and fast", https://research.swtch.com/fp |
 | `select` | `module` | [`std.simd.select`](../simd/select.md) | lane-wise select / blend over the seeded 128-bit vector types |
 | `reduce` | `module` | [`std.simd.reduce`](../simd/reduce.md) | horizontal reductions over the seeded 128-bit vector types |
 | `shuffle` | `module` | [`std.simd.shuffle`](../simd/shuffle.md) | lane shuffles and broadcast over the seeded 128-bit vector types |

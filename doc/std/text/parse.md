@@ -384,10 +384,6 @@ both radices round to nearest, ties to even, at the format's own precision,
 into the subnormal range and to inf. a sign before `nan` is ignored. a decimal
 parse never reads hex: `0x1p3` is the decimal 0 followed by a stray `x`.
 
-a decimal literal of a row std.math.ieee.scale covers is decided from its
-first 19 significant digits by unrounded scaling, and only a literal whose
-dropped digits could change the result is parsed exactly in work.
-
 | Parameter | |
 | :--- | :--- |
 | `f` | the format to round into |
@@ -395,7 +391,7 @@ dropped digits could change the result is parsed exactly in work.
 | `s` | the bytes to parse |
 | `len` | the number of bytes available in s |
 | `whole` | require the span be the number exactly, with no leading whitespace or trailing byte; otherwise skip leading whitespace and stop at the first byte that is not part of a float |
-| `work` | storage a decimal parse works in, a row's ParseWork type (F64ParseWork for ieee.F64) or parse_float_work(f) u32 words; a hex parse never touches it |
+| `work` | storage an exact decimal parse works in, a row's ParseWork type (F64ParseWork for ieee.F64) or parse_float_work(f) u32 words, untouched when the scaled path decides |
 | **returns** | the pattern in the low end, or the failure |
 
 ### parse_f64

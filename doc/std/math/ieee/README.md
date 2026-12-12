@@ -12,9 +12,7 @@ its bit pattern in the low end of a u128, wide enough for any row up to
 binary128. everything rounding and the subnormal range need is derived from
 the three fields here.
 
-rows within binary64's precision and range convert first by unrounded scaling
-(std.math.ieee.scale), which decides nearly every input with a few 64-bit
-multiplies, and fall back to the exact conversions for the rest.
+rows within binary64 convert first by unrounded scaling in std.math.ieee.scale.
 
 the exact conversions hold their intermediates in std.math.bignum.nat numbers
 over storage the caller sizes from the row: bignum_limbs gives the limbs one
@@ -27,5 +25,5 @@ The directory's root module is [`std.math.ieee`](../ieee.md).
 
 | Module | |
 | :--- | :--- |
-| [`scale`](scale.md) | fast correctly rounded float conversions by unrounded scaling |
+| [`scale`](scale.md) | fast correctly rounded float conversions by unrounded scaling adapted from go's src/internal/strconv/uscale.go, bsd-3-clause, notice in scale.LICENSE method: russ cox, "floating-point printing and parsing can be simple and fast", https://research.swtch.com/fp |
 

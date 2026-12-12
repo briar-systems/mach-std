@@ -32,9 +32,7 @@ std.math.ieee rows: shortest round-trip decimal (write_f64, write_f32,
 write_f16), canonical C99 hex (write_*_hex), C's `%.Ng` to a fixed number of
 significant digits (write_*_g) and C's `%.Nf` to a fixed number of digits after
 the point (write_*_f), with write_float, write_float_hex, write_float_g and
-write_float_f taking any row's bit pattern. the decimal digits come from
-std.math.ieee.scale's unrounded scaling where it decides them, and from exact
-bignum arithmetic otherwise, with the same result either way.
+write_float_f taking any row's bit pattern.
 
 the write_* primitives report the writer's own outcome, a WriteError whose
 payload is the prefix this call persisted before the failure. vformat, format
@@ -82,7 +80,7 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`write_f64_g`](#write_f64_g) | write a 64-bit float to `precision` significant digits, as write_float_g |
 | [`write_f32_g`](#write_f32_g) | write a 32-bit float to `precision` significant digits, as write_float_g |
 | [`write_f16_g`](#write_f16_g) | write a 16-bit float to `precision` significant digits, as write_float_g |
-| [`write_float_f`](#write_float_f) | write a float of any ieee.Format row to a fixed number of digits after the point |
+| [`write_float_f`](#write_float_f) | write a float of any ieee.Format row as C's `%.Nf`, rounded half to even at `places` decimals |
 | [`write_f64_f`](#write_f64_f) | write a 64-bit float to `places` digits after the point, as write_float_f |
 | [`write_f32_f`](#write_f32_f) | write a 32-bit float to `places` digits after the point, as write_float_f |
 | [`write_f16_f`](#write_f16_f) | write a 16-bit float to `places` digits after the point, as write_float_f |
@@ -545,12 +543,7 @@ write a 16-bit float to `precision` significant digits, as write_float_g
 pub fun write_float_f(w: *std.io.writer.Writer, fmt: std.math.ieee.Format, bits: u128, places: usize, work: *u32) res[usize, WriteError]
 ```
 
-write a float of any ieee.Format row to a fixed number of digits after the point
-
-C's `%.Nf`: the exact value rounded half to even at `places` decimals, every
-integer digit written (the largest f64 takes 309), no point when places is 0,
-and `inf`, `nan`, their negatives and `-0.00` as printf writes them. the
-output has no length bound, so it reaches the writer in pieces.
+write a float of any ieee.Format row as C's `%.Nf`, rounded half to even at `places` decimals
 
 | Parameter | |
 | :--- | :--- |
