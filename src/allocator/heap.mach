@@ -79,10 +79,29 @@
 #   heap.pool_source(?pooled, ?pool);
 #   heap.init(?h, ?pooled, 0);
 #
-# native_source is only on a target with the pages capability. init's budget bounds the retained empty spans. a heap
-# over a source that cannot release keeps them past the budget, because there
-# is nowhere else for them to go, and one whose release is refused is kept too,
-# so dnit tries it again and reports the failure. allocator_source makes that choice once: over
+# native_source is only on a target with the pages capability.
+#
+# an emptied span is retained for reuse rather than given back at once, so a
+# program that builds and frees the same structure over and over maps it once.
+# an empty class span is given back to the source only while the heap is over
+# two bounds at once: it maps more class spans than their recent demand, and
+# retains more of them than init's budget. the demand is the high water of
+# class span bytes in use over the current epoch and the one before, and an
+# epoch ends once the heap has handed out as many class span bytes as that
+# demand, and at least the budget. so class spans stay mapped up to the larger
+# of the recent demand and what is in use plus the budget, and once the need
+# falls the excess goes back at the second epoch of the smaller work. a span
+# that held one large block is retained only while everything retained stays
+# within the budget: it serves only a request near its size and its block
+# fills it, so its mapping costs little beside its use, while keeping it idle
+# adds all of it to the program's resident memory. a program that stops
+# allocating starts no epoch, so it calls trim to give back what the policy
+# still keeps.
+#
+# a heap over a source that cannot release keeps its spans past both bounds,
+# because there is nowhere else for them to go, and one whose release is refused
+# is kept too, so dnit tries it again and reports the failure. allocator_source
+# makes that choice once: over
 # a backing that does not reclaim it leaves fn_release nil, so the heap keeps
 # every span it obtained and reuses it, and mapped_bytes still counts them
 # after dnit because the backing never took them back.
@@ -176,7 +195,7 @@ pub val MAX_SMALL: usize = 8192;
 pub val SPAN_SIZE:  usize = 65536;
 pub val SPAN_ALIGN: usize = 65536;
 
-# default byte budget for retained empty spans
+# default bytes of retained spans a heap keeps whatever its recent demand
 pub val DEFAULT_CACHE: usize = 4194304;
 
 # the granule a span's size rounds to on a target with no host page size
@@ -336,7 +355,13 @@ rec Local {
 # large:       live spans holding one block reachable by address masking
 # huge:        live spans holding one block aligned at or past SPAN_ALIGN
 # held:        bytes in `spans` and `cache`
-# budget:      byte ceiling for `held` before a span is handed back to the source
+# cached:      bytes in `cache`
+# classes:     bytes of class spans obtained and not yet released
+# budget:      bytes of empty class spans kept whatever the recent demand, and
+#              the most `held` may be with `cache` holding any
+# demand:      high water of class span bytes in use this epoch
+# prior:       `demand` of the epoch before
+# moved:       class span bytes handed out of the core this epoch
 # mapped:      bytes of the spans obtained from the source and not yet
 #              released, each counted at the size the heap uses
 # peak:        high water mark of `mapped`
@@ -362,8 +387,13 @@ pub rec Heap {
     large: *Span;
     huge:  *Span;
 
-    held:   usize;
-    budget: usize;
+    held:    usize;
+    cached:  usize;
+    classes: usize;
+    budget:  usize;
+    demand:  usize;
+    prior:   usize;
+    moved:   usize;
 
     mapped: usize;
     peak:   usize;
@@ -567,21 +597,73 @@ fun release(h: *Heap, s: *Span) i64 {
     ret 0;
 }
 
-# whether a retired span went back to the source: only once the cache is over
-# budget, and never when the source cannot reclaim or refuses
-fun retire_released(h: *Heap, s: *Span) bool {
-    if (h.held + s.size <= h.budget || h.src.fn_release == nil) { ret false; }
-    ret release(h, s) == 0;
+# whether the heap, with `mapping` more bytes of class spans mapped, maps more
+# class spans than their recent demand and retains more of them than its
+# budget: the two bounds that decide when an empty class span goes back
+fun classes_over(h: *Heap, mapping: usize) bool {
+    val mapped: usize = h.classes + mapping;
+    ret mapped > h.demand && mapped > h.prior && h.held - h.cached > h.budget;
 }
 
-# retire an empty class span: give it back once the cache is over budget, else
-# hold it for any class. a span the source cannot reclaim or refuses is held
-# past the budget, so dnit still releases it and reports a failure there. under
-# the lock
+# give a retained span back to the source, taking it off its list first since
+# the source may write over it. false when the source refuses and keeps it
+fun shed_one(h: *Heap, head: **Span, s: *Span) bool {
+    val size: usize = s.size;
+    list_remove(head, s);
+    if (release(h, s) != 0) {
+        list_push(head, s);
+        ret false;
+    }
+    h.held = h.held - size;
+    ret true;
+}
+
+# give empty class spans back while the heap would be over both bounds with
+# `mapping` more mapped. a span the source refuses stays. under the lock
+fun shed_classes(h: *Heap, mapping: usize) {
+    if (h.src.fn_release == nil) { ret; }
+    var s: *Span = h.spans;
+    for (s != nil && classes_over(h, mapping)) {
+        val next: *Span = s.next;
+        if (shed_one(h, ?h.spans, s)) { h.classes = h.classes - SPAN_SIZE; }
+        s = next;
+    }
+}
+
+# give retained large spans back while the heap retains more than its budget.
+# a span the source refuses stays. under the lock
+fun shed_large(h: *Heap) {
+    if (h.src.fn_release == nil) { ret; }
+    var s: *Span = h.cache;
+    for (s != nil && h.held > h.budget) {
+        val next: *Span = s.next;
+        val size: usize = s.size;
+        if (shed_one(h, ?h.cache, s)) { h.cached = h.cached - size; }
+        s = next;
+    }
+}
+
+# account a class span leaving the core for use: raise the epoch's demand, and
+# once the epoch moved as many bytes as the heap recently needed, start the
+# next and shed what the demand of the last two no longer covers. under the lock
+fun class_taken(h: *Heap) {
+    val in_use: usize = h.classes - (h.held - h.cached);
+    if (in_use > h.demand) { h.demand = in_use; }
+    h.moved = h.moved + SPAN_SIZE;
+    if (h.moved < h.demand || h.moved < h.prior || h.moved < h.budget) { ret; }
+
+    h.prior  = h.demand;
+    h.demand = in_use;
+    h.moved  = 0;
+    shed_classes(h, 0);
+}
+
+# retire an empty class span: hold it for any class, then give back what the
+# bounds no longer cover. a span the source cannot reclaim or refuses is held
+# past them, so dnit still releases it and reports a failure there. under the
+# lock
 fun retire_span(h: *Heap, s: *Span) {
     hold(s, nil);
-    if (retire_released(h, s)) { ret; }
-
     s.used   = 0;
     s.free   = nil;
     s.bump   = 0;
@@ -589,16 +671,18 @@ fun retire_span(h: *Heap, s: *Span) {
     s.remote = 0;
     list_push(?h.spans, s);
     h.held = h.held + s.size;
+    shed_classes(h, 0);
 }
 
-# retire a large span the same way, keyed by its own size
+# retire a large span for a later request near its size, while the heap's
+# retained spans stay within the budget
 fun retire_large(h: *Heap, s: *Span) {
-    if (retire_released(h, s)) { ret; }
-
     s.used   = 0;
     s.zeroed = 0;
     list_push(?h.cache, s);
-    h.held = h.held + s.size;
+    h.held   = h.held + s.size;
+    h.cached = h.cached + s.size;
+    shed_large(h);
 }
 
 # shape an empty span to serve class c
@@ -680,9 +764,12 @@ fun core_span(h: *Heap, l: *Local, c: usize) *Span {
         h.held = h.held - s.size;
     }
     or {
+        shed_classes(h, SPAN_SIZE);
         s = obtain(h, SPAN_SIZE, SPAN_SIZE);
         if (s == nil) { ret nil; }
+        h.classes = h.classes + SPAN_SIZE;
     }
+    class_taken(h);
     class_init(s, c);
     hold(s, l);
     ret s;
@@ -863,8 +950,9 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
         for (c != nil) {
             if (c.size >= total && total * 2 >= c.size) {
                 list_remove(?h.cache, c);
-                h.held = h.held - c.size;
-                s      = c;
+                h.held   = h.held - c.size;
+                h.cached = h.cached - c.size;
+                s        = c;
                 brk;
             }
             c = c.next;
@@ -1335,7 +1423,8 @@ $if (LOCALS) {
 # ---
 # h:      Heap to initialize
 # src:    span source the heap draws from
-# budget: byte ceiling for retained empty spans, 0 for the default
+# budget: bytes of retained spans kept whatever the recent demand, 0 for the
+#         default
 # ret:    ok, or `invalid` for a nil heap, a nil source, or a source with no
 #         obtain callback
 pub fun init(h: *Heap, src: *Source, budget: usize) err[A.Error] {
@@ -1361,9 +1450,14 @@ pub fun init(h: *Heap, src: *Source, budget: usize) err[A.Error] {
     h.large = nil;
     h.huge  = nil;
 
-    h.held   = 0;
     h.budget = budget;
     if (h.budget == 0) { h.budget = DEFAULT_CACHE; }
+    h.held    = 0;
+    h.cached  = 0;
+    h.classes = 0;
+    h.demand  = 0;
+    h.prior   = 0;
+    h.moved   = 0;
 
     h.mapped      = 0;
     h.peak        = 0;
@@ -1470,11 +1564,13 @@ pub fun dnit(h: *Heap) err[A.Error] {
         i     = i + 1;
     }
 
-    first  = drain(h, ?h.spans, first);
-    first  = drain(h, ?h.cache, first);
-    first  = drain(h, ?h.large, first);
-    first  = drain(h, ?h.huge, first);
-    h.held = 0;
+    first     = drain(h, ?h.spans, first);
+    first     = drain(h, ?h.cache, first);
+    first     = drain(h, ?h.large, first);
+    first     = drain(h, ?h.huge, first);
+    h.held    = 0;
+    h.cached  = 0;
+    h.classes = 0;
 
     # every live block is abandoned with its span
     i = 0;
@@ -1494,6 +1590,25 @@ pub fun dnit(h: *Heap) err[A.Error] {
 
     if (first != 0) { ret err[A.Error].err{A.Error.release{first}}; }
     ret err[A.Error].ok{};
+}
+
+# give back to the source every retained span past init's budget, and start the
+# demand anew from what is in use now
+#
+# a program that is done with a phase calls this to return the memory the
+# retention policy keeps for a demand that will not come back. spans threads
+# hold and spans with live blocks stay.
+# ---
+# h: Heap to trim
+pub fun trim(h: *Heap) {
+    if (h == nil) { ret; }
+    mutex.lock(?h.lock);
+    fin { mutex.unlock(?h.lock); }
+    h.demand = h.classes - (h.held - h.cached);
+    h.prior  = 0;
+    h.moved  = 0;
+    shed_classes(h, 0);
+    shed_large(h);
 }
 
 # release every span record k holds and fold its counts into the heap's
@@ -1717,14 +1832,16 @@ pub fun check(h: *Heap) bool {
         s    = s.next;
     }
 
+    var cached: usize = 0;
     s = h.cache;
     for (s != nil) {
         if (s.magic != SPAN_MAGIC) { ret false; }
         if (s.owner != h::ptr)     { ret false; }
         if (s.used != 0)           { ret false; }
-        held = held + s.size;
-        s    = s.next;
+        cached = cached + s.size;
+        s      = s.next;
     }
+    held = held + cached;
 
     var large_live:   usize = 0;
     var large_blocks: usize = 0;
@@ -1756,6 +1873,7 @@ pub fun check(h: *Heap) bool {
     if (large_live != h.large_live)                    { ret false; }
     if (large_blocks != h.large_taken - h.large_given) { ret false; }
     if (held != h.held)                                { ret false; }
+    if (cached != h.cached)                            { ret false; }
 
     var taken: [32]usize;
     var given: [32]usize;
@@ -2975,6 +3093,70 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 
     test heap__interleaved_mixed_sizes_keep_the_invariants {
         ret each(case_interleaved_mixed_sizes_keep_the_invariants);
+    }
+
+    # allocate n blocks of MAX_SMALL bytes and free them all, false on a refusal
+    #[testing]
+    fun churn(a: *A.Allocator, kept: *[256]ptr, n: usize) bool {
+        var i: usize = 0;
+        for (i < n) {
+            val got: res[ptr, A.Error] = A.allocate_raw(a, MAX_SMALL, 8);
+            if (sel got.err) { ret false; }
+            kept[0][i] = got.ok;
+            i          = i + 1;
+        }
+        i = 0;
+        for (i < n) {
+            val gone: err[A.Error] = A.deallocate_raw(a, kept[0][i], MAX_SMALL, 8);
+            if (sel gone.err) { ret false; }
+            i = i + 1;
+        }
+        ret true;
+    }
+
+    test heap__retained_spans_follow_the_recent_demand {
+        var src: Source;
+        native_source(?src);
+        var h: Heap;
+        # a budget of one span, so only the demand keeps the rest
+        val err_heap_made: err[A.Error] = init(?h, ?src, SPAN_SIZE);
+        if (sel err_heap_made.err) { ret 1; }
+        fin { dnit(?h); }
+
+        var a:                  A.Allocator;
+        val err_allocator_made: err[A.Error] = allocator(?a, ?h);
+        if (sel err_allocator_made.err) { ret 2; }
+
+        # building and freeing the same structure maps it once
+        var kept: [256]ptr;
+        if (!churn(?a, ?kept, 256)) { ret 3; }
+        val mapped: usize = mapped_bytes(?h);
+        if (mapped < SPAN_SIZE * 32) { ret 4; }
+        var round: usize = 0;
+        for (round < 4) {
+            if (!churn(?a, ?kept, 256)) { ret 5; }
+            round = round + 1;
+        }
+        if (peak_mapped_bytes(?h) != mapped) { ret 6; }
+        if (mapped_bytes(?h) != mapped)      { ret 7; }
+        if (!check(?h))                      { ret 8; }
+
+        # once the need falls, the excess goes back within two epochs of the smaller work
+        round = 0;
+        for (round < 200) {
+            if (!churn(?a, ?kept, 8)) { ret 9; }
+            round = round + 1;
+        }
+        if (mapped_bytes(?h) > SPAN_SIZE * 8) { ret 10; }
+        if (!check(?h))                       { ret 11; }
+
+        # trim gives back what the policy keeps for a demand that is gone
+        if (!churn(?a, ?kept, 256))            { ret 12; }
+        if (mapped_bytes(?h) < SPAN_SIZE * 32) { ret 13; }
+        trim(?h);
+        if (mapped_bytes(?h) > SPAN_SIZE * 4) { ret 14; }
+        if (!check(?h))                       { ret 15; }
+        ret 0;
     }
 
     # a grow-only span source: it hands out spans from one region and can never
