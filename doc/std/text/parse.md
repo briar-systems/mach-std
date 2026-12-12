@@ -391,7 +391,7 @@ parse never reads hex: `0x1p3` is the decimal 0 followed by a stray `x`.
 | `s` | the bytes to parse |
 | `len` | the number of bytes available in s |
 | `whole` | require the span be the number exactly, with no leading whitespace or trailing byte; otherwise skip leading whitespace and stop at the first byte that is not part of a float |
-| `work` | storage a decimal parse works in, a row's ParseWork type (F64ParseWork for ieee.F64) or parse_float_work(f) u32 words; a hex parse never touches it |
+| `work` | storage an exact decimal parse works in, a row's ParseWork type (F64ParseWork for ieee.F64) or parse_float_work(f) u32 words, untouched when the scaled path decides |
 | **returns** | the pattern in the low end, or the failure |
 
 ### parse_f64
