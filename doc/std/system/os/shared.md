@@ -15,6 +15,7 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`Waitable`](#waitable) | `rec` | a native object a wait can watch beside others: a descriptor polled for reading on posix, a handle a wait is signalled through on windows |
 | [`IoQueue`](#ioqueue) | `rec` | native wait queue state owned by the portable completion runtime |
 | [`ThreadBlock`](#threadblock) | `rec` | the per-thread block std installs for each thread it runs |
+| [`ExitRoutine`](#exitroutine) | `def` | a routine run on a thread as it ends, given the value it was armed with |
 | [`DirectoryEntry`](#directoryentry) | `rec` | the name is borrowed until the next cursor operation, including eof or failure |
 | [`NativePath`](#nativepath) | `rec` | a whole path in native units, nul-terminated, as native_path gives it |
 | [`NativeEntry`](#nativeentry) | `rec` | a directory entry in native units, borrowed until the next cursor operation like a DirectoryEntry |
@@ -168,6 +169,16 @@ pointer on x86_64 and just below it on aarch64, riscv64 and riscv32.
 | `self_addr` | `usize` | the block's own address, written when it is installed. x86_64 linux reads the thread pointer through it (fs:[0]), as the psABI has every thread control block do |
 | `stack_low` | `usize` | the lowest address of the thread's stack, recorded once where the implementation keeps the bounds here |
 | `stack_high` | `usize` | one past the highest usable address of the thread's stack, or 0 where the block records no bounds |
+
+### ExitRoutine
+
+```mach
+#[convention("platform")]
+pub def ExitRoutine: fun(ptr)
+```
+
+a routine run on a thread as it ends, given the value it was armed with. the
+system or a C backend calls it, so it takes the platform's convention
 
 ### DirectoryEntry
 

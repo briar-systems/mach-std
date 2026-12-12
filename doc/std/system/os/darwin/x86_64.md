@@ -289,6 +289,7 @@ part of the per-arch module's published surface.
 | `thread_wake` | `fun` | [`std.system.os.darwin.shared.thread_wake`](shared.md#thread_wake) | wake threads blocked in thread_wait on addr |
 | `thread_block` | `fun` | [`std.system.os.darwin.shared.thread_block`](shared.md#thread_block) | the calling thread's block, read from its pthread TSD without a system call |
 | `thread_block_enter` | `fun` | [`std.system.os.darwin.shared.thread_block_enter`](shared.md#thread_block_enter) | install block as the calling thread's |
+| `thread_exit_arm` | `fun` | [`std.system.os.darwin.shared.thread_exit_arm`](shared.md#thread_exit_arm) | run f(arg) when the calling thread ends, through a pthread key destructor |
 | `thread_exit_wipe` | `fun` | [`std.system.os.darwin.shared.thread_exit_wipe`](shared.md#thread_exit_wipe) | wipe the calling thread's thread-local block as the thread ends |
 | `stack_bounds` | `fun` | [`std.system.os.darwin.shared.stack_bounds`](shared.md#stack_bounds) | the calling thread's stack bounds, recorded in its block when it was installed, or asked of libpthread on a thread std did not create |
 | `clock_gettime` | `fun` | [`std.system.os.darwin.shared.clock_gettime`](shared.md#clock_gettime) | time |

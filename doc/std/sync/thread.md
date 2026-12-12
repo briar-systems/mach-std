@@ -31,7 +31,7 @@ three symbols OS-CONTRACT.md specifies, and nothing checks their shapes.
 
 Source: [`src/sync/thread.mach`](../../../src/sync/thread.mach)
 
-Uses types from [`std.io.error`](../io/error.md).
+Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -50,6 +50,9 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`at_exit`](#at_exit) | register a routine every thread std starts runs once its entry has returned and its context was destroyed, after the routines registered before it, for a module that keeps per-thread state to give it back |
 | [`any_started`](#any_started) | whether std has started a thread in this process, without reading a thread-local |
 | [`runs_at_exit`](#runs_at_exit) | whether the calling thread runs the routines at_exit registers when it ends, which only a thread std started does |
+| [`capture_main`](#capture_main) | record the calling thread as the process's main thread |
+| [`locals_ready`](#locals_ready) | whether the runtime's thread setup ran, so std may read the calling thread's thread-locals without asking whether std started it |
+| [`arm_exit`](#arm_exit) | arrange for f(arg) to run once as the calling thread ends, for a module that keeps per-thread state to give it back |
 | [`spawn_with_config`](#spawn_with_config) | spawn with borrowed caller context and explicit configuration |
 | [`spawn_owned_with_config`](#spawn_owned_with_config) | spawn with owned caller context and explicit configuration |
 | [`spawn_with`](#spawn_with) | spawn with borrowed caller context and default configuration |
@@ -233,7 +236,8 @@ pub fun at_exit(f: fun()) bool
 
 register a routine every thread std starts runs once its entry has returned and its context was
 destroyed, after the routines registered before it, for a module that keeps per-thread state to
-give it back. a thread std did not start never runs them (runs_at_exit). nothing takes one back
+give it back. they run before the routine arm_exit gave the thread. a thread std did not start
+never runs them (runs_at_exit), and arm_exit is the way to reach one. nothing takes one back
 
 | Parameter | |
 | :--- | :--- |
@@ -248,10 +252,8 @@ pub fun any_started() bool
 
 whether std has started a thread in this process, without reading a thread-local
 
-until it holds, no thread std started exists, so per-thread state std keeps
-for its own threads has nothing to find. a program that never spawns, or
-whose spawns all failed, reads no thread-local in std, which is what lets one
-that replaced the runtime's mach_thread_setup allocate, print and exit
+until it holds, no thread std started exists, so a program that never spawns,
+or whose spawns all failed, has none of them to run at_exit's routines
 
 ### runs_at_exit
 
@@ -261,6 +263,55 @@ pub fun runs_at_exit() bool
 
 whether the calling thread runs the routines at_exit registers when it ends, which only a thread
 std started does. it reads a thread-local only once any_started holds
+
+### capture_main
+
+```mach
+pub fun capture_main()
+```
+
+record the calling thread as the process's main thread
+
+std.runtime's thread setup calls it before main, once thread-locals are in
+place, and nothing else should. a program whose own mach_thread_setup leaves it
+out keeps every thread off the paths that read thread-locals of std's
+
+### locals_ready
+
+```mach
+#[inline("always")]
+pub fun locals_ready() bool
+```
+
+whether the runtime's thread setup ran, so std may read the calling thread's
+thread-locals without asking whether std started it. false under a replaced
+mach_thread_setup that leaves capture_main out, and in a shared library, which
+has no runtime of std's to run it
+
+### arm_exit
+
+```mach
+pub fun arm_exit(f: std.system.os.ExitRoutine, arg: ptr) bool
+```
+
+arrange for f(arg) to run once as the calling thread ends, for a module that
+keeps per-thread state to give it back
+
+a thread std started runs it after its entry returns, its context was
+destroyed and the routines at_exit registered ran, before its thread-locals
+are wiped. any other thread but
+the main one has it run by the system or the loader-hosted backend
+(os.thread_exit_arm), which may run it after the thread-locals are gone, so f
+reaches its state through arg alone. the main thread's end ends the process, so
+it is armed with nothing to run. one routine per thread: a second call replaces
+the first, and every call in a process passes the same f, which a system may
+keep from its first call
+
+| Parameter | |
+| :--- | :--- |
+| `f` | the routine, run on the ending thread |
+| `arg` | its argument |
+| **returns** | true when f will run as the thread ends or the thread is the main one, false where std cannot see the thread end: before locals_ready holds, or on a loader-hosted linux thread whose backend arms nothing |
 
 ### spawn_with_config
 

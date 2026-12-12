@@ -110,6 +110,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
 | [`thread_block_enter`](#thread_block_enter) | install block as the calling thread's |
 | [`thread_block`](#thread_block) | the calling thread's block, read from its pthread TSD without a system call |
+| [`thread_exit_arm`](#thread_exit_arm) | run f(arg) when the calling thread ends, through a pthread key destructor |
 | [`stack_bounds`](#stack_bounds) | the calling thread's stack bounds, recorded in its block when it was installed, or asked of libpthread on a thread std did not create |
 | [`thread_exit_wipe`](#thread_exit_wipe) | wipe the calling thread's thread-local block as the thread ends |
 | [`thread_spawn`](#thread_spawn) | create a joinable pthread and release it only through join or detach |
@@ -1696,6 +1697,23 @@ the calling thread's block, read from its pthread TSD without a system call
 | Parameter | |
 | :--- | :--- |
 | **returns** | the block, or nil on a thread nothing installed one on |
+
+### thread_exit_arm
+
+```mach
+pub fun thread_exit_arm(f: std.system.os.shared.ExitRoutine, arg: ptr) i64
+```
+
+run f(arg) when the calling thread ends, through a pthread key destructor
+
+the key is made once, with the f of the first call as its destructor, so every
+call in a process passes the same routine. libpthread runs it as the thread
+exits, before its thread-local storage is torn down or after, in no stated
+order, so f reaches its state through arg alone
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | 0 once armed, or the negated refusal of pthread_key_create or pthread_setspecific |
 
 ### stack_bounds
 

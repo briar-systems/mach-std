@@ -1616,7 +1616,8 @@ the size of a thread's stack
 pub ext fun pthread_key_create(key: *usize, destructor: usize) i32
 ```
 
-a pthread_key_t is an unsigned long on darwin. std's key has no destructor
+a pthread_key_t is an unsigned long on darwin. the destructor is the address of a
+routine libpthread runs with a thread's value as it ends, or 0 for none
 
 ### pthread_setspecific
 

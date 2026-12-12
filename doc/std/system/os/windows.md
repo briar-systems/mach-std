@@ -319,6 +319,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `thread_wake` | `fun` | [`std.system.os.windows.shared.thread_wake`](windows/shared.md#thread_wake) | wake one thread blocked on WaitOnAddress at addr |
 | `thread_block` | `fun` | [`std.system.os.windows.shared.thread_block`](windows/shared.md#thread_block) | the calling thread's block, read from its TEB without a system call |
 | `thread_block_enter` | `fun` | [`std.system.os.windows.shared.thread_block_enter`](windows/shared.md#thread_block_enter) | install block as the calling thread's |
+| `thread_exit_arm` | `fun` | [`std.system.os.windows.shared.thread_exit_arm`](windows/shared.md#thread_exit_arm) | run f(arg) when the calling thread ends, through a fiber-local callback |
 | `stack_bounds` | `fun` | [`std.system.os.windows.shared.stack_bounds`](windows/shared.md#stack_bounds) | the calling thread's stack bounds, read from its TEB without a system call |
 | `running_under_wine` | `fun` | [`std.system.os.windows.shared.running_under_wine`](windows/shared.md#running_under_wine) | runtime environment |
 | `clock_gettime` | `fun` | [`std.system.os.windows.shared.clock_gettime`](windows/shared.md#clock_gettime) | time |

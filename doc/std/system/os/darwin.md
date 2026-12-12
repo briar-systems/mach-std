@@ -294,6 +294,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `thread_wake` | `fun` | [`std.system.os.darwin.shared.thread_wake`](darwin/shared.md#thread_wake) | wake threads blocked in thread_wait on addr |
 | `thread_block` | `fun` | [`std.system.os.darwin.shared.thread_block`](darwin/shared.md#thread_block) | the calling thread's block, read from its pthread TSD without a system call |
 | `thread_block_enter` | `fun` | [`std.system.os.darwin.shared.thread_block_enter`](darwin/shared.md#thread_block_enter) | install block as the calling thread's |
+| `thread_exit_arm` | `fun` | [`std.system.os.darwin.shared.thread_exit_arm`](darwin/shared.md#thread_exit_arm) | run f(arg) when the calling thread ends, through a pthread key destructor |
 | `stack_bounds` | `fun` | [`std.system.os.darwin.shared.stack_bounds`](darwin/shared.md#stack_bounds) | the calling thread's stack bounds, recorded in its block when it was installed, or asked of libpthread on a thread std did not create |
 | `clock_gettime` | `fun` | [`std.system.os.darwin.shared.clock_gettime`](darwin/shared.md#clock_gettime) | time |
 | `error_kind` | `fun` | [`std.system.os.errors.error_kind`](errors.md#error_kind) | errno |
