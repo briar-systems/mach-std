@@ -14,13 +14,79 @@ Source: [`src/system/uefi.mach`](../../../src/system/uefi.mach)
 | [`ConfigurationTable`](#configurationtable) | `rec` | EFI_CONFIGURATION_TABLE |
 | [`SystemTable`](#systemtable) | `rec` | EFI_SYSTEM_TABLE, passed to the image's entry |
 | [`InputKey`](#inputkey) | `rec` | EFI_INPUT_KEY |
+| [`TextInputReset`](#textinputreset) | `def` | the services of SimpleTextInputProtocol, called by the firmware's convention, the platform's |
+| [`TextInputReadKeyStroke`](#textinputreadkeystroke) | `def` |  |
+| [`EventNotify`](#eventnotify) | `def` | an event's notify function, which the firmware calls |
 | [`SimpleTextInputProtocol`](#simpletextinputprotocol) | `rec` | EFI_SIMPLE_TEXT_INPUT_PROTOCOL |
 | [`SimpleTextOutputMode`](#simpletextoutputmode) | `rec` | SIMPLE_TEXT_OUTPUT_MODE |
+| [`TextOutputReset`](#textoutputreset) | `def` | the services of SimpleTextOutputProtocol, called by the firmware's convention, the platform's |
+| [`TextOutputOutputString`](#textoutputoutputstring) | `def` |  |
+| [`TextOutputTestString`](#textoutputteststring) | `def` |  |
+| [`TextOutputQueryMode`](#textoutputquerymode) | `def` |  |
+| [`TextOutputSetMode`](#textoutputsetmode) | `def` |  |
+| [`TextOutputSetAttribute`](#textoutputsetattribute) | `def` |  |
+| [`TextOutputClearScreen`](#textoutputclearscreen) | `def` |  |
+| [`TextOutputSetCursorPosition`](#textoutputsetcursorposition) | `def` |  |
+| [`TextOutputEnableCursor`](#textoutputenablecursor) | `def` |  |
 | [`SimpleTextOutputProtocol`](#simpletextoutputprotocol) | `rec` | EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL |
 | [`Time`](#time) | `rec` | EFI_TIME |
 | [`TimeCapabilities`](#timecapabilities) | `rec` | EFI_TIME_CAPABILITIES |
 | [`MemoryDescriptor`](#memorydescriptor) | `rec` | EFI_MEMORY_DESCRIPTOR |
+| [`RuntimeGetTime`](#runtimegettime) | `def` | the services of RuntimeServices, called by the firmware's convention, the platform's |
+| [`RuntimeSetTime`](#runtimesettime) | `def` |  |
+| [`RuntimeGetWakeupTime`](#runtimegetwakeuptime) | `def` |  |
+| [`RuntimeSetWakeupTime`](#runtimesetwakeuptime) | `def` |  |
+| [`RuntimeSetVirtualAddressMap`](#runtimesetvirtualaddressmap) | `def` |  |
+| [`RuntimeConvertPointer`](#runtimeconvertpointer) | `def` |  |
+| [`RuntimeGetVariable`](#runtimegetvariable) | `def` |  |
+| [`RuntimeGetNextVariableName`](#runtimegetnextvariablename) | `def` |  |
+| [`RuntimeSetVariable`](#runtimesetvariable) | `def` |  |
+| [`RuntimeGetNextHighMonotonicCount`](#runtimegetnexthighmonotoniccount) | `def` |  |
+| [`RuntimeResetSystem`](#runtimeresetsystem) | `def` |  |
+| [`RuntimeUpdateCapsule`](#runtimeupdatecapsule) | `def` |  |
+| [`RuntimeQueryCapsuleCapabilities`](#runtimequerycapsulecapabilities) | `def` |  |
+| [`RuntimeQueryVariableInfo`](#runtimequeryvariableinfo) | `def` |  |
 | [`RuntimeServices`](#runtimeservices) | `rec` | EFI_RUNTIME_SERVICES |
+| [`BootRaiseTpl`](#bootraisetpl) | `def` | the services of BootServices, called by the firmware's convention, the platform's |
+| [`BootRestoreTpl`](#bootrestoretpl) | `def` |  |
+| [`BootAllocatePages`](#bootallocatepages) | `def` |  |
+| [`BootFreePages`](#bootfreepages) | `def` |  |
+| [`BootGetMemoryMap`](#bootgetmemorymap) | `def` |  |
+| [`BootAllocatePool`](#bootallocatepool) | `def` |  |
+| [`BootFreePool`](#bootfreepool) | `def` |  |
+| [`BootCreateEvent`](#bootcreateevent) | `def` |  |
+| [`BootSetTimer`](#bootsettimer) | `def` |  |
+| [`BootWaitForEvent`](#bootwaitforevent) | `def` |  |
+| [`BootSignalEvent`](#bootsignalevent) | `def` |  |
+| [`BootCloseEvent`](#bootcloseevent) | `def` |  |
+| [`BootCheckEvent`](#bootcheckevent) | `def` |  |
+| [`BootInstallProtocolInterface`](#bootinstallprotocolinterface) | `def` |  |
+| [`BootReinstallProtocolInterface`](#bootreinstallprotocolinterface) | `def` |  |
+| [`BootUninstallProtocolInterface`](#bootuninstallprotocolinterface) | `def` |  |
+| [`BootHandleProtocol`](#boothandleprotocol) | `def` |  |
+| [`BootRegisterProtocolNotify`](#bootregisterprotocolnotify) | `def` |  |
+| [`BootLocateHandle`](#bootlocatehandle) | `def` |  |
+| [`BootLocateDevicePath`](#bootlocatedevicepath) | `def` |  |
+| [`BootInstallConfigurationTable`](#bootinstallconfigurationtable) | `def` |  |
+| [`BootLoadImage`](#bootloadimage) | `def` |  |
+| [`BootStartImage`](#bootstartimage) | `def` |  |
+| [`BootExit`](#bootexit) | `def` |  |
+| [`BootUnloadImage`](#bootunloadimage) | `def` |  |
+| [`BootExitBootServices`](#bootexitbootservices) | `def` |  |
+| [`BootGetNextMonotonicCount`](#bootgetnextmonotoniccount) | `def` |  |
+| [`BootStall`](#bootstall) | `def` |  |
+| [`BootSetWatchdogTimer`](#bootsetwatchdogtimer) | `def` |  |
+| [`BootConnectController`](#bootconnectcontroller) | `def` |  |
+| [`BootDisconnectController`](#bootdisconnectcontroller) | `def` |  |
+| [`BootOpenProtocol`](#bootopenprotocol) | `def` |  |
+| [`BootCloseProtocol`](#bootcloseprotocol) | `def` |  |
+| [`BootOpenProtocolInformation`](#bootopenprotocolinformation) | `def` |  |
+| [`BootProtocolsPerHandle`](#bootprotocolsperhandle) | `def` |  |
+| [`BootLocateHandleBuffer`](#bootlocatehandlebuffer) | `def` |  |
+| [`BootLocateProtocol`](#bootlocateprotocol) | `def` |  |
+| [`BootCopyMem`](#bootcopymem) | `def` |  |
+| [`BootSetMem`](#bootsetmem) | `def` |  |
+| [`BootCreateEventEx`](#bootcreateeventex) | `def` |  |
 | [`BootServices`](#bootservices) | `rec` | EFI_BOOT_SERVICES |
 
 ---
@@ -118,12 +184,37 @@ pub rec InputKey {
 
 EFI_INPUT_KEY
 
+### TextInputReset
+
+```mach
+#[convention("platform")]
+pub def TextInputReset:         fun(*SimpleTextInputProtocol, u8) Status
+```
+
+the services of SimpleTextInputProtocol, called by the firmware's convention, the platform's
+
+### TextInputReadKeyStroke
+
+```mach
+#[convention("platform")]
+pub def TextInputReadKeyStroke: fun(*SimpleTextInputProtocol, *InputKey) Status
+```
+
+### EventNotify
+
+```mach
+#[convention("platform")]
+pub def EventNotify: fun(ptr, ptr)
+```
+
+an event's notify function, which the firmware calls
+
 ### SimpleTextInputProtocol
 
 ```mach
 pub rec SimpleTextInputProtocol {
-    reset:           fun(*SimpleTextInputProtocol, u8) Status;
-    read_key_stroke: fun(*SimpleTextInputProtocol, *InputKey) Status;
+    reset:           TextInputReset;
+    read_key_stroke: TextInputReadKeyStroke;
     wait_for_key:    ptr;
 }
 ```
@@ -145,19 +236,84 @@ pub rec SimpleTextOutputMode {
 
 SIMPLE_TEXT_OUTPUT_MODE
 
+### TextOutputReset
+
+```mach
+#[convention("platform")]
+pub def TextOutputReset:             fun(*SimpleTextOutputProtocol, u8) Status
+```
+
+the services of SimpleTextOutputProtocol, called by the firmware's convention, the platform's
+
+### TextOutputOutputString
+
+```mach
+#[convention("platform")]
+pub def TextOutputOutputString:      fun(*SimpleTextOutputProtocol, *u16) Status
+```
+
+### TextOutputTestString
+
+```mach
+#[convention("platform")]
+pub def TextOutputTestString:        fun(*SimpleTextOutputProtocol, *u16) Status
+```
+
+### TextOutputQueryMode
+
+```mach
+#[convention("platform")]
+pub def TextOutputQueryMode:         fun(*SimpleTextOutputProtocol, usize, *usize, *usize) Status
+```
+
+### TextOutputSetMode
+
+```mach
+#[convention("platform")]
+pub def TextOutputSetMode:           fun(*SimpleTextOutputProtocol, usize) Status
+```
+
+### TextOutputSetAttribute
+
+```mach
+#[convention("platform")]
+pub def TextOutputSetAttribute:      fun(*SimpleTextOutputProtocol, usize) Status
+```
+
+### TextOutputClearScreen
+
+```mach
+#[convention("platform")]
+pub def TextOutputClearScreen:       fun(*SimpleTextOutputProtocol) Status
+```
+
+### TextOutputSetCursorPosition
+
+```mach
+#[convention("platform")]
+pub def TextOutputSetCursorPosition: fun(*SimpleTextOutputProtocol, usize, usize) Status
+```
+
+### TextOutputEnableCursor
+
+```mach
+#[convention("platform")]
+pub def TextOutputEnableCursor:      fun(*SimpleTextOutputProtocol, u8) Status
+```
+
 ### SimpleTextOutputProtocol
 
 ```mach
 pub rec SimpleTextOutputProtocol {
-    reset:               fun(*SimpleTextOutputProtocol, u8) Status;
-    output_string:       fun(*SimpleTextOutputProtocol, *u16) Status;
-    test_string:         fun(*SimpleTextOutputProtocol, *u16) Status;
-    query_mode:          fun(*SimpleTextOutputProtocol, usize, *usize, *usize) Status;
-    set_mode:            fun(*SimpleTextOutputProtocol, usize) Status;
-    set_attribute:       fun(*SimpleTextOutputProtocol, usize) Status;
-    clear_screen:        fun(*SimpleTextOutputProtocol) Status;
-    set_cursor_position: fun(*SimpleTextOutputProtocol, usize, usize) Status;
-    enable_cursor:       fun(*SimpleTextOutputProtocol, u8) Status;
+    reset:               TextOutputReset;
+    output_string:       TextOutputOutputString;
+    test_string:         TextOutputTestString;
+    query_mode:          TextOutputQueryMode;
+    set_mode:            TextOutputSetMode;
+    set_attribute:       TextOutputSetAttribute;
+    clear_screen:        TextOutputClearScreen;
+    set_cursor_position: TextOutputSetCursorPosition;
+    enable_cursor:       TextOutputEnableCursor;
     mode:                *SimpleTextOutputMode;
 }
 ```
@@ -211,79 +367,461 @@ pub rec MemoryDescriptor {
 EFI_MEMORY_DESCRIPTOR. a memory map's descriptors are DescriptorSize bytes apart, which may
 exceed this record's size
 
+### RuntimeGetTime
+
+```mach
+#[convention("platform")]
+pub def RuntimeGetTime:                   fun(*Time, *TimeCapabilities) Status
+```
+
+the services of RuntimeServices, called by the firmware's convention, the platform's
+
+### RuntimeSetTime
+
+```mach
+#[convention("platform")]
+pub def RuntimeSetTime:                   fun(*Time) Status
+```
+
+### RuntimeGetWakeupTime
+
+```mach
+#[convention("platform")]
+pub def RuntimeGetWakeupTime:             fun(*u8, *u8, *Time) Status
+```
+
+### RuntimeSetWakeupTime
+
+```mach
+#[convention("platform")]
+pub def RuntimeSetWakeupTime:             fun(u8, *Time) Status
+```
+
+### RuntimeSetVirtualAddressMap
+
+```mach
+#[convention("platform")]
+pub def RuntimeSetVirtualAddressMap:      fun(usize, usize, u32, *MemoryDescriptor) Status
+```
+
+### RuntimeConvertPointer
+
+```mach
+#[convention("platform")]
+pub def RuntimeConvertPointer:            fun(usize, *ptr) Status
+```
+
+### RuntimeGetVariable
+
+```mach
+#[convention("platform")]
+pub def RuntimeGetVariable:               fun(*u16, *Guid, *u32, *usize, ptr) Status
+```
+
+### RuntimeGetNextVariableName
+
+```mach
+#[convention("platform")]
+pub def RuntimeGetNextVariableName:       fun(*usize, *u16, *Guid) Status
+```
+
+### RuntimeSetVariable
+
+```mach
+#[convention("platform")]
+pub def RuntimeSetVariable:               fun(*u16, *Guid, u32, usize, ptr) Status
+```
+
+### RuntimeGetNextHighMonotonicCount
+
+```mach
+#[convention("platform")]
+pub def RuntimeGetNextHighMonotonicCount: fun(*u32) Status
+```
+
+### RuntimeResetSystem
+
+```mach
+#[convention("platform")]
+pub def RuntimeResetSystem:               fun(u32, Status, usize, ptr)
+```
+
+### RuntimeUpdateCapsule
+
+```mach
+#[convention("platform")]
+pub def RuntimeUpdateCapsule:             fun(*ptr, usize, u64) Status
+```
+
+### RuntimeQueryCapsuleCapabilities
+
+```mach
+#[convention("platform")]
+pub def RuntimeQueryCapsuleCapabilities:  fun(*ptr, usize, *u64, *u32) Status
+```
+
+### RuntimeQueryVariableInfo
+
+```mach
+#[convention("platform")]
+pub def RuntimeQueryVariableInfo:         fun(u32, *u64, *u64, *u64) Status
+```
+
 ### RuntimeServices
 
 ```mach
 pub rec RuntimeServices {
     hdr:                           TableHeader;
-    get_time:                      fun(*Time, *TimeCapabilities) Status;
-    set_time:                      fun(*Time) Status;
-    get_wakeup_time:               fun(*u8, *u8, *Time) Status;
-    set_wakeup_time:               fun(u8, *Time) Status;
-    set_virtual_address_map:       fun(usize, usize, u32, *MemoryDescriptor) Status;
-    convert_pointer:               fun(usize, *ptr) Status;
-    get_variable:                  fun(*u16, *Guid, *u32, *usize, ptr) Status;
-    get_next_variable_name:        fun(*usize, *u16, *Guid) Status;
-    set_variable:                  fun(*u16, *Guid, u32, usize, ptr) Status;
-    get_next_high_monotonic_count: fun(*u32) Status;
-    reset_system:                  fun(u32, Status, usize, ptr);
-    update_capsule:                fun(*ptr, usize, u64) Status;
-    query_capsule_capabilities:    fun(*ptr, usize, *u64, *u32) Status;
-    query_variable_info:           fun(u32, *u64, *u64, *u64) Status;
+    get_time:                      RuntimeGetTime;
+    set_time:                      RuntimeSetTime;
+    get_wakeup_time:               RuntimeGetWakeupTime;
+    set_wakeup_time:               RuntimeSetWakeupTime;
+    set_virtual_address_map:       RuntimeSetVirtualAddressMap;
+    convert_pointer:               RuntimeConvertPointer;
+    get_variable:                  RuntimeGetVariable;
+    get_next_variable_name:        RuntimeGetNextVariableName;
+    set_variable:                  RuntimeSetVariable;
+    get_next_high_monotonic_count: RuntimeGetNextHighMonotonicCount;
+    reset_system:                  RuntimeResetSystem;
+    update_capsule:                RuntimeUpdateCapsule;
+    query_capsule_capabilities:    RuntimeQueryCapsuleCapabilities;
+    query_variable_info:           RuntimeQueryVariableInfo;
 }
 ```
 
 EFI_RUNTIME_SERVICES
+
+### BootRaiseTpl
+
+```mach
+#[convention("platform")]
+pub def BootRaiseTpl:                   fun(u64) u64
+```
+
+the services of BootServices, called by the firmware's convention, the platform's
+
+### BootRestoreTpl
+
+```mach
+#[convention("platform")]
+pub def BootRestoreTpl:                 fun(u64)
+```
+
+### BootAllocatePages
+
+```mach
+#[convention("platform")]
+pub def BootAllocatePages:              fun(u32, u32, usize, *u64) Status
+```
+
+### BootFreePages
+
+```mach
+#[convention("platform")]
+pub def BootFreePages:                  fun(u64, usize) Status
+```
+
+### BootGetMemoryMap
+
+```mach
+#[convention("platform")]
+pub def BootGetMemoryMap:               fun(*usize, *MemoryDescriptor, *usize, *usize, *u32) Status
+```
+
+### BootAllocatePool
+
+```mach
+#[convention("platform")]
+pub def BootAllocatePool:               fun(u32, usize, *ptr) Status
+```
+
+### BootFreePool
+
+```mach
+#[convention("platform")]
+pub def BootFreePool:                   fun(ptr) Status
+```
+
+### BootCreateEvent
+
+```mach
+#[convention("platform")]
+pub def BootCreateEvent:                fun(u32, u64, EventNotify, ptr, *ptr) Status
+```
+
+### BootSetTimer
+
+```mach
+#[convention("platform")]
+pub def BootSetTimer:                   fun(ptr, u32, u64) Status
+```
+
+### BootWaitForEvent
+
+```mach
+#[convention("platform")]
+pub def BootWaitForEvent:               fun(usize, *ptr, *usize) Status
+```
+
+### BootSignalEvent
+
+```mach
+#[convention("platform")]
+pub def BootSignalEvent:                fun(ptr) Status
+```
+
+### BootCloseEvent
+
+```mach
+#[convention("platform")]
+pub def BootCloseEvent:                 fun(ptr) Status
+```
+
+### BootCheckEvent
+
+```mach
+#[convention("platform")]
+pub def BootCheckEvent:                 fun(ptr) Status
+```
+
+### BootInstallProtocolInterface
+
+```mach
+#[convention("platform")]
+pub def BootInstallProtocolInterface:   fun(*ptr, *Guid, u32, ptr) Status
+```
+
+### BootReinstallProtocolInterface
+
+```mach
+#[convention("platform")]
+pub def BootReinstallProtocolInterface: fun(ptr, *Guid, ptr, ptr) Status
+```
+
+### BootUninstallProtocolInterface
+
+```mach
+#[convention("platform")]
+pub def BootUninstallProtocolInterface: fun(ptr, *Guid, ptr) Status
+```
+
+### BootHandleProtocol
+
+```mach
+#[convention("platform")]
+pub def BootHandleProtocol:             fun(ptr, *Guid, *ptr) Status
+```
+
+### BootRegisterProtocolNotify
+
+```mach
+#[convention("platform")]
+pub def BootRegisterProtocolNotify:     fun(*Guid, ptr, *ptr) Status
+```
+
+### BootLocateHandle
+
+```mach
+#[convention("platform")]
+pub def BootLocateHandle:               fun(u32, *Guid, ptr, *usize, *ptr) Status
+```
+
+### BootLocateDevicePath
+
+```mach
+#[convention("platform")]
+pub def BootLocateDevicePath:           fun(*Guid, *ptr, *ptr) Status
+```
+
+### BootInstallConfigurationTable
+
+```mach
+#[convention("platform")]
+pub def BootInstallConfigurationTable:  fun(*Guid, ptr) Status
+```
+
+### BootLoadImage
+
+```mach
+#[convention("platform")]
+pub def BootLoadImage:                  fun(u8, ptr, ptr, ptr, usize, *ptr) Status
+```
+
+### BootStartImage
+
+```mach
+#[convention("platform")]
+pub def BootStartImage:                 fun(ptr, *usize, **u16) Status
+```
+
+### BootExit
+
+```mach
+#[convention("platform")]
+pub def BootExit:                       fun(ptr, Status, usize, *u16) Status
+```
+
+### BootUnloadImage
+
+```mach
+#[convention("platform")]
+pub def BootUnloadImage:                fun(ptr) Status
+```
+
+### BootExitBootServices
+
+```mach
+#[convention("platform")]
+pub def BootExitBootServices:           fun(ptr, usize) Status
+```
+
+### BootGetNextMonotonicCount
+
+```mach
+#[convention("platform")]
+pub def BootGetNextMonotonicCount:      fun(*u64) Status
+```
+
+### BootStall
+
+```mach
+#[convention("platform")]
+pub def BootStall:                      fun(usize) Status
+```
+
+### BootSetWatchdogTimer
+
+```mach
+#[convention("platform")]
+pub def BootSetWatchdogTimer:           fun(usize, u64, usize, *u16) Status
+```
+
+### BootConnectController
+
+```mach
+#[convention("platform")]
+pub def BootConnectController:          fun(ptr, *ptr, ptr, u8) Status
+```
+
+### BootDisconnectController
+
+```mach
+#[convention("platform")]
+pub def BootDisconnectController:       fun(ptr, ptr, ptr) Status
+```
+
+### BootOpenProtocol
+
+```mach
+#[convention("platform")]
+pub def BootOpenProtocol:               fun(ptr, *Guid, *ptr, ptr, ptr, u32) Status
+```
+
+### BootCloseProtocol
+
+```mach
+#[convention("platform")]
+pub def BootCloseProtocol:              fun(ptr, *Guid, ptr, ptr) Status
+```
+
+### BootOpenProtocolInformation
+
+```mach
+#[convention("platform")]
+pub def BootOpenProtocolInformation:    fun(ptr, *Guid, *ptr, *usize) Status
+```
+
+### BootProtocolsPerHandle
+
+```mach
+#[convention("platform")]
+pub def BootProtocolsPerHandle:         fun(ptr, ***Guid, *usize) Status
+```
+
+### BootLocateHandleBuffer
+
+```mach
+#[convention("platform")]
+pub def BootLocateHandleBuffer:         fun(u32, *Guid, ptr, *usize, **ptr) Status
+```
+
+### BootLocateProtocol
+
+```mach
+#[convention("platform")]
+pub def BootLocateProtocol:             fun(*Guid, ptr, *ptr) Status
+```
+
+### BootCopyMem
+
+```mach
+#[convention("platform")]
+pub def BootCopyMem:                    fun(ptr, ptr, usize)
+```
+
+### BootSetMem
+
+```mach
+#[convention("platform")]
+pub def BootSetMem:                     fun(ptr, usize, u8)
+```
+
+### BootCreateEventEx
+
+```mach
+#[convention("platform")]
+pub def BootCreateEventEx:              fun(u32, u64, EventNotify, ptr, *Guid, *ptr) Status
+```
 
 ### BootServices
 
 ```mach
 pub rec BootServices {
     hdr:                                    TableHeader;
-    raise_tpl:                              fun(u64) u64;
-    restore_tpl:                            fun(u64);
-    allocate_pages:                         fun(u32, u32, usize, *u64) Status;
-    free_pages:                             fun(u64, usize) Status;
-    get_memory_map:                         fun(*usize, *MemoryDescriptor, *usize, *usize, *u32) Status;
-    allocate_pool:                          fun(u32, usize, *ptr) Status;
-    free_pool:                              fun(ptr) Status;
-    create_event:                           fun(u32, u64, fun(ptr, ptr), ptr, *ptr) Status;
-    set_timer:                              fun(ptr, u32, u64) Status;
-    wait_for_event:                         fun(usize, *ptr, *usize) Status;
-    signal_event:                           fun(ptr) Status;
-    close_event:                            fun(ptr) Status;
-    check_event:                            fun(ptr) Status;
-    install_protocol_interface:             fun(*ptr, *Guid, u32, ptr) Status;
-    reinstall_protocol_interface:           fun(ptr, *Guid, ptr, ptr) Status;
-    uninstall_protocol_interface:           fun(ptr, *Guid, ptr) Status;
-    handle_protocol:                        fun(ptr, *Guid, *ptr) Status;
+    raise_tpl:                              BootRaiseTpl;
+    restore_tpl:                            BootRestoreTpl;
+    allocate_pages:                         BootAllocatePages;
+    free_pages:                             BootFreePages;
+    get_memory_map:                         BootGetMemoryMap;
+    allocate_pool:                          BootAllocatePool;
+    free_pool:                              BootFreePool;
+    create_event:                           BootCreateEvent;
+    set_timer:                              BootSetTimer;
+    wait_for_event:                         BootWaitForEvent;
+    signal_event:                           BootSignalEvent;
+    close_event:                            BootCloseEvent;
+    check_event:                            BootCheckEvent;
+    install_protocol_interface:             BootInstallProtocolInterface;
+    reinstall_protocol_interface:           BootReinstallProtocolInterface;
+    uninstall_protocol_interface:           BootUninstallProtocolInterface;
+    handle_protocol:                        BootHandleProtocol;
     reserved:                               ptr;
-    register_protocol_notify:               fun(*Guid, ptr, *ptr) Status;
-    locate_handle:                          fun(u32, *Guid, ptr, *usize, *ptr) Status;
-    locate_device_path:                     fun(*Guid, *ptr, *ptr) Status;
-    install_configuration_table:            fun(*Guid, ptr) Status;
-    load_image:                             fun(u8, ptr, ptr, ptr, usize, *ptr) Status;
-    start_image:                            fun(ptr, *usize, **u16) Status;
-    exit:                                   fun(ptr, Status, usize, *u16) Status;
-    unload_image:                           fun(ptr) Status;
-    exit_boot_services:                     fun(ptr, usize) Status;
-    get_next_monotonic_count:               fun(*u64) Status;
-    stall:                                  fun(usize) Status;
-    set_watchdog_timer:                     fun(usize, u64, usize, *u16) Status;
-    connect_controller:                     fun(ptr, *ptr, ptr, u8) Status;
-    disconnect_controller:                  fun(ptr, ptr, ptr) Status;
-    open_protocol:                          fun(ptr, *Guid, *ptr, ptr, ptr, u32) Status;
-    close_protocol:                         fun(ptr, *Guid, ptr, ptr) Status;
-    open_protocol_information:              fun(ptr, *Guid, *ptr, *usize) Status;
-    protocols_per_handle:                   fun(ptr, ***Guid, *usize) Status;
-    locate_handle_buffer:                   fun(u32, *Guid, ptr, *usize, **ptr) Status;
-    locate_protocol:                        fun(*Guid, ptr, *ptr) Status;
+    register_protocol_notify:               BootRegisterProtocolNotify;
+    locate_handle:                          BootLocateHandle;
+    locate_device_path:                     BootLocateDevicePath;
+    install_configuration_table:            BootInstallConfigurationTable;
+    load_image:                             BootLoadImage;
+    start_image:                            BootStartImage;
+    exit:                                   BootExit;
+    unload_image:                           BootUnloadImage;
+    exit_boot_services:                     BootExitBootServices;
+    get_next_monotonic_count:               BootGetNextMonotonicCount;
+    stall:                                  BootStall;
+    set_watchdog_timer:                     BootSetWatchdogTimer;
+    connect_controller:                     BootConnectController;
+    disconnect_controller:                  BootDisconnectController;
+    open_protocol:                          BootOpenProtocol;
+    close_protocol:                         BootCloseProtocol;
+    open_protocol_information:              BootOpenProtocolInformation;
+    protocols_per_handle:                   BootProtocolsPerHandle;
+    locate_handle_buffer:                   BootLocateHandleBuffer;
+    locate_protocol:                        BootLocateProtocol;
     install_multiple_protocol_interfaces:   ptr;
     uninstall_multiple_protocol_interfaces: ptr;
-    calculate_crc32:                        fun(ptr, usize, *u32) Status;
-    copy_mem:                               fun(ptr, ptr, usize);
-    set_mem:                                fun(ptr, usize, u8);
-    create_event_ex:                        fun(u32, u64, fun(ptr, ptr), ptr, *Guid, *ptr) Status;
+    calculate_crc32:                        BootCalculateCrc32;
+    copy_mem:                               BootCopyMem;
+    set_mem:                                BootSetMem;
+    create_event_ex:                        BootCreateEventEx;
 }
 ```
 

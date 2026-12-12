@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.10.0] - 2026-12-12
+
+### Added
+
+- `std.sync.thread.arm_exit(f, arg)` runs a routine once as the calling thread ends, on every host. A thread std started runs it itself after its `at_exit` routines, the main thread needs none, and any other thread asks the OS layer. `std.sync.thread.capture_main` and `locals_ready` record and report that the runtime's thread setup ran (#1233).
+- The OS contract gains `thread_exit_arm` and its `ExitRoutine` type. darwin uses a pthread key destructor, windows a fiber-local callback, linux with no loader returns `ENOTSUP`, and loader-hosted linux asks a fourth backend symbol, `std_thread_backend_arm`. It is optional: its weak default returns `ENOTSUP`, so an existing backend keeps working unchanged and its foreign threads take the heap's lock (#1233).
+
+### Changed
+
+- `std.allocator.heap` gives each thread class spans of its own. An allocate or free on a span the thread holds takes no lock and no atomic read-modify-write, and a free into another thread's span is a lock-free push onto that span's remote list. A thread's spans go back as it ends through `arm_exit`. binary_trees falls from 444M to 246M instructions per call on linux-x86_64. The `Heap` record's internal fields changed with it, and its statistics are read through `live_bytes`, `live_blocks`, `allocated_blocks` and the other accessors as before. `thread.at_exit`, `any_started` and `runs_at_exit` are kept, though the heap no longer uses them (#1233).
+- `std.format` renders an integer up to 64 bits by a constant radix without widening to u128, pads in the digit buffer, and stages a format's output so a line is one write to its writer. A write failure still reports the exact persisted prefix. mach-bench's text_format falls from 104.5M to 64.8M instructions per call (#1234).
+- `str_equals` and `str_compare` compare a word at a time, never reading past a page that holds the string's bytes. Results are unchanged (#1235).
+- `Map` and `Set` with `str` keys keep each slot's full hash, so a lookup compares hashes before keys and growth does not rehash. This costs 8 bytes a slot for pointer keys only (#1235).
+- **`hash_str` values changed.** It now hashes a string in one pass a word at a time. As a result, **the iteration order of every `Map[str]` and `Set[str]` changes** when a consumer moves its std pin to this release. Output that depends on that order, goldens included, will move. The hash is documented as unstable across std versions, so this is not a breaking change, but code that relies on the order should sort its keys (#1235).
+
 ## [10.9.1] - 2026-12-11
 
 ### Fixed
