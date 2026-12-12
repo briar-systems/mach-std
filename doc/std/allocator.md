@@ -100,6 +100,7 @@ whether memory given back to a is available to a later allocation from it
 ### allocate_raw
 
 ```mach
+#[inline("always")]
 pub fun allocate_raw(a: *Allocator, size: usize, align: usize) res[ptr, Error]
 ```
 
@@ -132,6 +133,7 @@ reallocate an allocation in-place if possible, otherwise may return a new pointe
 ### deallocate_raw
 
 ```mach
+#[inline("always")]
 pub fun deallocate_raw(a: *Allocator, p: ptr, size: usize, align: usize) err[Error]
 ```
 

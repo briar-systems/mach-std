@@ -49,6 +49,7 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`config_default`](#config_default) | initialize a thread configuration with portable defaults |
 | [`at_exit`](#at_exit) | register a routine every thread std starts runs once its entry has returned and its context was destroyed, after the routines registered before it, for a module that keeps per-thread state to give it back |
 | [`any_started`](#any_started) | whether std has started a thread in this process, without reading a thread-local |
+| [`alone`](#alone) | whether the calling thread is the only one in the process, which std can tell only where it creates every thread: a linux image no loader started, where no C runtime is present to start one, before std has been asked for a thread |
 | [`runs_at_exit`](#runs_at_exit) | whether the calling thread runs the routines at_exit registers when it ends, which only a thread std started does |
 | [`spawn_with_config`](#spawn_with_config) | spawn with borrowed caller context and explicit configuration |
 | [`spawn_owned_with_config`](#spawn_owned_with_config) | spawn with owned caller context and explicit configuration |
@@ -252,6 +253,20 @@ until it holds, no thread std started exists, so per-thread state std keeps
 for its own threads has nothing to find. a program that never spawns, or
 whose spawns all failed, reads no thread-local in std, which is what lets one
 that replaced the runtime's mach_thread_setup allocate, print and exit
+
+### alone
+
+```mach
+#[inline("always")]
+pub fun alone() bool
+```
+
+whether the calling thread is the only one in the process, which std can tell
+only where it creates every thread: a linux image no loader started, where
+no C runtime is present to start one, before std has been asked for a thread.
+everywhere else a thread std did not start may run beside the caller, so it is
+false there. once false it stays false, and only the thread it held for can
+make it false, so a caller that read true stays alone until it spawns
 
 ### runs_at_exit
 

@@ -18,7 +18,9 @@ instead of returning them. the core never assumes memory can come back.
 
 a Heap is safe to share between threads: one lock covers the core. a heap
 one thread owns, as one per unit of work, takes the allocator `allocator_owned`
-wires, which takes no lock.
+wires, which takes no lock. while the caller is the only thread of the process
+(thread.alone), the allocator `allocator` wires takes no lock either, since
+nothing can run beside it until it spawns.
 
 a thread std started keeps a cache of small blocks for each heap it uses
 through the allocator `allocator` wires, up to BOUND heaps at once, so most of
@@ -26,8 +28,8 @@ its requests and releases there take no lock: a class it has no block of is
 refilled with a batch under one lock, and a class it holds too many of gives a
 batch back. the cache goes back to its heap when the thread ends
 (thread.at_exit), when the thread binds more heaps than it keeps caches for,
-and when the heap is torn down. a thread std did not start takes the lock
-every time, since nothing would give its cache back when it ends, and until
+and when the heap is torn down. any other thread std did not start takes the
+lock every time, since nothing would give its cache back when it ends, and until
 std has started a thread (thread.any_started) no request reads the thread's
 bindings at all, so a process that never spawns touches no thread-local. a block a
 cache holds counts as live, and a release is checked against its span as it
@@ -212,13 +214,14 @@ pub rec Heap {
     held:   usize;
     budget: usize;
 
-    live:   usize;
     mapped: usize;
     peak:   usize;
-    blocks: usize;
 
-    total_blocks: usize;
-    total_bytes:  usize;
+    taken: [33]usize;
+    given: [33]usize;
+
+    large_live:  usize;
+    large_total: usize;
 
     idx_small: [64]u8;
     idx_mid:   [64]u8;
@@ -250,12 +253,12 @@ initialized once and then shared; every field below is under `lock`.
 | `huge` | `*Span` | live spans holding one block aligned at or past SPAN_ALIGN |
 | `held` | `usize` | bytes in `spans` and `cache` |
 | `budget` | `usize` | byte ceiling for `held` before a span is handed back to the source |
-| `live` | `usize` | bytes in live blocks, counted as class size or payload capacity |
 | `mapped` | `usize` | bytes of the spans obtained from the source and not yet released, each counted at the size the heap uses |
 | `peak` | `usize` | high water mark of `mapped` |
-| `blocks` | `usize` | live block count |
-| `total_blocks` | `usize` | blocks handed out over the heap's life, never decremented |
-| `total_bytes` | `usize` | bytes charged for them, counted as `live` counts and never decremented |
+| `taken` | `[33]usize` | per class, then CLASS_LARGE, blocks handed out over the heap's life |
+| `given` | `[33]usize` | per class, then CLASS_LARGE, blocks returned, so a class's live blocks are its taken less its given and a block costs one count each way |
+| `large_live` | `usize` | payload bytes of live blocks that own their span |
+| `large_total` | `usize` | payload bytes of every block that owned its span, never decremented |
 | `idx_small` | `[64]u8` | class index for each 16 byte step of a size up to 1024 |
 | `idx_mid` | `[64]u8` | class index for each 128 byte step of a size up to MAX_SMALL |
 | `id` | `usize` | the heap's identity, never shared with another heap of the process |
