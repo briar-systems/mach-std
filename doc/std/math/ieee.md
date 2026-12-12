@@ -12,6 +12,10 @@ its bit pattern in the low end of a u128, wide enough for any row up to
 binary128. everything rounding and the subnormal range need is derived from
 the three fields here.
 
+rows within binary64's precision and range convert first by unrounded scaling
+(std.math.ieee.scale), which decides nearly every input with a few 64-bit
+multiplies, and fall back to the exact conversions for the rest.
+
 the exact conversions hold their intermediates in std.math.bignum.nat numbers
 over storage the caller sizes from the row: bignum_limbs gives the limbs one
 number of a row needs and max_sig_digits the digits a row can decide, so each

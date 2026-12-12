@@ -384,6 +384,10 @@ both radices round to nearest, ties to even, at the format's own precision,
 into the subnormal range and to inf. a sign before `nan` is ignored. a decimal
 parse never reads hex: `0x1p3` is the decimal 0 followed by a stray `x`.
 
+a decimal literal of a row std.math.ieee.scale covers is decided from its
+first 19 significant digits by unrounded scaling, and only a literal whose
+dropped digits could change the result is parsed exactly in work.
+
 | Parameter | |
 | :--- | :--- |
 | `f` | the format to round into |

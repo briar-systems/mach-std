@@ -16,4 +16,5 @@ The directory's root module is [`std.math`](../math.md).
 | Directory | |
 | :--- | :--- |
 | [`bignum/`](bignum/README.md) | fixed-capacity big integer |
+| [`ieee/`](ieee/README.md) | ieee 754 binary interchange formats as data |
 

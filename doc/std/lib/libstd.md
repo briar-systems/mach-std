@@ -56,6 +56,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `bignum` | `module` | [`std.math.bignum`](../math/bignum.md) | fixed-capacity big integer |
 | `nat` | `module` | [`std.math.bignum.nat`](../math/bignum/nat.md) | unsigned big integer over caller storage |
 | `ieee` | `module` | [`std.math.ieee`](../math/ieee.md) | ieee 754 binary interchange formats as data |
+| `scale` | `module` | [`std.math.ieee.scale`](../math/ieee/scale.md) | fast correctly rounded float conversions by unrounded scaling |
 | `select` | `module` | [`std.simd.select`](../simd/select.md) | lane-wise select / blend over the seeded 128-bit vector types |
 | `reduce` | `module` | [`std.simd.reduce`](../simd/reduce.md) | horizontal reductions over the seeded 128-bit vector types |
 | `shuffle` | `module` | [`std.simd.shuffle`](../simd/shuffle.md) | lane shuffles and broadcast over the seeded 128-bit vector types |
