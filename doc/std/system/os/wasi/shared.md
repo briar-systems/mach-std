@@ -19,6 +19,8 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | [`error_message`](#error_message) | the native text for a negative code |
 | [`grow`](#grow) | grow pages in place, since linear memory never moves a byte |
 | [`deallocate`](#deallocate) | keep pages for the next allocate, merged with their neighbours |
+| [`reserve`](#reserve) | linear memory has no reservation, so the whole range is taken zero filled now and commit has nothing left to do |
+| [`commit`](#commit) | every page reserve returned is already usable |
 | [`map_alignment`](#map_alignment) | the alignment map_file requires of an offset, the wasm page size |
 | [`map_secret`](#map_secret) | storage for span bytes between two pages, which cannot be guarded or locked here |
 | [`protect`](#protect) | linear memory has one protection, every page readable and writable |
@@ -156,6 +158,32 @@ keep pages for the next allocate, merged with their neighbours
 | `p` | the pages, on a page boundary |
 | `size` | their size in bytes |
 | **returns** | 0, or EINVAL for an address off a page |
+
+### reserve
+
+```mach
+pub fun reserve(size: usize) ptr
+```
+
+linear memory has no reservation, so the whole range is taken zero filled
+now and commit has nothing left to do
+
+| Parameter | |
+| :--- | :--- |
+| `size` | bytes wanted |
+| **returns** | the pages, released with deallocate, or nil when memory is exhausted |
+
+### commit
+
+```mach
+pub fun commit(p: ptr, size: usize) i64
+```
+
+every page reserve returned is already usable
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | always 0 |
 
 ### map_alignment
 

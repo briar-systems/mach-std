@@ -100,6 +100,8 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `syscall6` | `fun` | [`std.system.os.linux.shared.syscall6`](linux/shared.md#syscall6) | execute a syscall with 6 arguments |
 | `allocate` | `fun` | [`std.system.os.linux.shared.allocate`](linux/shared.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.linux.shared.deallocate`](linux/shared.md#deallocate) | free memory via munmap |
+| `reserve` | `fun` | [`std.system.os.linux.shared.reserve`](linux/shared.md#reserve) | reserve address space with no access and no commit charge, for commit to make usable a piece at a time |
+| `commit` | `fun` | [`std.system.os.linux.shared.commit`](linux/shared.md#commit) | make reserved pages readable and writable via mprotect, charged on commit |
 | `reallocate` | `fun` | [`std.system.os.linux.shared.reallocate`](linux/shared.md#reallocate) | resize a memory region via mremap |
 | `grow` | `fun` | [`std.system.os.linux.shared.grow`](linux/shared.md#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
 | `heap_region_base` | `fun` | [`std.system.os.linux.shared.heap_region_base`](linux/shared.md#heap_region_base) | query the current program break via brk(0) |

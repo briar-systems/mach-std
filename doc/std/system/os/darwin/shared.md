@@ -27,6 +27,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`allocate`](#allocate) | map anonymous read-write memory |
 | [`deallocate`](#deallocate) | unmap memory allocate mapped |
 | [`grow`](#grow) | grow a mapping in place by mapping the free range past it, never moved |
+| [`reserve`](#reserve) | reserve address space with no access, for commit to make usable a piece at a time |
+| [`commit`](#commit) | make reserved pages readable and writable via mprotect |
 | [`map_secret`](#map_secret) | map storage for secret-welded data: span locked bytes between two inaccessible guard pages, page aligned and zero-filled |
 | [`reallocate`](#reallocate) | darwin has no mremap, allocate new, copy, free old |
 | [`page_size`](#page_size) | the size of a page, 16 KiB on apple silicon |
@@ -446,6 +448,33 @@ grow a mapping in place by mapping the free range past it, never moved
 | `new_size` | the size wanted, whole pages and larger than size |
 | `align` | the alignment a moved start would keep, unused |
 | **returns** | p when grown, or nil with the mapping untouched |
+
+### reserve
+
+```mach
+pub fun reserve(size: usize) ptr
+```
+
+reserve address space with no access, for commit to make usable a piece at a time
+
+| Parameter | |
+| :--- | :--- |
+| `size` | bytes to reserve |
+| **returns** | the page-aligned reservation, released with deallocate, or nil when size is 0 or mmap fails |
+
+### commit
+
+```mach
+pub fun commit(p: ptr, size: usize) i64
+```
+
+make reserved pages readable and writable via mprotect
+
+| Parameter | |
+| :--- | :--- |
+| `p` | page-aligned start inside a reservation |
+| `size` | bytes to commit |
+| **returns** | 0 on success, or negative errno |
 
 ### map_secret
 

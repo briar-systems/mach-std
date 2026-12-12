@@ -32,6 +32,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`allocate`](#allocate) | allocate anonymous read-write memory via mmap |
 | [`deallocate`](#deallocate) | free memory via munmap |
 | [`grow`](#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
+| [`reserve`](#reserve) | reserve address space with no access and no commit charge, for commit to make usable a piece at a time |
+| [`commit`](#commit) | make reserved pages readable and writable via mprotect, charged on commit |
 | [`map_secret`](#map_secret) | map storage for secret-welded data: span locked, dump-excluded bytes between two inaccessible guard pages, page aligned and zero-filled |
 | [`thread_stack_allocate`](#thread_stack_allocate) | allocate a thread stack mapping with a guard below it |
 | [`thread_stack_size`](#thread_stack_size) | the whole mapping thread_stack_allocate makes for reserve, guard included |
@@ -599,6 +601,34 @@ grow a mapping without a copy, in place or moved to a start aligned to align
 | `new_size` | the size wanted, whole pages and larger than size |
 | `align` | the alignment a moved start keeps, a power of two of at least a page |
 | **returns** | the mapping's start, p when grown in place, or nil with it untouched |
+
+### reserve
+
+```mach
+pub fun reserve(size: usize) ptr
+```
+
+reserve address space with no access and no commit charge, for commit to
+make usable a piece at a time
+
+| Parameter | |
+| :--- | :--- |
+| `size` | bytes to reserve; if 0, returns nil |
+| **returns** | the page-aligned reservation, released with deallocate, or nil on failure |
+
+### commit
+
+```mach
+pub fun commit(p: ptr, size: usize) i64
+```
+
+make reserved pages readable and writable via mprotect, charged on commit
+
+| Parameter | |
+| :--- | :--- |
+| `p` | page-aligned start inside a reservation |
+| `size` | bytes to commit |
+| **returns** | 0 on success, or negative errno |
 
 ### map_secret
 

@@ -44,7 +44,9 @@ A target that claims a group exports every member listed here. `std.system.os` f
 
 ### pages (`HAS_PAGES`)
 
-`ADVISE_DONT_NEED`, `ADVISE_NORMAL`, `ADVISE_RANDOM`, `ADVISE_SEQUENTIAL`, `ADVISE_WILL_NEED`, `PROT_EXEC`, `PROT_NONE`, `PROT_READ`, `PROT_WRITE`, `SECRET_ALIGN`, `SECRET_LOCKS`, `SecretStatus`, `advise`, `allocate`, `allocate_secret`, `allocate_secret_typed`, `deallocate`, `free_secret`, `free_secret_typed`, `grow`, `heap_region_base`, `heap_region_extend`, `lock`, `page_size`, `protect`, `reallocate`, `unlock`
+`ADVISE_DONT_NEED`, `ADVISE_NORMAL`, `ADVISE_RANDOM`, `ADVISE_SEQUENTIAL`, `ADVISE_WILL_NEED`, `PROT_EXEC`, `PROT_NONE`, `PROT_READ`, `PROT_WRITE`, `SECRET_ALIGN`, `SECRET_LOCKS`, `SecretStatus`, `advise`, `allocate`, `allocate_secret`, `allocate_secret_typed`, `commit`, `deallocate`, `free_secret`, `free_secret_typed`, `grow`, `heap_region_base`, `heap_region_extend`, `lock`, `page_size`, `protect`, `reallocate`, `reserve`, `unlock`
+
+`reserve(size) ptr` takes address space with no access and no commit charge, and `commit(p, size) i64` makes page-aligned pages inside it readable and writable, so a range can be reserved large and paid for as it is used. Nothing reserved ever moves, and `deallocate(p, size)` releases the whole reservation. linux maps `PROT_NONE` with `MAP_NORESERVE` and commits with `mprotect`, which charges the pages under strict overcommit. darwin maps `PROT_NONE` and commits with `mprotect`. windows reserves with `MEM_RESERVE` and commits with `MEM_COMMIT`. wasi cannot reserve linear memory, so `reserve` takes the whole range from `allocate` and `commit` does nothing. `std.allocator.stack` is the consumer.
 
 ### clock (`HAS_CLOCK`)
 

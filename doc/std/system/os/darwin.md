@@ -91,6 +91,8 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `EINTR_MAX_RETRIES` | `val` | [`std.system.os.darwin.shared.EINTR_MAX_RETRIES`](darwin/shared.md#constants) |  |
 | `allocate` | `fun` | [`std.system.os.darwin.shared.allocate`](darwin/shared.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.darwin.shared.deallocate`](darwin/shared.md#deallocate) | unmap memory allocate mapped |
+| `reserve` | `fun` | [`std.system.os.darwin.shared.reserve`](darwin/shared.md#reserve) | reserve address space with no access, for commit to make usable a piece at a time |
+| `commit` | `fun` | [`std.system.os.darwin.shared.commit`](darwin/shared.md#commit) | make reserved pages readable and writable via mprotect |
 | `reallocate` | `fun` | [`std.system.os.darwin.shared.reallocate`](darwin/shared.md#reallocate) | darwin has no mremap, allocate new, copy, free old |
 | `grow` | `fun` | [`std.system.os.darwin.shared.grow`](darwin/shared.md#grow) | grow a mapping in place by mapping the free range past it, never moved |
 | `heap_region_base` | `fun` | [`std.system.os.darwin.shared.heap_region_base`](darwin/shared.md#heap_region_base) | the current end of the simulated program break |
