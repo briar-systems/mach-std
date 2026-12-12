@@ -19,6 +19,10 @@ zero yields the sign mask, and the saturated lanes are chosen with the
 vector allows). overflow on add needs equal operand signs; on subtract,
 opposite signs; either way the result sign must differ from the minuend's.
 
+a `simd = "require"` build refuses the scalar expansion a target without a
+vector unit takes, so there these exist only where `std.simd.unit` says the
+lanes pack.
+
 Source: [`src/simd/saturate.mach`](../../../src/simd/saturate.mach)
 
 | Functions | |
@@ -38,6 +42,8 @@ Source: [`src/simd/saturate.mach`](../../../src/simd/saturate.mach)
 
 ### adds_u8x16
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun adds_u8x16(a: u8x16, b: u8x16) u8x16
 ```
@@ -51,6 +57,8 @@ saturating unsigned add of u8x16 lanes (clamps to 0xFF)
 | **returns** | lane-wise min(a + b, 0xFF) |
 
 ### subs_u8x16
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun subs_u8x16(a: u8x16, b: u8x16) u8x16
@@ -66,6 +74,8 @@ saturating unsigned subtract of u8x16 lanes (clamps to 0)
 
 ### adds_u16x8
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun adds_u16x8(a: u16x8, b: u16x8) u16x8
 ```
@@ -79,6 +89,8 @@ saturating unsigned add of u16x8 lanes (clamps to 0xFFFF)
 | **returns** | lane-wise min(a + b, 0xFFFF) |
 
 ### subs_u16x8
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun subs_u16x8(a: u16x8, b: u16x8) u16x8
@@ -94,6 +106,8 @@ saturating unsigned subtract of u16x8 lanes (clamps to 0)
 
 ### adds_i8x16
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun adds_i8x16(a: i8x16, b: i8x16) i8x16
 ```
@@ -107,6 +121,8 @@ saturating signed add of i8x16 lanes (clamps to [-128, 127])
 | **returns** | lane-wise clamp(a + b, -128, 127) |
 
 ### subs_i8x16
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun subs_i8x16(a: i8x16, b: i8x16) i8x16
@@ -122,6 +138,8 @@ saturating signed subtract of i8x16 lanes (clamps to [-128, 127])
 
 ### adds_i16x8
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun adds_i16x8(a: i16x8, b: i16x8) i16x8
 ```
@@ -135,6 +153,8 @@ saturating signed add of i16x8 lanes (clamps to [-32768, 32767])
 | **returns** | lane-wise clamp(a + b, -32768, 32767) |
 
 ### subs_i16x8
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun subs_i16x8(a: i16x8, b: i16x8) i16x8
