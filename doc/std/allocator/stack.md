@@ -23,7 +23,7 @@ freeing any other block reclaims nothing until a release.
 a scoped workload, each round's nodes freed by one release:
 
     var s: stack.Stack;
-    val err_init: err[allocator.Error] = stack.init(?s, 1073741824);
+    val err_init: err[allocator.Error] = stack.init(?s, 1024 * 1024 * 1024);
     if (sel err_init.err) { ret 1; }
     fin { stack.dnit(?s); }
     var round: usize = 0;
