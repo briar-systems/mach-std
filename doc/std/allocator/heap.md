@@ -83,13 +83,17 @@ how many bytes the pool may hold:
   heap.pool_source(?pooled, ?pool);
   heap.init(?h, ?pooled, 0);
 
-native_source is only on a target with the pages capability. init's budget bounds the retained empty spans. a heap
-over a source that cannot release keeps them past the budget, because there
-is nowhere else for them to go, and one whose release is refused is kept too,
-so dnit tries it again and reports the failure. allocator_source makes that choice once: over
-a backing that does not reclaim it leaves fn_release nil, so the heap keeps
-every span it obtained and reuses it, and mapped_bytes still counts them
-after dnit because the backing never took them back.
+native_source is only on a target with the pages capability.
+
+emptied spans are retained while the recent demand or the budget covers them
+
+a heap over a source that cannot release keeps every span it retires,
+because there is nowhere else for them to go, and one whose release is refused
+is kept too, so dnit tries it again and reports the failure. allocator_source
+makes that choice once: over a backing that does not reclaim it leaves
+fn_release nil, so the heap keeps every span it obtained and reuses it, and
+mapped_bytes still counts them after dnit because the backing never took them
+back.
 
 the span header, not the caller's arguments, decides a block's class. a size
 larger than the block's class is refused. releasing a pointer this heap never
@@ -118,6 +122,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | [`allocator`](#allocator) | wire up an Allocator backed by this Heap |
 | [`allocator_owned`](#allocator_owned) | wire up an Allocator backed by this Heap for one owner, taking no lock, so only one thread at a time may call it or anything else on the heap |
 | [`dnit`](#dnit) | release every span back to the source and zero the heap state |
+| [`trim`](#trim) | release retained spans past the budget and restart the demand from what is in use |
 | [`zallocate_raw`](#zallocate_raw) | allocate `size` bytes of zeroed memory at `align` |
 | [`live_bytes`](#live_bytes) | bytes in live blocks, counted as the class size or payload capacity charged for each one rather than the size requested |
 | [`mapped_bytes`](#mapped_bytes) | bytes of the spans obtained from the source and not yet returned, each counted at the size the heap asked for, never at a larger grant |
@@ -144,7 +149,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | `MAX_SMALL` | `usize` | `8192` | largest request served from a size class |
 | `SPAN_SIZE` | `usize` | `65536` | span size for size-class spans, and the address granularity of every span |
 | `SPAN_ALIGN` | `usize` | `65536` |  |
-| `DEFAULT_CACHE` | `usize` | `4194304` | default byte budget for retained empty spans |
+| `DEFAULT_CACHE` | `usize` | `4194304` | default bytes of retained spans a heap keeps whatever its recent demand |
 | `PAGE_FLOOR` | `usize` | `4096` | the granule a span's size rounds to on a target with no host page size |
 
 ## Types
@@ -214,8 +219,13 @@ pub rec Heap {
     large: *Span;
     huge:  *Span;
 
-    held:   usize;
-    budget: usize;
+    held:    usize;
+    cached:  usize;
+    classes: usize;
+    budget:  usize;
+    demand:  usize;
+    prior:   usize;
+    moved:   usize;
 
     mapped: usize;
     peak:   usize;
@@ -254,7 +264,12 @@ changing hands, spans no record holds and blocks that own their span.
 | `large` | `*Span` | live spans holding one block reachable by address masking |
 | `huge` | `*Span` | live spans holding one block aligned at or past SPAN_ALIGN |
 | `held` | `usize` | bytes in `spans` and `cache` |
-| `budget` | `usize` | byte ceiling for `held` before a span is handed back to the source |
+| `cached` | `usize` | bytes in `cache` |
+| `classes` | `usize` | bytes of class spans obtained and not yet released |
+| `budget` | `usize` | retained bytes kept whatever the recent demand |
+| `demand` | `usize` | high water of class span bytes in use this epoch |
+| `prior` | `usize` | `demand` of the epoch before |
+| `moved` | `usize` | span bytes of either kind handed out of the core this epoch |
 | `mapped` | `usize` | bytes of the spans obtained from the source and not yet released, each counted at the size the heap uses |
 | `peak` | `usize` | high water mark of `mapped` |
 | `taken` | `[32]usize` | per class, blocks handed out through records since given back |
@@ -346,7 +361,7 @@ whatever the source's ctx points at must outlive the heap.
 | :--- | :--- |
 | `h` | Heap to initialize |
 | `src` | span source the heap draws from |
-| `budget` | byte ceiling for retained empty spans, 0 for the default |
+| `budget` | retained bytes kept whatever the recent demand, 0 for the default |
 | **returns** | ok, or `invalid` for a nil heap, a nil source, or a source with no obtain callback |
 
 ### allocator
@@ -395,6 +410,18 @@ heap meanwhile.
 | :--- | :--- |
 | `h` | Heap to destroy |
 | **returns** | ok, or the first negative backend native code as `release` |
+
+### trim
+
+```mach
+pub fun trim(h: *Heap)
+```
+
+release retained spans past the budget and restart the demand from what is in use
+
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to trim |
 
 ### zallocate_raw
 
