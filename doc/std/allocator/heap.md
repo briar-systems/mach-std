@@ -91,16 +91,17 @@ an empty class span is given back to the source only while the heap is over
 two bounds at once: it maps more class spans than their recent demand, and
 retains more of them than init's budget. the demand is the high water of
 class span bytes in use over the current epoch and the one before, and an
-epoch ends once the heap has handed out as many class span bytes as that
-demand, and at least the budget. so class spans stay mapped up to the larger
-of the recent demand and what is in use plus the budget, and once the need
-falls the excess goes back at the second epoch of the smaller work. a span
-that held one large block is retained only while everything retained stays
-within the budget: it serves only a request near its size and its block
-fills it, so its mapping costs little beside its use, while keeping it idle
-adds all of it to the program's resident memory. a program that stops
-allocating starts no epoch, so it calls trim to give back what the policy
-still keeps.
+epoch ends once the heap has handed out as many span bytes, class or large,
+as that demand, and at least the budget. so class spans stay mapped up to the
+larger of the recent demand and what is in use plus the budget, and once the
+need falls the excess goes back at the second epoch of the smaller work.
+
+a span that held one large block is retained only when everything retained
+is within the budget as it retires. it serves only a request near its size
+and its block fills it, so its mapping costs little beside its use, while
+keeping it idle adds all of it to the program's resident memory. a program
+that stops allocating starts no epoch, so it calls trim to give back what the
+policy still keeps.
 
 a heap over a source that cannot release keeps its spans past both bounds,
 because there is nowhere else for them to go, and one whose release is refused
@@ -281,10 +282,10 @@ changing hands, spans no record holds and blocks that own their span.
 | `held` | `usize` | bytes in `spans` and `cache` |
 | `cached` | `usize` | bytes in `cache` |
 | `classes` | `usize` | bytes of class spans obtained and not yet released |
-| `budget` | `usize` | bytes of empty class spans kept whatever the recent demand, and the most `held` may be with `cache` holding any |
+| `budget` | `usize` | bytes of empty class spans kept whatever the recent demand, and the most `held` may be once a large span is retired |
 | `demand` | `usize` | high water of class span bytes in use this epoch |
 | `prior` | `usize` | `demand` of the epoch before |
-| `moved` | `usize` | class span bytes handed out of the core this epoch |
+| `moved` | `usize` | span bytes of either kind handed out of the core this epoch |
 | `mapped` | `usize` | bytes of the spans obtained from the source and not yet released, each counted at the size the heap uses |
 | `peak` | `usize` | high water mark of `mapped` |
 | `taken` | `[32]usize` | per class, blocks handed out through records since given back |

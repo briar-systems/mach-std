@@ -87,16 +87,17 @@
 # two bounds at once: it maps more class spans than their recent demand, and
 # retains more of them than init's budget. the demand is the high water of
 # class span bytes in use over the current epoch and the one before, and an
-# epoch ends once the heap has handed out as many class span bytes as that
-# demand, and at least the budget. so class spans stay mapped up to the larger
-# of the recent demand and what is in use plus the budget, and once the need
-# falls the excess goes back at the second epoch of the smaller work. a span
-# that held one large block is retained only while everything retained stays
-# within the budget: it serves only a request near its size and its block
-# fills it, so its mapping costs little beside its use, while keeping it idle
-# adds all of it to the program's resident memory. a program that stops
-# allocating starts no epoch, so it calls trim to give back what the policy
-# still keeps.
+# epoch ends once the heap has handed out as many span bytes, class or large,
+# as that demand, and at least the budget. so class spans stay mapped up to the
+# larger of the recent demand and what is in use plus the budget, and once the
+# need falls the excess goes back at the second epoch of the smaller work.
+#
+# a span that held one large block is retained only when everything retained
+# is within the budget as it retires. it serves only a request near its size
+# and its block fills it, so its mapping costs little beside its use, while
+# keeping it idle adds all of it to the program's resident memory. a program
+# that stops allocating starts no epoch, so it calls trim to give back what the
+# policy still keeps.
 #
 # a heap over a source that cannot release keeps its spans past both bounds,
 # because there is nowhere else for them to go, and one whose release is refused
@@ -358,10 +359,10 @@ rec Local {
 # cached:      bytes in `cache`
 # classes:     bytes of class spans obtained and not yet released
 # budget:      bytes of empty class spans kept whatever the recent demand, and
-#              the most `held` may be with `cache` holding any
+#              the most `held` may be once a large span is retired
 # demand:      high water of class span bytes in use this epoch
 # prior:       `demand` of the epoch before
-# moved:       class span bytes handed out of the core this epoch
+# moved:       span bytes of either kind handed out of the core this epoch
 # mapped:      bytes of the spans obtained from the source and not yet
 #              released, each counted at the size the heap uses
 # peak:        high water mark of `mapped`
@@ -597,12 +598,11 @@ fun release(h: *Heap, s: *Span) i64 {
     ret 0;
 }
 
-# whether the heap, with `mapping` more bytes of class spans mapped, maps more
-# class spans than their recent demand and retains more of them than its
-# budget: the two bounds that decide when an empty class span goes back
-fun classes_over(h: *Heap, mapping: usize) bool {
-    val mapped: usize = h.classes + mapping;
-    ret mapped > h.demand && mapped > h.prior && h.held - h.cached > h.budget;
+# whether the heap maps more class spans than their recent demand and retains
+# more of them than its budget: the two bounds that decide when an empty class
+# span goes back
+fun classes_over(h: *Heap) bool {
+    ret h.classes > h.demand && h.classes > h.prior && h.held - h.cached > h.budget;
 }
 
 # give a retained span back to the source, taking it off its list first since
@@ -618,12 +618,12 @@ fun shed_one(h: *Heap, head: **Span, s: *Span) bool {
     ret true;
 }
 
-# give empty class spans back while the heap would be over both bounds with
-# `mapping` more mapped. a span the source refuses stays. under the lock
-fun shed_classes(h: *Heap, mapping: usize) {
+# give empty class spans back while the heap is over both bounds. a span the
+# source refuses stays. under the lock
+fun shed_classes(h: *Heap) {
     if (h.src.fn_release == nil) { ret; }
     var s: *Span = h.spans;
-    for (s != nil && classes_over(h, mapping)) {
+    for (s != nil && classes_over(h)) {
         val next: *Span = s.next;
         if (shed_one(h, ?h.spans, s)) { h.classes = h.classes - SPAN_SIZE; }
         s = next;
@@ -643,19 +643,20 @@ fun shed_large(h: *Heap) {
     }
 }
 
-# account a class span leaving the core for use: raise the epoch's demand, and
-# once the epoch moved as many bytes as the heap recently needed, start the
-# next and shed what the demand of the last two no longer covers. under the lock
-fun class_taken(h: *Heap) {
+# account a span of `size` bytes leaving the core for use: raise the epoch's
+# class demand, and once the epoch moved as many span bytes of either kind as
+# that demand, start the next and shed what the demand of the last two no
+# longer covers. under the lock
+fun span_taken(h: *Heap, size: usize) {
     val in_use: usize = h.classes - (h.held - h.cached);
     if (in_use > h.demand) { h.demand = in_use; }
-    h.moved = h.moved + SPAN_SIZE;
+    h.moved = h.moved + size;
     if (h.moved < h.demand || h.moved < h.prior || h.moved < h.budget) { ret; }
 
     h.prior  = h.demand;
     h.demand = in_use;
     h.moved  = 0;
-    shed_classes(h, 0);
+    shed_classes(h);
 }
 
 # retire an empty class span: hold it for any class, then give back what the
@@ -671,7 +672,7 @@ fun retire_span(h: *Heap, s: *Span) {
     s.remote = 0;
     list_push(?h.spans, s);
     h.held = h.held + s.size;
-    shed_classes(h, 0);
+    shed_classes(h);
 }
 
 # retire a large span for a later request near its size, while the heap's
@@ -764,12 +765,11 @@ fun core_span(h: *Heap, l: *Local, c: usize) *Span {
         h.held = h.held - s.size;
     }
     or {
-        shed_classes(h, SPAN_SIZE);
         s = obtain(h, SPAN_SIZE, SPAN_SIZE);
         if (s == nil) { ret nil; }
         h.classes = h.classes + SPAN_SIZE;
     }
-    class_taken(h);
+    span_taken(h, SPAN_SIZE);
     class_init(s, c);
     hold(s, l);
     ret s;
@@ -967,6 +967,7 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
     or {
         @zeroed = false;
     }
+    span_taken(h, s.size);
 
     # the payload is placed by address, since only the span base is promised
     # aligned and an over-aligned block needs more than that
@@ -1607,7 +1608,7 @@ pub fun trim(h: *Heap) {
     h.demand = h.classes - (h.held - h.cached);
     h.prior  = 0;
     h.moved  = 0;
-    shed_classes(h, 0);
+    shed_classes(h);
     shed_large(h);
 }
 
