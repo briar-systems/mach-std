@@ -8,7 +8,7 @@ windows has no stable syscall interface. all OS interaction goes through
 kernel32.dll and ntdll.dll via ext fun declarations, plus ws2_32.dll for
 sockets, bcrypt.dll for system entropy, advapi32.dll for access control, and
 api-ms-win-core-synch-l1-2-0.dll for the wait-on-address family. every import
-carries an explicit `#[library]` decorator naming its providing DLL, so the PE
+carries an explicit `#[library]` attribute naming its providing DLL, so the PE
 import directory attributes each to the right DLL rather than the first
 dependency. a HANDLE-to-fd mapping table bridges the POSIX-style fd interface
 used by os.mach.
