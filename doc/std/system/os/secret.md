@@ -33,6 +33,7 @@ Source: [`src/system/os/secret.mach`](../../../../src/system/os/secret.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`weld`](#weld) | fresh storage welded to T |
 | [`allocate`](#allocate) | allocate one zero-initialized secret-welded byte region |
 | [`free`](#free) | release a region allocate returned, without wiping it |
 | [`allocate_typed`](#allocate_typed) | allocate a zero-initialized region of total bytes typed as T, without changing T's secrecy shape |
@@ -70,6 +71,21 @@ how an allocation ended
 | `lock` | `bool` | whether that step was the host refusing to lock the pages |
 
 ## Functions
+
+### weld
+
+```mach
+pub fun weld[T](data: ptr) *T
+```
+
+fresh storage welded to T. it holds nothing yet, so no secret ever passes
+through the plain pointer
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | the type the storage is welded to |
+| `data` | the storage, holding nothing of T's yet |
+| **returns** | data as a *T |
 
 ### allocate
 

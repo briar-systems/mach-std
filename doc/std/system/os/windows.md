@@ -91,6 +91,8 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `EINTR_MAX_RETRIES` | `val` | [`std.system.os.windows.shared.EINTR_MAX_RETRIES`](windows/shared.md#constants) |  |
 | `allocate` | `fun` | [`std.system.os.windows.shared.allocate`](windows/shared.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.windows.shared.deallocate`](windows/shared.md#deallocate) | release pages allocate returned |
+| `reserve` | `fun` | [`std.system.os.windows.shared.reserve`](windows/shared.md#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
+| `commit` | `fun` | [`std.system.os.windows.shared.commit`](windows/shared.md#commit) | commit reserved pages read-write, charged against the commit limit |
 | `reallocate` | `fun` | [`std.system.os.windows.shared.reallocate`](windows/shared.md#reallocate) | move an allocation into fresh pages of a new size, copying what fits |
 | `grow` | `fun` | [`std.system.os.windows.shared.grow`](windows/shared.md#grow) | grow a mapping in place by committing its reservation past it, never moved |
 | `heap_region_base` | `fun` | [`std.system.os.windows.shared.heap_region_base`](windows/shared.md#heap_region_base) | the current end of the heap region, reserving the region on first use |

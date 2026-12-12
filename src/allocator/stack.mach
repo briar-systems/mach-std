@@ -1,0 +1,493 @@
+# reserved, growable stack allocator with mark and release scopes
+#
+# init reserves a contiguous range of address space once and commits pages as
+# the top grows, so nothing ever moves: a block stays valid until a release
+# passes below it, and the top block resizes in place up to the reservation.
+# mark captures the top and release returns everything allocated since, in
+# one store, whatever was allocated. released pages stay committed for reuse
+# until dnit. init_fixed runs the same stack over a caller's buffer, which is
+# the form a target with no pages capability has.
+#
+# allocate[T] is the direct path, an inlinable bump with no dispatch. it is
+# also the only path that knows T, so when a release, a rollback or dnit
+# passes below a block of a type holding a secret, the freed bytes up to the
+# highest such block are wiped. a stack that never held a secret wipes
+# nothing, and bytes taken through the Allocator are never wiped. the
+# Allocator rolls back or resizes the top block and sets retains, since
+# freeing any other block reclaims nothing until a release.
+#
+# a scoped workload, each round's nodes freed by one release:
+#
+#     var s: stack.Stack;
+#     val err_init: err[allocator.Error] = stack.init(?s, 1024 * 1024 * 1024);
+#     if (sel err_init.err) { ret 1; }
+#     fin { stack.dnit(?s); }
+#     var round: usize = 0;
+#     for (round != rounds) {
+#         val m: stack.Mark = stack.mark(?s);
+#         fin { stack.release(?s, m); }
+#         val res_nodes: res[*Node, allocator.Error] = stack.allocate[Node](?s, count);
+#         if (sel res_nodes.err) { ret 2; }
+#         build(res_nodes.ok, count);
+#         round = round + 1;
+#     }
+
+use std.system.capability;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+use A: std.allocator;
+
+use std.memory;
+
+$if (capability.HAS_PAGES) {
+    use std.system.os;
+    use secret_os: std.system.os.secret;
+}
+
+# the first commit, which every later one at least doubles
+val COMMIT_MIN: usize = 65536;
+
+# a contiguous stack of allocations over reserved address space
+# ---
+# base:      first byte of the range
+# top:       offset of the first free byte
+# committed: bytes from base that are usable
+# reserved:  bytes from base that may ever be committed
+# secret:    offset past the highest live block whose type holds a secret
+# owned:     the range is a reservation dnit gives back, not a caller's buffer
+pub rec Stack {
+    base:      ptr;
+    top:       usize;
+    committed: usize;
+    reserved:  usize;
+    secret:    usize;
+    owned:     bool;
+}
+
+# a point on a stack that release returns to
+# ---
+# top: the stack's top when the mark was taken
+pub rec Mark {
+    top: usize;
+}
+
+#[inline("always")]
+fun align_up(value: usize, align: usize) usize {
+    val mask: usize = align - 1;
+    ret (value + mask) & ~mask;
+}
+
+$if (capability.HAS_PAGES) {
+    # initialize a Stack over a fresh reservation of address space
+    #
+    # nothing is committed until the first allocation, and reserving costs no
+    # memory, so the reservation may be far larger than the stack ever holds.
+    # it is the most the stack can hold, and on a 32-bit target it competes for
+    # the address space. wasi cannot reserve, so there the whole reservation is
+    # taken from linear memory at once
+    # ---
+    # s:       Stack to initialize
+    # reserve: bytes of address space, rounded up to whole pages
+    # ret:     ok, `invalid` for a nil stack or a zero reserve, `overflow` when
+    #          the rounded reserve does not fit usize, or `exhausted` when the
+    #          system refuses the reservation
+    pub fun init(s: *Stack, reserve: usize) err[A.Error] {
+        if (s == nil || reserve == 0) { ret err[A.Error].err{A.Error.invalid{}}; }
+        val page: usize = os.page_size();
+        if (reserve > ~(0::usize) - (page - 1)) { ret err[A.Error].err{A.Error.overflow{}}; }
+        val size: usize = align_up(reserve, page);
+        val base: ptr   = os.reserve(size);
+        if (base == nil) { ret err[A.Error].err{A.Error.exhausted{}}; }
+
+        s.base      = base;
+        s.top       = 0;
+        s.committed = 0;
+        s.reserved  = size;
+        s.secret    = 0;
+        s.owned     = true;
+        ret err[A.Error].ok{};
+    }
+}
+
+# initialize a Stack over a caller's buffer, which it never grows past
+# ---
+# s:    Stack to initialize
+# buf:  the buffer, which must outlive the stack
+# size: its size in bytes
+# ret:  ok, or `invalid` for a nil stack or buffer
+pub fun init_fixed(s: *Stack, buf: ptr, size: usize) err[A.Error] {
+    if (s == nil || buf == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+    s.base      = buf;
+    s.top       = 0;
+    s.committed = size;
+    s.reserved  = size;
+    s.secret    = 0;
+    s.owned     = false;
+    ret err[A.Error].ok{};
+}
+
+# release everything, wipe what held a secret, and give the reservation back
+#
+# a fixed stack's buffer stays with its caller
+# ---
+# s:   Stack to destroy
+# ret: ok, or the system's negative code as `release` when the reservation
+#      was refused back
+pub fun dnit(s: *Stack) err[A.Error] {
+    if (s == nil || s.base == nil) { ret err[A.Error].ok{}; }
+
+    drop_to(s, 0);
+    var code: i64 = 0;
+    $if (capability.HAS_PAGES) {
+        if (s.owned) { code = os.deallocate(s.base, s.reserved); }
+    }
+    s.base      = nil;
+    s.committed = 0;
+    s.reserved  = 0;
+    s.owned     = false;
+    if (code < 0) { ret err[A.Error].err{A.Error.release{code}}; }
+    ret err[A.Error].ok{};
+}
+
+# wire up an Allocator backed by this Stack
+# ---
+# a:   Allocator to initialize
+# s:   initialized Stack (must outlive the Allocator)
+# ret: ok, or `invalid` when either pointer is nil
+pub fun allocator(a: *A.Allocator, s: *Stack) err[A.Error] {
+    if (a == nil || s == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+    a.ctx           = s::ptr;
+    a.fn_allocate   = allocate_raw;
+    a.fn_reallocate = reallocate_raw;
+    a.fn_deallocate = deallocate_raw;
+    a.retains       = true;
+    ret err[A.Error].ok{};
+}
+
+# the stack's top, for release to return to
+# ---
+# s:   the Stack
+# ret: a Mark at the current top
+#[inline("always")]
+pub fun mark(s: *Stack) Mark {
+    ret Mark{top: s.top};
+}
+
+# free every block allocated since m in one step
+#
+# blocks below m stay valid. a mark above the top, left by an outer release,
+# frees nothing
+# ---
+# s: the Stack
+# m: a mark taken on s
+#[inline("always")]
+pub fun release(s: *Stack, m: Mark) {
+    if (m.top < s.top) { drop_to(s, m.top); }
+}
+
+# allocate count uninitialized elements of T from the top
+# ---
+# s:     the Stack
+# count: number of elements (0 returns nil)
+# ret:   the elements, or `invalid` for a nil stack, `overflow` when the byte
+#        count does not fit usize, or `exhausted` past the reservation or when
+#        the system refuses to commit
+#[inline("always")]
+pub fun allocate[T](s: *Stack, count: usize) res[*T, A.Error] {
+    if (s == nil)   { ret res[*T, A.Error].err{A.Error.invalid{}}; }
+    if (count == 0) { ret res[*T, A.Error].ok{nil}; }
+
+    val elem: usize = $size_of(T);
+    val size: usize = elem * count;
+    if (elem != 0 && size / elem != count) { ret res[*T, A.Error].err{A.Error.overflow{}}; }
+
+    val p: ptr = take(s, size, $align_of(T));
+    if (p == nil) { ret res[*T, A.Error].err{A.Error.exhausted{}}; }
+    $if ($holds_secret(T)) {
+        $if (capability.HAS_PAGES) {
+            s.secret = s.top;
+            ret res[*T, A.Error].ok{secret_os.weld[T](p)};
+        }
+        $or {
+            $error("std.allocator.stack holds a secret only where std.system.os.secret builds (std.system.capability.HAS_PAGES)");
+        }
+    }
+    $or {
+        ret res[*T, A.Error].ok{p::*T};
+    }
+}
+
+# bump size bytes at align off the top, or nil when they do not fit
+#[inline("always")]
+fun take(s: *Stack, size: usize, align: usize) ptr {
+    val at:    usize = align_up(s.base::usize + s.top, align) - s.base::usize;
+    val limit: usize = s.committed;
+    if (at <= limit && size <= limit - at) {
+        s.top = at + size;
+        ret (s.base::usize + at)::ptr;
+    }
+    ret take_committing(s, at, size);
+}
+
+# the slow path of take: commit past the committed pages, then bump
+#[inline("never")]
+fun take_committing(s: *Stack, at: usize, size: usize) ptr {
+    if (s.base == nil || at > s.reserved || size > s.reserved - at) { ret nil; }
+    if (!commit_to(s, at + size))                                   { ret nil; }
+    s.top = at + size;
+    ret (s.base::usize + at)::ptr;
+}
+
+# make the first end bytes usable, at least doubling what is committed
+fun commit_to(s: *Stack, end: usize) bool {
+    if (end <= s.committed) { ret true; }
+    $if (capability.HAS_PAGES) {
+        if (!s.owned) { ret false; }
+        var want: usize = COMMIT_MIN;
+        if (s.committed > want)     { want = s.committed; }
+        if (want <= s.reserved / 2) { want = want * 2; }
+        if (want < end)             { want = end; }
+        want = align_up(want, os.page_size());
+        if (want > s.reserved) { want = s.reserved; }
+        val from: usize = s.committed;
+        if (os.commit((s.base::usize + from)::ptr, want - from) < 0) { ret false; }
+        s.committed = want;
+        ret true;
+    }
+    $or {
+        ret false;
+    }
+}
+
+# lower the top to at, wiping any secret above it
+#[inline("always")]
+fun drop_to(s: *Stack, at: usize) {
+    if (s.secret > at) { wipe(s, at); }
+    s.top = at;
+}
+
+# wipe the bytes from at up to the highest secret
+#[inline("never")]
+fun wipe(s: *Stack, at: usize) {
+    $zeroize((s.base::usize + at)::*u8, s.secret - at);
+    s.secret = at;
+}
+
+# whether p..p+size is the top block
+fun is_top(s: *Stack, p: ptr, size: usize) bool {
+    ret p::usize >= s.base::usize && p::usize - s.base::usize + size == s.top;
+}
+
+# stack allocation callback
+fun allocate_raw(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    if (ctx == nil) { ret opt[ptr].none{}; }
+    val p: ptr = take(ctx::*Stack, size, align);
+    if (p == nil) { ret opt[ptr].none{}; }
+    ret opt[ptr].some{p};
+}
+
+# stack resize callback. in place for the top block, otherwise alloc+copy
+fun reallocate_raw(ctx: ptr, p: ptr, old_size: usize, new_size: usize, align: usize) opt[ptr] {
+    if (ctx == nil) { ret opt[ptr].none{}; }
+    val s: *Stack = ctx::*Stack;
+    if (p == nil) { ret allocate_raw(ctx, new_size, align); }
+
+    if (is_top(s, p, old_size)) {
+        val at: usize = p::usize - s.base::usize;
+        if (new_size <= old_size) {
+            drop_to(s, at + new_size);
+            ret opt[ptr].some{p};
+        }
+        if (new_size <= s.reserved - at && commit_to(s, at + new_size)) {
+            s.top = at + new_size;
+            ret opt[ptr].some{p};
+        }
+        ret opt[ptr].none{};
+    }
+
+    val q: ptr = take(s, new_size, align);
+    if (q == nil) { ret opt[ptr].none{}; }
+    var keep: usize = old_size;
+    if (new_size < keep) { keep = new_size; }
+    memory.raw_copy(q, p, keep);
+    ret opt[ptr].some{q};
+}
+
+# stack free callback. rolls back the top block, frees nothing else
+fun deallocate_raw(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+    if (ctx == nil) { ret -1; }
+    val s: *Stack = ctx::*Stack;
+    if (p != nil && is_top(s, p, size)) { drop_to(s, p::usize - s.base::usize); }
+    ret 0;
+}
+
+$if (capability.HAS_PAGES) {
+    # many commits deep, every block handed out stays where it was and keeps
+    # its bytes, and the top block grows in place across commit boundaries
+    test stack__grows_across_commits_with_references_held {
+        var s:        Stack;
+        val err_init: err[A.Error] = init(?s, 64 << 20);
+        if (sel err_init.err) { ret 1; }
+        fin { dnit(?s); }
+
+        # 512 blocks of 8 KiB, 4 MiB in all, past several doublings of the first commit
+        var held: [512]*u64;
+        var i:    usize = 0;
+        for (i < 512) {
+            val res_block: res[*u64, A.Error] = allocate[u64](?s, 1024);
+            if (sel res_block.err) { ret 2; }
+            held[i] = res_block.ok;
+            if (i > 0 && held[i]::usize != held[i - 1]::usize + 8192) { ret 3; }
+            held[i][0]    = i::u64;
+            held[i][1023] = (i * 3)::u64;
+            i             = i + 1;
+        }
+        if (s.committed <= COMMIT_MIN) { ret 4; }
+        i = 0;
+        for (i < 512) {
+            if (held[i][0] != i::u64 || held[i][1023] != (i * 3)::u64) { ret 5; }
+            i = i + 1;
+        }
+
+        var a:         A.Allocator;
+        val err_wired: err[A.Error] = allocator(?a, ?s);
+        if (sel err_wired.err) { ret 6; }
+        val res_top: res[ptr, A.Error] = A.allocate_raw(?a, 16, 8);
+        if (sel res_top.err) { ret 7; }
+        (res_top.ok::*u8)[0] = 0x5A;
+        val res_grown: res[ptr, A.Error] = A.reallocate_raw(?a, res_top.ok, 16, 16 << 20, 8);
+        if (sel res_grown.err)              { ret 8; }
+        if (res_grown.ok != res_top.ok)     { ret 9; }
+        if ((res_grown.ok::*u8)[0] != 0x5A) { ret 10; }
+        (res_grown.ok::*u8)[(16 << 20) - 1] = 1;
+        if (held[0][0] != 0 || held[511][1023] != 1533) { ret 11; }
+        ret 0;
+    }
+
+    # each release frees exactly what came after its mark, inner before outer,
+    # and a mark an outer release passed frees nothing
+    test stack__nested_marks_release_in_order {
+        var s:        Stack;
+        val err_init: err[A.Error] = init(?s, 1 << 20);
+        if (sel err_init.err) { ret 1; }
+        fin { dnit(?s); }
+
+        val res_base: res[*u64, A.Error] = allocate[u64](?s, 4);
+        if (sel res_base.err) { ret 2; }
+        res_base.ok[0] = 11;
+
+        val outer:     Mark               = mark(?s);
+        val res_outer: res[*u64, A.Error] = allocate[u64](?s, 4);
+        if (sel res_outer.err) { ret 3; }
+        val inner:     Mark               = mark(?s);
+        val res_inner: res[*u64, A.Error] = allocate[u64](?s, 4);
+        if (sel res_inner.err) { ret 4; }
+
+        release(?s, inner);
+        val res_again_inner: res[*u64, A.Error] = allocate[u64](?s, 4);
+        if (sel res_again_inner.err)            { ret 5; }
+        if (res_again_inner.ok != res_inner.ok) { ret 5; }
+
+        release(?s, outer);
+        if (s.top != outer.top) { ret 6; }
+        release(?s, inner);
+        if (s.top != outer.top) { ret 7; }
+        val res_again_outer: res[*u64, A.Error] = allocate[u64](?s, 4);
+        if (sel res_again_outer.err)            { ret 8; }
+        if (res_again_outer.ok != res_outer.ok) { ret 8; }
+        if (res_base.ok[0] != 11)               { ret 9; }
+        ret 0;
+    }
+
+    # the reservation is the limit: a request past it is refused without
+    # moving the top, and the stack serves again after a release
+    test stack__exhausts_its_reservation {
+        val page:     usize        = os.page_size();
+        var s:        Stack;
+        val err_init: err[A.Error] = init(?s, 4 * page);
+        if (sel err_init.err) { ret 1; }
+        fin { dnit(?s); }
+
+        val start:    Mark              = mark(?s);
+        val res_full: res[*u8, A.Error] = allocate[u8](?s, 4 * page);
+        if (sel res_full.err) { ret 2; }
+        res_full.ok[4 * page - 1] = 1;
+        val res_over: res[*u8, A.Error] = allocate[u8](?s, 1);
+        if (!sel res_over.err)           { ret 3; }
+        if (!sel res_over.err.exhausted) { ret 3; }
+        if (s.top != 4 * page)           { ret 4; }
+
+        var a:         A.Allocator;
+        val err_wired: err[A.Error] = allocator(?a, ?s);
+        if (sel err_wired.err) { ret 5; }
+        val res_grown: res[ptr, A.Error] = A.reallocate_raw(?a, res_full.ok::ptr, 4 * page, 4 * page + 1, 1);
+        if (!sel res_grown.err) { ret 6; }
+        val res_huge: res[*u64, A.Error] = allocate[u64](?s, ~(0::usize) / 4);
+        if (!sel res_huge.err)          { ret 7; }
+        if (!sel res_huge.err.overflow) { ret 7; }
+
+        release(?s, start);
+        val res_after: res[*u8, A.Error] = allocate[u8](?s, page);
+        if (sel res_after.err)           { ret 8; }
+        if (res_after.ok != res_full.ok) { ret 8; }
+
+        # a fixed stack never grows past its buffer
+        var buf:       [64]u64;
+        var f:         Stack;
+        val err_fixed: err[A.Error] = init_fixed(?f, ?buf[0], 512);
+        if (sel err_fixed.err) { ret 9; }
+        val res_fits: res[*u64, A.Error] = allocate[u64](?f, 64);
+        if (sel res_fits.err) { ret 10; }
+        val res_past: res[*u64, A.Error] = allocate[u64](?f, 1);
+        if (!sel res_past.err) { ret 11; }
+        ret 0;
+    }
+
+    # releasing past a block of secrets wipes it, and leaves what lies below
+    # the mark alone
+    test stack__release_wipes_a_secret {
+        var s:        Stack;
+        val err_init: err[A.Error] = init(?s, 1 << 20);
+        if (sel err_init.err) { ret 1; }
+        fin { dnit(?s); }
+
+        val res_kept: res[*u64, A.Error] = allocate[u64](?s, 2);
+        if (sel res_kept.err) { ret 2; }
+        res_kept.ok[0] = 0x1111;
+        res_kept.ok[1] = 0x2222;
+
+        val m:          Mark                = mark(?s);
+        val res_secret: res[*^u64, A.Error] = allocate[^u64](?s, 4);
+        if (sel res_secret.err) { ret 3; }
+        val keys: *^u64 = res_secret.ok;
+        var i:    usize = 0;
+        for (i < 4) {
+            keys[i] = 0xA5A5_A5A5_A5A5_A5A5;
+            i       = i + 1;
+        }
+        release(?s, m);
+        val seen: *u64 = (s.base::usize + m.top)::*u64;
+        i = 0;
+        for (i < 4) {
+            if (seen[i] != 0) { ret 4; }
+            i = i + 1;
+        }
+        if (res_kept.ok[0] != 0x1111 || res_kept.ok[1] != 0x2222) { ret 5; }
+
+        # a public block released the same way keeps its bytes
+        val res_plain: res[*u64, A.Error] = allocate[u64](?s, 1);
+        if (sel res_plain.err) { ret 7; }
+        res_plain.ok[0] = 0x3333;
+        release(?s, m);
+        if (res_plain.ok[0] != 0x3333) { ret 8; }
+        ret 0;
+    }
+}

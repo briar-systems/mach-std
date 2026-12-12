@@ -37,6 +37,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `fixed` | `module` | [`std.allocator.fixed`](../allocator/fixed.md) | fixed-buffer bump allocator |
 | `allocator_heap` | `module` | [`std.allocator.heap`](../allocator/heap.md) | `heap` is taken by the binary heap in collections |
 | `page` | `module` | [`std.allocator.page`](../allocator/page.md) | page allocator adapter |
+| `allocator_stack` | `module` | [`std.allocator.stack`](../allocator/stack.md) | `stack` is taken by the stack bounds in runtime |
 | `testing` | `module` | [`std.allocator.testing`](../allocator/testing.md) | an allocator built to make memory bugs fail loudly in tests |
 | `memory` | `module` | [`std.memory`](../memory.md) | low-level memory operations for raw and typed buffers |
 | `memory_table` | `module` | [`std.memory.table`](../memory/table.md) | chunked element storage whose live elements never move |

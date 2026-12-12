@@ -274,6 +274,8 @@ the calling thread's stack bounds, read without a system call
 | `syscall6` | `fun` | [`std.system.os.linux.shared.syscall6`](shared.md#syscall6) | execute a syscall with 6 arguments |
 | `allocate` | `fun` | [`std.system.os.linux.shared.allocate`](shared.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.linux.shared.deallocate`](shared.md#deallocate) | free memory via munmap |
+| `reserve` | `fun` | [`std.system.os.linux.shared.reserve`](shared.md#reserve) | reserve address space with no access and no commit charge, for commit to make usable a piece at a time |
+| `commit` | `fun` | [`std.system.os.linux.shared.commit`](shared.md#commit) | make reserved pages readable and writable via mprotect, charged on commit |
 | `reallocate` | `fun` | [`std.system.os.linux.shared.reallocate`](shared.md#reallocate) | resize a memory region via mremap |
 | `grow` | `fun` | [`std.system.os.linux.shared.grow`](shared.md#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
 | `heap_region_base` | `fun` | [`std.system.os.linux.shared.heap_region_base`](shared.md#heap_region_base) | query the current program break via brk(0) |

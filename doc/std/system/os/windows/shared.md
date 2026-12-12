@@ -31,6 +31,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`allocate`](#allocate) | commit size bytes of fresh zero-filled read-write pages |
 | [`deallocate`](#deallocate) | release pages allocate returned |
 | [`grow`](#grow) | grow a mapping in place by committing its reservation past it, never moved |
+| [`reserve`](#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
+| [`commit`](#commit) | commit reserved pages read-write, charged against the commit limit |
 | [`map_secret`](#map_secret) | map storage for secret-welded data: span locked bytes between two reserved, uncommitted guard pages, page aligned and zero-filled |
 | [`reallocate`](#reallocate) | move an allocation into fresh pages of a new size, copying what fits |
 | [`heap_region_base`](#heap_region_base) | the current end of the heap region, reserving the region on first use |
@@ -498,6 +500,9 @@ pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr
 
 grow a mapping in place by committing its reservation past it, never moved
 
+the reservation allocate made has no record but the system's, so VirtualQuery
+bounds it
+
 | Parameter | |
 | :--- | :--- |
 | `p` | the mapping |
@@ -505,6 +510,34 @@ grow a mapping in place by committing its reservation past it, never moved
 | `new_size` | the size wanted, whole pages and larger than size |
 | `align` | the alignment a moved start would keep, unused |
 | **returns** | p when grown, or nil with the mapping untouched |
+
+### reserve
+
+```mach
+pub fun reserve(size: usize) ptr
+```
+
+reserve address space with nothing committed, for commit to make usable a
+piece at a time
+
+| Parameter | |
+| :--- | :--- |
+| `size` | the byte count, rounded up to whole pages by the system |
+| **returns** | the reservation, released whole with deallocate, or nil when size is 0 or the system refuses |
+
+### commit
+
+```mach
+pub fun commit(p: ptr, size: usize) i64
+```
+
+commit reserved pages read-write, charged against the commit limit
+
+| Parameter | |
+| :--- | :--- |
+| `p` | page-aligned start inside a reservation |
+| `size` | bytes to commit |
+| **returns** | 0, or a negative native code |
 
 ### map_secret
 
