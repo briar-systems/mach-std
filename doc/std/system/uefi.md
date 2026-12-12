@@ -84,6 +84,7 @@ Source: [`src/system/uefi.mach`](../../../src/system/uefi.mach)
 | [`BootProtocolsPerHandle`](#bootprotocolsperhandle) | `def` |  |
 | [`BootLocateHandleBuffer`](#bootlocatehandlebuffer) | `def` |  |
 | [`BootLocateProtocol`](#bootlocateprotocol) | `def` |  |
+| [`BootCalculateCrc32`](#bootcalculatecrc32) | `def` |  |
 | [`BootCopyMem`](#bootcopymem) | `def` |  |
 | [`BootSetMem`](#bootsetmem) | `def` |  |
 | [`BootCreateEventEx`](#bootcreateeventex) | `def` |  |
@@ -750,6 +751,13 @@ pub def BootLocateHandleBuffer:         fun(u32, *Guid, ptr, *usize, **ptr) Stat
 ```mach
 #[convention("platform")]
 pub def BootLocateProtocol:             fun(*Guid, ptr, *ptr) Status
+```
+
+### BootCalculateCrc32
+
+```mach
+#[convention("platform")]
+pub def BootCalculateCrc32:             fun(ptr, usize, *u32) Status
 ```
 
 ### BootCopyMem
