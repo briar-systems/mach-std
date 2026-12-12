@@ -49,7 +49,7 @@ Uses types from [`std.crypto.hash.siphash`](../crypto/hash/siphash.md).
 | [`eq`](#eq) | the natural equality of `T` |
 | [`hash`](#hash) | the natural hash of `T` |
 | [`hash_keyed`](#hash_keyed) | the natural hash of `T` under a SipHash key |
-| [`hash_str`](#hash_str) | hash a NUL-terminated string eight bytes at a time |
+| [`hash_str`](#hash_str) | hash a NUL-terminated string eight bytes at a time, in one pass |
 
 ---
 
@@ -125,12 +125,15 @@ equal for values that are `eq` under one key, and unpredictable without it.
 pub fun hash_str(s: str) u64
 ```
 
-hash a NUL-terminated string eight bytes at a time
+hash a NUL-terminated string eight bytes at a time, in one pass
 
-the length is measured first so the fold never reads past the terminator,
-and the tail is folded as a partial word. the length itself seeds the fold,
-so `"a"` and `"a\0..."` are distinct from a padded word. a nil string hashes
-as the empty one, matching `str_equals`.
+the string is measured as it is folded: each eight bytes from its start are
+one little-endian word, read whole where the target loads unaligned words and
+the read stays inside one page, else a byte at a time, so the fold never
+reads past a page holding the string and its words do not depend on the
+string's address. the bytes after the last whole word fold as a partial word,
+and the length folds last, so `"a"` and `"a\0..."` are distinct from a padded
+word. a nil string hashes as the empty one, matching `str_equals`.
 
 | Parameter | |
 | :--- | :--- |
