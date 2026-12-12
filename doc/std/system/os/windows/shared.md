@@ -30,6 +30,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`last_error`](#last_error) | the calling thread's last Win32 error as a negated POSIX errno, for a consumer that binds a kernel32 call of its own (std.terminal.windows) |
 | [`allocate`](#allocate) | commit size bytes of fresh zero-filled read-write pages |
 | [`deallocate`](#deallocate) | release pages allocate returned |
+| [`grow`](#grow) | grow a mapping in place by committing its reservation past it, never moved |
 | [`map_secret`](#map_secret) | map storage for secret-welded data: span locked bytes between two reserved, uncommitted guard pages, page aligned and zero-filled |
 | [`reallocate`](#reallocate) | move an allocation into fresh pages of a new size, copying what fits |
 | [`heap_region_base`](#heap_region_base) | the current end of the heap region, reserving the region on first use |
@@ -488,6 +489,22 @@ release pages allocate returned
 | `p` | the start allocate returned, or nil to do nothing |
 | `size` | the size allocate was given, 0 to do nothing |
 | **returns** | 0, or a negative native code |
+
+### grow
+
+```mach
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr
+```
+
+grow a mapping in place by committing its reservation past it, never moved
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the mapping |
+| `size` | its size, whole pages |
+| `new_size` | the size wanted, whole pages and larger than size |
+| `align` | the alignment a moved start would keep, unused |
+| **returns** | p when grown, or nil with the mapping untouched |
 
 ### map_secret
 

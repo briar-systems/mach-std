@@ -87,13 +87,7 @@ native_source is only on a target with the pages capability.
 
 emptied spans are retained while the recent demand or the budget covers them
 
-a heap over a source that cannot release keeps every span it retires,
-because there is nowhere else for them to go, and one whose release is refused
-is kept too, so dnit tries it again and reports the failure. allocator_source
-makes that choice once: over a backing that does not reclaim it leaves
-fn_release nil, so the heap keeps every span it obtained and reuses it, and
-mapped_bytes still counts them after dnit because the backing never took them
-back.
+a source that cannot release, or refuses to, keeps its spans until dnit
 
 the span header, not the caller's arguments, decides a block's class. a size
 larger than the block's class is refused. releasing a pointer this heap never
@@ -161,6 +155,7 @@ pub rec Source {
     ctx:        ptr;
     fn_obtain:  fun(ptr, usize, usize) opt[Grant];
     fn_release: fun(ptr, ptr, usize) i64;
+    fn_grow:    fun(ptr, ptr, usize, usize, usize) opt[Grant];
     stale:      bool;
     cuts:       bool;
 }
@@ -180,11 +175,14 @@ source that cannot return memory; the core then retains every span for reuse
 and never calls it. a source that `cuts` also takes a granted span back in
 pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own.
 
+fn_grow(ctx, span, size, least, most) regrants a span without copying, or gives none and leaves it.
+
 | Field | Type | |
 | :--- | :--- | :--- |
-| `ctx` | `ptr` | opaque context passed to both callbacks |
+| `ctx` | `ptr` | opaque context passed to the callbacks |
 | `fn_obtain` | `fun(ptr, usize, usize) opt[Grant]` | acquire a span, or none when the source is exhausted |
 | `fn_release` | `fun(ptr, ptr, usize) i64` | return a span, or nil when the source cannot reclaim |
+| `fn_grow` | `fun(ptr, ptr, usize, usize, usize) opt[Grant]` | grow a span in place or to another SPAN_ALIGN start, nil when it cannot |
 | `stale` | `bool` | a span it gives may hold what was written to it before |
 | `cuts` | `bool` | a span it gives may come back in pieces |
 

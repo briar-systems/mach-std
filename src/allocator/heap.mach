@@ -83,13 +83,7 @@
 #
 # emptied spans are retained while the recent demand or the budget covers them
 #
-# a heap over a source that cannot release keeps every span it retires,
-# because there is nowhere else for them to go, and one whose release is refused
-# is kept too, so dnit tries it again and reports the failure. allocator_source
-# makes that choice once: over a backing that does not reclaim it leaves
-# fn_release nil, so the heap keeps every span it obtained and reuses it, and
-# mapped_bytes still counts them after dnit because the backing never took them
-# back.
+# a source that cannot release, or refuses to, keeps its spans until dnit
 #
 # the span header, not the caller's arguments, decides a block's class. a size
 # larger than the block's class is refused. releasing a pointer this heap never
@@ -147,16 +141,20 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 # source that cannot return memory; the core then retains every span for reuse
 # and never calls it. a source that `cuts` also takes a granted span back in
 # pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own.
+#
+# fn_grow(ctx, span, size, least, most) regrants a span without copying, or gives none and leaves it.
 # ---
-# ctx:        opaque context passed to both callbacks
+# ctx:        opaque context passed to the callbacks
 # fn_obtain:  acquire a span, or none when the source is exhausted
 # fn_release: return a span, or nil when the source cannot reclaim
+# fn_grow:    grow a span in place or to another SPAN_ALIGN start, nil when it cannot
 # stale:      a span it gives may hold what was written to it before
 # cuts:       a span it gives may come back in pieces
 pub rec Source {
     ctx:        ptr;
     fn_obtain:  fun(ptr, usize, usize) opt[Grant];
     fn_release: fun(ptr, ptr, usize) i64;
+    fn_grow:    fun(ptr, ptr, usize, usize, usize) opt[Grant];
     stale:      bool;
     cuts:       bool;
 }
@@ -965,6 +963,42 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
     ret (s::usize + data)::ptr;
 }
 
+# grow large span s's block to `size` bytes without a copy, under the lock, or nil
+fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
+    val page: usize = granule();
+    if (size > (0 - s.data) - page) { ret nil; }
+    val total: usize = align_up(s.data + size, page);
+
+    var g: *Span = s;
+    if (total > s.grant) {
+        if (h.src.fn_grow == nil) { ret nil; }
+        var spare: usize = (total >> LARGE_SPARE_SHIFT) & ~(page - 1);
+        if (spare > ~(0::usize) - total) { spare = 0; }
+
+        # the source may move the span, so its neighbours drop it first
+        list_remove(?h.large, s);
+        val opt_grown: opt[Grant] = h.src.fn_grow(h.src.ctx, s::ptr, s.grant, total, total + spare);
+        if (!sel opt_grown.some) {
+            list_push(?h.large, s);
+            ret nil;
+        }
+        g       = opt_grown.some.base::*Span;
+        g.grant = opt_grown.some.size;
+        list_push(?h.large, g);
+    }
+
+    val more: usize = total - g.size;
+    g.size        = total;
+    g.cap         = total - g.data;
+    g.bump        = total;
+    h.mapped      = h.mapped + more;
+    h.large_live  = h.large_live + more;
+    h.large_total = h.large_total + more;
+    if (h.mapped > h.peak) { h.peak = h.mapped; }
+    span_taken(h, more);
+    ret g;
+}
+
 # release a block that owns its span, under the lock
 fun give_back_large(h: *Heap, s: *Span) {
     if (s.data >= SPAN_ALIGN) { list_remove(?h.huge, s); }
@@ -1205,12 +1239,15 @@ fun resize(h: *Heap, l: *Local, p: ptr, old_size: usize, new_size: usize, align:
     }
     if (class == CLASS_LARGE) {
         core_lock(h, l);
-        val s:  *Span = find_span(h, p, align);
-        var ok: bool  = s != nil;
-        if (ok) { ok = check_large(s, p, old_size) == 0; }
-        if (ok) { room = s.cap; }
+        val s:     *Span = find_span(h, p, align);
+        var ok:    bool  = s != nil;
+        var grown: *Span = nil;
+        if (ok)                                                                 { ok = check_large(s, p, old_size) == 0; }
+        if (ok)                                                                 { room = s.cap; }
+        if (ok && new_size > room && want == CLASS_LARGE && align < SPAN_ALIGN) { grown = grow_large(h, s, new_size); }
         core_unlock(h, l);
-        if (!ok) { ret opt[ptr].none{}; }
+        if (!ok)          { ret opt[ptr].none{}; }
+        if (grown != nil) { ret opt[ptr].some{(grown::usize + grown.data)::ptr}; }
     }
 
     # in place while the request still fits and either keeps its class or
@@ -1955,6 +1992,7 @@ $if (capability.HAS_PAGES) {
         s.ctx        = nil;
         s.fn_obtain  = native_obtain;
         s.fn_release = native_release;
+        s.fn_grow    = native_grow;
         s.stale      = false;
         # a windows reservation goes back whole, from its own base
         s.cuts = $mach.build.sys != $mach.sys.windows;
@@ -1998,6 +2036,32 @@ $if (capability.HAS_PAGES) {
             ret os.deallocate(span, size);
         }
     }
+
+    # grow a span through the platform, `most` bytes first and `least` when that fails
+    fun native_grow(ctx: ptr, span: ptr, size: usize, least: usize, most: usize) opt[Grant] {
+        var want: usize = most;
+        for {
+            val base: ptr = native_grow_to(span, size, want);
+            if (base != nil)   { ret opt[Grant].some{Grant{base: base, size: want}}; }
+            if (want == least) { ret opt[Grant].none{}; }
+            want = least;
+        }
+    }
+
+    # the span's start once grown to `want` bytes, or nil with it untouched
+    fun native_grow_to(span: ptr, size: usize, want: usize) ptr {
+        if (want > ~(0::usize) - SPAN_ALIGN) { ret nil; }
+        $if ($mach.build.sys == $mach.sys.windows) {
+            # the reservation starts `back` below the span, committed size + SPAN_ALIGN
+            val back: usize = @((span::usize - 8)::*usize);
+            val raw:  ptr   = (span::usize - back)::ptr;
+            if (os.grow(raw, size + SPAN_ALIGN, want + SPAN_ALIGN, SPAN_ALIGN) == nil) { ret nil; }
+            ret span;
+        }
+        $or {
+            ret os.grow(span, size, want, SPAN_ALIGN);
+        }
+    }
 }
 
 $if ($mach.build.arch == $mach.arch.wasm32) {
@@ -2014,6 +2078,7 @@ $if ($mach.build.arch == $mach.arch.wasm32) {
         s.ctx        = nil;
         s.fn_obtain  = linear_obtain;
         s.fn_release = linear_release;
+        s.fn_grow    = linear_grow;
         s.stale      = false;
         s.cuts       = true;
     }
@@ -2032,6 +2097,13 @@ $if ($mach.build.arch == $mach.arch.wasm32) {
     fun linear_release(ctx: ptr, span: ptr, size: usize) i64 {
         if (!linear.deallocate(span, size)) { ret EINVAL; }
         ret 0;
+    }
+
+    # grow a span in place, since linear memory never moves a byte
+    fun linear_grow(ctx: ptr, span: ptr, size: usize, least: usize, most: usize) opt[Grant] {
+        if (linear.grow(span, size, most))  { ret opt[Grant].some{Grant{base: span, size: most}}; }
+        if (linear.grow(span, size, least)) { ret opt[Grant].some{Grant{base: span, size: least}}; }
+        ret opt[Grant].none{};
     }
 }
 
@@ -2056,6 +2128,7 @@ pub fun allocator_source(s: *Source, backing: *A.Allocator) {
     s.ctx        = backing::ptr;
     s.fn_obtain  = backed_obtain;
     s.fn_release = nil;
+    s.fn_grow    = nil;
     s.stale      = false;
     s.cuts       = false;
     if (A.reclaims(backing)) { s.fn_release = backed_release; }
@@ -2111,6 +2184,7 @@ pub fun region_source(s: *Source, r: *Region, base: ptr, len: usize) {
     s.ctx        = r::ptr;
     s.fn_obtain  = region_obtain;
     s.fn_release = nil;
+    s.fn_grow    = nil;
     s.stale      = false;
     s.cuts       = true;
 }
@@ -2261,6 +2335,7 @@ pub fun pool_source(s: *Source, p: *Pool) {
     s.ctx        = p::ptr;
     s.fn_obtain  = pooled_obtain;
     s.fn_release = pooled_release;
+    s.fn_grow    = nil;
     s.stale      = true;
     s.cuts       = p.src.cuts;
 }
@@ -3059,6 +3134,47 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 
     test heap__interleaved_mixed_sizes_keep_the_invariants {
         ret each(case_interleaved_mixed_sizes_keep_the_invariants);
+    }
+
+    test heap__a_large_block_grows_without_a_copy {
+        var src: Source;
+        native_source(?src);
+        var h:             Heap;
+        val err_heap_made: err[A.Error] = init(?h, ?src, 0);
+        if (sel err_heap_made.err) { ret 1; }
+        fin { dnit(?h); }
+
+        var a:                  A.Allocator;
+        val err_allocator_made: err[A.Error] = allocator(?a, ?h);
+        if (sel err_allocator_made.err) { ret 2; }
+
+        var size:      usize             = 65536;
+        val res_first: res[ptr, A.Error] = A.allocate_raw(?a, size, 8);
+        if (sel res_first.err) { ret 3; }
+        var p: ptr = res_first.ok;
+        (p::*u64)[0] = 0x1234;
+
+        # doubling to 16 MiB keeps the first word and the last word of every step
+        for (size < 16777216) {
+            ((p::usize + size - 8)::*u64)[0] = size::u64;
+            val res_grown: res[ptr, A.Error] = A.reallocate_raw(?a, p, size, size * 2, 8);
+            if (sel res_grown.err) { ret 4; }
+            p = res_grown.ok;
+            if ((p::*u64)[0] != 0x1234)                        { ret 5; }
+            if (((p::usize + size - 8)::*u64)[0] != size::u64) { ret 6; }
+            size = size * 2;
+        }
+        if (!check(?h)) { ret 7; }
+
+        # a copy would hold the old block beside the new, so the peak shows which ran
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (peak_mapped_bytes(?h) > size + size / 4) { ret 8; }
+        }
+
+        val err_gone: err[A.Error] = A.deallocate_raw(?a, p, size, 8);
+        if (sel err_gone.err) { ret 9; }
+        if (!check(?h))       { ret 10; }
+        ret 0;
     }
 
     # allocate n blocks of MAX_SMALL bytes and free them all, false on a refusal

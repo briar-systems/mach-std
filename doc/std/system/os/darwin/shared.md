@@ -26,6 +26,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`abort`](#abort) | abort the process immediately with exit code 255 |
 | [`allocate`](#allocate) | map anonymous read-write memory |
 | [`deallocate`](#deallocate) | unmap memory allocate mapped |
+| [`grow`](#grow) | grow a mapping in place by mapping the free range past it, never moved |
 | [`map_secret`](#map_secret) | map storage for secret-welded data: span locked bytes between two inaccessible guard pages, page aligned and zero-filled |
 | [`reallocate`](#reallocate) | darwin has no mremap, allocate new, copy, free old |
 | [`page_size`](#page_size) | the size of a page, 16 KiB on apple silicon |
@@ -429,6 +430,22 @@ unmap memory allocate mapped
 | `p` | the mapping, nil returns 0 |
 | `size` | the size it was mapped with, 0 returns 0 |
 | **returns** | 0 on success, or negative errno |
+
+### grow
+
+```mach
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr
+```
+
+grow a mapping in place by mapping the free range past it, never moved
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the mapping |
+| `size` | its size, whole pages |
+| `new_size` | the size wanted, whole pages and larger than size |
+| `align` | the alignment a moved start would keep, unused |
+| **returns** | p when grown, or nil with the mapping untouched |
 
 ### map_secret
 

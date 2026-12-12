@@ -166,6 +166,7 @@ part of the per-arch module's published surface.
 | `allocate` | `fun` | [`std.system.os.darwin.shared.allocate`](shared.md#allocate) | memory |
 | `deallocate` | `fun` | [`std.system.os.darwin.shared.deallocate`](shared.md#deallocate) | unmap memory allocate mapped |
 | `reallocate` | `fun` | [`std.system.os.darwin.shared.reallocate`](shared.md#reallocate) | darwin has no mremap, allocate new, copy, free old |
+| `grow` | `fun` | [`std.system.os.darwin.shared.grow`](shared.md#grow) | grow a mapping in place by mapping the free range past it, never moved |
 | `heap_region_base` | `fun` | [`std.system.os.darwin.shared.heap_region_base`](shared.md#heap_region_base) | the current end of the simulated program break |
 | `heap_region_extend` | `fun` | [`std.system.os.darwin.shared.heap_region_extend`](shared.md#heap_region_extend) | move the simulated program break up to addr |
 | `protect` | `fun` | [`std.system.os.darwin.shared.protect`](shared.md#protect) | change the protection of a memory region |
