@@ -14,7 +14,9 @@
 #
 # a Heap is safe to share between threads: one lock covers the core. a heap
 # one thread owns, as one per unit of work, takes the allocator `allocator_owned`
-# wires, which takes no lock.
+# wires, which takes no lock. while the caller is the only thread of the process
+# (thread.alone), the allocator `allocator` wires takes no lock either, since
+# nothing can run beside it until it spawns.
 #
 # a thread std started keeps a cache of small blocks for each heap it uses
 # through the allocator `allocator` wires, up to BOUND heaps at once, so most of
@@ -22,8 +24,8 @@
 # refilled with a batch under one lock, and a class it holds too many of gives a
 # batch back. the cache goes back to its heap when the thread ends
 # (thread.at_exit), when the thread binds more heaps than it keeps caches for,
-# and when the heap is torn down. a thread std did not start takes the lock
-# every time, since nothing would give its cache back when it ends, and until
+# and when the heap is torn down. any other thread std did not start takes the
+# lock every time, since nothing would give its cache back when it ends, and until
 # std has started a thread (thread.any_started) no request reads the thread's
 # bindings at all, so a process that never spawns touches no thread-local. a block a
 # cache holds counts as live, and a release is checked against its span as it
@@ -207,6 +209,23 @@ val CLASS_SIZE: [32]usize = [32]usize{
     2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
 };
 
+# per class, ceil(2^32 / size): an offset n below 2^16 is a multiple of the
+# class size exactly when n * magic, wrapped to 32 bits, is below magic
+val CLASS_MAGIC: [32]u32 = [32]u32{
+    0x10000000, 0x8000000, 0x5555556, 0x4000000, 0x3333334, 0x2aaaaab, 0x2492493, 0x2000000,
+    0x199999a, 0x1555556, 0x124924a, 0x1000000, 0xcccccd, 0xaaaaab, 0x924925, 0x800000,
+    0x666667, 0x555556, 0x492493, 0x400000, 0x333334, 0x2aaaab, 0x24924a, 0x200000,
+    0x19999a, 0x155556, 0x124925, 0x100000, 0xccccd, 0xaaaab, 0x92493, 0x80000
+};
+
+# whether an offset inside a class span's carved region, measured from its first
+# block, starts a block of class c
+#[inline("always")]
+fun on_block(c: usize, n: usize) bool {
+    val m: u32 = CLASS_MAGIC[c];
+    ret n::u32 * m < m;
+}
+
 # header at the base of every span
 #
 # the header is the span's identity: the class it serves, the blocks handed
@@ -253,30 +272,32 @@ rec Span {
 # and `large` and `huge` track live spans that own a single block. a heap is
 # initialized once and then shared; every field below is under `lock`.
 # ---
-# src:          span source
-# lock:         covers the whole core
-# partial:      per class, spans with a free block
-# full:         per class, spans with none
-# spans:        empty class spans held for reuse
-# cache:        freed large spans held for reuse
-# large:        live spans holding one block reachable by address masking
-# huge:         live spans holding one block aligned at or past SPAN_ALIGN
-# held:         bytes in `spans` and `cache`
-# budget:       byte ceiling for `held` before a span is handed back to the source
-# live:         bytes in live blocks, counted as class size or payload capacity
-# mapped:       bytes of the spans obtained from the source and not yet
-#               released, each counted at the size the heap uses
-# peak:         high water mark of `mapped`
-# blocks:       live block count
-# total_blocks: blocks handed out over the heap's life, never decremented
-# total_bytes:  bytes charged for them, counted as `live` counts and never decremented
-# idx_small:    class index for each 16 byte step of a size up to 1024
-# idx_mid:      class index for each 128 byte step of a size up to MAX_SMALL
-# id:           the heap's identity, never shared with another heap of the process
-# caches:       the thread caches bound to the heap
-# spare:        cache records given back, for the next thread that binds
-# records:      the span cache records are carved from, nil before the first
-# carved:       records carved from it
+# src:         span source
+# lock:        covers the whole core
+# partial:     per class, spans with a free block
+# full:        per class, spans with none
+# spans:       empty class spans held for reuse
+# cache:       freed large spans held for reuse
+# large:       live spans holding one block reachable by address masking
+# huge:        live spans holding one block aligned at or past SPAN_ALIGN
+# held:        bytes in `spans` and `cache`
+# budget:      byte ceiling for `held` before a span is handed back to the source
+# mapped:      bytes of the spans obtained from the source and not yet
+#              released, each counted at the size the heap uses
+# peak:        high water mark of `mapped`
+# taken:       per class, then CLASS_LARGE, blocks handed out over the heap's life
+# given:       per class, then CLASS_LARGE, blocks returned, so a class's live
+#              blocks are its taken less its given and a block costs one count
+#              each way
+# large_live:  payload bytes of live blocks that own their span
+# large_total: payload bytes of every block that owned its span, never decremented
+# idx_small:   class index for each 16 byte step of a size up to 1024
+# idx_mid:     class index for each 128 byte step of a size up to MAX_SMALL
+# id:          the heap's identity, never shared with another heap of the process
+# caches:      the thread caches bound to the heap
+# spare:       cache records given back, for the next thread that binds
+# records:     the span cache records are carved from, nil before the first
+# carved:      records carved from it
 pub rec Heap {
     src:  Source;
     lock: mutex.Mutex;
@@ -292,13 +313,14 @@ pub rec Heap {
     held:   usize;
     budget: usize;
 
-    live:   usize;
     mapped: usize;
     peak:   usize;
-    blocks: usize;
 
-    total_blocks: usize;
-    total_bytes:  usize;
+    taken: [33]usize;
+    given: [33]usize;
+
+    large_live:  usize;
+    large_total: usize;
 
     idx_small: [64]u8;
     idx_mid:   [64]u8;
@@ -426,6 +448,7 @@ fun list_remove(head: **Span, s: *Span) {
 }
 
 # smallest class index that serves `size` bytes at `align`, or CLASS_LARGE
+#[inline("always")]
 fun class_of(h: *Heap, size: usize, align: usize) usize {
     if (size > MAX_SMALL) { ret CLASS_LARGE; }
 
@@ -552,6 +575,7 @@ fun span_for_class(h: *Heap, c: usize) *Span {
 }
 
 # take one block of class c, reporting whether it is still source-zeroed
+#[inline("always")]
 fun take_small(h: *Heap, c: usize, zeroed: *bool) ptr {
     var s: *Span = h.partial[c];
     if (s == nil) {
@@ -579,10 +603,7 @@ fun take_small(h: *Heap, c: usize, zeroed: *bool) ptr {
         list_push(?h.full[c], s);
     }
 
-    h.live         = h.live + class_size;
-    h.blocks       = h.blocks + 1;
-    h.total_blocks = h.total_blocks + 1;
-    h.total_bytes  = h.total_bytes + class_size;
+    h.taken[c] = h.taken[c] + 1;
     ret p;
 }
 
@@ -654,10 +675,9 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
     if (want >= SPAN_ALIGN) { list_push(?h.huge, s); }
     or                      { list_push(?h.large, s); }
 
-    h.live         = h.live + s.cap;
-    h.blocks       = h.blocks + 1;
-    h.total_blocks = h.total_blocks + 1;
-    h.total_bytes  = h.total_bytes + s.cap;
+    h.taken[CLASS_LARGE] = h.taken[CLASS_LARGE] + 1;
+    h.large_live         = h.large_live + s.cap;
+    h.large_total        = h.large_total + s.cap;
     ret (s::usize + data)::ptr;
 }
 
@@ -666,6 +686,7 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
 # alignment decides the lookup: a block aligned below SPAN_ALIGN is found by
 # masking its address down to its span header, and one aligned at or above it
 # masks down to its own payload, so those are tracked in a list instead.
+#[inline("always")]
 fun find_span(h: *Heap, p: ptr, align: usize) *Span {
     if (align >= SPAN_ALIGN) {
         var s: *Span = h.huge;
@@ -683,90 +704,97 @@ fun find_span(h: *Heap, p: ptr, align: usize) *Span {
 }
 
 # 0 when p starts a live block of span s that `size` bytes fit, else EINVAL
+#[inline("always")]
 fun check_block(s: *Span, p: ptr, size: usize) i64 {
-    if (s.class == CLASS_LARGE) {
+    val c: usize = s.class;
+    if (c == CLASS_LARGE) {
         if ((s::usize + s.data)::ptr != p) { ret EINVAL; }
         if (size > s.cap)                  { ret EINVAL; }
         ret 0;
     }
 
-    val class_size: usize = CLASS_SIZE[s.class];
-    val off:        usize = p::usize - s::usize;
+    val off: usize = p::usize - s::usize;
 
     # the block must be one this span carved, not an interior address
-    if (off < s.data || off >= s.bump)    { ret EINVAL; }
-    if ((off - s.data) % class_size != 0) { ret EINVAL; }
-    if (size > class_size)                { ret EINVAL; }
-    if (s.used == 0)                      { ret EINVAL; }
+    if (off < s.data || off >= s.bump) { ret EINVAL; }
+    if (!on_block(c, off - s.data))    { ret EINVAL; }
+    if (size > CLASS_SIZE[c])          { ret EINVAL; }
+    if (s.used == 0)                   { ret EINVAL; }
     ret 0;
 }
 
 # release a block check_block accepted, unwinding the span when it runs empty
+#[inline("always")]
 fun give_back(h: *Heap, s: *Span, p: ptr) {
-    if (s.class == CLASS_LARGE) {
-        if (s.data >= SPAN_ALIGN) { list_remove(?h.huge, s); }
-        or                        { list_remove(?h.large, s); }
-
-        h.live   = h.live - s.cap;
-        h.blocks = h.blocks - 1;
-        retire_large(h, s);
+    val c: usize = s.class;
+    h.given[c] = h.given[c] + 1;
+    if (c == CLASS_LARGE) {
+        give_back_large(h, s);
         ret;
     }
-
-    val class_size: usize = CLASS_SIZE[s.class];
 
     @(p::*usize) = s.free::usize;
     s.free       = p;
 
     if (s.used == s.cap) {
-        list_remove(?h.full[s.class], s);
-        list_push(?h.partial[s.class], s);
+        list_remove(?h.full[c], s);
+        list_push(?h.partial[c], s);
     }
     set_span_word(h, ?s.used, s.used - 1);
 
-    h.live   = h.live - class_size;
-    h.blocks = h.blocks - 1;
-
     if (s.used == 0) {
-        list_remove(?h.partial[s.class], s);
+        list_remove(?h.partial[c], s);
         retire_span(h, s);
     }
 }
 
+# release a block that owns its span
+fun give_back_large(h: *Heap, s: *Span) {
+    if (s.data >= SPAN_ALIGN) { list_remove(?h.huge, s); }
+    or                        { list_remove(?h.large, s); }
+
+    h.large_live = h.large_live - s.cap;
+    retire_large(h, s);
+}
+
 fun do_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
     if (ctx == nil) { ret opt[ptr].none{}; }
+    if (size == 0)  { ret opt[ptr].some{nil}; }
     val h: *Heap = ctx::*Heap;
+    val c: usize = class_of(h, size, align);
     $if (capability.HAS_THREADS) {
-        if (size != 0 && size <= MAX_SMALL) {
-            val c: usize = class_of(h, size, align);
-            if (c != CLASS_LARGE) {
-                val k: *Cache = cache_of(h);
-                if (k != nil) { ret cached_take(h, k, c); }
-            }
+        if (thread.alone()) { ret acquire(h, c, size, align); }
+        if (c != CLASS_LARGE) {
+            val k: *Cache = cache_of(h);
+            if (k != nil) { ret cached_take(h, k, c); }
         }
     }
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    ret acquire(h, size, align);
+    ret acquire(h, c, size, align);
 }
 
 fun owned_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
     if (ctx == nil) { ret opt[ptr].none{}; }
-    ret acquire(ctx::*Heap, size, align);
+    if (size == 0)  { ret opt[ptr].some{nil}; }
+    val h: *Heap = ctx::*Heap;
+    ret acquire(h, class_of(h, size, align), size, align);
 }
 
-# acquire a block of `size` bytes at `align`, the lock held or the heap owned
-fun acquire(h: *Heap, size: usize, align: usize) opt[ptr] {
-    if (size == 0) { ret opt[ptr].some{nil}; }
+# acquire a block of class c for `size` bytes at `align`, the lock held or the
+# heap owned
+#[inline("always")]
+fun acquire(h: *Heap, c: usize, size: usize, align: usize) opt[ptr] {
     var zeroed: bool = false;
-    val p:      ptr  = take(h, size, align, ?zeroed);
+    val p:      ptr  = take(h, c, size, align, ?zeroed);
     if (p == nil) { ret opt[ptr].none{}; }
     ret opt[ptr].some{p};
 }
 
-# acquire a block of `size` bytes at `align`, the lock held or the heap owned
-fun take(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
-    val c: usize = class_of(h, size, align);
+# take a block of class c for `size` bytes at `align`, the lock held or the heap
+# owned
+#[inline("always")]
+fun take(h: *Heap, c: usize, size: usize, align: usize, zeroed: *bool) ptr {
     if (c == CLASS_LARGE) { ret take_large(h, size, align, zeroed); }
     ret take_small(h, c, zeroed);
 }
@@ -775,6 +803,7 @@ fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
     if (ctx == nil) { ret EINVAL; }
     val h: *Heap = ctx::*Heap;
     $if (capability.HAS_THREADS) {
+        if (thread.alone()) { ret free_block(h, p, size, align); }
         if (p != nil && align < SPAN_ALIGN) {
             val k: *Cache = cache_of(h);
             if (k != nil) { ret cached_give(h, k, p, size, align); }
@@ -791,6 +820,7 @@ fun owned_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
 }
 
 # release a block, the lock held or the heap owned
+#[inline("always")]
 fun free_block(h: *Heap, p: ptr, size: usize, align: usize) i64 {
     if (p == nil) { ret 0; }
     val s: *Span = find_span(h, p, align);
@@ -805,6 +835,7 @@ fun do_reallocate(ctx: ptr, p: ptr, old_size: usize, new_size: usize, align: usi
     if (ctx == nil) { ret opt[ptr].none{}; }
     val h: *Heap = ctx::*Heap;
     $if (capability.HAS_THREADS) {
+        if (thread.alone()) { ret resize(h, p, old_size, new_size, align); }
         if (p != nil && new_size != 0 && align < SPAN_ALIGN) {
             val k: *Cache = cache_of(h);
             if (k != nil) { ret cached_resize(h, k, p, old_size, new_size, align); }
@@ -822,7 +853,10 @@ fun owned_reallocate(ctx: ptr, p: ptr, old_size: usize, new_size: usize, align: 
 
 # resize a block, the lock held or the heap owned
 fun resize(h: *Heap, p: ptr, old_size: usize, new_size: usize, align: usize) opt[ptr] {
-    if (p == nil) { ret acquire(h, new_size, align); }
+    if (p == nil) {
+        if (new_size == 0) { ret opt[ptr].some{nil}; }
+        ret acquire(h, class_of(h, new_size, align), new_size, align);
+    }
 
     val s: *Span = find_span(h, p, align);
     if (s == nil)                         { ret opt[ptr].none{}; }
@@ -842,7 +876,7 @@ fun resize(h: *Heap, p: ptr, old_size: usize, new_size: usize, align: usize) opt
     }
 
     var zeroed: bool = false;
-    val fresh:  ptr  = take(h, new_size, align, ?zeroed);
+    val fresh:  ptr  = take(h, want, new_size, align, ?zeroed);
     if (fresh == nil) { ret opt[ptr].none{}; }
 
     var copy: usize = old_size;
@@ -1068,14 +1102,14 @@ $if (capability.HAS_THREADS) {
     # 0 when p starts a live small block of span s that `size` bytes fit, reading
     # mutable span words atomically so a cached release never races with core refills
     fun check_block_cached(s: *Span, p: ptr, size: usize) i64 {
-        val class_size: usize = CLASS_SIZE[s.class];
-        val off:        usize = p::usize - s::usize;
-        val bump:       usize = atomic.load_word(?s.bump);
+        val c:    usize = s.class;
+        val off:  usize = p::usize - s::usize;
+        val bump: usize = atomic.load_word(?s.bump);
 
-        if (off < s.data || off >= bump)      { ret EINVAL; }
-        if ((off - s.data) % class_size != 0) { ret EINVAL; }
-        if (size > class_size)                { ret EINVAL; }
-        if (atomic.load_word(?s.used) == 0)   { ret EINVAL; }
+        if (off < s.data || off >= bump)    { ret EINVAL; }
+        if (!on_block(c, off - s.data))     { ret EINVAL; }
+        if (size > CLASS_SIZE[c])           { ret EINVAL; }
+        if (atomic.load_word(?s.used) == 0) { ret EINVAL; }
         ret 0;
     }
 
@@ -1124,7 +1158,7 @@ $if (capability.HAS_THREADS) {
         or {
             var zeroed: bool = false;
             mutex.lock(?h.lock);
-            fresh = take(h, new_size, align, ?zeroed);
+            fresh = take(h, want, new_size, align, ?zeroed);
             mutex.unlock(?h.lock);
             if (fresh == nil) { ret opt[ptr].none{}; }
         }
@@ -1172,12 +1206,16 @@ pub fun init(h: *Heap, src: *Source, budget: usize) err[A.Error] {
     h.budget = budget;
     if (h.budget == 0) { h.budget = DEFAULT_CACHE; }
 
-    h.live         = 0;
-    h.mapped       = 0;
-    h.peak         = 0;
-    h.blocks       = 0;
-    h.total_blocks = 0;
-    h.total_bytes  = 0;
+    h.mapped      = 0;
+    h.peak        = 0;
+    h.large_live  = 0;
+    h.large_total = 0;
+    i             = 0;
+    for (i <= CLASS_LARGE) {
+        h.taken[i] = 0;
+        h.given[i] = 0;
+        i          = i + 1;
+    }
 
     h.id      = atomic.fetch_add_word(?heap_ids, 1) + 1;
     h.caches  = nil;
@@ -1276,8 +1314,13 @@ pub fun dnit(h: *Heap) err[A.Error] {
     first  = drain(h, ?h.huge, first);
     h.held = 0;
 
-    h.live   = 0;
-    h.blocks = 0;
+    # every live block is abandoned with its span
+    i = 0;
+    for (i <= CLASS_LARGE) {
+        h.given[i] = h.taken[i];
+        i          = i + 1;
+    }
+    h.large_live = 0;
 
     if (first != 0) { ret err[A.Error].err{A.Error.release{first}}; }
     ret err[A.Error].ok{};
@@ -1315,7 +1358,7 @@ pub fun zallocate_raw(h: *Heap, size: usize, align: usize) res[ptr, A.Error] {
     mutex.lock(?h.lock);
 
     var zeroed: bool = false;
-    val p:      ptr  = take(h, size, align, ?zeroed);
+    val p:      ptr  = take(h, class_of(h, size, align), size, align, ?zeroed);
 
     mutex.unlock(?h.lock);
 
@@ -1330,7 +1373,29 @@ pub fun zallocate_raw(h: *Heap, size: usize, align: usize) res[ptr, A.Error] {
 pub fun live_bytes(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    ret h.live;
+    ret live_sum(h);
+}
+
+# live bytes the counts record, the lock held
+fun live_sum(h: *Heap) usize {
+    var n: usize = h.large_live;
+    var c: usize = 0;
+    for (c < CLASS_COUNT) {
+        n = n + (h.taken[c] - h.given[c]) * CLASS_SIZE[c];
+        c = c + 1;
+    }
+    ret n;
+}
+
+# live blocks the counts record, the lock held
+fun live_count(h: *Heap) usize {
+    var n: usize = 0;
+    var c: usize = 0;
+    for (c <= CLASS_LARGE) {
+        n = n + (h.taken[c] - h.given[c]);
+        c = c + 1;
+    }
+    ret n;
 }
 
 # bytes of the spans obtained from the source and not yet returned, each
@@ -1352,14 +1417,20 @@ pub fun peak_mapped_bytes(h: *Heap) usize {
 pub fun live_blocks(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    ret h.blocks;
+    ret live_count(h);
 }
 
 # blocks handed out over the heap's life, never decremented
 pub fun allocated_blocks(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    ret h.total_blocks;
+    var n: usize = 0;
+    var c: usize = 0;
+    for (c <= CLASS_LARGE) {
+        n = n + h.taken[c];
+        c = c + 1;
+    }
+    ret n;
 }
 
 # bytes handed out over the heap's life, counted as the class size or payload
@@ -1367,7 +1438,13 @@ pub fun allocated_blocks(h: *Heap) usize {
 pub fun allocated_bytes(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    ret h.total_bytes;
+    var n: usize = h.large_total;
+    var c: usize = 0;
+    for (c < CLASS_COUNT) {
+        n = n + h.taken[c] * CLASS_SIZE[c];
+        c = c + 1;
+    }
+    ret n;
 }
 
 # verify the heap's own invariants
@@ -1438,9 +1515,9 @@ pub fun check(h: *Heap) bool {
         s      = s.next;
     }
 
-    if (live != h.live)     { ret false; }
-    if (blocks != h.blocks) { ret false; }
-    if (held != h.held)     { ret false; }
+    if (live != live_sum(h))     { ret false; }
+    if (blocks != live_count(h)) { ret false; }
+    if (held != h.held)          { ret false; }
 
     ret true;
 }
@@ -3035,6 +3112,146 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 
     test heap__threads_share_one_heap_without_corrupting_it {
         ret each(case_threads_share_one_heap_without_corrupting_it);
+    }
+
+    test heap__class_magic_tests_exactly_the_multiples_of_each_class {
+        var c: usize = 0;
+        for (c < CLASS_COUNT) {
+            if (CLASS_MAGIC[c]::u64 != 0xFFFFFFFF / CLASS_SIZE[c]::u64 + 1) { ret 1; }
+            var n: usize = 0;
+            for (n < SPAN_SIZE) {
+                if (on_block(c, n) != (n % CLASS_SIZE[c] == 0)) { ret 2; }
+                n = n + 1;
+            }
+            c = c + 1;
+        }
+        ret 0;
+    }
+
+    #[testing]
+    val HANDOFF_BLOCKS: usize = 256;
+
+    #[testing]
+    val HANDOFF_BACK: usize = 64;
+
+    # blocks main allocated before any thread, freed by workers, and blocks the
+    # workers allocated, freed by main
+    #[testing]
+    rec Handoff {
+        share: Share;
+        given: *[256]ptr;
+        slot:  usize;
+        back:  [64]ptr;
+    }
+
+    #[testing]
+    fun handoff_size(i: usize) usize {
+        ret 1 + (i * 37) % 700;
+    }
+
+    #[testing]
+    fun handoff_worker(arg: *u8) {
+        val w: *Handoff = arg::*Handoff;
+        var i: usize    = w.slot;
+        for (i < HANDOFF_BLOCKS) {
+            val p: ptr = w.given[0][i];
+            if (!painted(p, handoff_size(i), i::u8)) {
+                w.share.fault = 6;
+                ret;
+            }
+            val err_gone: err[A.Error] = A.deallocate_raw(w.share.a, p, handoff_size(i), 16);
+            if (sel err_gone.err) {
+                w.share.fault = 7;
+                ret;
+            }
+            i = i + 4;
+        }
+
+        share_worker((?w.share)::*u8);
+        if (w.share.fault != 0) { ret; }
+
+        i = 0;
+        for (i < HANDOFF_BACK) {
+            val res_got: res[ptr, A.Error] = A.allocate_raw(w.share.a, handoff_size(i + w.slot), 16);
+            if (sel res_got.err) {
+                w.share.fault = 8;
+                ret;
+            }
+            paint(res_got.ok, handoff_size(i + w.slot), (i + w.slot)::u8);
+            w.back[i] = res_got.ok;
+            i         = i + 1;
+        }
+    }
+
+    # main allocates while it is the process's only thread, the lock-free path,
+    # then hands those blocks to workers to free while it keeps allocating beside
+    # them, and frees what they allocated once they end
+    test heap__blocks_allocated_alone_cross_threads_both_ways {
+        var src: Source;
+        native_source(?src);
+        var h:             Heap;
+        val err_heap_made: err[A.Error] = init(?h, ?src, 0);
+        if (sel err_heap_made.err) { ret 1; }
+        fin { dnit(?h); }
+        var a:         A.Allocator;
+        val err_bound: err[A.Error] = allocator(?a, ?h);
+        if (sel err_bound.err) { ret 2; }
+
+        var given: [256]ptr;
+        var i:     usize = 0;
+        for (i < HANDOFF_BLOCKS) {
+            val res_got: res[ptr, A.Error] = A.allocate_raw(?a, handoff_size(i), 16);
+            if (sel res_got.err) { ret 3; }
+            paint(res_got.ok, handoff_size(i), i::u8);
+            given[i] = res_got.ok;
+            i        = i + 1;
+        }
+        if (live_blocks(?h) != HANDOFF_BLOCKS) { ret 4; }
+
+        var work:    [4]Handoff;
+        var threads: [4]thread.Thread;
+        i = 0;
+        for (i < 4) {
+            work[i].share.a     = ?a;
+            work[i].share.seed  = 0x9e3779b97f4a7c15::u64::usize + i * 104729;
+            work[i].share.fault = 0;
+            work[i].given       = ?given;
+            work[i].slot        = i;
+            val err_spawn_with: thread.Operation = thread.spawn_with(handoff_worker, (?work[i])::*u8, ?threads[i]);
+            if (sel err_spawn_with.err) { ret 5; }
+            i = i + 1;
+        }
+        if (thread.alone()) { ret 6; }
+
+        var mine: Share = Share{a: ?a, seed: 0x2545F4914F6CDD1D::u64::usize, fault: 0};
+        share_worker((?mine)::*u8);
+
+        i = 0;
+        for (i < 4) {
+            val err_down: thread.Operation = thread.join(?threads[i]);
+            if (sel err_down.err) { ret 7; }
+            i = i + 1;
+        }
+        if (mine.fault != 0) { ret 8; }
+
+        i = 0;
+        for (i < 4) {
+            if (work[i].share.fault != 0) { ret 10 + work[i].share.fault::i32; }
+            var j: usize = 0;
+            for (j < HANDOFF_BACK) {
+                val n: usize = handoff_size(j + i);
+                if (!painted(work[i].back[j], n, (j + i)::u8)) { ret 20; }
+                val err_gone: err[A.Error] = A.deallocate_raw(?a, work[i].back[j], n, 16);
+                if (sel err_gone.err) { ret 21; }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+
+        if (!check(?h))           { ret 22; }
+        if (live_blocks(?h) != 0) { ret 23; }
+        if (live_bytes(?h) != 0)  { ret 24; }
+        ret 0;
     }
 
     #[testing]
