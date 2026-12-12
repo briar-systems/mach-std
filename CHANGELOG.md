@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.12.0] - 2026-12-12
+
+### Added
+
+- `std.allocator.heap.trim(h)` gives back the emptied spans the heap still retains, for a program that has stopped allocating (#1251).
+
+### Changed
+
+- `std.allocator.heap` keeps emptied small-block spans for reuse up to the program's recent demand, the high water of the last two epochs, instead of unmapping them past a fixed 4 MiB budget. A program that builds and frees a structure every cycle maps it once: LangArena's Binarytrees::Obj falls from 104k mmap and munmap calls to 2.1k with peak memory unchanged (#1251).
+- `str_len` scans aligned 16-byte vector blocks on x86_64 and aarch64, never reading into a page past the terminator, and `str_join` measures its first eight arguments once instead of twice (#1252).
+- `sort` orders integers and floats in their natural order with a branchless block partition (BlockQuicksort), about twice as fast on random input and about a third slower on input that is almost sorted. `sort_by` and other element types are unchanged (#1253).
+
 ## [10.11.0] - 2026-12-12
 
 ### Added
