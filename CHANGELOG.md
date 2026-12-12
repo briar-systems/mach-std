@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.13.0] - 2026-12-12
+
+### Added
+
+- `std.allocator.stack`: a reserved, growable stack allocator. `init` reserves address space once and commits as the top grows, so blocks never move. `init_fixed` runs on a caller's buffer, freestanding included. `mark` and `release` free everything allocated since a mark, `allocate[T]` is an inlinable bump, and a secret-holding block is wiped when a release passes it. It also serves as an `Allocator`, where a free rolls back only the top block. `libstd` forwards it as `allocator_stack` (#1240).
+- The OS pages group gains `reserve` and `commit`, and `grow`, on every host (#1240, #1262).
+- `write_float_f` with `write_f64_f`, `write_f32_f` and `write_f16_f` print a float with a fixed number of decimals, the `%.Nf` form, matching glibc byte for byte (#1248).
+- `std.math.ieee.scale`, the unrounded-scaling primitive behind float parsing and printing, adapted from Go's `uscale.go` with its BSD notice in `scale.LICENSE` (#1249, #1250).
+
+### Changed
+
+- Float parsing and shortest float output use unrounded scaling with one 11 KB table, for f16, bf16, f32 and f64, keeping the exact bignum path as the fallback. `parse_f64` is about 12x faster and `write_f64` about 7x, both within 2x of glibc. Parsing stays correctly rounded and shortest output round-trips. LangArena's CSV::Parse goes from 24.0 s to 2.2 s (#1249, #1250).
+- `std.allocator.heap` grows a block that owns its span in place where the host allows: `mremap` on linux, the next range on darwin, a 4x reservation committed as it grows on windows, and the pages after it on wasm. Other sources still copy. Peak memory drops 5 to 11% on copy-heavy LangArena tests (#1262).
+
 ## [10.12.0] - 2026-12-12
 
 ### Added
