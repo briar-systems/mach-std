@@ -118,32 +118,95 @@ pub fun owned_dnit(o: *OwnedString) err[A.Error] {
 # ret: length of the string (not including null terminator)
 pub fun str_len(s: str) usize {
     if (s == nil) { ret 0; }
+    ret scan_length(s);
+}
 
-    # byte-scan to word alignment; an aligned word read never crosses a page
-    val step: usize = $size_of(usize);
-    var len:  usize = 0;
-    for (((s::usize + len) & (step - 1)) != 0) {
-        if (s[len] == 0) { ret len; }
-        len = len + 1;
+# the length scan behind str_len, reading only aligned blocks so no read crosses past the terminator's page
+$if ($mach.build.arch == $mach.arch.x86_64 || $mach.build.arch == $mach.arch.aarch64) {
+    # a zero byte lane of a block marked 0xff, read as two words
+    #[inline("always")]
+    fun zero_lanes(at: usize) u64x2 {
+        val v: u8x16 = (at::*u8x16)[0];
+        val m: u8x16 = v == u8x16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        ret m:~u64x2;
     }
 
-    # scan word-by-word using the "has-zero-byte" trick
-    # `(w - lo) & ~w & hi` is nonzero if any byte of w is zero
-    # masks derived from the native word width
-    val lo: usize = ~(0::usize) / 0xFF;
-    val hi: usize = lo * 0x80;
-    for {
-        val w: usize = ((s::usize + len)::*usize)[0];
-        if (((w - lo) & (~w) & hi) != 0) { brk; }
-        len = len + step;
+    # the first lane a nonzero zero_lanes result marks
+    #[inline("always")]
+    fun first_lane(w: u64x2) usize {
+        if (w[0] != 0) { ret (bits.ctz(w[0]) / 8)::usize; }
+        ret 8 + (bits.ctz(w[1]) / 8)::usize;
     }
 
-    # locate the terminator within the final word
-    for (s[len] != 0) {
-        len = len + 1;
+    # whether any byte of the 64-byte block at `at` is zero, folded across four 16-byte blocks
+    #[inline("always")]
+    fun any_zero_64(at: usize) bool {
+        var zero: u8x16;
+        val lo:   u8x16 = ((at::*u8x16)[0] == zero) | (((at + 16)::*u8x16)[0] == zero);
+        val hi:   u8x16 = (((at + 32)::*u8x16)[0] == zero) | (((at + 48)::*u8x16)[0] == zero);
+        val r:    u64x2 = (lo | hi):~u64x2;
+        ret (r[0] | r[1]) != 0;
     }
 
-    ret len;
+    fun scan_length(s: str) usize {
+        val start: usize = s::usize;
+        var at:    usize = start & ~(15::usize);
+
+        # the lanes of the first block that lie before s are dropped
+        val skip: u64   = ((start - at) * 8)::u64;
+        val head: u64x2 = zero_lanes(at);
+        var lo:   u64   = head[0];
+        var hi:   u64   = head[1];
+        if (skip >= 64) {
+            lo = 0;
+            hi = hi & (~(0::u64) << (skip - 64));
+        }
+        or {
+            lo = lo & (~(0::u64) << skip);
+        }
+        if (lo != 0) { ret at + (bits.ctz(lo) / 8)::usize - start; }
+        if (hi != 0) { ret at + 8 + (bits.ctz(hi) / 8)::usize - start; }
+        at = at + 16;
+
+        for ((at & 63) != 0) {
+            val w: u64x2 = zero_lanes(at);
+            if ((w[0] | w[1]) != 0) { ret at + first_lane(w) - start; }
+            at = at + 16;
+        }
+
+        for {
+            if (any_zero_64(at)) { brk; }
+            at = at + 64;
+        }
+
+        # the terminator is in this 64-byte block
+        for {
+            val w: u64x2 = zero_lanes(at);
+            if ((w[0] | w[1]) != 0) { ret at + first_lane(w) - start; }
+            at = at + 16;
+        }
+    }
+}
+$or {
+    fun scan_length(s: str) usize {
+        # byte-scan to word alignment
+        val step: usize = $size_of(usize);
+        var len:  usize = 0;
+        for (((s::usize + len) & (step - 1)) != 0) {
+            if (s[len] == 0) { ret len; }
+            len = len + 1;
+        }
+
+        # `(w - lo) & ~w & hi` is nonzero if any byte of w is zero
+        val lo: usize = ~(0::usize) / 0xFF;
+        val hi: usize = lo * 0x80;
+        for {
+            val w: usize = ((s::usize + len)::*usize)[0];
+            val z: usize = (w - lo) & (~w) & hi;
+            if (z != 0) { ret len + (bits.ctz(z::u64) / 8)::usize; }
+            len = len + step;
+        }
+    }
 }
 
 # check if the string is empty or nil
@@ -542,7 +605,10 @@ pub fun str_copy_slice(a: *A.Allocator, s: str, start: usize, len: usize) res[st
 pub fun str_join(a: *A.Allocator, va: ...) res[str, StrError] {
     if (a == nil) { ret res[str, StrError].err{StrError.alloc{A.Error.invalid{}}}; }
 
-    var len: usize = 0;
+    # lengths kept from the sizing pass, arguments past JOIN_KEPT are measured again
+    var lens: [JOIN_KEPT]usize;
+    var len:  usize = 0;
+    var i:    usize = 0;
     $each s in va {
         $if ($type_of(s) != str) {
             $error("arguments must be of type str");
@@ -550,7 +616,9 @@ pub fun str_join(a: *A.Allocator, va: ...) res[str, StrError] {
         val n: usize = str_len(s);
         # the sum and its terminator must fit usize, or the copies below overrun the buffer
         if (n >= ~(0::usize) - len) { ret res[str, StrError].err{StrError.alloc{A.Error.overflow{}}}; }
+        if (i < JOIN_KEPT)          { lens[i] = n; }
         len = len + n;
+        i   = i + 1;
     }
 
     # allocate a buffer for the joined string, including null terminator
@@ -560,15 +628,22 @@ pub fun str_join(a: *A.Allocator, va: ...) res[str, StrError] {
 
     # copy each string into the buffer, tracking the offset
     var offset: usize = 0;
+    i = 0;
     $each s in va {
-        val n: usize = str_len(s);
+        var n: usize = 0;
+        if (i < JOIN_KEPT) { n = lens[i]; }
+        or                 { n = str_len(s); }
         memory.raw_copy((buf::usize + offset)::ptr, s::ptr, n);
         offset = offset + n;
+        i      = i + 1;
     }
     buf[len] = 0;
 
     ret res[str, StrError].ok{buf};
 }
+
+# how many argument lengths str_join keeps, until briar-systems/mach#5353 lets va.len size the array
+val JOIN_KEPT: usize = 8;
 
 # trim leading and trailing whitespace from a string, returning a new allocated string
 # ---
@@ -799,6 +874,55 @@ test str_len__across_word_boundary {
     if (str_len("0123456789abcdef") != 16)  { ret 1; }
     if (str_len("0123456789abcdefg") != 17) { ret 1; }
     if (str_len(nil) != 0)                  { ret 1; }
+    ret 0;
+}
+
+# str_len at every alignment, with zeros before the string and stale bytes after it
+test str_len__every_alignment_and_length {
+    var buf: [512]u8;
+    var o:   usize = 0;
+    for (o < 64) {
+        var n: usize = 0;
+        for (n < 300) {
+            var k: usize = 0;
+            for (k < 512) {
+                buf[k] = 0;
+                k      = k + 1;
+            }
+            k = o + 64 + n + 1;
+            for (k < 512) {
+                buf[k] = 0x5a;
+                k      = k + 1;
+            }
+            var b: usize = 0;
+            for (b < n) {
+                buf[o + 64 + b] = 'a' + (b % 26)::u8;
+                b               = b + 1;
+            }
+            buf[o + 64 + n] = 0;
+            if (str_len(?buf[o + 64]) != n) { ret 1; }
+            n = n + 1;
+        }
+        o = o + 1;
+    }
+    ret 0;
+}
+
+# str_join over nil, empty and long arguments, past the lengths it keeps
+test str_join__many_arguments {
+    var buf: [4096]u8;
+    var st:  fixed.FixedState;
+    var al:  A.Allocator;
+    fixed.make(?al, ?st, ?buf[0], 4096);
+    val a: *A.Allocator = ?al;
+
+    val few: str = made_or_nil(str_join(a, "ab", nil, "", "cde"));
+    if (!str_equals(few, "abcde")) { ret 2; }
+    val none: str = made_or_nil(str_join(a));
+    if (none == nil || str_len(none) != 0) { ret 3; }
+    val long: str = "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz";
+    val many: str = made_or_nil(str_join(a, "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", nil, "r", long, "s"));
+    if (!str_equals(many, "abcdefghijklmnopqr0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyzs")) { ret 4; }
     ret 0;
 }
 
