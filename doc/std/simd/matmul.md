@@ -32,8 +32,9 @@ nothing. a caller with a longer sum splits it into chunks of at most TERMS_*
 and adds the chunk results in a type it has proven wide enough. nothing here
 accumulates without bound.
 
-the kernels run in lane form: whole-vector loads and stores are ranges
-(`p[k, 4]::i32x4`), widening is the lane-wise `::` between vectors, and a
+the kernels run in lane form: whole-vector loads and stores are ranges of 16
+bytes (`p[k, 8]::i16x8`), widening is the lane-wise `::` of a vector's low or
+high half (`v[0, 4]::i32x4`), which every unit holding 16-byte vectors packs, and a
 product that fits a narrower lane is taken there (i8 and u8 in 16-bit lanes,
 i16 and u16 in 32-bit lanes) and widened into the accumulator. the tail of
 each kernel is the plain scalar loop.
@@ -42,6 +43,10 @@ layouts: matrices are dense, row-major and contiguous, so element (r, c) of a
 matrix with n columns is at `r * n + c`. `a` is rows x inner, `b` is inner x
 cols and `out` is rows x cols. `out` must not overlap `a` or `b`. every
 element of `out` is written.
+
+a `simd = "require"` build refuses the scalar expansion a target without a
+vector unit takes, so there these exist only where `std.simd.unit` says the
+lanes pack.
 
 Source: [`src/simd/matmul.mach`](../../../src/simd/matmul.mach)
 
@@ -89,6 +94,8 @@ size:  rows * inner, inner * cols or rows * cols does not fit usize
 
 ### dot_i8
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun dot_i8(a: *i8, b: *i8, n: usize) res[i32, Error]
 ```
@@ -103,6 +110,8 @@ exact dot product of two i8 sequences, accumulated in i32
 | **returns** | the sum of a[k] * b[k], or `Error.terms` when n exceeds TERMS_I8 |
 
 ### dot_u8
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun dot_u8(a: *u8, b: *u8, n: usize) res[u32, Error]
@@ -119,6 +128,8 @@ exact dot product of two u8 sequences, accumulated in u32
 
 ### dot_i16
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun dot_i16(a: *i16, b: *i16, n: usize) res[i64, Error]
 ```
@@ -134,6 +145,8 @@ exact dot product of two i16 sequences, accumulated in i64
 
 ### dot_u16
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun dot_u16(a: *u16, b: *u16, n: usize) res[u64, Error]
 ```
@@ -148,6 +161,8 @@ exact dot product of two u16 sequences, accumulated in u64
 | **returns** | the sum of a[k] * b[k], or `Error.terms` when n exceeds TERMS_U16 |
 
 ### matmul_i8
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun matmul_i8(out: *i32, a: *i8, b: *i8, rows: usize, inner: usize, cols: usize) err[Error]
@@ -170,6 +185,8 @@ and adds its product with row k of b to the output row.
 
 ### matmul_u8
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun matmul_u8(out: *u32, a: *u8, b: *u8, rows: usize, inner: usize, cols: usize) err[Error]
 ```
@@ -188,6 +205,8 @@ exact product of two u8 matrices into u32, accumulated in u32
 
 ### matmul_i16
 
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
 ```mach
 pub fun matmul_i16(out: *i64, a: *i16, b: *i16, rows: usize, inner: usize, cols: usize) err[Error]
 ```
@@ -205,6 +224,8 @@ exact product of two i16 matrices into i64, accumulated in i64
 | **returns** | ok, or `Error.terms` or `Error.size` with out untouched |
 
 ### matmul_u16
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun matmul_u16(out: *u64, a: *u16, b: *u16, rows: usize, inner: usize, cols: usize) err[Error]

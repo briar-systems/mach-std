@@ -11,6 +11,9 @@ many vectors with the lane-wise vector operators (one SSE2/NEON instruction
 per step on a capable target) and call a horizontal reduction once at the end.
 `dot_f32x4` shows the shape: a vector multiply then a single horizontal sum.
 
+the dot products multiply lane-wise, so a `simd = "require"` build without a
+vector unit, which would take that multiply lane by lane, has none of them.
+
 Source: [`src/simd/reduce.mach`](../../../src/simd/reduce.mach)
 
 | Functions | |
@@ -23,9 +26,9 @@ Source: [`src/simd/reduce.mach`](../../../src/simd/reduce.mach)
 | [`hmax_f32x4`](#hmax_f32x4) | horizontal maximum of f32x4 lanes |
 | [`hmin_i32x4`](#hmin_i32x4) | horizontal minimum of i32x4 lanes |
 | [`hmax_i32x4`](#hmax_i32x4) | horizontal maximum of i32x4 lanes |
-| [`dot_f32x4`](#dot_f32x4) | dot product of two f32x4 vectors |
 | [`hsum_i64x2`](#hsum_i64x2) | horizontal sum of i64x2 lanes (wrapping) |
 | [`hsum_u64x2`](#hsum_u64x2) | horizontal sum of u64x2 lanes (wrapping) |
+| [`dot_f32x4`](#dot_f32x4) | dot product of two f32x4 vectors |
 | [`dot_i32x4`](#dot_i32x4) | dot product of two i32x4 vectors (wrapping) |
 | [`dot_u32x4`](#dot_u32x4) | dot product of two u32x4 vectors (wrapping) |
 
@@ -137,23 +140,6 @@ horizontal maximum of i32x4 lanes
 | `v` | input vector |
 | **returns** | the largest lane |
 
-### dot_f32x4
-
-```mach
-pub fun dot_f32x4(a: f32x4, b: f32x4) f32
-```
-
-dot product of two f32x4 vectors
-
-the multiply is a single lane-wise vector op (vectorized on a capable target);
-the horizontal sum folds the four products.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | first vector |
-| `b` | second vector |
-| **returns** | a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3] |
-
 ### hsum_i64x2
 
 ```mach
@@ -180,7 +166,28 @@ horizontal sum of u64x2 lanes (wrapping)
 | `v` | input vector |
 | **returns** | v[0] + v[1] |
 
+### dot_f32x4
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
+
+```mach
+pub fun dot_f32x4(a: f32x4, b: f32x4) f32
+```
+
+dot product of two f32x4 vectors
+
+the multiply is a single lane-wise vector op (vectorized on a capable target);
+the horizontal sum folds the four products.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first vector |
+| `b` | second vector |
+| **returns** | a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3] |
+
 ### dot_i32x4
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun dot_i32x4(a: i32x4, b: i32x4) i32
@@ -198,6 +205,8 @@ see `std.simd.matmul`, which widens before it multiplies.
 | **returns** | a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3], modulo 2^32 |
 
 ### dot_u32x4
+
+Only where `$mach.build.simd == $mach.simd.scalarize || unit.LANES`.
 
 ```mach
 pub fun dot_u32x4(a: u32x4, b: u32x4) u32
