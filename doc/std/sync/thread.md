@@ -47,6 +47,9 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 | :--- | :--- |
 | [`code`](#code) | the portable status code of an error, for diagnostics that keep an i64 |
 | [`config_default`](#config_default) | initialize a thread configuration with portable defaults |
+| [`at_exit`](#at_exit) | register a routine every thread std starts runs once its entry has returned and its context was destroyed, after the routines registered before it, for a module that keeps per-thread state to give it back |
+| [`any_started`](#any_started) | whether std has started a thread in this process, without reading a thread-local |
+| [`runs_at_exit`](#runs_at_exit) | whether the calling thread runs the routines at_exit registers when it ends, which only a thread std started does |
 | [`capture_main`](#capture_main) | record the calling thread as the process's main thread |
 | [`locals_ready`](#locals_ready) | whether the runtime's thread setup ran, so std may read the calling thread's thread-locals without asking whether std started it |
 | [`arm_exit`](#arm_exit) | arrange for f(arg) to run once as the calling thread ends, for a module that keeps per-thread state to give it back |
@@ -225,6 +228,42 @@ initialize a thread configuration with portable defaults
 | :--- | :--- |
 | `c` | configuration to fill with the default reserve, no commit, no name and normal priority |
 
+### at_exit
+
+```mach
+pub fun at_exit(f: fun()) bool
+```
+
+register a routine every thread std starts runs once its entry has returned and its context was
+destroyed, after the routines registered before it, for a module that keeps per-thread state to
+give it back. they run before the routine arm_exit gave the thread. a thread std did not start
+never runs them (runs_at_exit), and arm_exit is the way to reach one. nothing takes one back
+
+| Parameter | |
+| :--- | :--- |
+| `f` | the routine, run on the ending thread |
+| **returns** | false when EXIT_ROUTINES are registered already and f is not |
+
+### any_started
+
+```mach
+pub fun any_started() bool
+```
+
+whether std has started a thread in this process, without reading a thread-local
+
+until it holds, no thread std started exists, so a program that never spawns,
+or whose spawns all failed, has none of them to run at_exit's routines
+
+### runs_at_exit
+
+```mach
+pub fun runs_at_exit() bool
+```
+
+whether the calling thread runs the routines at_exit registers when it ends, which only a thread
+std started does. it reads a thread-local only once any_started holds
+
 ### capture_main
 
 ```mach
@@ -258,8 +297,9 @@ pub fun arm_exit(f: std.system.os.ExitRoutine, arg: ptr) bool
 arrange for f(arg) to run once as the calling thread ends, for a module that
 keeps per-thread state to give it back
 
-a thread std started runs it after its entry returns and its context was
-destroyed, before its thread-locals are wiped. any other thread but
+a thread std started runs it after its entry returns, its context was
+destroyed and the routines at_exit registered ran, before its thread-locals
+are wiped. any other thread but
 the main one has it run by the system or the loader-hosted backend
 (os.thread_exit_arm), which may run it after the thread-locals are gone, so f
 reaches its state through arg alone. the main thread's end ends the process, so
