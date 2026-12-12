@@ -500,6 +500,9 @@ pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr
 
 grow a mapping in place by committing its reservation past it, never moved
 
+the reservation allocate made has no record but the system's, so VirtualQuery
+bounds it
+
 | Parameter | |
 | :--- | :--- |
 | `p` | the mapping |
