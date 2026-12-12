@@ -85,31 +85,15 @@ how many bytes the pool may hold:
 
 native_source is only on a target with the pages capability.
 
-an emptied span is retained for reuse rather than given back at once, so a
-program that builds and frees the same structure over and over maps it once.
-an empty class span is given back to the source only while the heap is over
-two bounds at once: it maps more class spans than their recent demand, and
-retains more of them than init's budget. the demand is the high water of
-class span bytes in use over the current epoch and the one before, and an
-epoch ends once the heap has handed out as many span bytes, class or large,
-as that demand, and at least the budget. so class spans stay mapped up to the
-larger of the recent demand and what is in use plus the budget, and once the
-need falls the excess goes back at the second epoch of the smaller work.
+emptied spans are retained while the recent demand or the budget covers them
 
-a span that held one large block is retained only when everything retained
-is within the budget as it retires. it serves only a request near its size
-and its block fills it, so its mapping costs little beside its use, while
-keeping it idle adds all of it to the program's resident memory. a program
-that stops allocating starts no epoch, so it calls trim to give back what the
-policy still keeps.
-
-a heap over a source that cannot release keeps its spans past both bounds,
+a heap over a source that cannot release keeps every span it retires,
 because there is nowhere else for them to go, and one whose release is refused
 is kept too, so dnit tries it again and reports the failure. allocator_source
-makes that choice once: over
-a backing that does not reclaim it leaves fn_release nil, so the heap keeps
-every span it obtained and reuses it, and mapped_bytes still counts them
-after dnit because the backing never took them back.
+makes that choice once: over a backing that does not reclaim it leaves
+fn_release nil, so the heap keeps every span it obtained and reuses it, and
+mapped_bytes still counts them after dnit because the backing never took them
+back.
 
 the span header, not the caller's arguments, decides a block's class. a size
 larger than the block's class is refused. releasing a pointer this heap never
@@ -138,7 +122,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | [`allocator`](#allocator) | wire up an Allocator backed by this Heap |
 | [`allocator_owned`](#allocator_owned) | wire up an Allocator backed by this Heap for one owner, taking no lock, so only one thread at a time may call it or anything else on the heap |
 | [`dnit`](#dnit) | release every span back to the source and zero the heap state |
-| [`trim`](#trim) | give back to the source every retained span past init's budget, and start the demand anew from what is in use now |
+| [`trim`](#trim) | release retained spans past the budget and restart the demand from what is in use |
 | [`zallocate_raw`](#zallocate_raw) | allocate `size` bytes of zeroed memory at `align` |
 | [`live_bytes`](#live_bytes) | bytes in live blocks, counted as the class size or payload capacity charged for each one rather than the size requested |
 | [`mapped_bytes`](#mapped_bytes) | bytes of the spans obtained from the source and not yet returned, each counted at the size the heap asked for, never at a larger grant |
@@ -282,7 +266,7 @@ changing hands, spans no record holds and blocks that own their span.
 | `held` | `usize` | bytes in `spans` and `cache` |
 | `cached` | `usize` | bytes in `cache` |
 | `classes` | `usize` | bytes of class spans obtained and not yet released |
-| `budget` | `usize` | bytes of empty class spans kept whatever the recent demand, and the most `held` may be once a large span is retired |
+| `budget` | `usize` | retained bytes kept whatever the recent demand |
 | `demand` | `usize` | high water of class span bytes in use this epoch |
 | `prior` | `usize` | `demand` of the epoch before |
 | `moved` | `usize` | span bytes of either kind handed out of the core this epoch |
@@ -377,7 +361,7 @@ whatever the source's ctx points at must outlive the heap.
 | :--- | :--- |
 | `h` | Heap to initialize |
 | `src` | span source the heap draws from |
-| `budget` | bytes of retained spans kept whatever the recent demand, 0 for the default |
+| `budget` | retained bytes kept whatever the recent demand, 0 for the default |
 | **returns** | ok, or `invalid` for a nil heap, a nil source, or a source with no obtain callback |
 
 ### allocator
@@ -433,12 +417,7 @@ heap meanwhile.
 pub fun trim(h: *Heap)
 ```
 
-give back to the source every retained span past init's budget, and start the
-demand anew from what is in use now
-
-a program that is done with a phase calls this to return the memory the
-retention policy keeps for a demand that will not come back. spans threads
-hold and spans with live blocks stay.
+release retained spans past the budget and restart the demand from what is in use
 
 | Parameter | |
 | :--- | :--- |
