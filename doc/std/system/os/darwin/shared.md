@@ -1524,7 +1524,9 @@ pub fun cpu_features(out: *std.system.cpu.features.Features) i64
 
 the running processor's instruction-set extensions
 
-x86_64 reads cpuid, which needs no OS. aarch64 asks sysctl for
+x86_64 reads cpuid and xcr0, which need no OS, except that darwin saves avx-512
+state only after a thread first uses it, so xcr0 leaves it out until then and
+hw.optional.avx512f answers instead. aarch64 asks sysctl for
 hw.optional.arm.FEAT_SHA256, FEAT_AES and FEAT_PMULL, each an int that is 0
 or absent when the processor lacks it, as hw.activecpu is read above
 
