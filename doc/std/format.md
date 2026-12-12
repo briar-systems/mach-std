@@ -27,11 +27,14 @@ argument with it, and the call reports the first one as a syntax error. a
 hole/argument count mismatch is an error in either direction, and an argument
 of a type with no rendering is a compile error.
 
-every float width writes three ways, each one algorithm over the
+every float width writes four ways, each one algorithm over the
 std.math.ieee rows: shortest round-trip decimal (write_f64, write_f32,
-write_f16), canonical C99 hex (write_*_hex) and C's `%.Ng` to a fixed number of
-significant digits (write_*_g), with write_float, write_float_hex and
-write_float_g taking any row's bit pattern.
+write_f16), canonical C99 hex (write_*_hex), C's `%.Ng` to a fixed number of
+significant digits (write_*_g) and C's `%.Nf` to a fixed number of digits after
+the point (write_*_f), with write_float, write_float_hex, write_float_g and
+write_float_f taking any row's bit pattern. the decimal digits come from
+std.math.ieee.scale's unrounded scaling where it decides them, and from exact
+bignum arithmetic otherwise, with the same result either way.
 
 the write_* primitives report the writer's own outcome, a WriteError whose
 payload is the prefix this call persisted before the failure. vformat, format
@@ -79,6 +82,10 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`write_f64_g`](#write_f64_g) | write a 64-bit float to `precision` significant digits, as write_float_g |
 | [`write_f32_g`](#write_f32_g) | write a 32-bit float to `precision` significant digits, as write_float_g |
 | [`write_f16_g`](#write_f16_g) | write a 16-bit float to `precision` significant digits, as write_float_g |
+| [`write_float_f`](#write_float_f) | write a float of any ieee.Format row to a fixed number of digits after the point |
+| [`write_f64_f`](#write_f64_f) | write a 64-bit float to `places` digits after the point, as write_float_f |
+| [`write_f32_f`](#write_f32_f) | write a 32-bit float to `places` digits after the point, as write_float_f |
+| [`write_f16_f`](#write_f16_f) | write a 16-bit float to `places` digits after the point, as write_float_f |
 | [`write_value`](#write_value) | write values in their default rendering, the `{}` of vformat without a format string |
 | [`vformat`](#vformat) | format a comptime-variadic pack into a writer |
 | [`format`](#format) | format a comptime-variadic pack into a writer |
@@ -147,7 +154,7 @@ pub def F16WriteGWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS + (2 * ieee.F16_SIG_DIGI
 write_float_g work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: the row's WriteWork and the words of its digits and line
 (two of the row's significant digits and LINE_SLACK bytes), the length
-write_float_g_work gives. it also serves write_float
+write_float_g_work gives. it also serves write_float and write_float_f
 
 ### F32WriteGWork
 
@@ -530,6 +537,73 @@ write a 16-bit float to `precision` significant digits, as write_float_g
 | `w` | target writer |
 | `n` | value to format |
 | `precision` | significant digits |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_float_f
+
+```mach
+pub fun write_float_f(w: *std.io.writer.Writer, fmt: std.math.ieee.Format, bits: u128, places: usize, work: *u32) res[usize, WriteError]
+```
+
+write a float of any ieee.Format row to a fixed number of digits after the point
+
+C's `%.Nf`: the exact value rounded half to even at `places` decimals, every
+integer digit written (the largest f64 takes 309), no point when places is 0,
+and `inf`, `nan`, their negatives and `-0.00` as printf writes them. the
+output has no length bound, so it reaches the writer in pieces.
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `fmt` | the pattern's format |
+| `bits` | the pattern in the low end |
+| `places` | digits after the point |
+| `work` | storage the digits are found in, a row's WriteGWork type (F64WriteGWork for ieee.F64) or write_float_g_work(fmt) u32 words |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_f64_f
+
+```mach
+pub fun write_f64_f(w: *std.io.writer.Writer, n: f64, places: usize) res[usize, WriteError]
+```
+
+write a 64-bit float to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_f32_f
+
+```mach
+pub fun write_f32_f(w: *std.io.writer.Writer, n: f32, places: usize) res[usize, WriteError]
+```
+
+write a 32-bit float to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_f16_f
+
+```mach
+pub fun write_f16_f(w: *std.io.writer.Writer, n: f16, places: usize) res[usize, WriteError]
+```
+
+write a 16-bit float to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
 ### write_value
