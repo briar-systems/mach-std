@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.14.1] - 2026-12-13
+
+### Changed
+
+- The toolchain floor is mach `^8.7.1`. mach 8.7.0 miscompiled optimised linux-riscv64 and linux-riscv32 builds, failing 69 std tests on riscv64 and 75 on riscv32, and on linux-aarch64 it kept values in registers the kernel overwrites across thread system calls, failing four `std.sync.thread` tests. Every test passes on all three with 8.7.1. 10.14.0 was tagged against 8.7.0 and never published, so 10.14.1 is the first release of the 10.14 changes.
+- CI runs the test suite on linux-riscv64 under qemu-user, in debug and release, and fails on any failed test or on a profile that ran none. A release is gated on it (#1275).
+
 ## [10.14.0] - 2026-12-13
 
 ### Changed
