@@ -85,7 +85,11 @@ how many bytes the pool may hold:
 
 native_source is only on a target with the pages capability.
 
-emptied spans are retained while the recent demand or the budget covers them
+emptied spans of either kind are retained while the recent demand or the
+budget covers them. a retained large span serves the next request it holds,
+whole while the block fills half of it, else cut to the request when the
+source cuts, and a large block growing past its span takes in the retained
+piece of its own grant that follows it before asking the source
 
 a source that cannot release, or refuses to, keeps its spans until dnit
 
@@ -173,9 +177,11 @@ fn_release(ctx, span, size) returns a span obtained earlier, at the size it
 was granted, 0 on success or a negative backend native code. it is nil for a
 source that cannot return memory; the core then retains every span for reuse
 and never calls it. a source that `cuts` also takes a granted span back in
-pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own.
+pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own, and
+adjacent pieces of one grant joined again as one.
 
 fn_grow(ctx, span, size, least, most) regrants a span without copying, or gives none and leaves it.
+from a source that cuts, the span may be such a piece.
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -217,16 +223,17 @@ pub rec Heap {
     large: *Span;
     huge:  *Span;
 
-    held:    usize;
-    cached:  usize;
-    classes: usize;
-    budget:  usize;
-    demand:  usize;
-    prior:   usize;
-    moved:   usize;
+    held:   usize;
+    cached: usize;
+    budget: usize;
+    demand: usize;
+    prior:  usize;
+    moved:  usize;
 
-    mapped: usize;
-    peak:   usize;
+    mapped:  usize;
+    peak:    usize;
+    origins: usize;
+    clock:   usize;
 
     taken: [32]usize;
     given: [32]usize;
@@ -263,13 +270,14 @@ changing hands, spans no record holds and blocks that own their span.
 | `huge` | `*Span` | live spans holding one block aligned at or past SPAN_ALIGN |
 | `held` | `usize` | bytes in `spans` and `cache` |
 | `cached` | `usize` | bytes in `cache` |
-| `classes` | `usize` | bytes of class spans obtained and not yet released |
 | `budget` | `usize` | retained bytes kept whatever the recent demand |
-| `demand` | `usize` | high water of class span bytes in use this epoch |
+| `demand` | `usize` | high water of span bytes in use this epoch, `mapped` less `held` |
 | `prior` | `usize` | `demand` of the epoch before |
 | `moved` | `usize` | span bytes of either kind handed out of the core this epoch |
 | `mapped` | `usize` | bytes of the spans obtained from the source and not yet released, each counted at the size the heap uses |
 | `peak` | `usize` | high water mark of `mapped` |
+| `origins` | `usize` | grants obtained, the identity the next one takes |
+| `clock` | `usize` | spans retained, the stamp the next one takes |
 | `taken` | `[32]usize` | per class, blocks handed out through records since given back |
 | `given` | `[32]usize` | per class, blocks released through records since given back |
 | `large_taken` | `usize` | blocks that owned their span, handed out |
