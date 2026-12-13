@@ -59,6 +59,9 @@ initialize a fixed-buffer Allocator over a caller-provided buffer
 
 the buffer and state must outlive the Allocator. allocations are drawn from
 buf until it is exhausted, after which allocation fails rather than growing.
+the buffer is the allocator's while it draws from it: nothing reaches its
+bytes but the allocations, until reset or the owner discards it, since every
+allocation is promised fresh (std.allocator.Allocator)
 
 | Parameter | |
 | :--- | :--- |
