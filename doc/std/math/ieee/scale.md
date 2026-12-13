@@ -19,6 +19,7 @@ Uses types from [`std.math.ieee`](../ieee.md).
 | [`covers`](#covers) | whether the scaled conversions decide row f, binary64 or narrower in precision and range |
 | [`parse`](#parse) | the nearest pattern of row f to d * 10^p, ties to even, sign excluded |
 | [`shortest`](#shortest) | the nearest of the shortest decimals that round back to sig * 2^lsb in row f, sig != 0 |
+| [`digits`](#digits) | the count of decimal digits in d, d != 0 |
 | [`fixed`](#fixed) | sig * 2^lsb rounded to n significant digits, ties to even, sig != 0 |
 | [`decimals`](#decimals) | sig * 2^lsb rounded to `places` digits after the point, ties to even |
 
@@ -30,6 +31,7 @@ Uses types from [`std.math.ieee`](../ieee.md).
 | :--- | :--- | :--- | :--- |
 | `POW10_MIN` | `i64` | `-348` | the least decimal exponent the table spans |
 | `POW10_MAX` | `i64` | `347` | the greatest decimal exponent the table spans |
+| `POW10_U64` | `[20]u64` | `[20]u64{ 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000 }` | 10^k for k up to 19 |
 | `FIXED_MAX` | `i64` | `18` | the most digits fixed and decimals decide |
 
 ## Types
@@ -90,6 +92,15 @@ the nearest of the shortest decimals that round back to sig * 2^lsb in row f, si
 | `lsb` | the exponent of sig's lowest bit |
 | `out` | the digits, no trailing zeros, and the power of ten of the last |
 | **returns** | whether decided, false when equally short digits sit across a power of ten |
+
+### digits
+
+```mach
+#[inline("always")]
+pub fun digits(d: u64) usize
+```
+
+the count of decimal digits in d, d != 0
 
 ### fixed
 
