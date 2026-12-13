@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.14.0] - 2026-12-13
+
+### Changed
+
+- std requires mach ^8.7.
+- `allocate_raw`, `allocate` and `zallocate` promise a fresh result with `#[result("fresh")]`, so the optimiser holds an allocation apart from every other pointer until it escapes. The `Allocator` interface now states the contract every backend keeps: a block it hands out is reachable from no pointer the caller already holds, a buffer the allocator was given included. `reallocate` promises nothing, since it may return its argument (#1272).
+- `str_join` keeps each argument's length from its first pass instead of measuring every argument twice (#1268).
+
+### Fixed
+
+- `std.simd` builds under `simd = "require"`. Operations that would scalarize on a target are gated on what the target packs, and riscv64 with V claims its packed roundings and IEEE min and max (#1261).
+- `BootCalculateCrc32` is public like the other UEFI boot services (#1243).
+- The allocator backends test fixture draws secret entropy, so windows builds bind `BCryptGenRandom` (#1241).
+
 ## [10.13.0] - 2026-12-12
 
 ### Added
