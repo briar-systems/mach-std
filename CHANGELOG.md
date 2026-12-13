@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.14.2] - 2026-12-13
+
+### Changed
+
+- `parse_f64_len` and `parse_f64_exact` try an exact binary64 fast path first. A short decimal costs about 210 instructions where it cost about 860, and LangArena's JSON parse tests run about 27% faster (#1279).
+- Shortest `f64` output splits a binary64 at its constant widths and writes its digits straight into the line, two at a time. It no longer goes through a digit array, and trailing zeros are stripped eight, four, two and one at a time. About 717 fewer instructions per float, and LangArena's Json::Generate runs 13% faster (#1280).
+- `format` stages literal runs as it scans and inlines the short put. A one-hole call costs about 640 instructions where it cost about 860 (#1281, in part).
+
+### Fixed
+
+- The heap keeps a freed large span for the next cycle. The large-span bound no longer counts retained class spans, a retained large span serves a smaller request by cutting it, and a growing block takes in the retained piece of its own grant that follows it before asking the source to grow. Retained spans of both kinds go back by one demand rule, oldest first, so mapping stays within the recent peak in use plus the budget. A buffer freed and rebuilt every iteration had been unmapped and faulted in again: LangArena's LZWDecode drops from 1.46 s to 0.71 s and 471k page faults to 1.4k, and BWTDecode from 0.77 s to 0.50 s, with peak memory unchanged (#1278).
+- `doc/std/allocator.md` and `doc/std/allocator/fixed.md` are regenerated. They had been stale since #1273.
+
 ## [10.14.1] - 2026-12-13
 
 ### Changed
