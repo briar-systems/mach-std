@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.14.3] - 2026-12-13
+
+### Changed
+
+- `scale.parse` takes the exact binary64 step itself, so a caller that gathers its own digits gets #1279's fast path, and `parse_f64_len` feeds it. LangArena Json parsing takes 14.8% fewer instructions (#1288).
+- `scan_length`, behind `str_len` and the string joins, tests 64-byte blocks by or-ing their compare words, which mach 8.8.1 compiles to `pmovmskb` on x86, `umaxp` on aarch64 and `vredor` on riscv V. It then finds the zero by scalar reads (#1289).
+
 ## [10.14.2] - 2026-12-13
 
 ### Changed
