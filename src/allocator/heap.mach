@@ -81,7 +81,11 @@
 #
 # native_source is only on a target with the pages capability.
 #
-# emptied spans are retained while the recent demand or the budget covers them
+# emptied spans of either kind are retained while the recent demand or the
+# budget covers them. a retained large span serves the next request it holds,
+# whole while the block fills half of it, else cut to the request when the
+# source cuts, and a large block growing past its span takes in the retained
+# piece of its own grant that follows it before asking the source
 #
 # a source that cannot release, or refuses to, keeps its spans until dnit
 #
@@ -140,9 +144,11 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 # was granted, 0 on success or a negative backend native code. it is nil for a
 # source that cannot return memory; the core then retains every span for reuse
 # and never calls it. a source that `cuts` also takes a granted span back in
-# pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own.
+# pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own, and
+# adjacent pieces of one grant joined again as one.
 #
 # fn_grow(ctx, span, size, least, most) regrants a span without copying, or gives none and leaves it.
+# from a source that cuts, the span may be such a piece.
 # ---
 # ctx:        opaque context passed to the callbacks
 # fn_obtain:  acquire a span, or none when the source is exhausted
@@ -245,45 +251,50 @@ fun on_block(c: usize, n: usize) bool {
 # atomically, and the holder takes the whole list back when it runs short. a
 # span changes hands only under the heap's lock. a large span is the core's.
 # ---
-# magic:  SPAN_MAGIC once initialized
-# owner:  heap the span belongs to
-# class:  size class index, or CLASS_LARGE for a span holding one block
-# size:   the span bytes the heap uses: the least it asked the source for,
-#         never more, so what it does and counts depends on its own requests
-#         alone and not on how much larger a span a source granted
-# grant:  the span bytes the source granted, given back whole
-# data:   offset of the first block
-# cap:    block count for a class span, payload bytes for a large span
-# used:   blocks handed out and not yet back on `free`, those on `remote` among them
-# bump:   offset past the last block ever carved
-# free:   head of the intrusive free list of returned blocks
-# zeroed: the region past `bump` is still as the source delivered it
-# next:   next span in whichever list holds it
-# prev:   previous span in whichever list holds it
-# local:  the record that holds the span, nil for none
-# seat:   the seat of the thread whose record holds it, nil for none or the
-#         heap's own, so a release can tell its own span without a lookup
-# remote: blocks other threads released, linked through their first word and
-#         ending in 0, or the holding record's address with its low bit set
-#         while the span is full and none was released, which the first
-#         thread to release one replaces and takes as the record to tell
+# magic:   SPAN_MAGIC once initialized
+# owner:   heap the span belongs to
+# class:   size class index, or CLASS_LARGE for a span holding one block
+# size:    the span bytes the heap uses, from its base: the least it asked the
+#          source for, or what it cut and joined of retained pieces, never past
+#          `grant`, so what it does and counts depends on its own requests alone
+#          and not on how much larger a span a source granted
+# grant:   the span bytes the source granted, or the bytes of a piece, given back whole
+# origin:  the grant the span was cut from, shared by every piece cut from it
+# retired: when the span was last retained, by the heap's clock
+# data:    offset of the first block
+# cap:     block count for a class span, payload bytes for a large span
+# used:    blocks handed out and not yet back on `free`, those on `remote` among them
+# bump:    offset past the last block ever carved
+# free:    head of the intrusive free list of returned blocks
+# zeroed:  the region past `bump` is still as the source delivered it
+# next:    next span in whichever list holds it
+# prev:    previous span in whichever list holds it
+# local:   the record that holds the span, nil for none
+# seat:    the seat of the thread whose record holds it, nil for none or the
+#          heap's own, so a release can tell its own span without a lookup
+# remote:  blocks other threads released, linked through their first word and
+#          ending in 0, or the holding record's address with its low bit set
+#          while the span is full and none was released, which the first
+#          thread to release one replaces and takes as the record to tell
 rec Span {
-    magic:  usize;
-    owner:  ptr;
-    class:  usize;
-    size:   usize;
-    grant:  usize;
-    data:   usize;
-    cap:    usize;
-    used:   usize;
-    bump:   usize;
-    free:   ptr;
-    zeroed: usize;
-    next:   *Span;
-    prev:   *Span;
-    local:  usize;
-    seat:   usize;
-    remote: usize;
+    magic:   usize;
+    owner:   ptr;
+    class:   usize;
+    size:    usize;
+    grant:   usize;
+    origin:  usize;
+    retired: usize;
+    data:    usize;
+    cap:     usize;
+    used:    usize;
+    bump:    usize;
+    free:    ptr;
+    zeroed:  usize;
+    next:    *Span;
+    prev:    *Span;
+    local:   usize;
+    seat:    usize;
+    remote:  usize;
 }
 
 # one thread's hold on one heap: the class spans it allocates from, and counts
@@ -339,14 +350,15 @@ rec Local {
 # huge:        live spans holding one block aligned at or past SPAN_ALIGN
 # held:        bytes in `spans` and `cache`
 # cached:      bytes in `cache`
-# classes:     bytes of class spans obtained and not yet released
 # budget:      retained bytes kept whatever the recent demand
-# demand:      high water of class span bytes in use this epoch
+# demand:      high water of span bytes in use this epoch, `mapped` less `held`
 # prior:       `demand` of the epoch before
 # moved:       span bytes of either kind handed out of the core this epoch
 # mapped:      bytes of the spans obtained from the source and not yet
 #              released, each counted at the size the heap uses
 # peak:        high water mark of `mapped`
+# origins:     grants obtained, the identity the next one takes
+# clock:       spans retained, the stamp the next one takes
 # taken:       per class, blocks handed out through records since given back
 # given:       per class, blocks released through records since given back
 # large_taken: blocks that owned their span, handed out
@@ -369,16 +381,17 @@ pub rec Heap {
     large: *Span;
     huge:  *Span;
 
-    held:    usize;
-    cached:  usize;
-    classes: usize;
-    budget:  usize;
-    demand:  usize;
-    prior:   usize;
-    moved:   usize;
+    held:   usize;
+    cached: usize;
+    budget: usize;
+    demand: usize;
+    prior:  usize;
+    moved:  usize;
 
-    mapped: usize;
-    peak:   usize;
+    mapped:  usize;
+    peak:    usize;
+    origins: usize;
+    clock:   usize;
 
     taken: [32]usize;
     given: [32]usize;
@@ -546,6 +559,7 @@ fun obtain(h: *Heap, least: usize, most: usize) *Span {
     s.owner  = h::ptr;
     s.size   = least;
     s.grant  = size;
+    s.origin = h.origins;
     s.zeroed = 1;
     if (h.src.stale) { s.zeroed = 0; }
     s.free   = nil;
@@ -556,7 +570,8 @@ fun obtain(h: *Heap, least: usize, most: usize) *Span {
     s.seat   = 0;
     s.remote = 0;
 
-    h.mapped = h.mapped + least;
+    h.mapped  = h.mapped + least;
+    h.origins = h.origins + 1;
     if (h.mapped > h.peak) { h.peak = h.mapped; }
 
     ret s;
@@ -579,9 +594,9 @@ fun release(h: *Heap, s: *Span) i64 {
     ret 0;
 }
 
-# whether class spans exceed both their recent demand and the budget
-fun classes_over(h: *Heap) bool {
-    ret h.classes > h.demand && h.classes > h.prior && h.held - h.cached > h.budget;
+# whether the heap maps more than its recent demand and retains more than its budget
+fun over(h: *Heap) bool {
+    ret h.mapped > h.demand && h.mapped > h.prior && h.held > h.budget;
 }
 
 # release a retained span off its list, false when the source refuses it
@@ -596,32 +611,43 @@ fun shed_one(h: *Heap, head: **Span, s: *Span) bool {
     ret true;
 }
 
-# release empty class spans while over both bounds, under the lock
-fun shed_classes(h: *Heap) {
-    if (h.src.fn_release == nil) { ret; }
-    var s: *Span = h.spans;
-    for (s != nil && classes_over(h)) {
-        val next: *Span = s.next;
-        if (shed_one(h, ?h.spans, s)) { h.classes = h.classes - SPAN_SIZE; }
-        s = next;
+# release retained spans while over both bounds, the one retained longest first,
+# under the lock. each list holds its latest retired span at its head
+fun shed(h: *Heap) {
+    if (h.src.fn_release == nil || !over(h)) { ret; }
+    var c: *Span = tail(h.cache);
+    var e: *Span = tail(h.spans);
+    for ((c != nil || e != nil) && over(h)) {
+        if (e == nil || (c != nil && c.retired < e.retired)) {
+            val prev: *Span = c.prev;
+            val size: usize = c.size;
+            if (shed_one(h, ?h.cache, c)) { h.cached = h.cached - size; }
+            c = prev;
+        }
+        or {
+            val prev: *Span = e.prev;
+            shed_one(h, ?h.spans, e);
+            e = prev;
+        }
     }
 }
 
-# release retained large spans while held is over the budget, under the lock
-fun shed_large(h: *Heap) {
-    if (h.src.fn_release == nil) { ret; }
-    var s: *Span = h.cache;
-    for (s != nil && h.held > h.budget) {
-        val next: *Span = s.next;
-        val size: usize = s.size;
-        if (shed_one(h, ?h.cache, s)) { h.cached = h.cached - size; }
-        s = next;
-    }
+fun tail(s: *Span) *Span {
+    if (s == nil) { ret nil; }
+    var t: *Span = s;
+    for (t.next != nil) { t = t.next; }
+    ret t;
+}
+
+# stamp span s as retired now
+fun stamp(h: *Heap, s: *Span) {
+    s.retired = h.clock;
+    h.clock   = h.clock + 1;
 }
 
 # count a span leaving the core and roll the epoch once it moved the demand
 fun span_taken(h: *Heap, size: usize) {
-    val in_use: usize = h.classes - (h.held - h.cached);
+    val in_use: usize = h.mapped - h.held;
     if (in_use > h.demand) { h.demand = in_use; }
     h.moved = h.moved + size;
     if (h.moved < h.demand || h.moved < h.prior || h.moved < h.budget) { ret; }
@@ -629,7 +655,7 @@ fun span_taken(h: *Heap, size: usize) {
     h.prior  = h.demand;
     h.demand = in_use;
     h.moved  = 0;
-    shed_classes(h);
+    shed(h);
 }
 
 # retain an empty class span for any class, then shed past the bounds
@@ -640,19 +666,52 @@ fun retire_span(h: *Heap, s: *Span) {
     s.bump   = 0;
     s.zeroed = 0;
     s.remote = 0;
+    stamp(h, s);
     list_push(?h.spans, s);
     h.held = h.held + s.size;
-    shed_classes(h);
+    shed(h);
 }
 
-# retain a large span for a request near its size, within the budget
+# retain a large span for a later request it can hold, then shed past the bounds
 fun retire_large(h: *Heap, s: *Span) {
     s.used   = 0;
     s.zeroed = 0;
+    stamp(h, s);
     list_push(?h.cache, s);
     h.held   = h.held + s.size;
     h.cached = h.cached + s.size;
-    shed_large(h);
+    shed(h);
+}
+
+# take retained large span s off the cache
+fun uncache(h: *Heap, s: *Span) {
+    list_remove(?h.cache, s);
+    h.held   = h.held - s.size;
+    h.cached = h.cached - s.size;
+}
+
+# cut retained large span s at `at` bytes, a multiple of SPAN_ALIGN at least one
+# SPAN_ALIGN short of its size, keeping the rest retained as a piece of its own
+fun cut(h: *Heap, s: *Span, at: usize) {
+    val rest: *Span = (s::usize + at)::*Span;
+    rest.magic  = SPAN_MAGIC;
+    rest.owner  = h::ptr;
+    rest.class  = CLASS_LARGE;
+    rest.size   = s.size - at;
+    rest.grant  = s.grant - at;
+    rest.origin = s.origin;
+    rest.used   = 0;
+    rest.free   = nil;
+    rest.zeroed = 0;
+    rest.local  = 0;
+    rest.seat   = 0;
+    rest.remote = 0;
+    s.size      = at;
+    s.grant     = at;
+    stamp(h, rest);
+    list_push(?h.cache, rest);
+    h.held   = h.held + rest.size;
+    h.cached = h.cached + rest.size;
 }
 
 # shape an empty span to serve class c
@@ -734,14 +793,30 @@ fun core_span(h: *Heap, l: *Local, c: usize) *Span {
         h.held = h.held - s.size;
     }
     or {
-        s = obtain(h, SPAN_SIZE, SPAN_SIZE);
+        s = carve(h);
+        if (s == nil) { s = obtain(h, SPAN_SIZE, SPAN_SIZE); }
         if (s == nil) { ret nil; }
-        h.classes = h.classes + SPAN_SIZE;
     }
     span_taken(h, SPAN_SIZE);
     class_init(s, c);
     hold(s, l);
     ret s;
+}
+
+# a class span from the smallest retained large span that holds one: whole at
+# SPAN_SIZE, else its first SPAN_SIZE bytes cut off when the source cuts, or nil
+fun carve(h: *Heap) *Span {
+    var best: *Span = nil;
+    var c:    *Span = h.cache;
+    for (c != nil) {
+        val fits: bool = c.size == SPAN_SIZE || (h.src.cuts && c.size >= 2 * SPAN_SIZE);
+        if (fits && (best == nil || c.size < best.size)) { best = c; }
+        c = c.next;
+    }
+    if (best == nil) { ret nil; }
+    uncache(h, best);
+    if (best.size > SPAN_SIZE) { cut(h, best, SPAN_SIZE); }
+    ret best;
 }
 
 # take back the blocks other threads released to record l's full spans of class
@@ -913,18 +988,21 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
 
     var s: *Span = nil;
 
-    # reuse a cached span when the block fits and does not waste half of it
+    # reuse the smallest retained span that serves the block: whole while the
+    # block fills half of it, else its first bytes cut off when the source cuts
     if (want < SPAN_ALIGN) {
-        var c: *Span = h.cache;
+        val at:   usize = align_up(most, SPAN_ALIGN);
+        val cuts: bool  = h.src.cuts && at >= most && at <= ~(0::usize) - SPAN_ALIGN;
+        var c:    *Span = h.cache;
         for (c != nil) {
-            if (c.size >= total && total * 2 >= c.size) {
-                list_remove(?h.cache, c);
-                h.held   = h.held - c.size;
-                h.cached = h.cached - c.size;
-                s        = c;
-                brk;
-            }
+            val whole: bool = c.size >= total && total * 2 >= c.size;
+            val piece: bool = cuts && c.size >= at + SPAN_ALIGN;
+            if ((whole || piece) && (s == nil || c.size < s.size)) { s = c; }
             c = c.next;
+        }
+        if (s != nil) {
+            uncache(h, s);
+            if (total * 2 < s.size) { cut(h, s, at); }
         }
     }
 
@@ -968,12 +1046,14 @@ fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
     val page: usize = granule();
     if (size > (0 - s.data) - page) { ret nil; }
     val total: usize = align_up(s.data + size, page);
+    var spare: usize = (total >> LARGE_SPARE_SHIFT) & ~(page - 1);
+    if (spare > ~(0::usize) - total) { spare = 0; }
 
-    var g: *Span = s;
-    if (total > s.grant) {
+    val old: usize = s.size;
+    var g:   *Span = s;
+    if (total > g.grant) { absorb(h, g, total, total + spare); }
+    if (total > g.grant) {
         if (h.src.fn_grow == nil) { ret nil; }
-        var spare: usize = (total >> LARGE_SPARE_SHIFT) & ~(page - 1);
-        if (spare > ~(0::usize) - total) { spare = 0; }
 
         # the source may move the span, so its neighbours drop it first
         list_remove(?h.large, s);
@@ -982,21 +1062,48 @@ fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
             list_push(?h.large, s);
             ret nil;
         }
-        g       = opt_grown.some.base::*Span;
-        g.grant = opt_grown.some.size;
+        g         = opt_grown.some.base::*Span;
+        g.grant   = opt_grown.some.size;
+        g.origin  = h.origins;
+        h.origins = h.origins + 1;
         list_push(?h.large, g);
     }
 
-    val more: usize = total - g.size;
-    g.size        = total;
-    g.cap         = total - g.data;
-    g.bump        = total;
-    h.mapped      = h.mapped + more;
+    if (total > g.size) {
+        h.mapped = h.mapped + (total - g.size);
+        g.size   = total;
+        if (h.mapped > h.peak) { h.peak = h.mapped; }
+    }
+    val more: usize = g.size - old;
+    g.cap         = g.size - g.data;
+    g.bump        = g.size;
     h.large_live  = h.large_live + more;
     h.large_total = h.large_total + more;
-    if (h.mapped > h.peak) { h.peak = h.mapped; }
     span_taken(h, more);
     ret g;
+}
+
+# extend live large span s over the retained piece of its own grant that follows
+# it, when that piece takes it to `least` bytes, cutting the piece where `most`
+# rounded to SPAN_ALIGN leaves a piece of its own behind. under the lock
+fun absorb(h: *Heap, s: *Span, least: usize, most: usize) {
+    if (!h.src.cuts) { ret; }
+    val end: usize = s::usize + s.grant;
+    var n:   *Span = h.cache;
+    for (n != nil && (n::usize != end || n.origin != s.origin)) { n = n.next; }
+    if (n == nil || s.grant + n.grant < least) { ret; }
+
+    uncache(h, n);
+    val at: usize = align_up(most - s.grant, SPAN_ALIGN);
+    if (at >= most - s.grant && n.size >= SPAN_ALIGN && at <= n.size - SPAN_ALIGN) { cut(h, n, at); }
+
+    # granted bytes past what the heap counted of either are counted from here on
+    val grant: usize = s.grant + n.grant;
+    h.mapped = h.mapped + (grant - s.size - n.size);
+    s.grant  = grant;
+    s.size   = grant;
+    if (h.mapped > h.peak) { h.peak = h.mapped; }
+    n.magic = 0;
 }
 
 # release a block that owns its span, under the lock
@@ -1460,15 +1567,16 @@ pub fun init(h: *Heap, src: *Source, budget: usize) err[A.Error] {
 
     h.budget = budget;
     if (h.budget == 0) { h.budget = DEFAULT_CACHE; }
-    h.held    = 0;
-    h.cached  = 0;
-    h.classes = 0;
-    h.demand  = 0;
-    h.prior   = 0;
-    h.moved   = 0;
+    h.held   = 0;
+    h.cached = 0;
+    h.demand = 0;
+    h.prior  = 0;
+    h.moved  = 0;
 
     h.mapped      = 0;
     h.peak        = 0;
+    h.origins     = 0;
+    h.clock       = 0;
     h.large_taken = 0;
     h.large_given = 0;
     h.large_live  = 0;
@@ -1572,13 +1680,12 @@ pub fun dnit(h: *Heap) err[A.Error] {
         i     = i + 1;
     }
 
-    first     = drain(h, ?h.spans, first);
-    first     = drain(h, ?h.cache, first);
-    first     = drain(h, ?h.large, first);
-    first     = drain(h, ?h.huge, first);
-    h.held    = 0;
-    h.cached  = 0;
-    h.classes = 0;
+    first    = drain(h, ?h.spans, first);
+    first    = drain(h, ?h.cache, first);
+    first    = drain(h, ?h.large, first);
+    first    = drain(h, ?h.huge, first);
+    h.held   = 0;
+    h.cached = 0;
 
     # every live block is abandoned with its span
     i = 0;
@@ -1607,11 +1714,10 @@ pub fun trim(h: *Heap) {
     if (h == nil) { ret; }
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    h.demand = h.classes - (h.held - h.cached);
+    h.demand = h.mapped - h.held;
     h.prior  = 0;
     h.moved  = 0;
-    shed_classes(h);
-    shed_large(h);
+    shed(h);
 }
 
 # release every span record k holds and fold its counts into the heap's
@@ -3238,6 +3344,68 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         trim(?h);
         if (mapped_bytes(?h) > SPAN_SIZE * 4) { ret 14; }
         if (!check(?h))                       { ret 15; }
+        ret 0;
+    }
+
+    # a large block freed and allocated again every cycle, past the budget, keeps
+    # its span, and a smaller block grows into a retained span without a map
+    test heap__retained_large_spans_follow_the_recent_demand {
+        var src: Source;
+        native_source(?src);
+        var h: Heap;
+        # a budget of one span, so only the demand keeps a large span
+        val err_heap_made: err[A.Error] = init(?h, ?src, SPAN_SIZE);
+        if (sel err_heap_made.err) { ret 1; }
+        fin { dnit(?h); }
+
+        var a:                  A.Allocator;
+        val err_allocator_made: err[A.Error] = allocator(?a, ?h);
+        if (sel err_allocator_made.err) { ret 2; }
+
+        val big:   usize             = 8388608;
+        val res_a: res[ptr, A.Error] = A.allocate_raw(?a, big, 8);
+        if (sel res_a.err) { ret 3; }
+        val err_a: err[A.Error] = A.deallocate_raw(?a, res_a.ok, big, 8);
+        if (sel err_a.err) { ret 3; }
+        val mapped: usize = mapped_bytes(?h);
+
+        var round: usize = 0;
+        for (round < 4) {
+            val res_b: res[ptr, A.Error] = A.allocate_raw(?a, big, 8);
+            if (sel res_b.err) { ret 4; }
+            val err_b: err[A.Error] = A.deallocate_raw(?a, res_b.ok, big, 8);
+            if (sel err_b.err) { ret 4; }
+            round = round + 1;
+        }
+        if (peak_mapped_bytes(?h) != mapped) { ret 5; }
+        if (!check(?h))                      { ret 6; }
+
+        # a source that cuts hands a small block the first bytes of the retained
+        # span, and the block grows over the rest without asking the source
+        if (!src.cuts) { ret 0; }
+        var size:      usize             = 16384;
+        val res_small: res[ptr, A.Error] = A.allocate_raw(?a, size, 8);
+        if (sel res_small.err) { ret 7; }
+        var p: ptr = res_small.ok;
+        (p::*u64)[0] = 0x1234;
+        for (size < big / 2) {
+            val res_grown: res[ptr, A.Error] = A.reallocate_raw(?a, p, size, size * 2, 8);
+            if (sel res_grown.err)      { ret 8; }
+            if (res_grown.ok != p)      { ret 9; }
+            if ((p::*u64)[0] != 0x1234) { ret 10; }
+            size = size * 2;
+        }
+        if (mapped_bytes(?h) != mapped)      { ret 11; }
+        if (peak_mapped_bytes(?h) != mapped) { ret 12; }
+        if (!check(?h))                      { ret 13; }
+        val err_small: err[A.Error] = A.deallocate_raw(?a, p, size, 8);
+        if (sel err_small.err) { ret 14; }
+        if (!check(?h))        { ret 15; }
+
+        # trim gives back what only the demand kept
+        trim(?h);
+        if (mapped_bytes(?h) > SPAN_SIZE * 2) { ret 16; }
+        if (!check(?h))                       { ret 17; }
         ret 0;
     }
 
