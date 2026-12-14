@@ -459,14 +459,17 @@ source: the id of the source that registered the context, 0 for a wake. it
 
 ```mach
 pub rec WatchSlot {
-    next:   *WatchSlot;
-    prev:   *WatchSlot;
-    port:   *WatchPort;
-    kind:   u32;
-    wd:     i32;
-    stamp:  u32;
-    length: u32;
-    name:   [256]u8;
+    next:    *WatchSlot;
+    prev:    *WatchSlot;
+    port:    *WatchPort;
+    path:    *u8;
+    dirfd:   i32;
+    kind:    u32;
+    wd:      i32;
+    through: i32;
+    stamp:   u32;
+    held:    u32;
+    length:  u32;
 }
 ```
 
@@ -474,18 +477,25 @@ one watch, held by its caller at a fixed address from watch_add to watch_drop
 
 a file is watched through the directory that holds it, by its name there, so
 the watch outlives a file replaced by a rename over it. slots of one
-directory share its inotify watch
+directory share its inotify watch. a name that is a symbolic link says
+nothing of a write to the file it names, which has an inotify watch of its
+own, taken again by the path whenever the name or that file changes hands.
+no descriptor is kept for that, since the kernel reports a removed directory
+only once nothing holds it open
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `next` | `*WatchSlot` | the slot added before this one |
 | `prev` | `*WatchSlot` | the slot added after it |
 | `port` | `*WatchPort` | the watcher it is added to, nil when it is not added |
+| `path` | `*u8` | for a file, the path it was added by, borrowed until watch_drop |
+| `dirfd` | `i32` | the directory that path is resolved against, borrowed with it |
 | `kind` | `u32` | WATCH_ENTRIES or WATCH_FILE |
 | `wd` | `i32` | the inotify watch of its directory, -1 once that ended |
+| `through` | `i32` | for a file whose name is a symbolic link, the inotify watch of the file it names, -1 for none |
 | `stamp` | `u32` | the read pass that last reported it changed |
-| `length` | `u32` | the bytes of name |
-| `name` | `[256]u8` | for a file, its name in its directory |
+| `held` | `u32` | the bytes of path before the file's name |
+| `length` | `u32` | the bytes of the file's name |
 
 ### WatchPort
 
@@ -2554,6 +2564,8 @@ its directory must
 | Parameter | |
 | :--- | :--- |
 | `slot` | receives the watch, and stays where it is until watch_drop |
+| `dirfd` | the directory path is resolved against, which stays open until watch_drop |
+| `path` | what to watch, which stays readable and unchanged until watch_drop |
 | `kind` | WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path |
 | **returns** | 0, or negative errno, which leaves the slot not added |
 
@@ -2568,7 +2580,7 @@ for it are the caller's to discard
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | 0, EINVAL for a slot not added to port, or negative errno |
+| **returns** | 0, or EINVAL for a slot not added to port |
 
 ### watch_read
 

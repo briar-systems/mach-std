@@ -407,7 +407,8 @@ one watch, held by its caller at a fixed address from watch_add to watch_drop
 a directory's names are watched on a descriptor of the directory. a file is
 watched on a descriptor of its own, which says it was written, and on one of
 the directory that holds it, which says the name may hold another file now,
-so the watch outlives a file replaced by a rename over it
+so the watch outlives a file replaced by a rename over it. the file is the
+one its name leads to, through a symbolic link when the name is one
 
 | Field | Type | |
 | :--- | :--- | :--- |

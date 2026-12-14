@@ -708,14 +708,15 @@ name added, removed or renamed in it, and none a write to a file in it.
 WATCH_FILE watches a file by its path: a notice follows a write, a status
 change, its removal, its replacement by another file and its appearing
 where none was, so the file need not exist, though its directory must.
-the last component is watched as its directory holds it, so a symbolic
-link there is watched as the link
+linux and darwin follow a last component that is a symbolic link to the
+file it names. windows watches it as its directory holds it
 
 | Parameter | |
 | :--- | :--- |
 | `port` | the open watcher |
 | `slot` | receives the watch, and stays where it is until watch_drop |
-| `dir` | a directory handle, or working_dir() |
+| `dir` | a directory handle, or working_dir(), which stays open until watch_drop |
+| `path` | what to watch, which stays readable and unchanged until watch_drop |
 | `kind` | WATCH_ENTRIES or WATCH_FILE |
 | **returns** | 0, or a negative native code, which leaves the slot not added |
 

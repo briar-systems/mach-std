@@ -15,17 +15,19 @@ notice follows a name added, removed or renamed in it, and none follows a
 write to a file in it. FILE is a file by its path: a notice follows a write,
 a status change, its removal, its replacement by another file and its
 appearing where none was. the path is followed and not the file, so the
-watch outlives a writer that renames a new file over the old one. the last
-component is watched as its directory holds it, so a symbolic link there is
-watched as the link, and a write through it to what it names goes unreported.
-a caller that wants the file a link names watches the resolved path.
+watch outlives a writer that renames a new file over the old one. a path
+that ends in a symbolic link is followed through it where `capabilities`
+says `links`: a write to the file the link names is told, and so is the link
+coming to name another. elsewhere the link is watched as its directory holds
+it, and a write through it goes unreported.
 
 no watch is recursive. a caller that shows a tree watches the directories it
 shows.
 
 the watcher and every watch are records the caller holds at a fixed address,
 the watcher from make to close and a watch from add to drop, and nothing is
-allocated. a watcher belongs to the thread that made it.
+allocated. a watch's path is borrowed for as long: a host may read it again
+to see what it names now. a watcher belongs to the thread that made it.
 
 nothing here waits. `waitable` is what a wait watches beside its other
 objects, and `attend` puts the watcher on a wait queue, so the wait a program
@@ -65,7 +67,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 | [`make`](#make) | make a watcher with no watches |
 | [`close`](#close) | close a watcher, ending every watch added to it and taking it off the queue it attends |
 | [`add`](#add) | watch what a path names |
-| [`add_native`](#add_native) | add for a name in std.runtime.native units, which reach the host unchanged |
+| [`add_native`](#add_native) | add for a name in std.runtime.native units, which reach the host unchanged and are borrowed until drop |
 | [`drop`](#drop) | end a watch, after which its record is the caller's to release |
 | [`next`](#next) | the next notice, without waiting for one |
 | [`waitable`](#waitable) | what a wait can watch beside its own objects to end once a notice can be read: a descriptor polled for reading on linux and darwin, a handle on windows |
@@ -168,6 +170,7 @@ one notice
 pub rec Capabilities {
     recursive: bool;
     moves:     bool;
+    links:     bool;
 }
 ```
 
@@ -177,6 +180,7 @@ what watching provides on this target
 | :--- | :--- | :--- |
 | `recursive` | `bool` | a watch covers a directory's descendants |
 | `moves` | `bool` | a watched directory that is renamed reports GONE. where this reads false its watch goes on reporting from where the directory went, and whoever watches the directory above it learns that it moved |
+| `links` | `bool` | a FILE whose path ends in a symbolic link reports a write to the file the link names. where this reads false the link is watched as its directory holds it |
 
 ## Functions
 
@@ -221,13 +225,14 @@ pub fun add(w: *Watcher, watch: *Watch, path: Path, subject: Subject) err[std.io
 ```
 
 watch what a path names. a relative path is resolved against the working
-directory once, here. a FILE need not exist, though its directory must
+directory, so a program that changes its working directory gives absolute
+ones. a FILE need not exist, though its directory must
 
 | Parameter | |
 | :--- | :--- |
 | `w` | the open watcher |
 | `watch` | receives the watch. it stays where it is until drop, and is added to one watcher at a time |
-| `path` | the directory for ENTRIES, the file for FILE |
+| `path` | the directory for ENTRIES, the file for FILE, borrowed until drop |
 | `subject` | ENTRIES or FILE |
 | **returns** | the native refusal, which leaves the watch not added |
 
@@ -237,7 +242,7 @@ directory once, here. a FILE need not exist, though its directory must
 pub fun add_native(w: *Watcher, watch: *Watch, name: *Unit, subject: Subject) err[std.io.error.Error]
 ```
 
-add for a name in std.runtime.native units, which reach the host unchanged
+add for a name in std.runtime.native units, which reach the host unchanged and are borrowed until drop
 
 ### drop
 

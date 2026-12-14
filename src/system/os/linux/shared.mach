@@ -3909,6 +3909,8 @@ val WATCH_ENTRY_EVENTS: u32 = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_T
 val WATCH_FILE_EVENTS: u32 = WATCH_ENTRY_EVENTS | IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB;
 # the watched directory itself left, or the kernel dropped the watch
 val WATCH_SELF_EVENTS: u32 = IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT | IN_IGNORED;
+# the file a link names was written, its status changed, or it left its place
+val WATCH_THROUGH_EVENTS: u32 = IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
 
 # the header of one inotify record, before its padded name
 val WATCH_RECORD: usize = 16;
@@ -3923,25 +3925,35 @@ val WATCH_PATH_MAX: usize = 4096;
 #
 # a file is watched through the directory that holds it, by its name there, so
 # the watch outlives a file replaced by a rename over it. slots of one
-# directory share its inotify watch
+# directory share its inotify watch. a name that is a symbolic link says
+# nothing of a write to the file it names, which has an inotify watch of its
+# own, taken again by the path whenever the name or that file changes hands.
+# no descriptor is kept for that, since the kernel reports a removed directory
+# only once nothing holds it open
 # ---
-# next:   the slot added before this one
-# prev:   the slot added after it
-# port:   the watcher it is added to, nil when it is not added
-# kind:   WATCH_ENTRIES or WATCH_FILE
-# wd:     the inotify watch of its directory, -1 once that ended
-# stamp:  the read pass that last reported it changed
-# length: the bytes of name
-# name:   for a file, its name in its directory
+# next:    the slot added before this one
+# prev:    the slot added after it
+# port:    the watcher it is added to, nil when it is not added
+# path:    for a file, the path it was added by, borrowed until watch_drop
+# dirfd:   the directory that path is resolved against, borrowed with it
+# kind:    WATCH_ENTRIES or WATCH_FILE
+# wd:      the inotify watch of its directory, -1 once that ended
+# through: for a file whose name is a symbolic link, the inotify watch of the file it names, -1 for none
+# stamp:   the read pass that last reported it changed
+# held:    the bytes of path before the file's name
+# length:  the bytes of the file's name
 pub rec WatchSlot {
-    next:   *WatchSlot;
-    prev:   *WatchSlot;
-    port:   *WatchPort;
-    kind:   u32;
-    wd:     i32;
-    stamp:  u32;
-    length: u32;
-    name:   [256]u8;
+    next:    *WatchSlot;
+    prev:    *WatchSlot;
+    port:    *WatchPort;
+    path:    *u8;
+    dirfd:   i32;
+    kind:    u32;
+    wd:      i32;
+    through: i32;
+    stamp:   u32;
+    held:    u32;
+    length:  u32;
 }
 
 # a watcher: one inotify instance and the slots watching through it, held by
@@ -3990,11 +4002,12 @@ pub fun watch_close(port: *WatchPort) i64 {
     var slot: *WatchSlot = port.head;
     for (slot != nil) {
         val next: *WatchSlot = slot.next;
-        slot.next = nil;
-        slot.prev = nil;
-        slot.port = nil;
-        slot.wd   = -1;
-        slot      = next;
+        slot.next    = nil;
+        slot.prev    = nil;
+        slot.port    = nil;
+        slot.wd      = -1;
+        slot.through = -1;
+        slot         = next;
     }
     port.head = nil;
     if (port.fd < 0) { ret 0; }
@@ -4071,32 +4084,58 @@ fun watch_target(dirfd: i32, path: *u8, length: usize, out: *u8) i64 {
     ret 0;
 }
 
+# drop an inotify watch no slot looks through any more
+fun watch_unwatch(port: *WatchPort, wd: i32) {
+    if (wd < 0 || port.fd < 0) { ret; }
+    var slot: *WatchSlot = port.head;
+    for (slot != nil) {
+        if (slot.wd == wd || slot.through == wd) { ret; }
+        slot = slot.next;
+    }
+    # EINVAL says the kernel had dropped it already, as it does a removed file's
+    syscall2(SYS_INOTIFY_RM_WATCH, port.fd::usize, wd::isize::usize);
+}
+
+# have a file's slot watch the file its name leads to, when the name is a
+# symbolic link, and nothing beside its directory when it is not
+fun watch_through(port: *WatchPort, slot: *WatchSlot) {
+    var now: i32 = -1;
+    var st:  stat_t;
+    if (stat_path(slot.dirfd, slot.path, ?st, AT_SYMLINK_NOFOLLOW) == 0 && (stat_mode(?st) & S_IFMT) == S_IFLNK) {
+        var target: [WATCH_PATH_MAX]u8;
+        if (watch_target(slot.dirfd, slot.path, (slot.held + slot.length)::usize, ?target[0]) == 0) {
+            # the same watch again when the link still leads to the same file
+            val wd: i64 = syscall3(SYS_INOTIFY_ADD_WATCH, port.fd::usize, (?target[0])::usize, (WATCH_THROUGH_EVENTS | IN_MASK_ADD)::usize);
+            if (wd >= 0) { now = wd::i32; }
+        }
+    }
+    val was: i32 = slot.through;
+    slot.through = now;
+    if (was != now) { watch_unwatch(port, was); }
+}
+
 # watch what path names against dirfd, as kind says. a file need not exist,
 # its directory must
 # ---
-# slot: receives the watch, and stays where it is until watch_drop
-# kind: WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
-# ret:  0, or negative errno, which leaves the slot not added
+# slot:  receives the watch, and stays where it is until watch_drop
+# dirfd: the directory path is resolved against, which stays open until watch_drop
+# path:  what to watch, which stays readable and unchanged until watch_drop
+# kind:  WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
+# ret:   0, or negative errno, which leaves the slot not added
 pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64 {
     if (port == nil || slot == nil || path == nil || path[0] == 0) { ret EINVAL; }
     if (port.fd < 0)                                               { ret EBADF; }
     val length: usize = str_len(path::str);
     var held:   usize = length;
     var mask:   u32   = WATCH_ENTRY_EVENTS;
-    slot.length = 0;
     if (kind == os_shared.WATCH_FILE) {
         for (held > 0 && path[held - 1] != '/') { held = held - 1; }
         val named: usize = length - held;
         if (named == 0)                                                                 { ret EINVAL; }
         if (named > WATCH_NAME_MAX)                                                     { ret ENAMETOOLONG; }
         if (path[held] == '.' && (named == 1 || (named == 2 && path[held + 1] == '.'))) { ret EINVAL; }
-        var i: usize = 0;
-        for (i < named) {
-            slot.name[i] = path[held + i];
-            i            = i + 1;
-        }
-        slot.length = named::u32;
-        mask        = WATCH_FILE_EVENTS;
+        if (length >= WATCH_PATH_MAX)                                                   { ret ENAMETOOLONG; }
+        mask = WATCH_FILE_EVENTS;
     }
     or (kind != os_shared.WATCH_ENTRIES) {
         ret EINVAL;
@@ -4109,12 +4148,18 @@ pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kin
     mask = mask | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_MASK_ADD;
     val wd: i64 = syscall3(SYS_INOTIFY_ADD_WATCH, port.fd::usize, (?target[0])::usize, mask::usize);
     if (wd < 0) { ret wd; }
-    slot.kind  = kind;
-    slot.wd    = wd::i32;
-    slot.stamp = 0;
-    slot.port  = port;
-    slot.prev  = nil;
-    slot.next  = port.head;
+    slot.path    = path;
+    slot.dirfd   = dirfd;
+    slot.kind    = kind;
+    slot.wd      = wd::i32;
+    slot.through = -1;
+    slot.stamp   = 0;
+    slot.held    = held::u32;
+    slot.length  = (length - held)::u32;
+    if (kind == os_shared.WATCH_FILE) { watch_through(port, slot); }
+    slot.port = port;
+    slot.prev = nil;
+    slot.next = port.head;
     if (port.head != nil) { port.head.prev = slot; }
     port.head = slot;
     ret 0;
@@ -4123,28 +4168,24 @@ pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kin
 # end a watch, whose slot its caller may then release. notices already read
 # for it are the caller's to discard
 # ---
-# ret: 0, EINVAL for a slot not added to port, or negative errno
+# ret: 0, or EINVAL for a slot not added to port
 pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64 {
     if (port == nil || slot == nil || slot.port != port) { ret EINVAL; }
     if (slot.prev != nil)                                { slot.prev.next = slot.next; }
     or                                                   { port.head = slot.next; }
     if (slot.next != nil)                                { slot.next.prev = slot.prev; }
-    val wd: i32 = slot.wd;
-    slot.next = nil;
-    slot.prev = nil;
-    slot.port = nil;
-    slot.wd   = -1;
-    if (wd < 0 || port.fd < 0) { ret 0; }
-    # the directory's watch stays while another slot looks through it
-    var other: *WatchSlot = port.head;
-    for (other != nil) {
-        if (other.wd == wd) { ret 0; }
-        other = other.next;
-    }
-    val removed: i64 = syscall2(SYS_INOTIFY_RM_WATCH, port.fd::usize, wd::isize::usize);
-    # the kernel had dropped it already, as it does a removed directory's
-    if (removed == EINVAL) { ret 0; }
-    ret removed;
+    val wd:      i32 = slot.wd;
+    val through: i32 = slot.through;
+    slot.next    = nil;
+    slot.prev    = nil;
+    slot.port    = nil;
+    slot.path    = nil;
+    slot.wd      = -1;
+    slot.through = -1;
+    # a directory's watch stays while another slot looks through it
+    watch_unwatch(port, wd);
+    watch_unwatch(port, through);
+    ret 0;
 }
 
 # whether a record of its directory concerns the slot
@@ -4152,11 +4193,12 @@ fun watch_concerns(slot: *WatchSlot, mask: u32, name: *u8, named: usize) bool {
     if (slot.kind == os_shared.WATCH_ENTRIES) { ret (mask & WATCH_ENTRY_EVENTS) != 0; }
     if ((mask & WATCH_FILE_EVENTS) == 0)      { ret false; }
     val length: usize = slot.length::usize;
+    val own:    *u8   = ?slot.path[slot.held];
     # the kernel pads a name with at least one nul
     if (named <= length || name[length] != 0) { ret false; }
     var i: usize = 0;
     for (i < length) {
-        if (name[i] != slot.name[i]) { ret false; }
+        if (name[i] != own[i]) { ret false; }
         i = i + 1;
     }
     ret true;
@@ -4179,26 +4221,47 @@ fun watch_report(port: *WatchPort, wd: i32, mask: u32, name: *u8, named: usize, 
     var count: usize      = 0;
     var slot:  *WatchSlot = port.head;
     for (slot != nil) {
-        var kind: u32 = 0;
+        var kind:   u32  = 0;
+        var follow: bool = false;
         if (slot.wd == wd) {
-            if (ended)                                                               { kind = os_shared.WATCH_GONE; }
-            or (slot.stamp != port.stamp && watch_concerns(slot, mask, name, named)) { kind = os_shared.WATCH_CHANGED; }
+            if (ended) {
+                kind = os_shared.WATCH_GONE;
+            }
+            or (watch_concerns(slot, mask, name, named)) {
+                # the name may be another file's now, or a link where it was none
+                follow = slot.kind == os_shared.WATCH_FILE;
+                if (slot.stamp != port.stamp) { kind = os_shared.WATCH_CHANGED; }
+            }
+        }
+        or (slot.through == wd) {
+            # the file a link names: one that left, or lost a name, may no longer be the one it names
+            follow = (mask & (WATCH_SELF_EVENTS | IN_ATTRIB)) != 0;
+            if (slot.stamp != port.stamp) { kind = os_shared.WATCH_CHANGED; }
         }
         if (kind != 0) {
             if (count == room) {
                 @done = false;
                 ret count;
             }
-            if (kind == os_shared.WATCH_GONE) { slot.wd = -1; }
-            or                                { slot.stamp = port.stamp; }
             out[count].slot = slot::ptr;
             out[count].kind = kind;
             count           = count + 1;
         }
+        if (kind == os_shared.WATCH_GONE) {
+            val through: i32 = slot.through;
+            slot.wd      = -1;
+            slot.through = -1;
+            watch_unwatch(port, through);
+            follow = false;
+        }
+        or (kind == os_shared.WATCH_CHANGED) {
+            slot.stamp = port.stamp;
+        }
+        if (follow) { watch_through(port, slot); }
         slot = slot.next;
     }
-    # a directory that moved is still watched by the kernel, where it went
-    if ((mask & IN_MOVE_SELF) != 0) { syscall2(SYS_INOTIFY_RM_WATCH, port.fd::usize, wd::isize::usize); }
+    # what moved is still watched by the kernel, where it went
+    if ((mask & IN_MOVE_SELF) != 0) { watch_unwatch(port, wd); }
     ret count;
 }
 
