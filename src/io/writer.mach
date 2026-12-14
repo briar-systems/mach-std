@@ -58,13 +58,66 @@ pub tag WriteError: u8 {
 # ret: bytes accepted (zero when the sink stalls) or the failure
 pub def WriteFun: fun(ptr, *u8, usize) res[usize, WriteError];
 
-# generic write interface
+# free space a writer lends: the next bytes of its stream go at buf[0, len)
 # ---
-# ctx:      opaque context passed to the write callback
-# fn_write: write callback (ctx, buf, len) -> res[usize, WriteError]
+# buf: start of the free space, nil when len is zero
+# len: bytes free, contiguous from buf
+pub rec Window {
+    buf: *u8;
+    len: usize;
+}
+
+# lend callback type
+# ---
+# ptr: opaque context passed to the callback
+# ret: the free space after the bytes written so far, possibly empty
+pub def LendFun: fun(ptr) Window;
+
+# commit callback type
+# ---
+# ptr: opaque context passed to the callback
+# n:   bytes written at the front of the last lent window, at most its len
+pub def CommitFun: fun(ptr, usize);
+
+# generic write interface
+#
+# fn_write is the whole interface: every writer has it, and every outcome
+# (acceptance, growth, flushing to an inner writer, stalls, failure) comes
+# from it. a writer that holds a buffer may also lend it, so a caller that
+# produces bytes a few at a time copies them straight into the buffer rather
+# than calling fn_write per piece. fn_lend and fn_commit are set together or
+# left nil, and nil means the writer lends nothing; a literal or a zeroed
+# Writer that omits them is a writer without a buffer.
+#
+# the lending contract:
+# - lend reports the contiguous free space where the next bytes of the stream
+#   go. it has no effect and cannot fail: it never flushes, grows or writes.
+#   when the writer cannot take bytes without doing one of those (full,
+#   failed, at a limit, no storage) the window is empty.
+# - commit(n) after a lend makes the first n bytes of that window written,
+#   exactly as if fn_write had been handed them and returned ok{n}, including
+#   in any provisional count the writer keeps. it cannot fail. bytes in the
+#   window past n are not part of the stream.
+# - a window is valid only until the next call of any kind on the writer or
+#   its context: fn_write, lend, commit, or the owner's flush, reset or
+#   release. a caller commits what it wrote before it calls fn_write, and
+#   lends again after, since a write may flush, grow or move the storage.
+# - a piece that does not fit the window goes through fn_write, which applies
+#   the writer's own rules for it. lending is a shortcut for bytes the writer
+#   would take silently, never a second way to fail.
+# - all state lives behind ctx. a copy of a Writer, or one rebuilt from ctx
+#   and fn_write alone, is the same writer, only without the shortcut.
+# - a writer in front of another lends its own storage, never the inner's.
+# ---
+# ctx:       opaque context passed to every callback
+# fn_write:  write callback (ctx, buf, len) -> res[usize, WriteError]
+# fn_lend:   lend callback, or nil when the writer holds no buffer
+# fn_commit: commit callback, set exactly when fn_lend is
 pub rec Writer {
-    ctx:      ptr;
-    fn_write: WriteFun;
+    ctx:       ptr;
+    fn_write:  WriteFun;
+    fn_lend:   LendFun;
+    fn_commit: CommitFun;
 }
 
 # a native failure as a write error
@@ -119,6 +172,26 @@ pub fun write(w: *Writer, buf: *u8, len: usize) res[usize, WriteError] {
         ret res_f_write;
     }
     ret res[usize, WriteError].err{classify(res_f_write.err)};
+}
+
+# the free space w lends, empty for a writer without a buffer
+# ---
+# w:   writer to borrow from
+# ret: a window valid until the next call on w, per the lending contract
+#[inline("always")]
+pub fun lend(w: *Writer) Window {
+    if (w.fn_lend == nil) { ret Window{}; }
+    ret w.fn_lend(w.ctx);
+}
+
+# make the first n bytes of the window lend returned written
+# ---
+# w: writer the window came from
+# n: bytes written at the front of the window, at most its len
+#[inline("always")]
+pub fun commit(w: *Writer, n: usize) {
+    if (n == 0) { ret; }
+    w.fn_commit(w.ctx, n);
 }
 
 # write exactly len bytes from buf
@@ -260,6 +333,21 @@ fun buffered_write(ctx: ptr, p: *u8, n: usize) res[usize, WriteError] {
     ret res[usize, WriteError].ok{n};
 }
 
+# the buffer's free space; empty once the inner writer has refused, so the
+# caller's next write replays the refusal
+fun buffered_lend(ctx: ptr) Window {
+    val b: *Buffered = ctx::*Buffered;
+    if (b.failed || b.len == b.cap) { ret Window{}; }
+    ret Window{buf: ?b.buf[b.len], len: b.cap - b.len};
+}
+
+# lent bytes are staged and handed back, as buffered_write does for its own
+fun buffered_commit(ctx: ptr, n: usize) {
+    val b: *Buffered = ctx::*Buffered;
+    b.len   = b.len + n;
+    b.taken = b.taken + n;
+}
+
 # wire a buffered writer over inner
 # ---
 # b:     buffer state, owned by the caller for the writer's whole life
@@ -276,7 +364,7 @@ pub fun buffered(b: *Buffered, inner: *Writer, buf: *u8, cap: usize) Writer {
     b.pushed = 0;
     b.failed = false;
     b.error  = WriteError.stalled{0};
-    ret Writer{ctx: b::ptr, fn_write: buffered_write};
+    ret Writer{ctx: b::ptr, fn_write: buffered_write, fn_lend: buffered_lend, fn_commit: buffered_commit};
 }
 
 # hand every staged byte to the inner writer
@@ -349,6 +437,25 @@ fun memory_write(ctx: ptr, p: *u8, n: usize) res[usize, WriteError] {
     ret res[usize, WriteError].ok{take};
 }
 
+# the room memory_write would fill without growing, short of the limit and
+# of the byte text() terminates with
+fun memory_lend(ctx: ptr) Window {
+    val m:    *Memory = ctx::*Memory;
+    var room: usize   = 0;
+    if (m.cap > m.len + 1) { room = m.cap - m.len - 1; }
+    if (sel m.limit.some) {
+        if (m.len >= m.limit.some)       { ret Window{}; }
+        if (room > m.limit.some - m.len) { room = m.limit.some - m.len; }
+    }
+    if (room == 0) { ret Window{}; }
+    ret Window{buf: ?m.buf[m.len], len: room};
+}
+
+fun memory_commit(ctx: ptr, n: usize) {
+    val m: *Memory = ctx::*Memory;
+    m.len = m.len + n;
+}
+
 # wire a writer into caller storage
 # ---
 # m:   memory state, owned by the caller for the writer's whole life
@@ -361,7 +468,7 @@ pub fun memory(m: *Memory, buf: *u8, cap: usize) Writer {
     m.cap   = cap;
     m.len   = 0;
     m.limit = opt[usize].none{};
-    ret Writer{ctx: m::ptr, fn_write: memory_write};
+    ret Writer{ctx: m::ptr, fn_write: memory_write, fn_lend: memory_lend, fn_commit: memory_commit};
 }
 
 # wire a writer into storage it grows through alloc
@@ -375,7 +482,7 @@ pub fun memory_growing(m: *Memory, alloc: *A.Allocator) Writer {
     m.cap   = 0;
     m.len   = 0;
     m.limit = opt[usize].none{};
-    ret Writer{ctx: m::ptr, fn_write: memory_write};
+    ret Writer{ctx: m::ptr, fn_write: memory_write, fn_lend: memory_lend, fn_commit: memory_commit};
 }
 
 # release the storage a growing memory holds; a fixed memory holds none
@@ -659,6 +766,58 @@ $if (capability.HOSTED) {
         val err_drained: err[WriteError] = flush(?b);
         if (!sel err_drained.ok) { ret 6; }
         if (m.calls != 1)        { ret 7; }
+        ret 0;
+    }
+
+    # a buffered writer lends its free space, a commit counts as a staged write,
+    # and a full or failed one lends nothing
+    test buffered__lends_its_free_space {
+        var out:   [16]u8;
+        var store: [4]u8;
+        var m:     MemSink;
+        var inner: Writer = mem_sink(?m, ?out[0], 16, 64);
+        var b:     Buffered;
+        var bw:    Writer = buffered(?b, ?inner, ?store[0], 4);
+
+        val err_one: err[WriteError] = write_all(?bw, "a", 1);
+        if (!sel err_one.ok) { ret 1; }
+        val win: Window = lend(?bw);
+        if (win.len != 3 || win.buf != ?store[1]) { ret 2; }
+        win.buf[0] = 'b';
+        win.buf[1] = 'c';
+        commit(?bw, 2);
+        if (b.len != 3 || b.taken != 3 || m.calls != 0) { ret 3; }
+        val err_fill: err[WriteError] = write_all(?bw, "d", 1);
+        if (!sel err_fill.ok)   { ret 4; }
+        if (lend(?bw).len != 0) { ret 5; }
+        val err_drained: err[WriteError] = flush(?b);
+        if (!sel err_drained.ok)              { ret 6; }
+        if (pushed(?b) != 4)                  { ret 7; }
+        if (!bytes_equal(?out[0], "abcd", 4)) { ret 8; }
+
+        b.failed = true;
+        if (lend(?bw).len != 0) { ret 9; }
+        ret 0;
+    }
+
+    # a memory lends short of its terminator byte and its limit, and a writer
+    # without the lend fields lends nothing
+    test memory__lends_short_of_the_terminator_and_the_limit {
+        var out: [8]u8;
+        var m:   Memory;
+        var w:   Writer = memory(?m, ?out[0], 8);
+        val win: Window = lend(?w);
+        if (win.len != 7 || win.buf != ?out[0]) { ret 1; }
+        win.buf[0] = 'x';
+        commit(?w, 1);
+        if (!str_equals(memory_text(?m), "x")) { ret 2; }
+        m.limit = opt[usize].some{3};
+        if (lend(?w).len != 2) { ret 3; }
+        m.limit = opt[usize].some{1};
+        if (lend(?w).len != 0) { ret 4; }
+
+        var bare: Writer = Writer{ctx: w.ctx, fn_write: w.fn_write};
+        if (lend(?bare).len != 0) { ret 5; }
         ret 0;
     }
 

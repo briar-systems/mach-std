@@ -63,6 +63,8 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.char.char;
 use std.types.error.err;
+#[testing]
+use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
@@ -1296,7 +1298,8 @@ pub fun write_float_f(w: *writer.Writer, fmt: ieee.Format, bits: u128, places: u
     if (p.field != ieee.exp_field_max(fmt) && !decimals_scaled(fmt, p, places, dig, ?nd, ?total)) {
         decimals_exact(fmt, p, places, dig, ?nd, ?total, work);
     }
-    var o: Out = Out{w: w, sent: 0, len: 0};
+    var o: Out;
+    out_open(?o, w);
     ret emitted(?o, emit_decimals(?o, fmt, p, places, dig, nd, total));
 }
 
@@ -1316,7 +1319,8 @@ fun write_float_f_row[W](w: *writer.Writer, fmt: ieee.Format, bits: u128, places
     if (p.field != ieee.exp_field_max(fmt) && !decimals_scaled(fmt, p, places, ?dig[0], ?nd, ?total)) {
         ret write_float_f_in[W](w, fmt, bits, places);
     }
-    var o: Out = Out{w: w, sent: 0, len: 0};
+    var o: Out;
+    out_open(?o, w);
     ret emitted(?o, emit_decimals(?o, fmt, p, places, ?dig[0], nd, total));
 }
 
@@ -1389,6 +1393,18 @@ fun span_write(ctx: ptr, p: *u8, len: usize) res[usize, WriteError] {
         i            = i + 1;
     }
     ret res[usize, WriteError].ok{len};
+}
+
+# the span's unfilled capacity
+fun span_lend(ctx: ptr) writer.Window {
+    val s: *Span = ctx::*Span;
+    if (s.len >= s.cap) { ret writer.Window{}; }
+    ret writer.Window{buf: ?s.buf[s.len], len: s.cap - s.len};
+}
+
+fun span_commit(ctx: ptr, n: usize) {
+    val s: *Span = ctx::*Span;
+    s.len = s.len + n;
 }
 
 # parse a `{...}` hole into sp, advancing *ip past the closing brace
@@ -1464,29 +1480,76 @@ fun parse_spec(fmt: str, ip: *usize, sp: *Spec) err[usize] {
 # bytes a format stages before handing them to its writer in one call
 val STAGE: usize = 64;
 
-# a format's output, staged in front of its writer
+# a format's output, written into its writer's lent space or staged in front of it
 #
-# the pieces of a format (literal runs, padding, fields) land in buf and reach
-# the writer a buffer at a time, so a line costs one write rather than one per
-# piece. a piece at least as large as the buffer goes straight through.
+# the pieces of a format (literal runs, padding, fields) land at dst. when the
+# writer lends free space, dst is that space and a flush commits it, so the
+# pieces copy straight into the writer's buffer. otherwise dst is buf, which
+# reaches the writer a buffer at a time, so a line costs one write rather than
+# one per piece. a piece with no room goes through the writer's own write.
 # ---
 # w:    the writer
-# sent: bytes the writer has persisted
-# len:  bytes staged in buf
+# sent: bytes the writer has taken
+# dst:  where the next piece goes: the lent window or buf
+# room: bytes dst holds
+# len:  bytes placed at dst and not yet committed or written
+# lent: dst is the writer's lent window
 # buf:  the staging storage
 rec Out {
     w:    *writer.Writer;
     sent: usize;
+    dst:  *u8;
+    room: usize;
     len:  usize;
+    lent: bool;
     buf:  [STAGE]u8;
 }
 
-# hand the staged bytes to the writer
+# point o at the writer's lent space, or at its own stage when it lends none
+# ---
+# called with nothing placed, and with o at its final address
+#[inline("always")]
+fun out_window(o: *Out) {
+    val win: writer.Window = writer.lend(o.w);
+    if (win.len > 0) {
+        o.dst  = win.buf;
+        o.room = win.len;
+        o.lent = true;
+        ret;
+    }
+    o.dst  = ?o.buf[0];
+    o.room = STAGE;
+    o.lent = false;
+}
+
+# start o over w in place
+fun out_open(o: *Out, w: *writer.Writer) {
+    o.w    = w;
+    o.sent = 0;
+    o.len  = 0;
+    out_window(o);
+}
+
+# hand the placed bytes to the writer: commit them when lent, write them otherwise
 # ---
 # ret: the writer's failure, its prefix counting every byte persisted
+#[inline("always")]
 fun out_flush(o: *Out) err[WriteError] {
+    if (o.lent) {
+        writer.commit(o.w, o.len);
+        o.dst  = ?o.dst[o.len];
+        o.room = o.room - o.len;
+        o.sent = o.sent + o.len;
+        o.len  = 0;
+        ret err[WriteError].ok{};
+    }
+    ret out_write(o);
+}
+
+# out_flush for staged bytes, which reach the writer through its write
+fun out_write(o: *Out) err[WriteError] {
     if (o.len == 0) { ret err[WriteError].ok{}; }
-    val err_write_all: err[WriteError] = writer.write_all(o.w, ?o.buf[0], o.len);
+    val err_write_all: err[WriteError] = writer.write_all(o.w, o.dst, o.len);
     if (sel err_write_all.err) { ret err[WriteError].err{writer.advance(err_write_all.err, o.sent)}; }
     o.sent = o.sent + o.len;
     o.len  = 0;
@@ -1496,32 +1559,36 @@ fun out_flush(o: *Out) err[WriteError] {
 # append n bytes from p to the format's output
 # ---
 # ret: the writer's failure, its prefix counting every byte persisted
-#[inline("always")]
+#[vectorize("never")]
 fun out_put(o: *Out, p: *u8, n: usize) err[WriteError] {
-    if (n > STAGE - o.len) { ret out_put_long(o, p, n); }
+    if (n > o.room - o.len) { ret out_put_long(o, p, n); }
     # a short piece, the common one, copies faster by bytes than through a call
-    var i: usize = 0;
+    val at: *u8   = ?o.dst[o.len];
+    var i:  usize = 0;
     for (i < n) {
-        o.buf[o.len + i] = p[i];
-        i                = i + 1;
+        at[i] = p[i];
+        i     = i + 1;
     }
     o.len = o.len + n;
     ret err[WriteError].ok{};
 }
 
-# out_put for a piece the stage has no room for: the stage is flushed, and a
-# piece at least as large as the stage goes straight through
+# out_put for a piece with no room: the placed bytes are handed over, and the
+# piece lands in a fresh window or stage, or goes through the writer's write
 fun out_put_long(o: *Out, p: *u8, n: usize) err[WriteError] {
     val err_flushed: err[WriteError] = out_flush(o);
     if (sel err_flushed.err) { ret err_flushed; }
-    if (n >= STAGE) {
-        val err_write_all: err[WriteError] = writer.write_all(o.w, p, n);
-        if (sel err_write_all.err) { ret err[WriteError].err{writer.advance(err_write_all.err, o.sent)}; }
-        o.sent = o.sent + n;
+    out_window(o);
+    if (n <= o.room && (o.lent || n < STAGE)) {
+        memory.raw_copy(o.dst::ptr, p::ptr, n);
+        o.len = n;
         ret err[WriteError].ok{};
     }
-    memory.raw_copy((?o.buf[0])::ptr, p::ptr, n);
-    o.len = n;
+    val err_write_all: err[WriteError] = writer.write_all(o.w, p, n);
+    if (sel err_write_all.err) { ret err[WriteError].err{writer.advance(err_write_all.err, o.sent)}; }
+    o.sent = o.sent + n;
+    # the write may have flushed, grown or moved the writer's storage
+    out_window(o);
     ret err[WriteError].ok{};
 }
 
@@ -1600,16 +1667,18 @@ fun emit_literal(sc: *Scan) res[bool, FormatError] {
         # the run is staged as it is scanned, so a short one costs one pass
         val start: usize = i;
         val o:     *Out  = ?sc.o;
+        val dst:   *u8   = o.dst;
+        val room:  usize = o.room;
         var len:   usize = o.len;
         var c:     u8    = fmt[i];
-        for (c != 0 && c != '{' && c != '}' && len < STAGE) {
-            o.buf[len] = c;
-            len        = len + 1;
-            i          = i + 1;
-            c          = fmt[i];
+        for (c != 0 && c != '{' && c != '}' && len < room) {
+            dst[len] = c;
+            len      = len + 1;
+            i        = i + 1;
+            c        = fmt[i];
         }
         o.len = len;
-        # a run that fills the stage goes on through out_put from where staging stopped
+        # a run that fills the room goes on through out_put from where placing stopped
         val staged: usize = i;
         for (c != 0 && c != '{' && c != '}') {
             i = i + 1;
@@ -1888,7 +1957,8 @@ fun render(o: *Out, a: *Arg, sp: *Spec) err[WriteError] {
 # ret: bytes written, or the writer's failure with the persisted prefix
 pub fun write_value(w: *writer.Writer, va: ...) res[usize, WriteError] {
     var sp: Spec = plain_spec();
-    var o:  Out  = Out{w: w};
+    var o:  Out;
+    out_open(?o, w);
     $each v in va {
         var a:        Arg             = arg_of(?v);
         val rendered: err[WriteError] = render(?o, ?a, ?sp);
@@ -2012,7 +2082,8 @@ fun scan_end(sc: *Scan) res[usize, FormatError] {
 # ret: total bytes written, or the failure; a write failure carries the bytes
 #      persisted before it
 pub fun vformat(w: *writer.Writer, fmt: str, va: ...) res[usize, FormatError] {
-    var sc: Scan = Scan{o: Out{w: w}, fmt: fmt};
+    var sc: Scan = Scan{fmt: fmt};
+    out_open(?sc.o, w);
     $each v in va {
         scan_hole(?sc, arg_of(?v));
     }
@@ -2070,8 +2141,10 @@ pub fun sprint(a: *A.Allocator, fmt: str, va: ...) res[str, FormatError] {
     # span_write never hits its capacity guard
     var s:  Span = Span{buf: buf, len: 0, cap: total};
     var bw: writer.Writer;
-    bw.ctx      = (?s)::ptr;
-    bw.fn_write = span_write;
+    bw.ctx       = (?s)::ptr;
+    bw.fn_write  = span_write;
+    bw.fn_lend   = span_lend;
+    bw.fn_commit = span_commit;
     val res_vformat_fmt: res[usize, FormatError] = vformat(?bw, fmt, va...);
     if (sel res_vformat_fmt.err) {
         A.deallocate[char](a, buf, total + 1);
@@ -2540,6 +2613,128 @@ $if (capability.HOSTED) {
 
     # sprint renders into an allocation of exactly str_len + 1 bytes, an empty
     # format into a non-nil empty string, and a nil str argument as nothing
+    # what a format did to a writer: the bytes that reached the end sink, the
+    # outcome, and the persisted count a buffered writer reports
+    #[testing]
+    rec Outcome {
+        bytes:  [256]u8;
+        n:      usize;
+        ok:     bool;
+        count:  usize;
+        error:  FormatError;
+        pushed: usize;
+    }
+
+    # the formats every writer kind is driven through: literal runs past the
+    # stage, padded fields past the fill chunk, escapes, and a malformed hole
+    #[testing]
+    fun lend_case(w: *writer.Writer, case: usize) res[usize, FormatError] {
+        if (case == 0) { ret format(w, "ab{:5}cd{}xyz{:<6}|{{}}", 42::i64, "hi", -7::i64); }
+        if (case == 1) { ret format(w, "item_{}", 1234567::i64); }
+        if (case == 2) { ret format(w, "{:040}|{:<37}|{}", 9::u64, "left", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); }
+        if (case == 3) { ret format(w, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{:x}", 0xBEEF::u64); }
+        ret format(w, "x{:q}y{}z}", 1::i64, 2::i64);
+    }
+
+    #[testing]
+    val LEND_CASES: usize = 5;
+
+    # drive one case through one writer kind, lending or with the lend fields nil
+    # ---
+    # kind: 0 buffered over a roomy sink, 1 buffered over a sink that fails, 2
+    #       unbuffered passthrough, 3 fixed memory that fills, 4 memory at a
+    #       limit, 5 growing memory, 6 an exact span
+    #[testing]
+    fun lend_drive(kind: usize, case: usize, lend: bool, o: *Outcome) {
+        var store: [256]u8;
+        var tb:    Buf = Buf{data: ?o.bytes[0], len: 0, cap: 255};
+        var inner: writer.Writer;
+        inner.ctx      = (?tb)::ptr;
+        inner.fn_write = testbuf_write;
+        var b:    writer.Buffered;
+        var m:    writer.Memory;
+        var sp:   Span;
+        var heap: [4096]u8;
+        var st:   fixed.FixedState;
+        var a:    A.Allocator;
+        var w:    writer.Writer;
+        if (kind == 0) { w = writer.buffered(?b, ?inner, ?store[0], 8); }
+        or (kind == 1) {
+            tb.cap = 13;
+            w      = writer.buffered(?b, ?inner, ?store[0], 8);
+        }
+        or (kind == 2) { w = writer.buffered(?b, ?inner, ?store[0], 0); }
+        or (kind == 3) { w = writer.memory(?m, ?o.bytes[0], 12); }
+        or (kind == 4) {
+            w       = writer.memory(?m, ?o.bytes[0], 200);
+            m.limit = opt[usize].some{9};
+        }
+        or (kind == 5) {
+            fixed.make(?a, ?st, ?heap[0], 4096);
+            w = writer.memory_growing(?m, ?a);
+        }
+        or {
+            sp = Span{buf: ?o.bytes[0], len: 0, cap: 21};
+            w  = writer.Writer{ctx: (?sp)::ptr, fn_write: span_write, fn_lend: span_lend, fn_commit: span_commit};
+        }
+        if (!lend) {
+            w.fn_lend   = nil;
+            w.fn_commit = nil;
+        }
+
+        val done: res[usize, FormatError] = lend_case(?w, case);
+        o.ok = sel done.ok;
+        if (sel done.ok) { o.count = done.ok; }
+        or               { o.error = done.err; }
+
+        if (kind <= 2) {
+            val err_flushed: err[WriteError] = writer.flush(?b);
+            o.pushed = writer.pushed(?b);
+            o.n      = tb.len;
+        }
+        or (kind == 5) {
+            o.n = m.len;
+            memory.raw_copy((?o.bytes[0])::ptr, m.buf::ptr, m.len);
+        }
+        or (kind == 6) { o.n = sp.len; }
+        or             { o.n = m.len; }
+    }
+
+    # the same outcome, case for case: bytes, result, failure and its prefix
+    #[testing]
+    fun same_outcome(x: *Outcome, y: *Outcome) bool {
+        if (x.n != y.n || x.ok != y.ok || x.pushed != y.pushed)   { ret false; }
+        if (!str_region_equals(?x.bytes[0], 0, x.n, ?y.bytes[0])) { ret false; }
+        if (x.ok)                                                 { ret x.count == y.count; }
+        if (sel x.error.write) {
+            if (!sel y.error.write) { ret false; }
+            ret writer.persisted(x.error.write) == writer.persisted(y.error.write);
+        }
+        if (sel x.error.syntax) {
+            if (!sel y.error.syntax) { ret false; }
+            ret x.error.syntax == y.error.syntax;
+        }
+        ret !sel y.error.write && !sel y.error.syntax;
+    }
+
+    # a writer that lends its buffer produces exactly what it produces through
+    # its write alone, across pushes, inner failures, fills, limits and growth
+    test format__lent_writers_match_their_write_path {
+        var kind: usize = 0;
+        for (kind < 7) {
+            var case: usize = 0;
+            for (case < LEND_CASES) {
+                var lent:  Outcome;
+                var plain: Outcome;
+                lend_drive(kind, case, true, ?lent);
+                lend_drive(kind, case, false, ?plain);
+                if (!same_outcome(?lent, ?plain)) { ret (1 + kind * 10 + case)::i32; }
+                case = case + 1;
+            }
+            kind = kind + 1;
+        }
+    }
+
     test sprint__renders_into_an_exact_allocation {
         var buf: [4096]u8;
         var st:  fixed.FixedState;
