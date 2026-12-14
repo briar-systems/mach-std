@@ -314,7 +314,10 @@ rec Span {
 # prev:    the record before it among the heap's bound records
 # partial: per class, held spans with a block to give
 # full:    per class, held spans with none
-# empty:   a held span with no live block, for whichever class runs short next
+# empty:   a held span with no live block, for whichever class runs short next.
+#          the last span of a class that empties stays on its partial list as
+#          well, and once it hands out a block again it is no longer empty, so
+#          a reader takes it only while `used` is 0
 # notice:  per class, set by a thread that released a block to a held span, so
 #          the holder looks over its full spans of the class before taking more
 # taken:   per class, blocks handed out through the record
@@ -445,6 +448,11 @@ $if (LOCALS) {
     # set once the calling thread found it cannot hold records, so it asks no more
     #[thread]
     var seatless: bool;
+
+    # the calling thread's binding it used last, checked against the heap's id
+    # before its record is used, since a teardown on another thread empties it
+    #[thread]
+    var hot: *Binding;
 
     # serializes binding, unbinding and a heap's teardown detaching its records,
     # since a teardown writes the bindings of the threads whose records it drops,
@@ -845,10 +853,15 @@ fun local_refill(h: *Heap, l: *Local, c: usize) *Span {
     var s: *Span = l.partial[c];
     if (s != nil) { ret s; }
 
-    s = l.empty;
+    s = local_empty(l);
     if (s != nil) {
         l.empty = nil;
-        class_init(s, c);
+        if (listed(l, s)) { list_remove(?l.partial[s.class], s); }
+        # one that served c keeps its blocks as they were
+        if (s.class != c) {
+            if (s.bump > s.data) { s.zeroed = 0; }
+            class_init(s, c);
+        }
     }
     or {
         core_lock(h, l);
@@ -907,9 +920,8 @@ fun local_emptied(h: *Heap, l: *Local, c: usize, s: *Span) {
     list_remove(?l.partial[c], s);
     # no block is live, so no thread is releasing one to it
     s.remote = 0;
-    if (l.empty == nil) {
-        # whatever was carved may have been written, and the next class carves anew
-        if (s.bump > s.data) { s.zeroed = 0; }
+    val e: *Span = local_empty(l);
+    if (e == nil || e == s) {
         l.empty = s;
         ret;
     }
@@ -933,7 +945,29 @@ fun local_give(h: *Heap, l: *Local, s: *Span, p: ptr) {
     s.used     = s.used - 1;
     l.given[c] = l.given[c] + 1;
 
-    if (s.used == 0) { local_emptied(h, l, c, s); }
+    if (s.used == 0) {
+        # the last span of its class stays where it is as the record's empty
+        # span, so a class that empties and fills again in turn moves nothing
+        if (s.prev == nil && s.next == nil && (l.empty == s || local_empty(l) == nil)) {
+            s.remote = 0;
+            l.empty  = s;
+            ret;
+        }
+        local_emptied(h, l, c, s);
+    }
+}
+
+# record l's empty span, or nil when it has none or the one it named hands out
+# blocks again
+fun local_empty(l: *Local) *Span {
+    val s: *Span = l.empty;
+    if (s == nil || s.used != 0) { ret nil; }
+    ret s;
+}
+
+# whether span s, which record l holds, sits on one of l's class lists
+fun listed(l: *Local, s: *Span) bool {
+    ret s.prev != nil || s.next != nil || l.partial[s.class] == s || l.full[s.class] == s;
 }
 
 # release a checked block of a span another record holds, or none does, onto
@@ -1229,7 +1263,6 @@ fun held_here(s: *Span) *Local {
 
 # the calling thread's record of h, bound on its first request, or nil when the
 # thread holds none and uses the heap's own under the lock
-#[inline("always")]
 fun local_of(h: *Heap) *Local {
     $if (LOCALS) {
         if (!thread.locals_ready()) { ret nil; }
@@ -1237,7 +1270,10 @@ fun local_of(h: *Heap) *Local {
         if (st != nil) {
             var i: usize = 0;
             for (i < BOUND) {
-                if (atomic.load_word(?st.bound[i].id) == h.id) { ret ?st.bound[i].local; }
+                if (atomic.load_word(?st.bound[i].id) == h.id) {
+                    hot = ?st.bound[i];
+                    ret ?st.bound[i].local;
+                }
                 i = i + 1;
             }
         }
@@ -1248,7 +1284,100 @@ fun local_of(h: *Heap) *Local {
     }
 }
 
+# a block of class c taken through record l from the span it allocates from,
+# or, when that span cannot give one without leaving the record's partial
+# spans, what the full path of the allocator `$owned` names gives. the
+# record's thread alone runs this
+#[inline("always")]
+fun quick_take($owned: bool, l: *Local, c: usize, ctx: ptr, size: usize, align: usize) opt[ptr] {
+    val s: *Span = l.partial[c];
+    if (s != nil) {
+        val used: usize = s.used + 1;
+        if (used < s.cap) {
+            s.used     = used;
+            l.taken[c] = l.taken[c] + 1;
+            # a block below `cap` that is neither live nor free is past `bump`
+            val p: ptr = s.free;
+            if (p != nil) {
+                s.free = (@(p::*usize))::ptr;
+                ret opt[ptr].some{p};
+            }
+            val bump: usize = s.bump;
+            s.bump = bump + CLASS_SIZE[c];
+            ret opt[ptr].some{(s::usize + bump)::ptr};
+        }
+    }
+    $if (owned) {
+        ret owned_allocate_full(ctx, size, align);
+    }
+    $or {
+        ret allocate_full(ctx, size, align);
+    }
+}
+
+# release p of class span s, which the caller's record l holds, when the span
+# stays as it is on the record's partial spans, or else give the release to the
+# full path of the allocator `$owned` names, which moves the span or refuses p
+#[inline("always")]
+fun quick_give($owned: bool, s: *Span, l: *Local, ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+    # one comparison bounds the offset, as `p` below the first block wraps
+    val data: usize = s.data;
+    val n:    usize = p::usize - s::usize - data;
+    if (n < s.bump - data) {
+        val c: usize = s.class;
+        if (on_block(c, n) && size <= CLASS_SIZE[c]) {
+            val used: usize = s.used;
+            if (used < s.cap) {
+                if (used > 1) {
+                    @(p::*usize) = s.free::usize;
+                    s.free       = p;
+                    s.used       = used - 1;
+                    l.given[c]   = l.given[c] + 1;
+                    ret 0;
+                }
+                # the last block of the last span of its class, as local_give
+                if (used == 1 && s.prev == nil && s.next == nil && (l.empty == nil || l.empty == s)) {
+                    @(p::*usize) = s.free::usize;
+                    s.free       = p;
+                    s.used       = 0;
+                    s.remote     = 0;
+                    l.given[c]   = l.given[c] + 1;
+                    l.empty      = s;
+                    ret 0;
+                }
+            }
+        }
+    }
+    $if (owned) {
+        ret owned_deallocate_full(ctx, p, size, align);
+    }
+    $or {
+        ret deallocate_full(ctx, p, size, align);
+    }
+}
+
+# the class of a request of 1 to MAX_SMALL bytes aligned at most MIN_ALIGN
+#[inline("always")]
+fun small_class(h: *Heap, size: usize) usize {
+    if (size <= 1024) { ret h.idx_small[(size - 1) >> 4]::usize; }
+    ret h.idx_mid[(size - 1) >> 7]::usize;
+}
+
 fun do_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    $if (LOCALS) {
+        if (size - 1 < MAX_SMALL && align <= MIN_ALIGN && ctx != nil && thread.locals_ready()) {
+            val h: *Heap    = ctx::*Heap;
+            val b: *Binding = hot;
+            if (b != nil && atomic.load_word(?b.id) == h.id) {
+                ret quick_take(false, ?b.local, small_class(h, size), ctx, size, align);
+            }
+        }
+    }
+    ret allocate_full(ctx, size, align);
+}
+
+#[inline("never")]
+fun allocate_full(ctx: ptr, size: usize, align: usize) opt[ptr] {
     if (ctx == nil) { ret opt[ptr].none{}; }
     if (size == 0)  { ret opt[ptr].some{nil}; }
     val h:      *Heap = ctx::*Heap;
@@ -1264,6 +1393,15 @@ fun do_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
 }
 
 fun owned_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    if (size - 1 < MAX_SMALL && align <= MIN_ALIGN && ctx != nil) {
+        val h: *Heap = ctx::*Heap;
+        ret quick_take(true, ?h.shared, small_class(h, size), ctx, size, align);
+    }
+    ret owned_allocate_full(ctx, size, align);
+}
+
+#[inline("never")]
+fun owned_allocate_full(ctx: ptr, size: usize, align: usize) opt[ptr] {
     if (ctx == nil) { ret opt[ptr].none{}; }
     if (size == 0)  { ret opt[ptr].some{nil}; }
     val h:      *Heap = ctx::*Heap;
@@ -1279,6 +1417,22 @@ fun took(p: ptr) opt[ptr] {
 }
 
 fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+    $if (LOCALS) {
+        if (align < SPAN_ALIGN && p != nil && thread.locals_ready()) {
+            # a span this thread's record of the heap holds names the thread's
+            # seat, and only a class span is ever held
+            val s:  *Span = span_of(p);
+            val st: usize = seat::usize;
+            if (s.magic == SPAN_MAGIC && s.owner == ctx && st != 0 && atomic.load_word(?s.seat) == st) {
+                ret quick_give(false, s, s.local::*Local, ctx, p, size, align);
+            }
+        }
+    }
+    ret deallocate_full(ctx, p, size, align);
+}
+
+#[inline("never")]
+fun deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
     if (ctx == nil) { ret EINVAL; }
     if (p == nil)   { ret 0; }
     val h: *Heap = ctx::*Heap;
@@ -1303,6 +1457,18 @@ fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
 }
 
 fun owned_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+    if (align < SPAN_ALIGN && p != nil && ctx != nil) {
+        val h: *Heap = ctx::*Heap;
+        val s: *Span = span_of(p);
+        if (s.magic == SPAN_MAGIC && s.owner == ctx && s.local == (?h.shared)::usize) {
+            ret quick_give(true, s, ?h.shared, ctx, p, size, align);
+        }
+    }
+    ret owned_deallocate_full(ctx, p, size, align);
+}
+
+#[inline("never")]
+fun owned_deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
     if (ctx == nil) { ret EINVAL; }
     val h: *Heap = ctx::*Heap;
     ret free_block(h, ?h.shared, p, size, align);
@@ -1400,6 +1566,10 @@ fun local_clear(h: *Heap, k: *Local) {
 # span with live blocks is left for any record to take, and an empty one is
 # retired. under the lock, on k's thread or with it quiescent
 fun local_retire(h: *Heap, k: *Local) {
+    # an empty span on a class list goes with that list
+    val e: *Span = k.empty;
+    k.empty = nil;
+    if (e != nil && !listed(k, e)) { retire_span(h, e); }
     var c: usize = 0;
     for (c < CLASS_COUNT) {
         orphan_all(h, ?k.partial[c], c);
@@ -1409,10 +1579,6 @@ fun local_retire(h: *Heap, k: *Local) {
         k.taken[c] = 0;
         k.given[c] = 0;
         c          = c + 1;
-    }
-    if (k.empty != nil) {
-        retire_span(h, k.empty);
-        k.empty = nil;
     }
 }
 
@@ -1476,6 +1642,7 @@ $if (LOCALS) {
         mutex.unlock(?h.lock);
 
         atomic.store_word(?st.bound[i].id, h.id);
+        hot = ?st.bound[i];
         ret k;
     }
 
@@ -1722,8 +1889,15 @@ pub fun trim(h: *Heap) {
 
 # release every span record k holds and fold its counts into the heap's
 fun local_drain(h: *Heap, k: *Local, first: i64) i64 {
-    var kept: i64   = first;
-    var c:    usize = 0;
+    var kept: i64 = first;
+    # an empty span on a class list goes with that list
+    val e: *Span = k.empty;
+    k.empty = nil;
+    if (e != nil && !listed(k, e)) {
+        val code: i64 = release(h, e);
+        if (code != 0 && kept == 0) { kept = code; }
+    }
+    var c: usize = 0;
     for (c < CLASS_COUNT) {
         kept       = drain(h, ?k.partial[c], kept);
         kept       = drain(h, ?k.full[c], kept);
@@ -1732,11 +1906,6 @@ fun local_drain(h: *Heap, k: *Local, first: i64) i64 {
         k.taken[c] = 0;
         k.given[c] = 0;
         c          = c + 1;
-    }
-    if (k.empty != nil) {
-        val code: i64 = release(h, k.empty);
-        if (code != 0 && kept == 0) { kept = code; }
-        k.empty = nil;
     }
     ret kept;
 }
@@ -2004,7 +2173,7 @@ fun check_local(h: *Heap, k: *Local, live: *[32]usize) bool {
         if (!check_class(h, k.full[c], c, k::usize, 1, live))    { ret false; }
         c = c + 1;
     }
-    val s: *Span = k.empty;
+    val s: *Span = local_empty(k);
     if (s != nil) {
         if (s.magic != SPAN_MAGIC) { ret false; }
         if (s.owner != h::ptr)     { ret false; }
@@ -2039,10 +2208,10 @@ fun check_class(h: *Heap, head: *Span, c: usize, local: usize, kind: u8, live: *
 
         # a held span with a block to give has one, a full one does not
         val carved: usize = (s.bump - data) / class_size;
-        if (kind == 0 && s.used == s.cap) { ret false; }
-        if (kind == 1 && s.used != s.cap) { ret false; }
-        if (s.used == 0)                  { ret false; }
-        if (carved < s.used)              { ret false; }
+        if (kind == 0 && s.used == s.cap)                              { ret false; }
+        if (kind == 1 && s.used != s.cap)                              { ret false; }
+        if (s.used == 0 && (local == 0 || (local::*Local).empty != s)) { ret false; }
+        if (carved < s.used)                                           { ret false; }
 
         # the free list holds exactly the carved blocks not handed out, each a
         # block start inside the carved region

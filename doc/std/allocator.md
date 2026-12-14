@@ -154,6 +154,7 @@ carried as `release`, so a refused release keeps its native cause.
 ### allocate
 
 ```mach
+#[inline("always")]
 #[result("fresh")]
 pub fun allocate[T](a: *Allocator, count: usize) res[*T, Error]
 ```
