@@ -18,8 +18,10 @@ appearing where none was. the path is followed and not the file, so the
 watch outlives a writer that renames a new file over the old one. a path
 that ends in a symbolic link is followed through it where `capabilities`
 says `links`: a write to the file the link names is told, and so is the link
-coming to name another. elsewhere the link is watched as its directory holds
-it, and a write through it goes unreported.
+coming to name another. a link that names no file does not tell of that file
+appearing, nor a chain of links of a later one being pointed elsewhere.
+where `links` reads false the link is watched as its directory holds it, and
+a write through it goes unreported.
 
 no watch is recursive. a caller that shows a tree watches the directories it
 shows.
