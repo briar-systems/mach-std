@@ -1,4 +1,4 @@
-# generic hash map, open addressing with linear probing over control bytes
+# generic hash map, open addressing over groups of eight control bytes
 #
 # THE KEY CONTRACT. `Map[K, V]` hashes and compares its keys by the key type's
 # natural equality and hash, `std.collections.natural.eq[K]` and `hash[K]`,
@@ -23,19 +23,27 @@
 # whether `Map` itself should be keyed is an open question, not settled here.
 #
 # THE LAYOUT. three buffers of `cap` slots: keys, values, and one control
-# byte per slot. a control byte is `EMPTY`, `DELETED` (a tombstone), or the
-# low seven bits of the key's hash with the high bit clear, which marks the
-# slot full. a probe compares control bytes first, so a mismatch is rejected
-# without touching the key buffer, and a miss on a full table walks one byte
-# per slot. this is the groundwork for matching a group of control bytes at
-# once with a vector compare; the byte layout is what that needs and it costs
-# nothing to adopt now. a pointer key (a `str`) also keeps its full hash in the
-# control buffer, after the control bytes, so a control-byte match compares
-# hashes before it walks the key, and a growth moves keys without rehashing.
+# byte per slot. a control byte is `EMPTY` (0xFF), `DELETED` (0x80, a
+# tombstone), or the top seven bits of the key's hash with the high bit clear,
+# which marks the slot full. the slots fall in aligned groups of eight, whose
+# control bytes a probe reads as one word and matches against the hash's seven
+# bits with word arithmetic, so a group's mismatches are rejected together
+# without touching the key buffer. the probe starts at the group the hash's low
+# bits choose and steps by a stride that grows a group each step, which visits
+# every group, and ends at a group with an empty slot. a pointer key (a `str`)
+# also keeps its full hash in the control buffer, after the control bytes, so
+# a growth moves keys without rehashing them.
 #
-# capacity is always a power of two, so the slot for a hash and every probe
-# step is a mask rather than a divide. the invariant is asserted where the
-# capacity is set.
+# the hash a stored function returns is multiplied by an odd constant first,
+# so one whose high bits are all zero still fills the control byte.
+#
+# capacity is always a power of two of at least two groups, so the group for a
+# hash and every probe step is a mask rather than a divide. the invariant is
+# asserted where the capacity is set. full and deleted slots stay at most seven
+# eighths of the capacity, so every probe meets an empty slot. a removed slot
+# whose group still has an empty slot becomes empty again, since no probe has
+# passed through that group, and only a removal from a full group leaves a
+# tombstone.
 #
 # one core serves the three records: each carries a zero-size `policy` field,
 # the public entry point hands its value to the core, and the core is
@@ -58,6 +66,7 @@ use std.types.string.str;
 use std.allocator;
 use std.collections.natural;
 use std.crypto.hash.siphash;
+use std.math.bits;
 
 $if (capability.HOSTED) {
     #[testing]
@@ -69,16 +78,19 @@ $if (capability.HOSTED) {
 use std.memory;
 
 # control byte of a slot that has never held a key
-val EMPTY: u8 = 0x80;
+val EMPTY: u8 = 0xFF;
 
 # control byte of a slot whose key was removed
-val DELETED: u8 = 0xFE;
+val DELETED: u8 = 0x80;
 
-# the smallest capacity a map grows to
+# slots in a group, the control bytes one word holds
+val GROUP: usize = 8;
+
+# the smallest capacity a map grows to, two groups
 val DEFAULT_CAPACITY: usize = 16;
 
-# the map grows when full and deleted slots pass this share of the capacity
-val LOAD_FACTOR_PERCENT: usize = 70;
+val LOW_BYTES:  u64 = 0x0101010101010101;
+val HIGH_BYTES: u64 = 0x8080808080808080;
 
 # the policy of `Map`: the natural hash and equality of `K`
 rec Natural {}
@@ -333,7 +345,7 @@ pub fun insert_keyed[K, V](m: *MapKeyed[K, V], key: K, value: V) res[bool, alloc
 # insert or update a key-value pair in a `MapBy` whose hash the caller already
 # holds; see `insert` and `get_by_hashed`, whose contract on `hash` it shares
 pub fun insert_by_hashed[K, V](m: *MapBy[K, V], key: K, value: V, hash: u64) res[bool, allocator.Error] {
-    ret core_insert_hashed[K, V, MapBy[K, V], Custom](m, m.policy, key, value, hash);
+    ret core_insert_hashed[K, V, MapBy[K, V], Custom](m, m.policy, key, value, spread(hash));
 }
 
 # get a pointer to the value associated with a key
@@ -366,7 +378,7 @@ pub fun get_keyed[K, V](m: *MapKeyed[K, V], key: *K) opt[*V] {
 # hash: the map's hash of `key`
 # ret:  pointer to the value, or none when the key is absent
 pub fun get_by_hashed[K, V](m: *MapBy[K, V], key: *K, hash: u64) opt[*V] {
-    ret core_get_hashed[K, V, MapBy[K, V], Custom](m, m.policy, key, hash);
+    ret core_get_hashed[K, V, MapBy[K, V], Custom](m, m.policy, key, spread(hash));
 }
 
 # check if the map contains a key
@@ -505,9 +517,21 @@ pub fun next_keyed[K, V](m: *MapKeyed[K, V], it: *Iter, out: *Entry[K, V]) bool 
 #[inline("always")]
 fun hash_key[K, V, M, P](m: *M, p: P, key: *K) u64 {
     $if ($type_of(p) == Natural) { ret natural.hash[K](key); }
-    $or ($type_of(p) == Custom)  { ret m.fn_hash(key); }
+    $or ($type_of(p) == Custom)  { ret spread(m.fn_hash(key)); }
     $or ($type_of(p) == Keyed)   { ret natural.hash_keyed[K](m.sip_key, key); }
     $or                          { $error("std.collections.map: the policy must be Natural, Custom or Keyed"); }
+}
+
+# a caller's hash with every bit carried into the top seven, which the control
+# byte reads
+#
+# a stored function may return a hash whose high bits are all zero, a length
+# or a 32-bit hash. an odd multiplier is a bijection, so distinct hashes stay
+# distinct, and each low bit of the product, which choose the group, depends
+# only on the hash's bits at or below it.
+#[inline("always")]
+fun spread(hash: u64) u64 {
+    ret hash * 0x9E3779B97F4A7C15;
 }
 
 # whether two keys are equal under the map's policy
@@ -521,10 +545,10 @@ fun keys_equal[K, V, M, P](m: *M, p: P, a: *K, b: *K) bool {
 
 # whether each slot keeps its key's full hash beside the control byte
 #
-# a key compared through a pointer (a `str`, or a pointer `MapBy` compares)
-# costs a walk of memory, so a probe that matches the control byte compares the
-# full hash before the key, and a growth moves keys without hashing them again.
-# a scalar or record key compares in registers and keeps the control byte alone.
+# a key hashed through a pointer (a `str`, or a pointer `MapBy` hashes) costs a
+# walk of memory, so a growth moves it by its kept hash without hashing it
+# again. a scalar or record key hashes in registers and keeps the control byte
+# alone.
 #[inline("always")]
 fun keeps_hash[K]() bool {
     $if ($is_pointer(K)) { ret true; }
@@ -532,8 +556,8 @@ fun keeps_hash[K]() bool {
 }
 
 # the words of a table's metadata, `ctrl`: cap control bytes, then cap full
-# hashes when the key keeps them. a capacity is a power of two of at least 8
-# (DEFAULT_CAPACITY), so the control bytes are whole words and the hashes are
+# hashes when the key keeps them. a capacity is a power of two of at least 16
+# (DEFAULT_CAPACITY), so the control bytes are whole groups and the hashes are
 # word aligned.
 #[inline("always")]
 fun meta_words[K](cap: usize) usize {
@@ -547,16 +571,57 @@ fun hashes_of(ctrl: *u8, cap: usize) *u64 {
     ret (ctrl::usize + cap)::*u64;
 }
 
-# the control byte a full slot holding this hash carries
+# the control byte a full slot holding this hash carries, the hash's top seven bits
 #[inline("always")]
 fun h2_of(hash: u64) u8 {
-    ret (hash & 0x7F)::u8;
+    ret (hash >> 57)::u8;
 }
 
-# the first slot the probe for this hash visits
+# the first slot of the group the probe for this hash visits first
 #[inline("always")]
 fun home_of(hash: u64, cap: usize) usize {
-    ret ((hash >> 7)::usize) & (cap - 1);
+    ret (hash::usize * GROUP) & (cap - 1);
+}
+
+# the most full and deleted slots a table holds before an insert into an empty
+# slot grows it, seven eighths of the capacity
+#[inline("always")]
+fun max_load(cap: usize) usize {
+    ret cap - cap / 8;
+}
+
+# the control bytes of the group at `base` as one little-endian word
+#[inline("always")]
+fun group_at(ctrl: *u8, base: usize) u64 {
+    ret ((ctrl::usize + base)::*u64)[0];
+}
+
+# the high bit of each byte of a group that may equal `h2`
+#
+# exact but for a byte directly above a match, whose control byte differs from
+# `h2` in its low bit and so is a full slot, which its key compare rejects
+#[inline("always")]
+fun match_byte(group: u64, h2: u8) u64 {
+    val x: u64 = group ^ (LOW_BYTES * h2::u64);
+    ret (x - LOW_BYTES) & (~x) & HIGH_BYTES;
+}
+
+# the high bit of each empty byte of a group
+#[inline("always")]
+fun match_empty(group: u64) u64 {
+    ret group & (group << 1) & HIGH_BYTES;
+}
+
+# the high bit of each empty or deleted byte of a group
+#[inline("always")]
+fun match_free(group: u64) u64 {
+    ret group & HIGH_BYTES;
+}
+
+# the slot within a group of a mask's lowest flagged byte
+#[inline("always")]
+fun lowest(mask: u64) usize {
+    ret (bits.ctz(mask) / 8)::usize;
 }
 
 fun core_dnit[K, V, M](m: *M) err[allocator.Error] {
@@ -639,71 +704,99 @@ fun core_clear[K, V, M](m: *M) {
     m.tombstones = 0;
 }
 
-# where a probe ended: the slot, and whether it holds the key. the caller owns
-# it and `find_slot` fills it in place.
+# where an insert's probe ended: the slot, and whether it holds the key
 rec Slot {
     idx:   usize;
     found: bool;
 }
 
-# locate the slot for a key, or the slot an insert of it would take
+# the slot holding a key, or the capacity when the key is absent
 #
-# a full slot is compared by control byte before its key is read. the first
-# tombstone met is remembered so an insert reuses it, and an empty slot ends
-# the probe. the walk is bounded by the capacity, so a table with no empty
-# slot (which the load factor prevents) still terminates.
+# the probe visits whole groups of eight slots, the first chosen by the hash
+# and each next one a growing stride further, so it reaches every group. a
+# group's control bytes are matched against the hash's seven bits in one word,
+# and only a matching slot has its key read. a group with an empty slot ends
+# the probe. the walk is bounded by the group count, so a table with no empty
+# slot (which the load bound prevents) still terminates.
 # ---
 # key:  pointer to the key to find
 # hash: the key's hash under the map's policy
-# out:  the slot, with `found` set when it holds the key
-fun find_slot[K, V, M, P](m: *M, p: P, key: *K, hash: u64, out: *Slot) {
-    out.idx   = 0;
-    out.found = false;
-    val cap: usize = m.cap;
-    if (cap == 0) { ret; }
-
+# ret:  the key's slot, or `m.cap`
+#[inline("always")]
+fun find_index[K, V, M, P](m: *M, p: P, key: *K, hash: u64) usize {
     # the table is read through locals, since the key compare may call out
+    val cap:    usize = m.cap;
     val ctrl:   *u8   = m.ctrl;
     val keys:   *K    = m.keys;
-    val hashes: *u64  = hashes_of(ctrl, cap);
     val h2:     u8    = h2_of(hash);
     val mask:   usize = cap - 1;
-    var idx:    usize = home_of(hash, cap);
-
-    var first_tombstone: usize = cap;
-    var probes:          usize = 0;
-    for (probes < cap) {
-        val c: u8 = ctrl[idx];
-
-        if (c == h2) {
-            if ((!keeps_hash[K]() || hashes[idx] == hash) && keys_equal[K, V, M, P](m, p, key, ?keys[idx])) {
-                out.idx   = idx;
-                out.found = true;
-                ret;
-            }
+    var base:   usize = home_of(hash, cap);
+    var stride: usize = 0;
+    for (stride < cap) {
+        val group: u64 = group_at(ctrl, base);
+        var hits:  u64 = match_byte(group, h2);
+        for (hits != 0) {
+            val idx: usize = base + lowest(hits);
+            if (keys_equal[K, V, M, P](m, p, key, ?keys[idx])) { ret idx; }
+            hits = hits & (hits - 1);
         }
-        or (c == EMPTY) {
-            if (first_tombstone < cap) {
-                out.idx = first_tombstone;
-            }
-            or {
-                out.idx = idx;
-            }
-            ret;
-        }
-        or (c == DELETED) {
-            if (first_tombstone >= cap) {
-                first_tombstone = idx;
-            }
-        }
-
-        idx    = (idx + 1) & mask;
-        probes = probes + 1;
+        if (match_empty(group) != 0) { ret cap; }
+        stride = stride + GROUP;
+        base   = (base + stride) & mask;
     }
+    ret cap;
+}
 
-    if (first_tombstone < cap) {
-        out.idx = first_tombstone;
+# locate the slot holding a key, or the slot an insert of it takes
+#
+# the probe is `find_index`'s, and remembers the first empty or deleted slot it
+# passes, which is where the key goes when the probe ends without it.
+# ---
+# key:  pointer to the key to find
+# hash: the key's hash under the map's policy
+# ret:  the slot, with `found` set when it holds the key; `idx` is `m.cap`
+#       when the key is absent and no slot is free
+fun find_slot[K, V, M, P](m: *M, p: P, key: *K, hash: u64) Slot {
+    val cap:    usize = m.cap;
+    val ctrl:   *u8   = m.ctrl;
+    val keys:   *K    = m.keys;
+    val h2:     u8    = h2_of(hash);
+    val mask:   usize = cap - 1;
+    var base:   usize = home_of(hash, cap);
+    var stride: usize = 0;
+    var free:   usize = cap;
+    for (stride < cap) {
+        val group: u64 = group_at(ctrl, base);
+        var hits:  u64 = match_byte(group, h2);
+        for (hits != 0) {
+            val idx: usize = base + lowest(hits);
+            if (keys_equal[K, V, M, P](m, p, key, ?keys[idx])) { ret Slot{idx: idx, found: true}; }
+            hits = hits & (hits - 1);
+        }
+        if (free == cap) {
+            val open: u64 = match_free(group);
+            if (open != 0) { free = base + lowest(open); }
+        }
+        if (match_empty(group) != 0) { brk; }
+        stride = stride + GROUP;
+        base   = (base + stride) & mask;
     }
+    ret Slot{idx: free, found: false};
+}
+
+# the first empty or deleted slot on a hash's probe, in a table with room
+#[inline("always")]
+fun find_free(ctrl: *u8, cap: usize, hash: u64) usize {
+    val mask:   usize = cap - 1;
+    var base:   usize = home_of(hash, cap);
+    var stride: usize = 0;
+    for (stride < cap) {
+        val open: u64 = match_free(group_at(ctrl, base));
+        if (open != 0) { ret base + lowest(open); }
+        stride = stride + GROUP;
+        base   = (base + stride) & mask;
+    }
+    ret cap;
 }
 
 # resize the map and place every entry again
@@ -712,7 +805,8 @@ fun find_slot[K, V, M, P](m: *M, p: P, key: *K, hash: u64, out: *Slot) {
 # hashing the key again otherwise.
 # the three new buffers are acquired before anything is moved, so a refusal
 # part way through releases what was acquired and leaves the map as it was.
-# the new table has no tombstones, so the rehash probes only for empty slots.
+# the new table has no tombstones, so an entry takes the first empty slot on
+# its probe.
 # a refused release of an old buffer is reported after the rehash has taken
 # effect, so the map then holds the new table.
 # ---
@@ -755,28 +849,27 @@ fun grow[K, V, M, P](m: *M, p: P, new_cap: usize) res[usize, allocator.Error] {
     m.values     = new_values;
     m.ctrl       = new_ctrl;
     m.cap        = new_cap;
-    m.len        = 0;
     m.tombstones = 0;
 
     if (old_cap > 0) {
-        val mask: usize = new_cap - 1;
-        var i:    usize = 0;
-        for (i < old_cap) {
-            if ((old_ctrl[i] & 0x80) == 0) {
-                var hash: u64 = 0;
+        val new_hashes: *u64  = hashes_of(new_ctrl, new_cap);
+        var base:       usize = 0;
+        for (base < old_cap) {
+            # the full slots of a group are its bytes with the high bit clear
+            var full: u64 = (~group_at(old_ctrl, base)) & HIGH_BYTES;
+            for (full != 0) {
+                val i:    usize = base + lowest(full);
+                var hash: u64   = 0;
                 if (keeps_hash[K]()) { hash = hashes_of(old_ctrl, old_cap)[i]; }
                 or                   { hash = hash_key[K, V, M, P](m, p, ?old_keys[i]); }
-                var idx: usize = home_of(hash, new_cap);
-                for (m.ctrl[idx] != EMPTY) {
-                    idx = (idx + 1) & mask;
-                }
-                m.keys[idx]   = old_keys[i];
-                m.values[idx] = old_values[i];
-                m.ctrl[idx]   = h2_of(hash);
-                if (keeps_hash[K]()) { hashes_of(m.ctrl, new_cap)[idx] = hash; }
-                m.len = m.len + 1;
+                val idx: usize = find_free(new_ctrl, new_cap, hash);
+                new_keys[idx]   = old_keys[i];
+                new_values[idx] = old_values[i];
+                new_ctrl[idx]   = h2_of(hash);
+                if (keeps_hash[K]()) { new_hashes[idx] = hash; }
+                full = full & (full - 1);
             }
-            i = i + 1;
+            base = base + GROUP;
         }
 
         val err_keys:   err[allocator.Error] = allocator.deallocate[K](m.alloc, old_keys, old_cap);
@@ -790,27 +883,24 @@ fun grow[K, V, M, P](m: *M, p: P, new_cap: usize) res[usize, allocator.Error] {
     ret res[usize, allocator.Error].ok{new_cap};
 }
 
-# ensure room for at least one more entry
+# make room for one more entry in an empty slot
+#
+# a table whose live entries fill at most half its load bound is mostly
+# tombstones and is rebuilt at its size; any other doubles.
 # ---
-# ret: the current capacity, or the allocator's refusal
-fun ensure_capacity[K, V, M, P](m: *M, p: P) res[usize, allocator.Error] {
+# ret: the capacity, or the allocator's refusal
+fun make_room[K, V, M, P](m: *M, p: P) res[usize, allocator.Error] {
     if (m.cap == 0) {
         ret grow[K, V, M, P](m, p, DEFAULT_CAPACITY);
     }
-
-    val threshold: usize = (m.cap * LOAD_FACTOR_PERCENT) / 100;
-    if ((m.len + m.tombstones) >= threshold) {
-        if (m.tombstones > m.len) {
-            ret grow[K, V, M, P](m, p, m.cap);
-        }
-        val new_cap: usize = m.cap * 2;
-        if (new_cap < m.cap) {
-            ret res[usize, allocator.Error].err{allocator.Error.overflow{}};
-        }
-        ret grow[K, V, M, P](m, p, new_cap);
+    if (m.len + 1 <= max_load(m.cap) / 2) {
+        ret grow[K, V, M, P](m, p, m.cap);
     }
-
-    ret res[usize, allocator.Error].ok{m.cap};
+    val new_cap: usize = m.cap * 2;
+    if (new_cap < m.cap) {
+        ret res[usize, allocator.Error].err{allocator.Error.overflow{}};
+    }
+    ret grow[K, V, M, P](m, p, new_cap);
 }
 
 fun core_insert[K, V, M, P](m: *M, p: P, key: K, value: V) res[bool, allocator.Error] {
@@ -820,65 +910,83 @@ fun core_insert[K, V, M, P](m: *M, p: P, key: K, value: V) res[bool, allocator.E
 
 fun core_insert_hashed[K, V, M, P](m: *M, p: P, key: K, value: V, hash: u64) res[bool, allocator.Error] {
     if (m == nil) { ret res[bool, allocator.Error].err{allocator.Error.invalid{}}; }
-    val res_room: res[usize, allocator.Error] = ensure_capacity[K, V, M, P](m, p);
-    if (sel res_room.err) { ret res[bool, allocator.Error].err{res_room.err}; }
 
-    var slot: Slot;
-    find_slot[K, V, M, P](m, p, ?key, hash, ?slot);
-
-    if (slot.found) {
-        m.values[slot.idx] = value;
-        ret res[bool, allocator.Error].ok{false};
+    var idx: usize = 0;
+    if (m.cap == 0) {
+        val res_first: res[usize, allocator.Error] = make_room[K, V, M, P](m, p);
+        if (sel res_first.err) { ret res[bool, allocator.Error].err{res_first.err}; }
+        idx = find_free(m.ctrl, m.cap, hash);
+    }
+    or {
+        val slot: Slot = find_slot[K, V, M, P](m, p, ?key, hash);
+        if (slot.found) {
+            m.values[slot.idx] = value;
+            ret res[bool, allocator.Error].ok{false};
+        }
+        idx = slot.idx;
+        # a reused tombstone takes no room; an empty slot past the load bound grows the table first
+        if (idx == m.cap || (m.ctrl[idx] == EMPTY && m.len + m.tombstones >= max_load(m.cap))) {
+            val res_room: res[usize, allocator.Error] = make_room[K, V, M, P](m, p);
+            if (sel res_room.err) { ret res[bool, allocator.Error].err{res_room.err}; }
+            idx = find_free(m.ctrl, m.cap, hash);
+        }
     }
 
-    if (m.ctrl[slot.idx] == DELETED) {
+    if (m.ctrl[idx] == DELETED) {
         m.tombstones = m.tombstones - 1;
     }
-    m.keys[slot.idx]   = key;
-    m.values[slot.idx] = value;
-    m.ctrl[slot.idx]   = h2_of(hash);
-    if (keeps_hash[K]()) { hashes_of(m.ctrl, m.cap)[slot.idx] = hash; }
+    m.keys[idx]   = key;
+    m.values[idx] = value;
+    m.ctrl[idx]   = h2_of(hash);
+    if (keeps_hash[K]()) { hashes_of(m.ctrl, m.cap)[idx] = hash; }
     m.len = m.len + 1;
 
     ret res[bool, allocator.Error].ok{true};
 }
 
+#[inline("always")]
 fun core_get[K, V, M, P](m: *M, p: P, key: *K) opt[*V] {
     if (m == nil)   { ret opt[*V].none{}; }
     if (m.cap == 0) { ret opt[*V].none{}; }
     ret core_get_hashed[K, V, M, P](m, p, key, hash_key[K, V, M, P](m, p, key));
 }
 
+#[inline("always")]
 fun core_get_hashed[K, V, M, P](m: *M, p: P, key: *K, hash: u64) opt[*V] {
     if (m == nil)   { ret opt[*V].none{}; }
     if (m.cap == 0) { ret opt[*V].none{}; }
 
-    var slot: Slot;
-    find_slot[K, V, M, P](m, p, key, hash, ?slot);
-    if (!slot.found) { ret opt[*V].none{}; }
+    val idx: usize = find_index[K, V, M, P](m, p, key, hash);
+    if (idx == m.cap) { ret opt[*V].none{}; }
 
-    ret opt[*V].some{?m.values[slot.idx]};
+    ret opt[*V].some{?m.values[idx]};
 }
 
+#[inline("always")]
 fun core_contains[K, V, M, P](m: *M, p: P, key: *K) bool {
     if (m == nil)   { ret false; }
     if (m.cap == 0) { ret false; }
-    var slot: Slot;
-    find_slot[K, V, M, P](m, p, key, hash_key[K, V, M, P](m, p, key), ?slot);
-    ret slot.found;
+    ret find_index[K, V, M, P](m, p, key, hash_key[K, V, M, P](m, p, key)) != m.cap;
 }
 
+# a removed slot goes back to empty when its group has an empty slot, since
+# then no probe has passed through the group to a slot beyond it; otherwise it
+# becomes a tombstone
 fun core_remove[K, V, M, P](m: *M, p: P, key: *K) bool {
     if (m == nil)   { ret false; }
     if (m.cap == 0) { ret false; }
 
-    var slot: Slot;
-    find_slot[K, V, M, P](m, p, key, hash_key[K, V, M, P](m, p, key), ?slot);
-    if (!slot.found) { ret false; }
+    val idx: usize = find_index[K, V, M, P](m, p, key, hash_key[K, V, M, P](m, p, key));
+    if (idx == m.cap) { ret false; }
 
-    m.ctrl[slot.idx] = DELETED;
-    m.len            = m.len - 1;
-    m.tombstones     = m.tombstones + 1;
+    if (match_empty(group_at(m.ctrl, idx & ~(GROUP - 1))) != 0) {
+        m.ctrl[idx] = EMPTY;
+    }
+    or {
+        m.ctrl[idx]  = DELETED;
+        m.tombstones = m.tombstones + 1;
+    }
+    m.len = m.len - 1;
 
     ret true;
 }

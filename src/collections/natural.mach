@@ -25,7 +25,7 @@
 # the same rule `derive.eq` and `derive.hash` apply.
 #
 # THE HASH. a scalar is finalized with the murmur3 `fmix64` mixer; a string is
-# folded eight bytes at a time and finalized the same way; a record folds each
+# folded sixteen bytes at a time by wyhash's wide multiply; a record folds each
 # scalar field as one word in declaration order, so a nested record contributes
 # exactly what a flattened one would. two values that are `eq` hash alike. the
 # hash is not stable across std versions and is not a cryptographic one.
@@ -199,19 +199,6 @@ fun mix(v: u64) u64 {
     ret x;
 }
 
-# eight bytes at `p` as a little-endian word
-#[inline("always")]
-fun load_word(p: *u8) u64 {
-    ret (p[0]::u64)
-        | (p[1]::u64 << 8)
-        | (p[2]::u64 << 16)
-        | (p[3]::u64 << 24)
-        | (p[4]::u64 << 32)
-        | (p[5]::u64 << 40)
-        | (p[6]::u64 << 48)
-        | (p[7]::u64 << 56);
-}
-
 # whether a u64 may be loaded from any address, aligned or not
 val UNALIGNED_WORDS: bool = $mach.build.arch == $mach.arch.x86_64 || $mach.build.arch == $mach.arch.aarch64;
 
@@ -221,53 +208,87 @@ val PAGE: usize = 4096;
 val LOW_BYTES:  u64 = 0x0101010101010101;
 val HIGH_BYTES: u64 = 0x8080808080808080;
 
-# hash a NUL-terminated string eight bytes at a time, in one pass
+# the bytes of a string from an offset up to its terminator, at most eight
+# ---
+# bits:  the bytes as a little-endian word, zero above the last
+# count: how many there are, eight when the terminator lies further on
+rec Word {
+    bits:  u64;
+    count: u64;
+}
+
+# the word of a string at offset `i`
 #
-# the string is measured as it is folded: each eight bytes from its start are
-# one little-endian word, read whole where the target loads unaligned words and
-# the read stays inside one page, else a byte at a time, so the fold never
-# reads past a page holding the string and its words do not depend on the
-# string's address. the bytes after the last whole word fold as a partial word,
-# and the length folds last, so `"a"` and `"a\0..."` are distinct from a padded
-# word. a nil string hashes as the empty one, matching `str_equals`.
+# read whole where the target loads unaligned words and the read stays inside
+# one page, else a byte at a time, so it never reads past a page holding the
+# string and does not depend on the string's address
+#[inline("always")]
+fun word_at(s: str, i: usize) Word {
+    if (UNALIGNED_WORDS && ((s::usize + i) & (PAGE - 1)) <= PAGE - 8) {
+        val w:    u64 = ((s::usize + i)::*u64)[0];
+        val zero: u64 = (w - LOW_BYTES) & (~w) & HIGH_BYTES;
+        if (zero == 0) { ret Word{bits: w, count: 8}; }
+        # the lowest flagged byte is the terminator, its flag bit 8k + 7
+        val flag: u64 = zero & (0 - zero);
+        ret Word{bits: w & ((flag >> 7) - 1), count: bits.ctz(zero) / 8};
+    }
+    var w: u64 = 0;
+    var k: u64 = 0;
+    for (k < 8 && s[i + k::usize] != 0) {
+        w = w | (s[i + k::usize]::u64 << (k * 8));
+        k = k + 1;
+    }
+    ret Word{bits: w, count: k};
+}
+
+val WY0: u64 = 0xa0761d6478bd642f;
+val WY1: u64 = 0xe7037ed1a0b428db;
+
+# the two halves of a 128-bit product folded into one word
+#[inline("always")]
+fun mum(a: u64, b: u64) u64 {
+    val r: u128 = a::u128 * b::u128;
+    ret (r::u64) ^ ((r >> 64)::u64);
+}
+
+# hash a NUL-terminated string sixteen bytes at a time, in one pass
+#
+# wyhash's shape: each sixteen bytes from the string's start are two
+# little-endian words folded into the state by one wide multiply, the bytes
+# after the last whole sixteen are two words zero above the terminator, and the
+# length folds into the final multiply, so `"a"` and a padded word are distinct.
+# the string is measured as it is read, a word at a time by `word_at`. a nil
+# string hashes as the empty one, matching `str_equals`.
 # ---
 # s:   the string
 # ret: the hash
 pub fun hash_str(s: str) u64 {
-    if (s == nil) { ret mix(fold(SEED, 0)); }
     var h: u64   = SEED;
     var i: usize = 0;
-    for {
-        if (UNALIGNED_WORDS && ((s::usize + i) & (PAGE - 1)) <= PAGE - 8) {
-            val w:    u64 = ((s::usize + i)::*u64)[0];
-            val zero: u64 = (w - LOW_BYTES) & (~w) & HIGH_BYTES;
-            if (zero != 0) {
-                # the lowest flagged byte is the terminator, and the bytes below it the tail
-                val k: u64 = bits.ctz(zero) / 8;
-                if (k > 0) { h = fold(h, w & ((1::u64 << (k * 8)) - 1)); }
-                ret mix(fold(h, i::u64 + k));
+    var a: u64   = 0;
+    var b: u64   = 0;
+    if (s != nil) {
+        for {
+            val lo: Word = word_at(s, i);
+            a = lo.bits;
+            if (lo.count < 8) {
+                i = i + lo.count::usize;
+                brk;
             }
-            h = fold(h, w);
-            i = i + 8;
-            cnt;
+            val hi: Word = word_at(s, i + 8);
+            b = hi.bits;
+            if (hi.count < 8) {
+                i = i + 8 + hi.count::usize;
+                brk;
+            }
+            h = mum(a ^ WY1, b ^ h);
+            a = 0;
+            b = 0;
+            i = i + 16;
         }
-        # by bytes, stopping at the terminator
-        var k: usize = 0;
-        for (k < 8 && s[i + k] != 0) { k = k + 1; }
-        if (k < 8) { brk; }
-        h = fold(h, load_word((?s[i])::*u8));
-        i = i + 8;
     }
-
-    var tail:  u64 = 0;
-    var shift: u64 = 0;
-    for (s[i] != 0) {
-        tail  = tail | (s[i]::u64 << shift);
-        shift = shift + 8;
-        i     = i + 1;
-    }
-    if (shift > 0) { h = fold(h, tail); }
-    ret mix(fold(h, i::u64));
+    val r: u128 = (a ^ WY1)::u128 * (b ^ h)::u128;
+    ret mum((r::u64) ^ WY0 ^ i::u64, ((r >> 64)::u64) ^ WY1);
 }
 
 #[testing]
