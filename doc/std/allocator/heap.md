@@ -86,10 +86,12 @@ how many bytes the pool may hold:
 native_source is only on a target with the pages capability.
 
 emptied spans of either kind are retained while the recent demand or the
-budget covers them. a retained large span serves the next request it holds,
+budget covers them, and one retained within the last two epochs is kept in
+any case, since a workload that repeats takes it up again. a retained large span serves the next request it holds,
 whole while the block fills half of it, else cut to the request when the
 source cuts, and a large block growing past its span takes in the retained
-piece of its own grant that follows it before asking the source
+piece of its own grant that follows it, or else moves into a retained span
+that holds it, before asking the source
 
 a source that cannot release, or refuses to, keeps its spans until dnit
 
@@ -234,6 +236,8 @@ pub rec Heap {
     peak:    usize;
     origins: usize;
     clock:   usize;
+    since:   usize;
+    horizon: usize;
 
     taken: [32]usize;
     given: [32]usize;
@@ -278,6 +282,8 @@ changing hands, spans no record holds and blocks that own their span.
 | `peak` | `usize` | high water mark of `mapped` |
 | `origins` | `usize` | grants obtained, the identity the next one takes |
 | `clock` | `usize` | spans retained, the stamp the next one takes |
+| `since` | `usize` | `clock` when this epoch began |
+| `horizon` | `usize` | `clock` when the epoch before began, the stamp a retained span stays below once it went unused for a whole epoch, or 0 once shed found none below it |
 | `taken` | `[32]usize` | per class, blocks handed out through records since given back |
 | `given` | `[32]usize` | per class, blocks released through records since given back |
 | `large_taken` | `usize` | blocks that owned their span, handed out |
