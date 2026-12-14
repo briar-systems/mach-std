@@ -194,6 +194,8 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`getpid`](#getpid) | the calling process's id |
 | [`setpgid`](#setpgid) | set the process group of a process |
 | [`getpgid`](#getpgid) | the process group of a process |
+| [`setsid`](#setsid) | make the caller the leader of a new session and process group, with no controlling terminal |
+| [`getsid`](#getsid) | the session of a process |
 | [`dup2`](#dup2) | make to name what from names, closing what to named before |
 | [`chdir`](#chdir) | change the working directory |
 | [`getrlimit`](#getrlimit) | read a resource limit |
@@ -2016,6 +2018,34 @@ the process group of a process
 | :--- | :--- |
 | `pid` | the process, or 0 for the caller |
 | **returns** | the group id, or -1 with errno set |
+
+### setsid
+
+```mach
+#[library("libsystem")]
+pub ext fun setsid() i32
+```
+
+make the caller the leader of a new session and process group, with no
+controlling terminal
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the new session id, or -1 with errno set |
+
+### getsid
+
+```mach
+#[library("libsystem")]
+pub ext fun getsid(pid: i32) i32
+```
+
+the session of a process
+
+| Parameter | |
+| :--- | :--- |
+| `pid` | the process, or 0 for the caller |
+| **returns** | the session id, or -1 with errno set |
 
 ### dup2
 

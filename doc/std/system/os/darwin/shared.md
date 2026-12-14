@@ -84,6 +84,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`terminate_child`](#terminate_child) | forcefully stop a spawned child without reaping it |
 | [`setpgid`](#setpgid) | setpgid: set (or join) the process group ID of a process |
 | [`getpgid`](#getpgid) | getpgid: read the process group ID of a process |
+| [`getsid`](#getsid) | getsid: read the session ID of a process |
 | [`terminate_group`](#terminate_group) | signal every process in a group without reaping any of them |
 | [`kill_group`](#kill_group) | forcefully stop every process in a group without reaping any of them |
 | [`probe_group`](#probe_group) | whether any process is left in a group, without signalling it |
@@ -96,6 +97,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`spawn_redirected_grouped`](#spawn_redirected_grouped) | spawn a child with its standard streams bound to caller-supplied descriptors, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
 | [`spawn_redirected_in`](#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
+| [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | [`getpid`](#getpid) | return the current process ID |
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
 | [`set_open_file_limit`](#set_open_file_limit) | set this process's open-file limit |
@@ -1299,6 +1301,19 @@ getpgid: read the process group ID of a process
 | `pid` | target process ID (0 = caller) |
 | **returns** | process group ID, or negative errno |
 
+### getsid
+
+```mach
+pub fun getsid(pid: i64) i64
+```
+
+getsid: read the session ID of a process
+
+| Parameter | |
+| :--- | :--- |
+| `pid` | target process ID (0 = caller) |
+| **returns** | session ID, or negative errno |
+
 ### terminate_group
 
 ```mach
@@ -1522,6 +1537,32 @@ unexposed child before returning the native error.
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
 | **returns** | child PID on success, or negative errno; the child's pgid equals its pid |
+
+### spawn_redirected_in_detached
+
+```mach
+pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64
+```
+
+spawn a child with redirected streams and an explicit working directory,
+placed as the leader of its own new session with no controlling terminal
+
+the grouped spawn's handshake with setsid in place of setpgid. a session
+leader also leads its own process group, so the child's pgid equals its pid
+and terminate_group reaches it. with no controlling terminal, an open of
+/dev/tty in the child or anything it starts fails rather than reaching the
+terminal this process runs in.
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
+| **returns** | child PID on success, or negative errno; the child's sid and pgid equal its pid |
 
 ### getpid
 

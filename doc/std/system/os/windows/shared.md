@@ -124,6 +124,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`spawn_redirected_native`](#spawn_redirected_native) | spawn as spawn_redirected does, from an executable and arguments in UTF-16 |
 | [`spawn_redirected_in_native`](#spawn_redirected_in_native) | spawn as spawn_redirected_in does, from nul-terminated UTF-16 given as is |
 | [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native) | spawn as spawn_redirected_in_grouped does, from nul-terminated UTF-16 given as is |
+| [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed in its own new job object with no console |
+| [`spawn_redirected_in_detached_native`](#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
 | [`spawn_command_line`](#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
 | [`terminate_child`](#terminate_child) | forcefully stop a spawned child without reaping it |
 | [`terminate_group`](#terminate_group) | terminate every process in a group's job without reaping its child |
@@ -1709,6 +1711,44 @@ pub fun spawn_redirected_in_grouped_native(pathname: *u16, argv: **u16, envp: Na
 ```
 
 spawn as spawn_redirected_in_grouped does, from nul-terminated UTF-16 given as is
+
+### spawn_redirected_in_detached
+
+```mach
+pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, job_out: *isize) i64
+```
+
+spawn a child with redirected streams and an explicit working directory,
+placed in its own new job object with no console
+
+identical to spawn_redirected_in_grouped except the child is created with
+DETACHED_PROCESS, so it has no console and an open of CONIN$ or CONOUT$ in it
+fails. handles redirected to pipes, files or the null device work as
+before. a stream left to inherit (-1) that is a console handle does not:
+the child has no console for it to name, so redirect all three streams of a
+detached child. a console program the child starts in turn has no console
+to inherit and gets a new one of its own, in a window, unless the child
+starts it with CREATE_NO_WINDOW or DETACHED_PROCESS.
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
+| `job_out` | receives the tracked child group token on success |
+| **returns** | child PID on success, or negative errno (job_out untouched) |
+
+### spawn_redirected_in_detached_native
+
+```mach
+pub fun spawn_redirected_in_detached_native(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, job_out: *isize) i64
+```
+
+spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is
 
 ### spawn_command_line
 

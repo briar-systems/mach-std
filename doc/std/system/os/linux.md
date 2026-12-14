@@ -162,6 +162,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `terminate_child` | `fun` | [`std.system.os.linux.shared.terminate_child`](linux/shared.md#terminate_child) | forcefully stop a spawned child without reaping it |
 | `setpgid` | `fun` | [`std.system.os.linux.shared.setpgid`](linux/shared.md#setpgid) | setpgid: set (or join) the process group ID of a process |
 | `getpgid` | `fun` | [`std.system.os.linux.shared.getpgid`](linux/shared.md#getpgid) | getpgid: read the process group ID of a process |
+| `getsid` | `fun` | [`std.system.os.linux.shared.getsid`](linux/shared.md#getsid) | getsid: read the session ID of a process |
 | `terminate_group` | `fun` | [`std.system.os.linux.shared.terminate_group`](linux/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.linux.shared.kill_group`](linux/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.linux.shared.probe_group`](linux/shared.md#probe_group) | whether any process is left in a group, without signalling it |
@@ -174,11 +175,13 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `spawn_redirected_grouped` | `fun` | [`std.system.os.linux.shared.spawn_redirected_grouped`](linux/shared.md#spawn_redirected_grouped) | spawn a child with its standard streams bound to caller-supplied descriptors, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
 | `spawn_redirected_in` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in`](linux/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
+| `spawn_redirected_in_detached` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `spawn_native` | `fun` | [`std.system.os.linux.shared.spawn`](linux/shared.md#spawn) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
 | `spawn_in_native` | `fun` | [`std.system.os.linux.shared.spawn_in`](linux/shared.md#spawn_in) | create a child process running the given program from `cwd` |
 | `spawn_redirected_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected`](linux/shared.md#spawn_redirected) | spawn a child with its standard streams bound to caller-supplied descriptors |
 | `spawn_redirected_in_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in`](linux/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
+| `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `getpid` | `fun` | [`std.system.os.linux.shared.getpid`](linux/shared.md#getpid) | return the current process ID |
 | `running_under_user_emulation` | `fun` | [`std.system.os.linux.shared.running_under_user_emulation`](linux/shared.md#running_under_user_emulation) | detect a user-mode emulator such as qemu-user |
 | `pipe` | `fun` | [`std.system.os.linux.shared.pipe`](linux/shared.md#pipe) | create a unidirectional pipe |
