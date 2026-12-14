@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.16.0] - 2026-12-14
+
+### Added
+
+- `std.filesystem.watch`: a watcher that holds any number of watches and reports, without polling, which of them to read again. A watch's subject is a directory's names (`ENTRIES`) or a file by its path (`FILE`), and the path is followed across a save that renames a new file over the old. A notice is a hint, coalesced and nameless: `CHANGED`, `GONE` when the watched directory is removed or moved, or `LOST` when the host dropped notices. Nothing is allocated. `waitable` and `attend` put a watcher on an `os.IoQueue` beside other waits. Not recursive. Backed by inotify on linux, kqueue vnode filters on darwin and `ReadDirectoryChangesW` on windows, behind `capability.HAS_WATCH`, with a new `watch` group in `std.system.os` (#1297).
+
 ## [10.15.1] - 2026-12-14
 
 ### Fixed
