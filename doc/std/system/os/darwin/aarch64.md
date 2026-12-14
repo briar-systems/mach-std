@@ -113,6 +113,7 @@ part of the per-arch module's published surface.
 | `terminate_child` | `fun` | [`std.system.os.darwin.shared.terminate_child`](shared.md#terminate_child) | forcefully stop a spawned child without reaping it |
 | `setpgid` | `fun` | [`std.system.os.darwin.shared.setpgid`](shared.md#setpgid) | setpgid: set (or join) the process group ID of a process |
 | `getpgid` | `fun` | [`std.system.os.darwin.shared.getpgid`](shared.md#getpgid) | getpgid: read the process group ID of a process |
+| `getsid` | `fun` | [`std.system.os.darwin.shared.getsid`](shared.md#getsid) | getsid: read the session ID of a process |
 | `terminate_group` | `fun` | [`std.system.os.darwin.shared.terminate_group`](shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.darwin.shared.kill_group`](shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.darwin.shared.probe_group`](shared.md#probe_group) | whether any process is left in a group, without signalling it |
@@ -125,6 +126,7 @@ part of the per-arch module's published surface.
 | `spawn_redirected_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_grouped`](shared.md#spawn_redirected_grouped) | spawn a child with its standard streams bound to caller-supplied descriptors, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
 | `spawn_redirected_in` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in`](shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_grouped`](shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
+| `spawn_redirected_in_detached` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_detached`](shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `getpid` | `fun` | [`std.system.os.darwin.shared.getpid`](shared.md#getpid) | return the current process ID |
 | `ignore_sigpipe` | `fun` | [`std.system.os.darwin.shared.ignore_sigpipe`](shared.md#ignore_sigpipe) | ignore SIGPIPE for this process |
 | `sleep` | `fun` | [`std.system.os.darwin.shared.sleep`](shared.md#sleep) | suspend execution for the given number of nanoseconds |

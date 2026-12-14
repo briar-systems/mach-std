@@ -31,7 +31,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`spawn_shell`](#spawn_shell) | start a command through the host command interpreter, from `cwd` |
 | [`output`](#output-1) | run a process and collect its complete standard output |
 | [`output_native`](#output_native) | run a process from native units and collect its stdout, as output does (see spawn_native) |
-| [`spawn_options`](#spawn_options) | the options of a plain spawn: this process's directory, every stream inherited, and this process's group |
+| [`spawn_options`](#spawn_options) | the options of a plain spawn: this process's directory, every stream inherited, and this process's group and terminal |
 | [`spawn_with_options`](#spawn_with_options) | start a process without waiting, as `options` describes |
 | [`native_spawn_options`](#native_spawn_options) | the native options of a plain spawn, as spawn_options gives them |
 | [`spawn_native_with_options`](#spawn_native_with_options) | start a process without waiting, from an executable, arguments, environment and working directory in std.runtime.native units, as `options` describes |
@@ -82,7 +82,7 @@ handle to a spawned child process
 | Field | Type | |
 | :--- | :--- | :--- |
 | `pid` | `i64` | process id of the child |
-| `pgid` | `i64` | 0 if the child was not placed in its own group (see SpawnOptions.grouped); otherwise the group token needed to signal the whole group - on linux/darwin this is the posix process group id (pgid == pid, since the child is its own group's leader); on windows it is a tracked group token backed by the retained child process |
+| `pgid` | `i64` | 0 if the child was not placed in its own group (see SpawnOptions.grouped and SpawnOptions.detached); otherwise the group token needed to signal the whole group - on linux/darwin this is the posix process group id (pgid == pid, since the child is its own group's leader); on windows it is a tracked group token backed by the retained child process |
 
 ### Failure
 
@@ -192,11 +192,12 @@ result of running a child process and collecting its stdout
 
 ```mach
 pub rec SpawnOptions {
-    cwd:     str;
-    stdin:   usize;
-    stdout:  usize;
-    stderr:  usize;
-    grouped: bool;
+    cwd:      str;
+    stdin:    usize;
+    stdout:   usize;
+    stderr:   usize;
+    grouped:  bool;
+    detached: bool;
 }
 ```
 
@@ -213,6 +214,21 @@ terminate_group later reaches the whole tree at once. a caller whose child
 may spawn children of its own, such as a shell running a compiler, wants
 this: terminate_child would leave the grandchildren orphaned and running.
 
+a detached child starts with no controlling terminal. on linux and darwin it
+calls setsid before the exec and leads a new session, and with it a new
+process group, so detached implies grouped and terminate_group reaches its
+tree. an open of /dev/tty in it, or in anything it starts, fails, so a
+helper behind pipes that would prompt on the terminal itself, as git and ssh
+do for a username or passphrase, fails cleanly on stderr instead of writing
+over a full-screen program and stopping on SIGTTIN. on windows it is created
+with DETACHED_PROCESS in its own job object, so it has no console and an
+open of CONIN$ or CONOUT$ fails, while redirected streams work as before.
+CREATE_NO_WINDOW is not used: it gives the child a hidden console of its
+own, where a prompt would wait for input no one can type. two costs follow
+on windows: a stream left to inherit that is this process's console handle
+is no use to a child with no console, so redirect all three, and a console
+program the child starts in turn gets a new console window of its own.
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `cwd` | `str` | directory to run in, or empty to inherit this process's |
@@ -220,16 +236,18 @@ this: terminate_child would leave the grandchildren orphaned and running.
 | `stdout` | `usize` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
 | `stderr` | `usize` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
 | `grouped` | `bool` | place the child as the leader of its own new process group |
+| `detached` | `bool` | start the child with no controlling terminal or console, as the leader of its own new session and group whatever grouped says |
 
 ### NativeSpawnOptions
 
 ```mach
 pub rec NativeSpawnOptions {
-    cwd:     *Unit;
-    stdin:   usize;
-    stdout:  usize;
-    stderr:  usize;
-    grouped: bool;
+    cwd:      *Unit;
+    stdin:    usize;
+    stdout:   usize;
+    stderr:   usize;
+    grouped:  bool;
+    detached: bool;
 }
 ```
 
@@ -243,6 +261,7 @@ directory in native units
 | `stdout` | `usize` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
 | `stderr` | `usize` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
 | `grouped` | `bool` | place the child as the leader of its own new process group |
+| `detached` | `bool` | start the child with no controlling terminal or console, as the leader of its own new session and group (see SpawnOptions) |
 
 ### ExitWatch
 
@@ -407,7 +426,7 @@ pub fun spawn_options() SpawnOptions
 ```
 
 the options of a plain spawn: this process's directory, every stream
-inherited, and this process's group
+inherited, and this process's group and terminal
 
 ### spawn_with_options
 
@@ -425,8 +444,8 @@ options set, apart from the windows spawn_shell, which builds its own line.
 | `pathname` | path to executable |
 | `argv` | null-terminated argument array |
 | `envp` | the child's environment, given entries or inherited |
-| `options` | directory, stream redirections and grouping (see SpawnOptions) |
-| **returns** | child handle, whose pgid names the group when grouped, or the spawn failure |
+| `options` | directory, stream redirections, grouping and detachment (see SpawnOptions) |
+| **returns** | child handle, whose pgid names the group when grouped or detached, or the spawn failure |
 
 ### native_spawn_options
 
@@ -456,8 +475,8 @@ windows it converts each string once and runs this
 | `pathname` | nul-terminated path to executable |
 | `argv` | null-terminated array of nul-terminated arguments |
 | `envp` | the child's environment, given native entries or inherited |
-| `options` | directory, stream redirections and grouping |
-| **returns** | child handle, whose pgid names the group when grouped, or the spawn failure |
+| `options` | directory, stream redirections, grouping and detachment |
+| **returns** | child handle, whose pgid names the group when grouped or detached, or the spawn failure |
 
 ### spawn_native
 

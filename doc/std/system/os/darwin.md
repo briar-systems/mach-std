@@ -148,6 +148,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `terminate_child` | `fun` | [`std.system.os.darwin.shared.terminate_child`](darwin/shared.md#terminate_child) | forcefully stop a spawned child without reaping it |
 | `setpgid` | `fun` | [`std.system.os.darwin.shared.setpgid`](darwin/shared.md#setpgid) | setpgid: set (or join) the process group ID of a process |
 | `getpgid` | `fun` | [`std.system.os.darwin.shared.getpgid`](darwin/shared.md#getpgid) | getpgid: read the process group ID of a process |
+| `getsid` | `fun` | [`std.system.os.darwin.shared.getsid`](darwin/shared.md#getsid) | getsid: read the session ID of a process |
 | `terminate_group` | `fun` | [`std.system.os.darwin.shared.terminate_group`](darwin/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.darwin.shared.kill_group`](darwin/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.darwin.shared.probe_group`](darwin/shared.md#probe_group) | whether any process is left in a group, without signalling it |
@@ -160,11 +161,13 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `spawn_redirected_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_grouped`](darwin/shared.md#spawn_redirected_grouped) | spawn a child with its standard streams bound to caller-supplied descriptors, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
 | `spawn_redirected_in` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in`](darwin/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_grouped`](darwin/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
+| `spawn_redirected_in_detached` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_detached`](darwin/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `spawn_native` | `fun` | [`std.system.os.darwin.shared.spawn`](darwin/shared.md#spawn) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
 | `spawn_in_native` | `fun` | [`std.system.os.darwin.shared.spawn_in`](darwin/shared.md#spawn_in) | create a child process running the given program from `cwd` |
 | `spawn_redirected_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected`](darwin/shared.md#spawn_redirected) | spawn a child with its standard streams bound to caller-supplied descriptors |
 | `spawn_redirected_in_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in`](darwin/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_grouped`](darwin/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
+| `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_detached`](darwin/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `getpid` | `fun` | [`std.system.os.darwin.shared.getpid`](darwin/shared.md#getpid) | return the current process ID |
 | `pipe` | `fun` | [`std.system.os.darwin.aarch64.pipe`](darwin/aarch64.md#pipe) or [`std.system.os.darwin.x86_64.pipe`](darwin/x86_64.md#pipe) | create a unidirectional pipe |
 | `ignore_sigpipe` | `fun` | [`std.system.os.darwin.shared.ignore_sigpipe`](darwin/shared.md#ignore_sigpipe) | ignore SIGPIPE for this process |
