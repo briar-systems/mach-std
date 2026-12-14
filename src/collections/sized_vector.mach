@@ -1,0 +1,618 @@
+# resizable dynamic array with a length and capacity of a chosen integer type
+#
+# `SizedVector[T, S]` is `Vector[T]` with its length and capacity held as `S`,
+# any unsigned integer type from `u8` to `u512`. the functions have the names,
+# arguments and outcomes of `vector`'s, so switching between the two is a
+# change of type. a narrow `S` makes the record smaller: over 64-bit pointers
+# `SizedVector[i32, u32]` is 24 bytes against `Vector[i32]`'s 32, which counts
+# where many small vectors are walked together.
+#
+# a length, capacity or count of the vector, taken or returned, is `S`. an
+# index is `usize`, as in a `Slice`: it is compared with the length by value,
+# so it needs no cast and none can truncate it. a slice's size stays `usize`.
+#
+# the capacity never passes the largest value `S` holds, nor the largest
+# `usize`, the unit the allocator counts in. a growth past that limit is
+# refused with `A.Error.overflow`, the refusal `Vector` gives when its length
+# would wrap, and leaves the vector exactly as it was.
+
+use std.system.capability;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+use A: std.allocator;
+use std.collections.slice;
+use std.collections.slice.Slice;
+use std.collections.vector.VectorError;
+use std.collections.vector.storage;
+use std.memory;
+
+$if (capability.HOSTED) {
+    #[testing]
+    use std.allocator.page;
+    #[testing]
+    use std.allocator.testing;
+}
+
+# resizable vector backed by an Allocator, counting in S
+# ---
+# [T]:  element type
+# [S]:  unsigned integer type of the length and capacity
+# a:    allocator to use for allocations
+# data: pointer to the backing array
+# len:  number of elements in the vector
+# cap:  allocated capacity of the backing array
+pub rec SizedVector[T, S] {
+    a:    *A.Allocator;
+    data: *T;
+    len:  S;
+    cap:  S;
+}
+
+# the largest capacity a vector counting in S can hold
+fun limit[S]() usize {
+    val max: S = ~(0::S);
+    if (max < ~(0::usize)) { ret max::usize; }
+    ret ~(0::usize);
+}
+
+# create an empty vector using the provided allocator
+#
+# an empty vector owns nothing, so the value is relocatable until the first
+# growth and never fails to construct.
+# ---
+# a:   allocator to use for allocations
+# ret: a new empty SizedVector[T, S]
+pub fun init[T, S](a: *A.Allocator) SizedVector[T, S] {
+    var v: SizedVector[T, S];
+    v.a    = a;
+    v.data = nil;
+    v.len  = 0;
+    v.cap  = 0;
+    ret v;
+}
+
+# free the backing buffer and reset the vector fields
+#
+# the elements are not visited: an element that owns storage is the caller's
+# to release before this runs.
+# ---
+# vec: vector to deinitialize
+# ret: ok when the backing buffer was released (or there was none), or the
+#      allocator's refusal, in which case the vector is left as it was
+pub fun dnit[T, S](vec: *SizedVector[T, S]) err[A.Error] {
+    if (vec == nil) { ret err[A.Error].ok{}; }
+
+    if (vec.cap == 0) {
+        vec.data = nil;
+        vec.len  = 0;
+        ret err[A.Error].ok{};
+    }
+
+    val err_freed: err[A.Error] = A.deallocate[T](vec.a, vec.data, vec.cap::usize);
+    if (sel err_freed.err) { ret err_freed; }
+    vec.data = nil;
+    vec.len  = 0;
+    vec.cap  = 0;
+    ret err[A.Error].ok{};
+}
+
+# check if the vector is empty
+# ---
+# ret: true if the vector has no elements
+pub fun is_empty[T, S](vec: *SizedVector[T, S]) bool {
+    ret vec.len == 0;
+}
+
+# clear the vector contents but keep allocated capacity
+# ---
+# vec: vector to clear
+pub fun clear[T, S](vec: *SizedVector[T, S]) {
+    if (vec == nil) { ret; }
+    vec.len = 0;
+}
+
+# reserve space for additional elements, growing the backing array if necessary
+#
+# a refused growth leaves the vector exactly as it was: the old buffer, length
+# and capacity stay valid and nothing was moved.
+# ---
+# vec:        vector to reserve space in
+# additional: number of extra elements to reserve space for
+# ret:        the new capacity, overflow when the length would pass the limit
+#             of S or usize, or the allocator's refusal
+pub fun reserve[T, S](vec: *SizedVector[T, S], additional: S) res[S, A.Error] {
+    if (vec == nil) { ret res[S, A.Error].err{A.Error.invalid{}}; }
+
+    # compared by value, so a wide S is never narrowed before the check
+    val lim: usize = limit[S]();
+    if (additional > lim - vec.len::usize) {
+        ret res[S, A.Error].err{A.Error.overflow{}};
+    }
+
+    val required: usize = vec.len::usize + additional::usize;
+    if (vec.cap::usize >= required) {
+        ret res[S, A.Error].ok{vec.cap};
+    }
+
+    val new_cap:   usize            = storage.capacity_for(vec.cap::usize, required, lim);
+    val res_grown: res[*T, A.Error] = storage.regrow[T](vec.a, vec.data, vec.cap::usize, new_cap);
+    if (sel res_grown.err) { ret res[S, A.Error].err{res_grown.err}; }
+
+    vec.data = res_grown.ok;
+    vec.cap  = new_cap::S;
+
+    ret res[S, A.Error].ok{vec.cap};
+}
+
+# ensure the vector has at least the given capacity, growing if necessary
+# ---
+# vec: vector to ensure capacity for
+# cap: minimum capacity to ensure
+# ret: the new capacity, overflow past the limit, or the allocator's refusal
+pub fun ensure[T, S](vec: *SizedVector[T, S], cap: S) res[S, A.Error] {
+    if (vec == nil)     { ret res[S, A.Error].err{A.Error.invalid{}}; }
+    if (cap <= vec.cap) { ret res[S, A.Error].ok{vec.cap}; }
+
+    ret reserve[T, S](vec, cap - vec.len);
+}
+
+# append a value to the vector
+#
+# the value is copied into the vector's storage. a refused push leaves the
+# vector unchanged and the value still the caller's.
+# ---
+# value: value to append
+# ret:   the new length, overflow when the vector is at its limit, or the
+#        allocator's refusal
+pub fun push[T, S](vec: *SizedVector[T, S], value: T) res[S, A.Error] {
+    if (vec == nil || vec.len >= vec.cap) {
+        val res_room: res[S, A.Error] = reserve[T, S](vec, 1);
+        if (sel res_room.err) { ret res_room; }
+    }
+
+    vec.data[vec.len] = value;
+    vec.len           = vec.len + 1;
+
+    ret res[S, A.Error].ok{vec.len};
+}
+
+# remove and return the last element
+#
+# the element is copied out and the slot is released; an element that owns
+# storage is now the caller's to release.
+# ---
+# ret: the value, or none when the vector is empty
+pub fun pop[T, S](vec: *SizedVector[T, S]) opt[T] {
+    if (vec == nil)   { ret opt[T].none{}; }
+    if (vec.len == 0) { ret opt[T].none{}; }
+
+    vec.len = vec.len - 1;
+
+    ret opt[T].some{vec.data[vec.len]};
+}
+
+# get a pointer to the element at the given index
+#
+# the pointer is into the vector's storage and is invalidated by any growth.
+# ---
+# index: element index
+# ret:   pointer to the element, or none when the index is out of range
+pub fun get[T, S](vec: *SizedVector[T, S], index: usize) opt[*T] {
+    if (vec == nil)       { ret opt[*T].none{}; }
+    if (index >= vec.len) { ret opt[*T].none{}; }
+
+    ret opt[*T].some{?vec.data[index]};
+}
+
+# return the number of elements in the vector
+# ---
+# ret: number of elements
+pub fun length[T, S](vec: *SizedVector[T, S]) S {
+    ret vec.len;
+}
+
+# return the number of elements the backing array holds without growing
+# ---
+# ret: allocated capacity in elements
+pub fun capacity[T, S](vec: *SizedVector[T, S]) S {
+    ret vec.cap;
+}
+
+# shorten the vector to its first len elements, keeping the capacity
+#
+# truncate never grows the vector. the elements past len are not visited: one
+# that owns storage is the caller's to release, through get or items, before
+# this runs.
+# ---
+# len: the new length, at most the current length
+# ret: ok, or bounds when len is past the current length, which changes nothing
+pub fun truncate[T, S](vec: *SizedVector[T, S], len: S) err[VectorError] {
+    if (len > vec.len) { ret err[VectorError].err{VectorError.bounds{}}; }
+    vec.len = len;
+    ret err[VectorError].ok{};
+}
+
+# replace the element at the given index
+#
+# the replaced element is copied out; one that owns storage is now the
+# caller's to release.
+# ---
+# index: element index
+# value: value to store
+# ret:   the replaced element, or none when the index is out of range, in which
+#        case nothing was stored and the value is still the caller's
+pub fun set[T, S](vec: *SizedVector[T, S], index: usize, value: T) opt[T] {
+    if (index >= vec.len) { ret opt[T].none{}; }
+
+    val old: T = vec.data[index];
+    vec.data[index] = value;
+    ret opt[T].some{old};
+}
+
+# insert a value at the given index, shifting later elements up by one
+#
+# an index equal to the length appends. a refused insert leaves the vector
+# unchanged and the value still the caller's.
+# ---
+# index: position the value takes, at most the current length
+# value: value to insert
+# ret:   the new length, bounds when the index is past the length, or alloc
+#        when the growth was refused, with overflow at the limit
+pub fun insert[T, S](vec: *SizedVector[T, S], index: usize, value: T) res[S, VectorError] {
+    if (index > vec.len) { ret res[S, VectorError].err{VectorError.bounds{}}; }
+
+    val res_room: res[S, A.Error] = reserve[T, S](vec, 1);
+    if (sel res_room.err) { ret res[S, VectorError].err{VectorError.alloc{res_room.err}}; }
+
+    memory.move[T](?vec.data[index + 1], ?vec.data[index], vec.len::usize - index);
+    vec.data[index] = value;
+    vec.len         = vec.len + 1;
+
+    ret res[S, VectorError].ok{vec.len};
+}
+
+# remove and return the element at the given index, shifting later elements
+# down by one
+#
+# the element is copied out; one that owns storage is now the caller's to
+# release.
+# ---
+# index: element index
+# ret:   the removed element, or none when the index is out of range
+pub fun remove[T, S](vec: *SizedVector[T, S], index: usize) opt[T] {
+    if (index >= vec.len) { ret opt[T].none{}; }
+
+    val value: T = vec.data[index];
+    memory.move[T](?vec.data[index], ?vec.data[index + 1], vec.len::usize - index - 1);
+    vec.len = vec.len - 1;
+
+    ret opt[T].some{value};
+}
+
+# remove and return the element at the given index, moving the last element
+# into its place
+#
+# constant time, but the order of the remaining elements is not kept. the
+# element is copied out; one that owns storage is now the caller's to release.
+# ---
+# index: element index
+# ret:   the removed element, or none when the index is out of range
+pub fun swap_remove[T, S](vec: *SizedVector[T, S], index: usize) opt[T] {
+    if (index >= vec.len) { ret opt[T].none{}; }
+
+    val value: T = vec.data[index];
+    vec.len         = vec.len - 1;
+    vec.data[index] = vec.data[vec.len];
+
+    ret opt[T].some{value};
+}
+
+# append a copy of every element of a slice
+#
+# the elements are copied, so an element that owns storage is then held by
+# both the slice and the vector. the slice may borrow from this vector itself:
+# it is re-read from the grown buffer. a refused extend leaves the vector
+# unchanged.
+# ---
+# items: elements to append
+# ret:   the new length, overflow when it would pass the limit, or the
+#        allocator's refusal
+pub fun extend[T, S](vec: *SizedVector[T, S], items: Slice[T]) res[S, A.Error] {
+    if (items.size == 0) { ret res[S, A.Error].ok{vec.len}; }
+
+    # the slice's size is checked before it is narrowed to S
+    if (items.size > limit[S]() - vec.len::usize) {
+        ret res[S, A.Error].err{A.Error.overflow{}};
+    }
+
+    # a slice into this vector's own buffer moves with it on growth
+    val opt_inner: opt[usize] = storage.own_offset[T](vec.data, vec.cap::usize, items);
+
+    val res_room: res[S, A.Error] = reserve[T, S](vec, items.size::S);
+    if (sel res_room.err) { ret res_room; }
+
+    var src: *T = items.data;
+    if (sel opt_inner.some) { src = ?vec.data[opt_inner.some]; }
+    memory.move[T](?vec.data[vec.len], src, items.size);
+    vec.len = vec.len + items.size::S;
+
+    ret res[S, A.Error].ok{vec.len};
+}
+
+# borrow the elements as a slice
+#
+# the slice points into the vector's storage and is invalidated by any growth,
+# shrink, insert or removal.
+# ---
+# ret: a slice over the vector's elements
+pub fun items[T, S](vec: *SizedVector[T, S]) Slice[T] {
+    ret slice.make[T](vec.data, vec.len::usize);
+}
+
+# borrow the unused capacity past the last element as a slice
+#
+# its contents are unspecified. writing into it does not change the length:
+# commit takes the written slots in. the slice is invalidated by any growth,
+# shrink or insert.
+# ---
+# ret: a slice over the slots between the length and the capacity
+pub fun spare[T, S](vec: *SizedVector[T, S]) Slice[T] {
+    ret slice.make[T](?vec.data[vec.len], (vec.cap - vec.len)::usize);
+}
+
+# take the first count slots of the spare capacity in as elements
+#
+# the caller has written those slots, through spare, before this runs.
+# ---
+# count: number of spare slots written, at most the spare capacity
+# ret:   the new length, or bounds when count is past the spare capacity,
+#        which changes nothing
+pub fun commit[T, S](vec: *SizedVector[T, S], count: S) res[S, VectorError] {
+    if (count > vec.cap - vec.len) { ret res[S, VectorError].err{VectorError.bounds{}}; }
+    vec.len = vec.len + count;
+    ret res[S, VectorError].ok{vec.len};
+}
+
+# release the capacity past the last element
+#
+# over an allocator that never reclaims what it is given back, the capacity is
+# kept, since releasing it there would only cost fresh bytes on the next
+# growth. a refused shrink leaves the vector exactly as it was.
+# ---
+# ret: the capacity now held, or the allocator's refusal
+pub fun shrink[T, S](vec: *SizedVector[T, S]) res[S, A.Error] {
+    if (vec.cap == vec.len) { ret res[S, A.Error].ok{vec.cap}; }
+    if (!A.reclaims(vec.a)) { ret res[S, A.Error].ok{vec.cap}; }
+
+    val res_shrunk: res[*T, A.Error] = storage.refit[T](vec.a, vec.data, vec.cap::usize, vec.len::usize);
+    if (sel res_shrunk.err) { ret res[S, A.Error].err{res_shrunk.err}; }
+    vec.data = res_shrunk.ok;
+    vec.cap  = vec.len;
+    ret res[S, A.Error].ok{vec.cap};
+}
+
+$if (capability.HOSTED) {
+    # every function at one S, over a tracking allocator that must end clean
+    #[testing]
+    fun exercise[S]() i32 {
+        var t:                testing.Testing;
+        val err_testing_made: err[A.Error] = testing.init(?t);
+        if (sel err_testing_made.err) { ret 1; }
+        fin { testing.dnit(?t); }
+        var vec: SizedVector[i64, S] = init[i64, S](testing.allocator_of(?t));
+
+        if (!is_empty[i64, S](?vec)) { ret 2; }
+        var i: i64 = 0;
+        for (i < 20) {
+            val res_pushed: res[S, A.Error] = push[i64, S](?vec, i * 3);
+            if (sel res_pushed.err)          { ret 3; }
+            if (res_pushed.ok != (i + 1)::S) { ret 3; }
+            i = i + 1;
+        }
+        if (length[i64, S](?vec) != 20 || capacity[i64, S](?vec) != 32) { ret 4; }
+
+        val opt_fifth: opt[*i64] = get[i64, S](?vec, 5);
+        if (!sel opt_fifth.some)   { ret 5; }
+        if (@opt_fifth.some != 15) { ret 5; }
+        val opt_past: opt[*i64] = get[i64, S](?vec, 20);
+        if (!sel opt_past.none) { ret 6; }
+
+        val opt_set: opt[i64] = set[i64, S](?vec, 5, 100);
+        if (!sel opt_set.some)  { ret 7; }
+        if (opt_set.some != 15) { ret 7; }
+        val opt_popped: opt[i64] = pop[i64, S](?vec);
+        if (!sel opt_popped.some)  { ret 8; }
+        if (opt_popped.some != 57) { ret 8; }
+
+        val res_into: res[S, VectorError] = insert[i64, S](?vec, 0, -1);
+        if (sel res_into.err)  { ret 9; }
+        if (res_into.ok != 20) { ret 9; }
+        val res_gap: res[S, VectorError] = insert[i64, S](?vec, 21, 0);
+        if (!sel res_gap.err)        { ret 10; }
+        if (!sel res_gap.err.bounds) { ret 10; }
+        val opt_front: opt[i64] = remove[i64, S](?vec, 0);
+        if (!sel opt_front.some)  { ret 11; }
+        if (opt_front.some != -1) { ret 11; }
+        val opt_swapped: opt[i64] = swap_remove[i64, S](?vec, 0);
+        if (!sel opt_swapped.some) { ret 12; }
+        if (opt_swapped.some != 0) { ret 12; }
+        if (vec.data[0] != 54)     { ret 12; }
+
+        val err_cut: err[VectorError] = truncate[i64, S](?vec, 4);
+        if (sel err_cut.err) { ret 13; }
+        val err_long: err[VectorError] = truncate[i64, S](?vec, 5);
+        if (!sel err_long.err) { ret 13; }
+
+        # extending from the vector's own elements must survive the growth moving them
+        val res_ensured: res[S, A.Error] = ensure[i64, S](?vec, 33);
+        if (sel res_ensured.err)  { ret 14; }
+        if (res_ensured.ok != 64) { ret 14; }
+        val res_shrunk: res[S, A.Error] = shrink[i64, S](?vec);
+        if (sel res_shrunk.err) { ret 15; }
+        if (res_shrunk.ok != 4) { ret 15; }
+        val res_doubled: res[S, A.Error] = extend[i64, S](?vec, items[i64, S](?vec));
+        if (sel res_doubled.err) { ret 16; }
+        if (res_doubled.ok != 8) { ret 16; }
+        var want: [8]i64     = [8]i64{54, 3, 6, 9, 54, 3, 6, 9};
+        val s:    Slice[i64] = items[i64, S](?vec);
+        var k:    usize      = 0;
+        for (k < 8) {
+            if (s.data[k] != want[k]) { ret 17; }
+            k = k + 1;
+        }
+
+        val res_spare: res[S, A.Error] = reserve[i64, S](?vec, 1);
+        if (sel res_spare.err)  { ret 18; }
+        if (res_spare.ok != 16) { ret 18; }
+        val room: Slice[i64] = spare[i64, S](?vec);
+        if (room.size != (capacity[i64, S](?vec) - 8)::usize) { ret 18; }
+        room.data[0] = 7;
+        val res_taken: res[S, VectorError] = commit[i64, S](?vec, 1);
+        if (sel res_taken.err) { ret 19; }
+        if (res_taken.ok != 9) { ret 19; }
+        val res_over: res[S, VectorError] = commit[i64, S](?vec, capacity[i64, S](?vec));
+        if (!sel res_over.err) { ret 19; }
+        val opt_last: opt[*i64] = get[i64, S](?vec, 8);
+        if (!sel opt_last.some)  { ret 20; }
+        if (@opt_last.some != 7) { ret 20; }
+
+        clear[i64, S](?vec);
+        if (!is_empty[i64, S](?vec)) { ret 21; }
+        val res_gone: res[S, A.Error] = shrink[i64, S](?vec);
+        if (sel res_gone.err)   { ret 22; }
+        if (res_gone.ok != 0)   { ret 22; }
+        if (vec.data != nil)    { ret 22; }
+        if (testing.leaked(?t)) { ret 23; }
+
+        push[i64, S](?vec, 1);
+        val err_freed: err[A.Error] = dnit[i64, S](?vec);
+        if (sel err_freed.err)  { ret 24; }
+        if (testing.leaked(?t)) { ret 25; }
+        ret 0;
+    }
+
+    test sized_vector__every_function_at_u8 {
+        ret exercise[u8]();
+    }
+
+    test sized_vector__every_function_at_u32 {
+        ret exercise[u32]();
+    }
+
+    test sized_vector__every_function_at_usize {
+        ret exercise[usize]();
+    }
+
+    test sized_vector__every_function_at_u128 {
+        ret exercise[u128]();
+    }
+
+    test sized_vector__a_u32_record_is_24_bytes_over_64_bit_pointers {
+        if ($size_of(usize) != 8)                  { ret 77; }
+        if ($size_of(SizedVector[i32, u32]) != 24) { ret 1; }
+    }
+
+    # growth stops at the largest u8 and refuses past it as overflow, leaving
+    # the vector exactly as it was
+    test sized_vector__a_u8_vector_refuses_growth_past_255 {
+        var t:                testing.Testing;
+        val err_testing_made: err[A.Error] = testing.init(?t);
+        if (sel err_testing_made.err) { ret 1; }
+        fin { testing.dnit(?t); }
+        var vec: SizedVector[u8, u8] = init[u8, u8](testing.allocator_of(?t));
+        fin { dnit[u8, u8](?vec); }
+
+        var i: usize = 0;
+        for (i < 255) {
+            val res_pushed: res[u8, A.Error] = push[u8, u8](?vec, i::u8);
+            if (sel res_pushed.err) { ret 2; }
+            i = i + 1;
+            # doubling from 128 would pass 255, so the growth takes 255 in one step
+            if (i > 128 && vec.cap != 255) { ret 3; }
+        }
+        if (vec.len != 255 || vec.cap != 255) { ret 3; }
+
+        val before:   *u8   = vec.data;
+        val attempts: usize = testing.attempt_count(?t);
+
+        val res_full: res[u8, A.Error] = push[u8, u8](?vec, 0);
+        if (!sel res_full.err)          { ret 4; }
+        if (!sel res_full.err.overflow) { ret 4; }
+        val res_room: res[u8, A.Error] = reserve[u8, u8](?vec, 1);
+        if (!sel res_room.err)          { ret 5; }
+        if (!sel res_room.err.overflow) { ret 5; }
+        val res_wide: res[u8, A.Error] = ensure[u8, u8](?vec, 255);
+        if (sel res_wide.err) { ret 6; }
+        val res_mid: res[u8, VectorError] = insert[u8, u8](?vec, 10, 0);
+        if (!sel res_mid.err)                { ret 7; }
+        if (!sel res_mid.err.alloc)          { ret 7; }
+        if (!sel res_mid.err.alloc.overflow) { ret 7; }
+        var one:      [1]u8            = [1]u8{0};
+        val res_more: res[u8, A.Error] = extend[u8, u8](?vec, slice.make[u8](?one[0], 1));
+        if (!sel res_more.err)          { ret 8; }
+        if (!sel res_more.err.overflow) { ret 8; }
+
+        # a slice longer than u8 holds is refused before it is narrowed
+        clear[u8, u8](?vec);
+        var many:     [256]u8;
+        val res_many: res[u8, A.Error] = extend[u8, u8](?vec, slice.make[u8](?many[0], 256));
+        if (!sel res_many.err)          { ret 9; }
+        if (!sel res_many.err.overflow) { ret 9; }
+        val res_all: res[u8, A.Error] = extend[u8, u8](?vec, slice.make[u8](?many[0], 255));
+        if (sel res_all.err)   { ret 10; }
+        if (res_all.ok != 255) { ret 10; }
+
+        if (vec.data != before || vec.cap != 255)  { ret 11; }
+        if (testing.attempt_count(?t) != attempts) { ret 12; }
+        ret 0;
+    }
+
+    # a reserve past what usize counts is refused by value, never narrowed to a
+    # smaller request
+    test sized_vector__a_u128_reserve_past_usize_is_refused {
+        var a: A.Allocator;
+        page.make(?a);
+        var vec: SizedVector[i64, u128] = init[i64, u128](?a);
+        fin { dnit[i64, u128](?vec); }
+
+        val res_huge: res[u128, A.Error] = reserve[i64, u128](?vec, (1::u128) << 64);
+        if (!sel res_huge.err)               { ret 1; }
+        if (!sel res_huge.err.overflow)      { ret 1; }
+        if (vec.cap != 0 || vec.data != nil) { ret 2; }
+
+        val res_some: res[u128, A.Error] = reserve[i64, u128](?vec, ((1::u128) << 64) + 4);
+        if (!sel res_some.err) { ret 3; }
+        val res_fine: res[u128, A.Error] = reserve[i64, u128](?vec, 4);
+        if (sel res_fine.err) { ret 4; }
+        if (res_fine.ok != 8) { ret 4; }
+        ret 0;
+    }
+
+    # a refused allocation is the `err` case of push and leaves the vector intact
+    test sized_vector__a_refused_growth_leaves_the_vector_intact {
+        var t:                testing.Testing;
+        val err_testing_made: err[A.Error] = testing.init(?t);
+        if (sel err_testing_made.err) { ret 1; }
+        fin { testing.dnit(?t); }
+        var vec: SizedVector[u32, u32] = init[u32, u32](testing.allocator_of(?t));
+        fin { dnit[u32, u32](?vec); }
+
+        var i: u32 = 0;
+        for (i < 8) {
+            push[u32, u32](?vec, i);
+            i = i + 1;
+        }
+        val before: *u32 = vec.data;
+        testing.fail_at_ordinal(?t, testing.attempt_count(?t) + 1);
+        val res_refused: res[u32, A.Error] = push[u32, u32](?vec, 8);
+        if (!sel res_refused.err)                               { ret 2; }
+        if (!sel res_refused.err.exhausted)                     { ret 2; }
+        if (vec.data != before || vec.len != 8 || vec.cap != 8) { ret 3; }
+        testing.clear_failure(?t);
+        ret 0;
+    }
+}

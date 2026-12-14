@@ -65,10 +65,15 @@ whether the scaled conversions decide row f, binary64 or narrower in precision a
 ### parse
 
 ```mach
+#[inline("always")]
 pub fun parse(f: std.math.ieee.Format, d: u64, p: i64) u128
 ```
 
 the nearest pattern of row f to d * 10^p, ties to even, sign excluded
+
+in binary64, d up to 2^53 and p within 10^22 are both exact operands, so one f64
+multiply or divide rounds the value once (Clinger). every other case, and every
+other row, which that one rounding to f64 would round twice, is scaled.
 
 | Parameter | |
 | :--- | :--- |
