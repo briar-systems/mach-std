@@ -2845,6 +2845,346 @@ pub fun io_queue_close(queue: *os_shared.IoQueue) i64 {
     ret result;
 }
 
+# watching
+
+val EVFILT_VNODE: i16 = -4;
+val NOTE_DELETE:  u32 = 0x00000001;
+val NOTE_WRITE:   u32 = 0x00000002;
+val NOTE_EXTEND:  u32 = 0x00000004;
+val NOTE_ATTRIB:  u32 = 0x00000008;
+val NOTE_LINK:    u32 = 0x00000010;
+val NOTE_RENAME:  u32 = 0x00000020;
+val NOTE_REVOKE:  u32 = 0x00000040;
+
+# what was watched is no longer where it was: removed, renamed or revoked
+val WATCH_LEFT: u32 = NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE;
+# a directory's names changed
+val WATCH_DIRECTORY_NOTES: u32 = NOTE_WRITE | NOTE_EXTEND | NOTE_LINK | WATCH_LEFT;
+# a file was written or its status changed
+val WATCH_FILE_NOTES: u32 = NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | WATCH_LEFT;
+
+# the longest name a directory holds
+val WATCH_NAME_MAX: usize = 255;
+# the longest path the kernel takes, with its terminator
+val WATCH_PATH_MAX: usize = 1024;
+# the kernel events one read takes at once
+val WATCH_BATCH: usize = 8;
+
+# one watch, held by its caller at a fixed address from watch_add to watch_drop
+#
+# a directory's names are watched on a descriptor of the directory. a file is
+# watched on a descriptor of its own, which says it was written, and on one of
+# the directory that holds it, which says the name may hold another file now,
+# so the watch outlives a file replaced by a rename over it. the file is the
+# one its name leads to, through a symbolic link when the name is one
+# ---
+# next:   the slot added before this one
+# prev:   the slot added after it
+# port:   the watcher it is added to, nil when it is not added
+# kind:   WATCH_ENTRIES or WATCH_FILE
+# dir:    the watched directory, or the one that holds the file, -1 once it left
+# file:   for a file, its descriptor, -1 while its path names nothing
+# stamp:  the read pass that last reported it changed
+# length: the bytes of name
+# name:   for a file, its terminated name in its directory
+pub rec WatchSlot {
+    next:   *WatchSlot;
+    prev:   *WatchSlot;
+    port:   *WatchPort;
+    kind:   u32;
+    dir:    i32;
+    file:   i32;
+    stamp:  u32;
+    length: u32;
+    name:   [256]u8;
+}
+
+# a watcher: a kqueue of its own and the slots watching through it, held by
+# its caller at a fixed address from watch_open to watch_close
+# ---
+# head:  the slots added, newest first
+# fd:    the kqueue, -1 when closed
+# stamp: the read pass, so a slot is reported changed once in each
+pub rec WatchPort {
+    head:  *WatchSlot;
+    fd:    i32;
+    stamp: u32;
+}
+
+# open a watcher with no watches
+# ---
+# port: receives the watcher
+# ret:  0, or negative errno
+pub fun watch_open(port: *WatchPort) i64 {
+    if (port == nil) { ret EINVAL; }
+    port.head  = nil;
+    port.fd    = -1;
+    port.stamp = 0;
+    val kqueue: i32 = ls.kqueue();
+    if (kqueue == -1) { ret ls.fail_errno(); }
+    val current: i64 = fd_flags(kqueue);
+    if (current < 0) {
+        close(kqueue);
+        ret current;
+    }
+    val changed: i64 = set_fd_flags(kqueue, current::i32 | FD_CLOEXEC);
+    if (changed < 0) {
+        close(kqueue);
+        ret changed;
+    }
+    port.fd = kqueue;
+    ret 0;
+}
+
+# close the descriptors a slot watches through, which ends their filters
+fun watch_release(slot: *WatchSlot) {
+    if (slot.file >= 0) { close(slot.file); }
+    if (slot.dir >= 0)  { close(slot.dir); }
+    slot.file = -1;
+    slot.dir  = -1;
+}
+
+# close a watcher, ending every watch added to it. a watcher already closed is 0
+# ---
+# ret: 0, EINVAL for nil, or negative errno
+pub fun watch_close(port: *WatchPort) i64 {
+    if (port == nil) { ret EINVAL; }
+    var slot: *WatchSlot = port.head;
+    for (slot != nil) {
+        val next: *WatchSlot = slot.next;
+        watch_release(slot);
+        slot.next = nil;
+        slot.prev = nil;
+        slot.port = nil;
+        slot      = next;
+    }
+    port.head = nil;
+    if (port.fd < 0) { ret 0; }
+    val closed: i64 = close(port.fd);
+    port.fd = -1;
+    ret closed;
+}
+
+# what a wait can watch beside others: readable once a notice can be read
+pub fun watch_waitable(port: *WatchPort) os_shared.Waitable {
+    ret os_shared.Waitable{native: port.fd::isize::usize};
+}
+
+# have queue's wait return once the watcher has a notice to read. the queue
+# reports it once: a call for a watcher already attending arms it again, and
+# reports at once when a notice is waiting
+# ---
+# context: the nonzero context the queue's event carries
+# ret:     0, or negative errno
+pub fun watch_attend(port: *WatchPort, queue: *os_shared.IoQueue, context: u64) i64 {
+    if (port == nil || port.fd < 0) { ret EINVAL; }
+    ret io_queue_watch(queue, port.fd::usize, context, IO_EVENT_READ);
+}
+
+# take the watcher off a queue watch_attend put it on
+# ---
+# ret: 0, also when it was not attending, or negative errno
+pub fun watch_leave(port: *WatchPort, queue: *os_shared.IoQueue) i64 {
+    if (port == nil || port.fd < 0) { ret EINVAL; }
+    ret io_queue_unwatch(queue, port.fd::usize);
+}
+
+# have the watcher's kqueue report notes of a descriptor to its slot
+fun watch_filter(port: *WatchPort, fd: i32, slot: *WatchSlot, notes: u32) i64 {
+    var change: ls.Kevent;
+    native_kevent(?change, fd::usize, EVFILT_VNODE, EV_ADD | EV_CLEAR, notes, slot::usize::u64);
+    if (ls.kevent(port.fd, ?change, 1, nil, 0, nil) == -1) { ret ls.fail_errno(); }
+    ret 0;
+}
+
+# have a file's slot watch the file its name leads to now
+# ---
+# ret: whether that is another file than it watched, or none where one was
+fun watch_follow(port: *WatchPort, slot: *WatchSlot) bool {
+    var now:   stat_t;
+    val there: bool = stat_path(slot.dir, ?slot.name[0], ?now, 0) == 0;
+    if (slot.file >= 0) {
+        var held: stat_t;
+        if (there && stat(slot.file, ?held) == 0 && held.st_dev == now.st_dev && held.st_ino == now.st_ino) { ret false; }
+        close(slot.file);
+        slot.file = -1;
+    }
+    or (!there) {
+        ret false;
+    }
+    if (!there) { ret true; }
+    # a file that cannot be opened stays unwatched, and is tried again when its directory next changes
+    val opened: i64 = open(slot.dir, ?slot.name[0], O_EVTONLY | O_CLOEXEC, 0);
+    if (opened < 0) { ret true; }
+    if (watch_filter(port, opened::i32, slot, WATCH_FILE_NOTES) < 0) {
+        close(opened::i32);
+        ret true;
+    }
+    slot.file = opened::i32;
+    ret true;
+}
+
+# watch what path names against dirfd, as kind says. a file need not exist,
+# its directory must
+# ---
+# slot: receives the watch, and stays where it is until watch_drop
+# kind: WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
+# ret:  0, or negative errno, which leaves the slot not added
+pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64 {
+    if (port == nil || slot == nil || path == nil || path[0] == 0) { ret EINVAL; }
+    if (port.fd < 0)                                               { ret EBADF; }
+    val length: usize = str_len(path::str);
+    var held:   usize = length;
+    slot.length  = 0;
+    slot.name[0] = 0;
+    if (kind == os_shared.WATCH_FILE) {
+        for (held > 0 && path[held - 1] != '/') { held = held - 1; }
+        val named: usize = length - held;
+        if (named == 0)                                                                 { ret EINVAL; }
+        if (named > WATCH_NAME_MAX)                                                     { ret ENAMETOOLONG; }
+        if (path[held] == '.' && (named == 1 || (named == 2 && path[held + 1] == '.'))) { ret EINVAL; }
+        var i: usize = 0;
+        for (i < named) {
+            slot.name[i] = path[held + i];
+            i            = i + 1;
+        }
+        slot.name[named] = 0;
+        slot.length      = named::u32;
+    }
+    or (kind != os_shared.WATCH_ENTRIES) {
+        ret EINVAL;
+    }
+    if (held >= WATCH_PATH_MAX) { ret ENAMETOOLONG; }
+    var target: [WATCH_PATH_MAX]u8;
+    var at:     usize = 0;
+    for (at < held) {
+        target[at] = path[at];
+        at         = at + 1;
+    }
+    if (held == 0) {
+        target[0] = '.';
+        at        = 1;
+    }
+    target[at] = 0;
+    val dir: i64 = open(dirfd, ?target[0], O_EVTONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dir < 0) { ret dir; }
+    val filtered: i64 = watch_filter(port, dir::i32, slot, WATCH_DIRECTORY_NOTES);
+    if (filtered < 0) {
+        close(dir::i32);
+        ret filtered;
+    }
+    slot.kind  = kind;
+    slot.dir   = dir::i32;
+    slot.file  = -1;
+    slot.stamp = 0;
+    # the directory is watched first, so a file made from here on is seen
+    if (kind == os_shared.WATCH_FILE) { watch_follow(port, slot); }
+    slot.port = port;
+    slot.prev = nil;
+    slot.next = port.head;
+    if (port.head != nil) { port.head.prev = slot; }
+    port.head = slot;
+    ret 0;
+}
+
+# end a watch, whose slot its caller may then release. notices already read
+# for it are the caller's to discard
+# ---
+# ret: 0, or EINVAL for a slot not added to port
+pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64 {
+    if (port == nil || slot == nil || slot.port != port) { ret EINVAL; }
+    if (slot.prev != nil)                                { slot.prev.next = slot.next; }
+    or                                                   { port.head = slot.next; }
+    if (slot.next != nil)                                { slot.next.prev = slot.prev; }
+    slot.next = nil;
+    slot.prev = nil;
+    slot.port = nil;
+    watch_release(slot);
+    ret 0;
+}
+
+# WATCH_CHANGED for a slot not yet reported in this pass, 0 for one that was
+fun watch_changed(port: *WatchPort, slot: *WatchSlot) u32 {
+    if (slot.stamp == port.stamp) { ret 0; }
+    slot.stamp = port.stamp;
+    ret os_shared.WATCH_CHANGED;
+}
+
+# the notice one kernel event is for its slot, 0 for none
+# ---
+# ident: the descriptor the event is of
+# notes: what happened to it
+fun watch_judge(port: *WatchPort, slot: *WatchSlot, ident: i32, notes: u32) u32 {
+    if (ident < 0) { ret 0; }
+    if (ident == slot.dir) {
+        if ((notes & WATCH_LEFT) != 0) {
+            watch_release(slot);
+            ret os_shared.WATCH_GONE;
+        }
+        if (slot.kind == os_shared.WATCH_ENTRIES) { ret watch_changed(port, slot); }
+        # a name changed in the file's directory: the file's, if another file holds it now
+        if (!watch_follow(port, slot)) { ret 0; }
+        ret watch_changed(port, slot);
+    }
+    if (ident == slot.file) {
+        # the name lost this file: watch what holds it now
+        if ((notes & WATCH_LEFT) != 0) { watch_follow(port, slot); }
+        ret watch_changed(port, slot);
+    }
+    # a descriptor the slot closed earlier in this read
+    ret 0;
+}
+
+# read the notices waiting, without waiting for one. a slot is reported
+# changed once in a call however often its subject changed
+# ---
+# out:      receives the notices
+# capacity: the notices out holds, at least one
+# ret:      the notices written, 0 when none is waiting, or negative errno
+pub fun watch_read(port: *WatchPort, out: *os_shared.WatchNotice, capacity: usize) i64 {
+    if (port == nil || out == nil || capacity == 0) { ret EINVAL; }
+    if (port.fd < 0)                                { ret EBADF; }
+    port.stamp = port.stamp + 1;
+    if (port.stamp == 0) {
+        # the count came round: no slot may read as reported in this pass
+        var slot: *WatchSlot = port.head;
+        for (slot != nil) {
+            slot.stamp = 0;
+            slot       = slot.next;
+        }
+        port.stamp = 1;
+    }
+    var count: usize = 0;
+    for (count < capacity) {
+        var events: [WATCH_BATCH]ls.Kevent;
+        var want:   usize = capacity - count;
+        if (want > WATCH_BATCH) { want = WATCH_BATCH; }
+        var none: os_shared.Timespec;
+        none.sec  = 0;
+        none.nsec = 0;
+        val got: i32 = ls.kevent(port.fd, nil, 0, ?events[0], want::i32, ?none);
+        if (got == -1) {
+            val error: i64 = ls.fail_errno();
+            if (error == EINTR) { cnt; }
+            if (count > 0)      { brk; }
+            ret error;
+        }
+        if (got == 0) { brk; }
+        var i: usize = 0;
+        for (i < got::usize) {
+            val slot: *WatchSlot = events[i].udata::*WatchSlot;
+            val kind: u32        = watch_judge(port, slot, events[i].ident::isize::i32, events[i].fflags);
+            if (kind != 0) {
+                out[count].slot = slot::ptr;
+                out[count].kind = kind;
+                count           = count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    ret count::i64;
+}
+
 # pthread migration tests
 #
 # the OS-layer thread primitives, asserted for effect. `std.sync.thread` covers

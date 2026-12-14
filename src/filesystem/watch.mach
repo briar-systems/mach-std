@@ -1,0 +1,789 @@
+# notices that a directory's names or a file changed, without polling
+#
+# a watcher holds any number of watches and says which of them to look at
+# again. a notice is a hint and no record of what happened: it says the watch's
+# subject may differ from what its caller last read, and the caller reads the
+# subject again to learn how. notices are coalesced, one may arrive for a
+# change that left nothing different, and none carries a name.
+#
+# a watch has one of two subjects. ENTRIES is the names a directory holds: a
+# notice follows a name added, removed or renamed in it, and none follows a
+# write to a file in it. FILE is a file by its path: a notice follows a write,
+# a status change, its removal, its replacement by another file and its
+# appearing where none was. the path is followed and not the file, so the
+# watch outlives a writer that renames a new file over the old one. a path
+# that ends in a symbolic link is followed through it where `capabilities`
+# says `links`: a write to the file the link names is told, and so is the link
+# coming to name another. a link that names no file does not tell of that file
+# appearing, nor a chain of links of a later one being pointed elsewhere.
+# where `links` reads false the link is watched as its directory holds it, and
+# a write through it goes unreported.
+#
+# no watch is recursive. a caller that shows a tree watches the directories it
+# shows.
+#
+# the watcher and every watch are records the caller holds at a fixed address,
+# the watcher from make to close and a watch from add to drop, and nothing is
+# allocated. a watch's path is borrowed for as long: a host may read it again
+# to see what it names now. a watcher belongs to the thread that made it.
+#
+# nothing here waits. `waitable` is what a wait watches beside its other
+# objects, and `attend` puts the watcher on a wait queue, so the wait a program
+# already makes returns once a notice can be read:
+#
+#   attend(?w, queue, 7);
+#   for {
+#       os.io_queue_wait(queue, -1);
+#       for {
+#           val e: res[opt[Event], io_error.Error] = next(?w);
+#           if (sel e.err || sel e.ok.none) { brk; }
+#           # e.ok.some.watch is stale: read its subject again
+#       }
+#   }
+#
+# a host refuses a watch it cannot keep, as one past the user's limit of them.
+# the caller then falls back to looking on its own schedule, as with
+# std.io.file's watch_scan, which is also the only way to learn of a change
+# on a filesystem that sends no notices.
+
+use io_error: std.io.error;
+use std.runtime.native.view.Unit;
+use std.system.capability;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
+
+$if (capability.HAS_WATCH) {
+    use std.system.os;
+}
+$or {
+    $error("std.filesystem.watch needs the watch capability (std.system.capability.HAS_WATCH)");
+}
+
+#[testing]
+use std.types.string.str;
+
+# what a watch looks at
+pub def Subject: u8;
+# the names a directory holds
+pub val ENTRIES: Subject = 1;
+# a file by its path
+pub val FILE: Subject = 2;
+
+# what a notice says
+pub def Kind: u8;
+# the watch's subject may differ from what was last read of it
+pub val CHANGED: Kind = 1;
+# the watch ended, since the directory that held it was removed or moved. it
+# reports nothing more, and is dropped and, if its path names something again,
+# added again
+pub val GONE: Kind = 2;
+# the host dropped notices: every watch of the watcher may have changed
+pub val LOST: Kind = 3;
+
+# the notices one read of the host takes
+val PENDING: usize = 16;
+
+# one watch, held at a fixed address from add to drop
+# ---
+# slot:  the host's watch. it is the record's first field, so a notice's slot is its watch
+# owner: the watcher it is added to, nil when it is not added
+# key:   the caller's own word, which add and drop leave alone
+pub rec Watch {
+    slot:  os.WatchSlot;
+    owner: *Watcher;
+    key:   usize;
+}
+
+# a watcher, held at a fixed address from make to close
+# ---
+# port:    the host's watcher
+# queue:   the queue it attends, nil for none
+# context: the context that queue's event carries
+# pending: notices read from the host and not yet returned
+# at:      the next of pending to return
+# count:   the notices pending holds
+# open:    made and not closed
+pub rec Watcher {
+    port:    os.WatchPort;
+    queue:   *os.IoQueue;
+    context: u64;
+    pending: [PENDING]os.WatchNotice;
+    at:      usize;
+    count:   usize;
+    open:    bool;
+}
+
+# one notice
+# ---
+# kind:  CHANGED, GONE or LOST
+# watch: the watch it is for, nil for LOST
+pub rec Event {
+    kind:  Kind;
+    watch: *Watch;
+}
+
+# what watching provides on this target
+# ---
+# recursive: a watch covers a directory's descendants
+# moves:     a watched directory that is renamed reports GONE. where this reads
+#            false its watch goes on reporting from where the directory went,
+#            and whoever watches the directory above it learns that it moved
+# links:     a FILE whose path ends in a symbolic link reports a write to the
+#            file the link names. where this reads false the link is watched
+#            as its directory holds it
+pub rec Capabilities {
+    recursive: bool;
+    moves:     bool;
+    links:     bool;
+}
+
+# watching's capabilities on this target
+pub fun capabilities() Capabilities {
+    ret Capabilities{recursive: false, moves: $mach.build.sys != $mach.sys.windows, links: $mach.build.sys != $mach.sys.windows};
+}
+
+fun failed(code: i64, operation: io_error.Operation) err[io_error.Error] {
+    ret err[io_error.Error].err{os.error(code, operation)};
+}
+
+fun refused(kind: io_error.Kind, operation: io_error.Operation) err[io_error.Error] {
+    ret err[io_error.Error].err{io_error.make(kind, operation)};
+}
+
+# make a watcher with no watches
+# ---
+# w:   receives the watcher, which stays where it is until close
+# ret: the native refusal
+pub fun make(w: *Watcher) err[io_error.Error] {
+    if (w == nil) { ret refused(io_error.INVALID, io_error.OP_OPEN); }
+    w.queue   = nil;
+    w.context = 0;
+    w.at      = 0;
+    w.count   = 0;
+    w.open    = false;
+    val opened: i64 = os.watch_open(?w.port);
+    if (opened < 0) { ret failed(opened, io_error.OP_OPEN); }
+    w.open = true;
+    ret err[io_error.Error].ok{};
+}
+
+# close a watcher, ending every watch added to it and taking it off the queue
+# it attends. a watcher already closed is closed again without complaint
+# ---
+# ret: the first native refusal, after every step has run
+pub fun close(w: *Watcher) err[io_error.Error] {
+    if (w == nil) { ret refused(io_error.INVALID, io_error.OP_CLOSE); }
+    if (!w.open)  { ret err[io_error.Error].ok{}; }
+    var first: i64 = 0;
+    if (w.queue != nil) { first = os.watch_leave(?w.port, w.queue); }
+    val closed: i64 = os.watch_close(?w.port);
+    if (first >= 0) { first = closed; }
+    w.queue = nil;
+    w.at    = 0;
+    w.count = 0;
+    w.open  = false;
+    if (first < 0) { ret failed(first, io_error.OP_CLOSE); }
+    ret err[io_error.Error].ok{};
+}
+
+fun added(w: *Watcher, watch: *Watch, code: i64) err[io_error.Error] {
+    if (code < 0) {
+        watch.owner = nil;
+        ret failed(code, io_error.OP_OPEN);
+    }
+    watch.owner = w;
+    ret err[io_error.Error].ok{};
+}
+
+# watch what a path names. a relative path is resolved against the working
+# directory, so a program that changes its working directory gives absolute
+# ones. a FILE need not exist, though its directory must
+# ---
+# w:       the open watcher
+# watch:   receives the watch. it stays where it is until drop, and is added
+#          to one watcher at a time
+# path:    the directory for ENTRIES, the file for FILE, borrowed until drop
+# subject: ENTRIES or FILE
+# ret:     the native refusal, which leaves the watch not added
+pub fun add(w: *Watcher, watch: *Watch, path: Path, subject: Subject) err[io_error.Error] {
+    if (w == nil || watch == nil || path == nil) { ret refused(io_error.INVALID, io_error.OP_OPEN); }
+    if (!w.open)                                 { ret refused(io_error.CLOSED, io_error.OP_OPEN); }
+    ret added(w, watch, os.watch_add(?w.port, ?watch.slot, os.working_dir(), path, subject::u32));
+}
+
+# add for a name in std.runtime.native units, which reach the host unchanged and are borrowed until drop
+pub fun add_native(w: *Watcher, watch: *Watch, name: *Unit, subject: Subject) err[io_error.Error] {
+    if (w == nil || watch == nil || name == nil) { ret refused(io_error.INVALID, io_error.OP_OPEN); }
+    if (!w.open)                                 { ret refused(io_error.CLOSED, io_error.OP_OPEN); }
+    ret added(w, watch, os.watch_add_native(?w.port, ?watch.slot, os.working_dir(), name, subject::u32));
+}
+
+# end a watch, after which its record is the caller's to release. no notice
+# for it is returned afterwards, one read before the drop included. a watch
+# that is not added, or whose watcher closed, is dropped without complaint
+# ---
+# ret: INVALID for a watch added to another watcher, or the native refusal
+pub fun drop(w: *Watcher, watch: *Watch) err[io_error.Error] {
+    if (w == nil || watch == nil) { ret refused(io_error.INVALID, io_error.OP_CLOSE); }
+    if (watch.owner == nil)       { ret err[io_error.Error].ok{}; }
+    if (watch.owner != w)         { ret refused(io_error.INVALID, io_error.OP_CLOSE); }
+    watch.owner = nil;
+    if (!w.open) { ret err[io_error.Error].ok{}; }
+    var i: usize = w.at;
+    for (i < w.count) {
+        if (w.pending[i].slot == watch::ptr) { w.pending[i].kind = 0; }
+        i = i + 1;
+    }
+    val dropped: i64 = os.watch_drop(?w.port, ?watch.slot);
+    if (dropped < 0) { ret failed(dropped, io_error.OP_CLOSE); }
+    ret err[io_error.Error].ok{};
+}
+
+# the next notice, without waiting for one. a watch is reported CHANGED once
+# however often its subject changed since the last read of the host. a watcher
+# that attends a queue is armed on it again by the call that finds no notice
+# ---
+# ret: the notice, absent when none is waiting, or the native refusal
+pub fun next(w: *Watcher) res[opt[Event], io_error.Error] {
+    if (w == nil) { ret res[opt[Event], io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_READ)}; }
+    if (!w.open)  { ret res[opt[Event], io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_READ)}; }
+    for {
+        for (w.at < w.count) {
+            val notice: os.WatchNotice = w.pending[w.at];
+            w.at = w.at + 1;
+            # a notice read before its watch was dropped
+            if (notice.kind == 0) { cnt; }
+            ret res[opt[Event], io_error.Error].ok{opt[Event].some{Event{kind: notice.kind::Kind, watch: notice.slot::*Watch}}};
+        }
+        val got: i64 = os.watch_read(?w.port, ?w.pending[0], PENDING);
+        if (got < 0) { ret res[opt[Event], io_error.Error].err{os.error(got, io_error.OP_READ)}; }
+        if (got == 0) {
+            if (w.queue != nil) {
+                val armed: i64 = os.watch_attend(?w.port, w.queue, w.context);
+                if (armed < 0) { ret res[opt[Event], io_error.Error].err{os.error(armed, io_error.OP_WAIT)}; }
+            }
+            ret res[opt[Event], io_error.Error].ok{opt[Event].none{}};
+        }
+        w.at    = 0;
+        w.count = got::usize;
+    }
+}
+
+# what a wait can watch beside its own objects to end once a notice can be
+# read: a descriptor polled for reading on linux and darwin, a handle on
+# windows. `next` until it has none takes what woke the wait
+# ---
+# ret: the waitable, borrowed until close, or CLOSED
+pub fun waitable(w: *Watcher) res[os.Waitable, io_error.Error] {
+    if (w == nil || !w.open) { ret res[os.Waitable, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_WAIT)}; }
+    ret res[os.Waitable, io_error.Error].ok{os.watch_waitable(?w.port)};
+}
+
+# have a queue's wait return once the watcher has a notice to read, alongside
+# whatever else the queue watches
+#
+# the queue reports the watcher once and `next` arms it again when it finds no
+# notice, so after the queue's wait returns, read with `next` until it has
+# none. attending with a notice already waiting reports at once
+# ---
+# queue:   the queue to wake, which outlives the watcher or its `leave`
+# context: the nonzero context the queue's event carries
+# ret:     INVALID for a watcher that attends another queue, or the native refusal
+pub fun attend(w: *Watcher, queue: *os.IoQueue, context: u64) err[io_error.Error] {
+    if (w == nil || queue == nil || context == 0) { ret refused(io_error.INVALID, io_error.OP_WAIT); }
+    if (!w.open)                                  { ret refused(io_error.CLOSED, io_error.OP_WAIT); }
+    if (w.queue != nil && w.queue != queue)       { ret refused(io_error.INVALID, io_error.OP_WAIT); }
+    val armed: i64 = os.watch_attend(?w.port, queue, context);
+    if (armed < 0) { ret failed(armed, io_error.OP_WAIT); }
+    w.queue   = queue;
+    w.context = context;
+    ret err[io_error.Error].ok{};
+}
+
+# take the watcher off the queue it attends. one that attends none is left alone
+# ---
+# ret: the native refusal
+pub fun leave(w: *Watcher) err[io_error.Error] {
+    if (w == nil)       { ret refused(io_error.INVALID, io_error.OP_WAIT); }
+    if (!w.open)        { ret refused(io_error.CLOSED, io_error.OP_WAIT); }
+    if (w.queue == nil) { ret err[io_error.Error].ok{}; }
+    val left: i64 = os.watch_leave(?w.port, w.queue);
+    w.queue = nil;
+    if (left < 0) { ret failed(left, io_error.OP_WAIT); }
+    ret err[io_error.Error].ok{};
+}
+
+# a scratch directory and a watcher attending a queue of its own
+# ---
+# attends: the host put the watcher on the queue. where it cannot (windows
+#          before 8) the tests look for a notice on a schedule instead
+#[testing]
+rec Bench {
+    scratch: os.Scratch;
+    queue:   os.IoQueue;
+    w:       Watcher;
+    attends: bool;
+}
+
+#[testing]
+fun bench_make(b: *Bench) bool {
+    b.attends = false;
+    if (os.scratch_make(?b.scratch) < 0)  { ret false; }
+    if (os.io_queue_create(?b.queue) < 0) { ret false; }
+    val made: err[io_error.Error] = make(?b.w);
+    if (sel made.err) { ret false; }
+    val attended: err[io_error.Error] = attend(?b.w, ?b.queue, 7);
+    if (sel attended.err) { ret attended.err.kind == io_error.UNSUPPORTED; }
+    b.attends = true;
+    ret true;
+}
+
+# the scratch directory is removed by each test, name by name, since a test knows what it left
+#[testing]
+fun bench_close(b: *Bench) {
+    close(?b.w);
+    os.io_queue_close(?b.queue);
+    os.unlink(os.working_dir(), os.scratch_dir(?b.scratch), os.AT_REMOVEDIR);
+}
+
+#[testing]
+fun put(path: str, text: str, flags: i32) bool {
+    var handle: usize = 0;
+    if (os.open(os.working_dir(), path, os.O_WRONLY | flags, 0o644, ?handle) < 0) { ret false; }
+    var length: usize = 0;
+    for (text[length] != 0) { length = length + 1; }
+    val wrote: i64 = os.write(handle, text, length);
+    os.close(handle);
+    ret wrote == length::i64;
+}
+
+# the next notice, waiting for one for as long as limit_ms
+# ---
+# ret: the notice's kind and its watch through out, or 0 when none came
+#[testing]
+fun await(b: *Bench, limit_ms: i32, out: **Watch) Kind {
+    var spent: i32 = 0;
+    for {
+        val e: res[opt[Event], io_error.Error] = next(?b.w);
+        if (sel e.err) { ret 0; }
+        if (sel e.ok.some) {
+            @out = e.ok.some.watch;
+            ret e.ok.some.kind;
+        }
+        if (spent >= limit_ms) { ret 0; }
+        if (b.attends) {
+            if (os.io_queue_wait(?b.queue, limit_ms) <= 0) { spent = limit_ms; }
+        }
+        or {
+            os.sleep(10000000);
+            spent = spent + 10;
+        }
+    }
+}
+
+# whether the next notice is CHANGED for watch, within a wait long enough for
+# any host, and nothing follows it but the same again. one change may be told
+# more than once, as a host that reports a file made and then written does
+#[testing]
+fun told(b: *Bench, watch: *Watch) bool {
+    var got: *Watch = nil;
+    if (await(b, 5000, ?got) != CHANGED || got != watch) { ret false; }
+    for {
+        val more: Kind = await(b, 150, ?got);
+        if (more == 0)                       { ret true; }
+        if (more != CHANGED || got != watch) { ret false; }
+    }
+}
+
+# whether no notice comes, within a wait short enough to make often
+#[testing]
+fun quiet(b: *Bench) bool {
+    var got: *Watch = nil;
+    ret await(b, 150, ?got) == 0;
+}
+
+test watch__directory_reports_its_names_and_no_write {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var one_path: os.ScratchPath;
+    var two_path: os.ScratchPath;
+    val one:      str = os.scratch_path(?b.scratch, "one", ?one_path);
+    val two:      str = os.scratch_path(?b.scratch, "two", ?two_path);
+    fin {
+        os.unlink(os.working_dir(), one, 0);
+        os.unlink(os.working_dir(), two, 0);
+    }
+
+    var dir:   Watch;
+    val added: err[io_error.Error] = add(?b.w, ?dir, os.scratch_dir(?b.scratch), ENTRIES);
+    if (sel added.err) { ret 2; }
+    if (!quiet(?b))    { ret 3; }
+
+    if (!put(one, "a", os.O_CREAT | os.O_EXCL)) { ret 4; }
+    if (!told(?b, ?dir))                        { ret 5; }
+
+    # a write to a file the directory holds changes none of its names
+    if (!put(one, "b", os.O_APPEND)) { ret 7; }
+    if (!quiet(?b))                  { ret 8; }
+
+    if (os.rename(os.working_dir(), one, os.working_dir(), two) < 0) { ret 9; }
+    if (!told(?b, ?dir))                                             { ret 10; }
+
+    if (os.unlink(os.working_dir(), two, 0) < 0) { ret 12; }
+    if (!told(?b, ?dir))                         { ret 13; }
+
+    val dropped: err[io_error.Error] = drop(?b.w, ?dir);
+    if (sel dropped.err) { ret 15; }
+}
+
+test watch__file_follows_its_path {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var file_path:  os.ScratchPath;
+    var other_path: os.ScratchPath;
+    var fresh_path: os.ScratchPath;
+    val file_name:  str = os.scratch_path(?b.scratch, "file", ?file_path);
+    val other_name: str = os.scratch_path(?b.scratch, "other", ?other_path);
+    val fresh_name: str = os.scratch_path(?b.scratch, "fresh", ?fresh_path);
+    fin {
+        os.unlink(os.working_dir(), file_name, 0);
+        os.unlink(os.working_dir(), other_name, 0);
+        os.unlink(os.working_dir(), fresh_name, 0);
+    }
+    if (!put(file_name, "a", os.O_CREAT | os.O_EXCL)) { ret 2; }
+
+    var file:  Watch;
+    val added: err[io_error.Error] = add(?b.w, ?file, file_name, FILE);
+    if (sel added.err) { ret 3; }
+    if (!quiet(?b))    { ret 4; }
+
+    if (!put(file_name, "b", os.O_APPEND)) { ret 5; }
+    if (!told(?b, ?file))                  { ret 6; }
+
+    # a sibling made, written, renamed and removed is none of the file's business
+    if (!put(other_name, "x", os.O_CREAT | os.O_EXCL)) { ret 8; }
+    if (!put(other_name, "y", os.O_APPEND))            { ret 9; }
+    if (!quiet(?b))                                    { ret 10; }
+
+    # the writer that saves by renaming a new file over the old one
+    if (!put(fresh_name, "c", os.O_CREAT | os.O_EXCL))                            { ret 11; }
+    if (!quiet(?b))                                                               { ret 12; }
+    if (os.rename(os.working_dir(), fresh_name, os.working_dir(), file_name) < 0) { ret 13; }
+    if (!told(?b, ?file))                                                         { ret 14; }
+
+    # the watch is on the path, so it sees the file that took the name
+    if (!put(file_name, "d", os.O_APPEND)) { ret 16; }
+    if (!told(?b, ?file))                  { ret 17; }
+
+    if (os.unlink(os.working_dir(), file_name, 0) < 0) { ret 19; }
+    if (!told(?b, ?file))                              { ret 20; }
+
+    if (!put(file_name, "e", os.O_CREAT | os.O_EXCL)) { ret 22; }
+    if (!told(?b, ?file))                             { ret 23; }
+
+    val dropped: err[io_error.Error] = drop(?b.w, ?file);
+    if (sel dropped.err) { ret 25; }
+}
+
+test watch__file_that_does_not_exist_yet {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var file_path: os.ScratchPath;
+    val file_name: str = os.scratch_path(?b.scratch, "later", ?file_path);
+    fin { os.unlink(os.working_dir(), file_name, 0); }
+
+    var file:  Watch;
+    val added: err[io_error.Error] = add(?b.w, ?file, file_name, FILE);
+    if (sel added.err) { ret 2; }
+    if (!quiet(?b))    { ret 3; }
+
+    if (!put(file_name, "a", os.O_CREAT | os.O_EXCL)) { ret 4; }
+    if (!told(?b, ?file))                             { ret 5; }
+    if (!put(file_name, "b", os.O_APPEND))            { ret 7; }
+    if (!told(?b, ?file))                             { ret 8; }
+}
+
+test watch__removed_directory_is_gone {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var sub_path: os.ScratchPath;
+    val sub:      str = os.scratch_path(?b.scratch, "sub", ?sub_path);
+    fin { os.unlink(os.working_dir(), sub, os.AT_REMOVEDIR); }
+    if (os.make_dir(os.working_dir(), sub, 0o755) < 0) { ret 2; }
+
+    var top:       Watch;
+    var dir:       Watch;
+    var file:      Watch;
+    var file_path: os.ScratchPath;
+    var at:        usize = 0;
+    for (sub[at] != 0) {
+        file_path[at] = sub[at];
+        at            = at + 1;
+    }
+    file_path[at]     = '/';
+    file_path[at + 1] = 'f';
+    file_path[at + 2] = 0;
+    val added_top: err[io_error.Error] = add(?b.w, ?top, os.scratch_dir(?b.scratch), ENTRIES);
+    if (sel added_top.err) { ret 3; }
+    val added_dir: err[io_error.Error] = add(?b.w, ?dir, sub, ENTRIES);
+    if (sel added_dir.err) { ret 4; }
+    val added_file: err[io_error.Error] = add(?b.w, ?file, ?file_path[0], FILE);
+    if (sel added_file.err) { ret 5; }
+    if (!quiet(?b))         { ret 6; }
+
+    if (os.unlink(os.working_dir(), sub, os.AT_REMOVEDIR) < 0) { ret 7; }
+    # three notices in an order the host chooses: both watches in the directory end, and the one above it changed
+    var gone:    usize = 0;
+    var changed: usize = 0;
+    var i:       usize = 0;
+    for (i < 3) {
+        var got:  *Watch = nil;
+        val kind: Kind   = await(?b, 5000, ?got);
+        if (kind == GONE && (got == ?dir || got == ?file)) { gone = gone + 1; }
+        or (kind == CHANGED && got == ?top)                { changed = changed + 1; }
+        or                                                 { ret 8; }
+        i = i + 1;
+    }
+    if (gone != 2 || changed != 1) { ret 9; }
+    if (!quiet(?b))                { ret 10; }
+
+    # a watch that ended is dropped like any other
+    val dropped_dir: err[io_error.Error] = drop(?b.w, ?dir);
+    if (sel dropped_dir.err) { ret 11; }
+    val dropped_file: err[io_error.Error] = drop(?b.w, ?file);
+    if (sel dropped_file.err) { ret 12; }
+    val again: err[io_error.Error] = drop(?b.w, ?file);
+    if (sel again.err) { ret 13; }
+}
+
+test watch__dropped_watch_reports_nothing_pending {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var one_path: os.ScratchPath;
+    val one:      str = os.scratch_path(?b.scratch, "one", ?one_path);
+    fin { os.unlink(os.working_dir(), one, 0); }
+
+    # two watches of one directory, so one read of the host holds a notice for each
+    var first:       Watch;
+    var second:      Watch;
+    val added_first: err[io_error.Error] = add(?b.w, ?first, os.scratch_dir(?b.scratch), ENTRIES);
+    if (sel added_first.err) { ret 2; }
+    val added_second: err[io_error.Error] = add(?b.w, ?second, os.scratch_dir(?b.scratch), ENTRIES);
+    if (sel added_second.err) { ret 3; }
+
+    if (!put(one, "a", os.O_CREAT | os.O_EXCL)) { ret 4; }
+    var got:  *Watch = nil;
+    val kind: Kind   = await(?b, 5000, ?got);
+    if (kind != CHANGED || (got != ?first && got != ?second)) { ret 5; }
+    var other: *Watch = ?first;
+    if (got == ?first) { other = ?second; }
+    val dropped: err[io_error.Error] = drop(?b.w, other);
+    if (sel dropped.err) { ret 6; }
+    if (!quiet(?b))      { ret 7; }
+
+    # the watch that stays still reports
+    if (os.unlink(os.working_dir(), one, 0) < 0) { ret 8; }
+    if (!told(?b, got))                          { ret 9; }
+}
+
+test watch__many_watches_of_one_directory_each_report {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var one_path: os.ScratchPath;
+    val one:      str = os.scratch_path(?b.scratch, "one", ?one_path);
+    fin { os.unlink(os.working_dir(), one, 0); }
+
+    # more watches than one read of the host returns
+    var watches: [PENDING * 2 + 3]Watch;
+    var i:       usize = 0;
+    for (i < PENDING * 2 + 3) {
+        val added: err[io_error.Error] = add(?b.w, ?watches[i], os.scratch_dir(?b.scratch), ENTRIES);
+        if (sel added.err) { ret 2; }
+        watches[i].key = 0;
+        i              = i + 1;
+    }
+    if (!put(one, "a", os.O_CREAT | os.O_EXCL)) { ret 3; }
+    i = 0;
+    for (i < PENDING * 2 + 3) {
+        var got: *Watch = nil;
+        if (await(?b, 5000, ?got) != CHANGED || got == nil) { ret 4; }
+        got.key = got.key + 1;
+        i       = i + 1;
+    }
+    if (!quiet(?b)) { ret 5; }
+    i = 0;
+    for (i < PENDING * 2 + 3) {
+        if (watches[i].key != 1) { ret 6; }
+        i = i + 1;
+    }
+}
+
+# the path of a name in a directory
+#[testing]
+fun below(dir: str, name: str, out: *os.ScratchPath) str {
+    var at: usize = 0;
+    for (dir[at] != 0) {
+        out[0][at] = dir[at];
+        at         = at + 1;
+    }
+    out[0][at] = '/';
+    at         = at + 1;
+    var i: usize = 0;
+    for (name[i] != 0) {
+        out[0][at + i] = name[i];
+        i              = i + 1;
+    }
+    out[0][at + i] = 0;
+    ret ?out[0][0];
+}
+
+# the link sits in one directory and the files it names in another, so nothing
+# that happens to those files changes the directory the watch is taken through
+test watch__file_through_a_link {
+    if (!capabilities().links) { ret 77; }
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    var away_path:  os.ScratchPath;
+    var real_path:  os.ScratchPath;
+    var other_path: os.ScratchPath;
+    var fresh_path: os.ScratchPath;
+    var link_path:  os.ScratchPath;
+    val away:       str = os.scratch_path(?b.scratch, "away", ?away_path);
+    val real_name:  str = below(away, "real", ?real_path);
+    val other_name: str = below(away, "other", ?other_path);
+    val fresh_name: str = below(away, "fresh", ?fresh_path);
+    val link_name:  str = os.scratch_path(?b.scratch, "link", ?link_path);
+    fin {
+        os.unlink(os.working_dir(), link_name, 0);
+        os.unlink(os.working_dir(), real_name, 0);
+        os.unlink(os.working_dir(), other_name, 0);
+        os.unlink(os.working_dir(), fresh_name, 0);
+        os.unlink(os.working_dir(), away, os.AT_REMOVEDIR);
+    }
+    if (os.make_dir(os.working_dir(), away, 0o755) < 0) { ret 2; }
+    if (!put(real_name, "a", os.O_CREAT | os.O_EXCL))   { ret 2; }
+    if (!put(other_name, "x", os.O_CREAT | os.O_EXCL))  { ret 3; }
+    if (os.symlink(real_name, link_name) < 0)           { ret 4; }
+
+    var file:  Watch;
+    val added: err[io_error.Error] = add(?b.w, ?file, link_name, FILE);
+    if (sel added.err) { ret 5; }
+    if (!quiet(?b))    { ret 6; }
+
+    # a write to the file the link names
+    if (!put(real_name, "b", os.O_APPEND))  { ret 7; }
+    if (!told(?b, ?file))                   { ret 8; }
+    if (!put(other_name, "y", os.O_APPEND)) { ret 9; }
+    if (!quiet(?b))                         { ret 10; }
+
+    # that file replaced by a rename over it, and the one that took its place written
+    if (!put(fresh_name, "c", os.O_CREAT | os.O_EXCL))                            { ret 11; }
+    if (!quiet(?b))                                                               { ret 12; }
+    if (os.rename(os.working_dir(), fresh_name, os.working_dir(), real_name) < 0) { ret 13; }
+    if (!told(?b, ?file))                                                         { ret 14; }
+    if (!put(real_name, "d", os.O_APPEND))                                        { ret 15; }
+    if (!told(?b, ?file))                                                         { ret 16; }
+
+    # the link made to name another file, which is the one watched from then on
+    if (os.unlink(os.working_dir(), link_name, 0) < 0) { ret 17; }
+    if (!told(?b, ?file))                              { ret 18; }
+    if (os.symlink(other_name, link_name) < 0)         { ret 19; }
+    if (!told(?b, ?file))                              { ret 20; }
+    if (!put(other_name, "z", os.O_APPEND))            { ret 21; }
+    if (!told(?b, ?file))                              { ret 22; }
+    if (!put(real_name, "e", os.O_APPEND))             { ret 23; }
+    if (!quiet(?b))                                    { ret 24; }
+}
+
+test watch__attending_ends_a_queue_wait {
+    var b: Bench;
+    if (!bench_make(?b)) { ret 1; }
+    fin { bench_close(?b); }
+    if (!b.attends) { ret 77; }
+    var one_path: os.ScratchPath;
+    val one:      str = os.scratch_path(?b.scratch, "one", ?one_path);
+    fin { os.unlink(os.working_dir(), one, 0); }
+
+    var dir:   Watch;
+    val added: err[io_error.Error] = add(?b.w, ?dir, os.scratch_dir(?b.scratch), ENTRIES);
+    if (sel added.err)                      { ret 2; }
+    if (os.io_queue_wait(?b.queue, 0) != 0) { ret 3; }
+
+    # the wait ends for a notice, and the watcher is armed again by the read that finds none
+    var round: usize = 0;
+    for (round < 3) {
+        if (round == 1) {
+            if (os.unlink(os.working_dir(), one, 0) < 0) { ret 4; }
+        }
+        or (!put(one, "a", os.O_CREAT | os.O_EXCL)) {
+            ret 5;
+        }
+        if (os.io_queue_wait(?b.queue, 5000) != 1) { ret 6; }
+        val first: res[opt[Event], io_error.Error] = next(?b.w);
+        if (sel first.err)                                                { ret 7; }
+        if (sel first.ok.none)                                            { ret 8; }
+        if (first.ok.some.kind != CHANGED || first.ok.some.watch != ?dir) { ret 9; }
+        val second: res[opt[Event], io_error.Error] = next(?b.w);
+        if (sel second.err)                     { ret 10; }
+        if (sel second.ok.some)                 { ret 11; }
+        if (os.io_queue_wait(?b.queue, 0) != 0) { ret 12; }
+        round = round + 1;
+    }
+
+    # a watcher that left the queue no longer ends its wait
+    val left: err[io_error.Error] = leave(?b.w);
+    if (sel left.err)                            { ret 13; }
+    if (os.unlink(os.working_dir(), one, 0) < 0) { ret 14; }
+    if (os.io_queue_wait(?b.queue, 150) != 0)    { ret 15; }
+    val last: res[opt[Event], io_error.Error] = next(?b.w);
+    if (sel last.err)                 { ret 16; }
+    if (sel last.ok.none)             { ret 17; }
+    if (last.ok.some.kind != CHANGED) { ret 18; }
+}
+
+test watch__waitable_and_refusals {
+    var w:           Watcher;
+    val closed_next: res[opt[Event], io_error.Error] = next(?w);
+    if (sel closed_next.ok)                      { ret 1; }
+    if (closed_next.err.kind != io_error.CLOSED) { ret 1; }
+    val closed_waitable: res[os.Waitable, io_error.Error] = waitable(?w);
+    if (sel closed_waitable.ok) { ret 2; }
+
+    val made: err[io_error.Error] = make(?w);
+    if (sel made.err) { ret 3; }
+    val handle: res[os.Waitable, io_error.Error] = waitable(?w);
+    if (sel handle.err) { ret 4; }
+
+    var watch:   Watch;
+    val missing: err[io_error.Error] = add(?w, ?watch, "mach_std_watch_no_such_directory/x", FILE);
+    if (sel missing.ok)                         { ret 5; }
+    if (missing.err.kind != io_error.NOT_FOUND) { ret 5; }
+    val unadded: err[io_error.Error] = drop(?w, ?watch);
+    if (sel unadded.err) { ret 6; }
+    val unnamed: err[io_error.Error] = add(?w, ?watch, "", ENTRIES);
+    if (sel unnamed.ok) { ret 7; }
+    val dotted: err[io_error.Error] = add(?w, ?watch, "..", FILE);
+    if (sel dotted.ok) { ret 8; }
+
+    val first: res[opt[Event], io_error.Error] = next(?w);
+    if (sel first.err)     { ret 9; }
+    if (sel first.ok.some) { ret 9; }
+    val once: err[io_error.Error] = close(?w);
+    if (sel once.err) { ret 10; }
+    val twice: err[io_error.Error] = close(?w);
+    if (sel twice.err)            { ret 11; }
+    if (capabilities().recursive) { ret 12; }
+}

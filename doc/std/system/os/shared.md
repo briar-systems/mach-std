@@ -13,6 +13,7 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`Timespec`](#timespec) | `rec` | seconds and nanoseconds from a clock source |
 | [`IoVector`](#iovector) | `rec` | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
 | [`Waitable`](#waitable) | `rec` | a native object a wait can watch beside others: a descriptor polled for reading on posix, a handle a wait is signalled through on windows |
+| [`WatchNotice`](#watchnotice) | `rec` | one notice a watcher read |
 | [`IoQueue`](#ioqueue) | `rec` | native wait queue state owned by the portable completion runtime |
 | [`ThreadBlock`](#threadblock) | `rec` | the per-thread block std installs for each thread it runs |
 | [`ExitRoutine`](#exitroutine) | `def` | a routine run on a thread as it ends, given the value it was armed with |
@@ -44,6 +45,11 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
+| `WATCH_ENTRIES` | `u32` | `1` | what a watch looks at: the names a directory holds, or a file by its path |
+| `WATCH_FILE` | `u32` | `2` |  |
+| `WATCH_CHANGED` | `u32` | `1` | what a notice says: the watch's subject may differ from what was last read of it, the watch ended because what held it left, or the host dropped notices and every watch of the watcher may have changed |
+| `WATCH_GONE` | `u32` | `2` |  |
+| `WATCH_LOST` | `u32` | `3` |  |
 | `IO_SOURCE_SHIFT` | `u64` | `48` | a registered readiness context carries its source id in the top 16 bits, the rest belongs to the source |
 | `PUBLICATION_CLAIMS` | `i64` | `1` | independently qualified cooperative publication capabilities |
 | `PUBLICATION_RETAIN_REPLACE` | `i64` | `2` |  |
@@ -127,6 +133,22 @@ handle a wait is signalled through on windows
 | Field | Type | |
 | :--- | :--- | :--- |
 | `native` | `usize` | the descriptor or the handle |
+
+### WatchNotice
+
+```mach
+pub rec WatchNotice {
+    slot: ptr;
+    kind: u32;
+}
+```
+
+one notice a watcher read
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `slot` | `ptr` | the slot the notice is for, nil for WATCH_LOST |
+| `kind` | `u32` | WATCH_CHANGED, WATCH_GONE or WATCH_LOST |
 
 ### IoQueue
 

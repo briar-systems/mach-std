@@ -52,6 +52,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `io_lifecycle` | `module` | [`std.io.lifecycle`](../io/lifecycle.md) | shared resource close and drain state |
 | `filesystem` | `module` | [`std.filesystem`](../filesystem.md) | filesystem access over the platform namespace |
 | `fs_transaction` | `module` | [`std.filesystem.transaction`](../filesystem/transaction.md) | cooperative filesystem publication with explicit session ownership |
+| `fs_watch` | `module` | [`std.filesystem.watch`](../filesystem/watch.md) | notices that a directory's names or a file changed, without polling |
 | `math` | `module` | [`std.math`](../math.md) | integer math utilities |
 | `float` | `module` | [`std.math.float`](../math/float.md) | scalar floating-point math: roots, roundings, the sign, bounds and transcendentals |
 | `bits` | `module` | [`std.math.bits`](../math/bits.md) | bit manipulation utilities |

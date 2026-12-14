@@ -6511,6 +6511,426 @@ pub fun io_queue_close(queue: *os_shared.IoQueue) i64 {
     ret 0;
 }
 
+# watching
+
+#[library("kernel32")]
+ext fun CreateEventW(p0: ptr, p1: i32, p2: i32, p3: *u16) isize;
+#[library("kernel32")]
+ext fun SetEvent(p0: isize) i32;
+#[library("kernel32")]
+ext fun ResetEvent(p0: isize) i32;
+#[library("kernel32")]
+ext fun GetFinalPathNameByHandleW(p0: isize, p1: *u16, p2: u32, p3: u32) u32;
+#[library("kernel32")]
+ext fun ReadDirectoryChangesW(p0: isize, p1: ptr, p2: u32, p3: i32, p4: u32, p5: *u32, p6: ptr, p7: ptr) i32;
+#[library("kernel32")]
+ext fun GetOverlappedResult(p0: isize, p1: ptr, p2: *u32, p3: i32) i32;
+
+val FILE_LIST_DIRECTORY:           u32 = 0x00000001;
+val FILE_FLAG_OVERLAPPED:          u32 = 0x40000000;
+val FILE_NOTIFY_CHANGE_FILE_NAME:  u32 = 0x00000001;
+val FILE_NOTIFY_CHANGE_DIR_NAME:   u32 = 0x00000002;
+val FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x00000004;
+val FILE_NOTIFY_CHANGE_SIZE:       u32 = 0x00000008;
+val FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x00000010;
+val FILE_NOTIFY_CHANGE_CREATION:   u32 = 0x00000040;
+val ERROR_IO_INCOMPLETE:           u32 = 996;
+val ERROR_NOTIFY_ENUM_DIR:         u32 = 1022;
+val CSTR_EQUAL:                    i32 = 2;
+
+# a name was added to the directory, removed from it or renamed in it
+val WATCH_ENTRY_CHANGES: u32 = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+# the same, or a file in it was written or its status changed
+val WATCH_FILE_CHANGES: u32 = WATCH_ENTRY_CHANGES | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION;
+
+# the header of one change record, before its name
+val WATCH_RECORD: usize = 12;
+# the bytes one read of a directory's changes takes, in 4-byte words. a read
+# that would not fit comes back empty, which is a change like any other
+val WATCH_WORDS: usize = 512;
+# the longest name a directory holds, in units
+val WATCH_NAME_MAX: usize = 255;
+
+# one watch, held by its caller at a fixed address from watch_add to watch_drop
+#
+# every watch is an overlapped read of a directory's changes: the directory's
+# own for its names, and for a file the directory that holds it, filtered by
+# the file's name there, so the watch outlives a file replaced by a rename
+# over it
+# ---
+# next:       the slot added before this one
+# prev:       the slot added after it
+# port:       the watcher it is added to, nil when it is not added
+# handle:     the directory, 0 once it left
+# kind:       WATCH_ENTRIES or WATCH_FILE
+# length:     the units of name
+# reading:    a read is outstanding, and writes overlapped and buffer when it ends
+# overlapped: the outstanding read's block
+# name:       for a file, its name in its directory
+# buffer:     the change records the read fills
+pub rec WatchSlot {
+    next:       *WatchSlot;
+    prev:       *WatchSlot;
+    port:       *WatchPort;
+    handle:     isize;
+    kind:       u32;
+    length:     u32;
+    reading:    bool;
+    overlapped: OVERLAPPED;
+    name:       [256]u16;
+    buffer:     [WATCH_WORDS]u32;
+}
+
+# a watcher: an event every finished read signals and the slots reading, held
+# by its caller at a fixed address from watch_open to watch_close
+# ---
+# head:   the slots added, newest first
+# event:  manual-reset, set when a read of any slot ends, 0 when closed
+# packet: the wait packet that reports event on a queue, 0 when attending none
+pub rec WatchPort {
+    head:   *WatchSlot;
+    event:  isize;
+    packet: isize;
+}
+
+# open a watcher with no watches
+# ---
+# port: receives the watcher
+# ret:  0, or a negative native code
+pub fun watch_open(port: *WatchPort) i64 {
+    if (port == nil) { ret EINVAL; }
+    port.head   = nil;
+    port.event  = 0;
+    port.packet = 0;
+    val event: isize = CreateEventW(nil, 1, 0, nil);
+    if (event == 0) { ret last_error(); }
+    port.event = event;
+    ret 0;
+}
+
+# whether a slot's read has yet to end
+fun watch_outstanding(slot: *WatchSlot) bool {
+    var bytes: u32 = 0;
+    if (GetOverlappedResult(slot.handle, (?slot.overlapped)::ptr, ?bytes, 0) != 0) { ret false; }
+    ret GetLastError() == ERROR_IO_INCOMPLETE;
+}
+
+# end a slot's read and close its directory. a cancelled read still writes the
+# slot's block, so the slot is the caller's again only once it has
+fun watch_release(port: *WatchPort, slot: *WatchSlot) {
+    if (slot.handle == 0) { ret; }
+    if (slot.reading) {
+        CancelIoEx(slot.handle, (?slot.overlapped)::ptr);
+        for (watch_outstanding(slot)) {
+            ResetEvent(port.event);
+            if (!watch_outstanding(slot)) { brk; }
+            WaitForSingleObject(port.event, INFINITE);
+        }
+        # the wait took the signal of any other slot's read that ended meanwhile
+        SetEvent(port.event);
+        slot.reading = false;
+    }
+    CloseHandle(slot.handle);
+    slot.handle = 0;
+}
+
+# take the watcher off a queue watch_attend put it on
+# ---
+# ret: 0, also when it was not attending, or a negative native code
+pub fun watch_leave(port: *WatchPort, queue: *os_shared.IoQueue) i64 {
+    if (port == nil)      { ret EINVAL; }
+    if (port.packet == 0) { ret 0; }
+    val cancel_procedure: ptr = ntdll_procedure("NtCancelWaitCompletionPacket");
+    if (cancel_procedure != nil) {
+        val cancel: NtCancelWaitPacketFun = cancel_procedure::usize::NtCancelWaitPacketFun;
+        # removes the completion it queued and nobody took
+        cancel(port.packet, 1);
+    }
+    var result: i64 = 0;
+    if (CloseHandle(port.packet) == 0) { result = last_error(); }
+    port.packet = 0;
+    ret result;
+}
+
+# close a watcher, ending every watch added to it and leaving the queue it
+# attends. a watcher already closed is 0
+# ---
+# ret: 0, EINVAL for nil, or a negative native code
+pub fun watch_close(port: *WatchPort) i64 {
+    if (port == nil)     { ret EINVAL; }
+    if (port.event == 0) { ret 0; }
+    var slot: *WatchSlot = port.head;
+    for (slot != nil) {
+        val next: *WatchSlot = slot.next;
+        watch_release(port, slot);
+        slot.next = nil;
+        slot.prev = nil;
+        slot.port = nil;
+        slot      = next;
+    }
+    port.head = nil;
+    var result: i64 = watch_leave(port, nil);
+    if (CloseHandle(port.event) == 0 && result == 0) { result = last_error(); }
+    port.event = 0;
+    ret result;
+}
+
+# what a wait can watch beside others: signalled once a notice can be read
+pub fun watch_waitable(port: *WatchPort) os_shared.Waitable {
+    ret os_shared.Waitable{native: port.event::usize};
+}
+
+# have queue's wait return once the watcher has a notice to read: a wait
+# completion packet (windows 8 and later) makes the watcher's event a
+# completion on the queue's port. the queue reports it once: a call for a
+# watcher already attending arms it again, and reports at once when a notice
+# is waiting
+# ---
+# context: the nonzero context the queue's event carries, as its overlapped pointer
+# ret:     0, or a negative native code
+pub fun watch_attend(port: *WatchPort, queue: *os_shared.IoQueue, context: u64) i64 {
+    if (port == nil || port.event == 0 || queue == nil || queue.handle == 0 || context == 0) { ret EINVAL; }
+    val create_procedure:    ptr = ntdll_procedure("NtCreateWaitCompletionPacket");
+    val associate_procedure: ptr = ntdll_procedure("NtAssociateWaitCompletionPacket");
+    val cancel_procedure:    ptr = ntdll_procedure("NtCancelWaitCompletionPacket");
+    if (create_procedure == nil || associate_procedure == nil || cancel_procedure == nil) { ret ENOTSUP; }
+    val associate: NtAssociateWaitPacketFun = associate_procedure::usize::NtAssociateWaitPacketFun;
+    if (port.packet == 0) {
+        val create:  NtCreateWaitPacketFun = create_procedure::usize::NtCreateWaitPacketFun;
+        var packet:  isize                 = 0;
+        val created: i32                   = create(?packet, GENERIC_ALL, nil);
+        if (created < 0) { ret ntstatus_error(created); }
+        port.packet = packet;
+    }
+    or {
+        # a packet is associated once at a time: take back the wait it holds, or the completion it queued
+        val cancel: NtCancelWaitPacketFun = cancel_procedure::usize::NtCancelWaitPacketFun;
+        cancel(port.packet, 1);
+    }
+    var signaled:   u8  = 0;
+    val associated: i32 = associate(port.packet, queue.handle::isize, port.event, nil, context::usize::ptr, 0, 0, ?signaled);
+    if (associated < 0) { ret ntstatus_error(associated); }
+    ret 0;
+}
+
+# start a slot's read of its directory's changes
+# ---
+# ret: 0, or a negative native code
+fun watch_issue(port: *WatchPort, slot: *WatchSlot) i64 {
+    var changes: u32 = WATCH_ENTRY_CHANGES;
+    if (slot.kind == os_shared.WATCH_FILE) { changes = WATCH_FILE_CHANGES; }
+    slot.overlapped.internal      = 0;
+    slot.overlapped.internal_high = 0;
+    slot.overlapped.offset        = 0;
+    slot.overlapped.offset_high   = 0;
+    slot.overlapped.event         = port.event;
+    if (ReadDirectoryChangesW(slot.handle, (?slot.buffer[0])::ptr, (WATCH_WORDS * 4)::u32, 0, changes, nil, (?slot.overlapped)::ptr, nil) == 0) {
+        ret last_error();
+    }
+    slot.reading = true;
+    ret 0;
+}
+
+# whether a file's slot is named by one of the records its read filled
+fun watch_named(slot: *WatchSlot, bytes: usize) bool {
+    val base: usize = (?slot.buffer[0])::usize;
+    var at:   usize = 0;
+    for (at + WATCH_RECORD <= bytes) {
+        val record: usize = base + at;
+        val next:   u32   = @(record::*u32);
+        val units:  usize = (@((record + 8)::*u32) / 2)::usize;
+        if (units == slot.length::usize && at + WATCH_RECORD + units * 2 <= bytes) {
+            if (CompareStringOrdinal((record + WATCH_RECORD)::*u16, units::i32, ?slot.name[0], units::i32, 1) == CSTR_EQUAL) { ret true; }
+        }
+        if (next == 0) { brk; }
+        at = at + next::usize;
+    }
+    ret false;
+}
+
+# the notice a slot's ended read is, 0 for none, with its next read started
+fun watch_take(port: *WatchPort, slot: *WatchSlot) u32 {
+    var bytes: u32 = 0;
+    var kind:  u32 = 0;
+    slot.reading = false;
+    if (GetOverlappedResult(slot.handle, (?slot.overlapped)::ptr, ?bytes, 0) != 0) {
+        # a read that did not fit its buffer comes back empty
+        if (bytes == 0 || slot.kind == os_shared.WATCH_ENTRIES || watch_named(slot, bytes::usize)) { kind = os_shared.WATCH_CHANGED; }
+    }
+    or (GetLastError() == ERROR_NOTIFY_ENUM_DIR) {
+        kind = os_shared.WATCH_CHANGED;
+    }
+    or {
+        # the directory was removed, or its volume left
+        kind = os_shared.WATCH_GONE;
+    }
+    if (kind != os_shared.WATCH_GONE && watch_issue(port, slot) < 0) { kind = os_shared.WATCH_GONE; }
+    if (kind == os_shared.WATCH_GONE) {
+        CloseHandle(slot.handle);
+        slot.handle = 0;
+    }
+    ret kind;
+}
+
+# the units of a handle's path the stack holds before the heap is asked
+val WATCH_PATH_UNITS: usize = 512;
+
+# the directory a descriptor names, opened again for overlapped reads of its
+# changes. a handle cannot be given another mode, so it is opened by the path
+# the system has for it, which is whatever name the descriptor was reached by
+# ---
+# out: receives the handle, written only on success
+# ret: 0, or a negative native code
+fun watch_directory(fd: i32, out: *isize) i64 {
+    val named: isize = get_handle(fd);
+    var short: [WATCH_PATH_UNITS]u16;
+    var path:  *u16  = ?short[0];
+    var units: u32   = WATCH_PATH_UNITS::u32;
+    var heap:  usize = 0;
+    var got:   u32   = GetFinalPathNameByHandleW(named, path, units, 0);
+    if (got >= units) {
+        # too long for the stack: got is the units it needs, terminator included
+        heap = (got::usize + 1) * 2;
+        path = allocate(heap)::*u16;
+        if (path == nil) { ret ENOMEM; }
+        units = got + 1;
+        got   = GetFinalPathNameByHandleW(named, path, units, 0);
+    }
+    var result: i64 = 0;
+    if (got == 0) {
+        result = last_error();
+    }
+    or (got >= units) {
+        result = ENAMETOOLONG;
+    }
+    or {
+        val opened: isize = CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0);
+        if (opened == INVALID_HANDLE_VALUE) { result = last_error(); }
+        or                                  { @out = opened; }
+    }
+    if (heap != 0) { deallocate(path::ptr, heap); }
+    ret result;
+}
+
+# watch what a native name names against dirfd, as kind says. a file need not
+# exist, its directory must
+# ---
+# slot: receives the watch, and stays where it is until watch_drop
+# kind: WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
+# ret:  0, or a negative native code, which leaves the slot not added
+pub fun watch_add_native(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u16, kind: u32) i64 {
+    if (port == nil || slot == nil || path == nil || path[0] == 0) { ret EINVAL; }
+    if (port.event == 0)                                           { ret EBADF; }
+    var directory: i32  = -1;
+    var owned:     bool = true;
+    slot.length = 0;
+    if (kind == os_shared.WATCH_FILE) {
+        var parent:  NativeParent;
+        val located: i64 = native_parent(dirfd, path, ?parent);
+        if (located < 0) { ret located; }
+        var refused: i64 = 0;
+        if (parent.length == 0)                                                                                       { refused = EINVAL; }
+        or (parent.length > WATCH_NAME_MAX)                                                                           { refused = ENAMETOOLONG; }
+        or (parent.leaf[0] == '.'::u16 && (parent.length == 1 || (parent.length == 2 && parent.leaf[1] == '.'::u16))) { refused = EINVAL; }
+        if (refused < 0) {
+            native_parent_close(?parent);
+            ret refused;
+        }
+        var i: usize = 0;
+        for (i < parent.length) {
+            slot.name[i] = parent.leaf[i];
+            i            = i + 1;
+        }
+        slot.length = parent.length::u32;
+        directory   = parent.fd;
+        owned       = parent.owned;
+    }
+    or (kind == os_shared.WATCH_ENTRIES) {
+        val opened: i64 = open_native(dirfd, path, O_RDONLY | O_DIRECTORY, 0);
+        if (opened < 0) { ret opened; }
+        directory = opened::i32;
+    }
+    or {
+        ret EINVAL;
+    }
+    var handle: isize = INVALID_HANDLE_VALUE;
+    val again:  i64   = watch_directory(directory, ?handle);
+    if (owned)     { close(directory); }
+    if (again < 0) { ret again; }
+    slot.handle  = handle;
+    slot.kind    = kind;
+    slot.reading = false;
+    val issued: i64 = watch_issue(port, slot);
+    if (issued < 0) {
+        CloseHandle(handle);
+        slot.handle = 0;
+        ret issued;
+    }
+    slot.port = port;
+    slot.prev = nil;
+    slot.next = port.head;
+    if (port.head != nil) { port.head.prev = slot; }
+    port.head = slot;
+    ret 0;
+}
+
+# watch_add_native for a UTF-8 path, converted once
+pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64 {
+    var wide:      WIDE_PATH;
+    val converted: i64 = utf8_path(path, ?wide);
+    if (converted < 0) { ret converted; }
+    val result: i64 = watch_add_native(port, slot, dirfd, wide.data, kind);
+    wide_path_dnit(?wide);
+    ret result;
+}
+
+# end a watch, whose slot its caller may then release. notices already read
+# for it are the caller's to discard
+# ---
+# ret: 0, or EINVAL for a slot not added to port
+pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64 {
+    if (port == nil || slot == nil || slot.port != port) { ret EINVAL; }
+    if (slot.prev != nil)                                { slot.prev.next = slot.next; }
+    or                                                   { port.head = slot.next; }
+    if (slot.next != nil)                                { slot.next.prev = slot.prev; }
+    slot.next = nil;
+    slot.prev = nil;
+    slot.port = nil;
+    watch_release(port, slot);
+    ret 0;
+}
+
+# read the notices waiting, without waiting for one
+# ---
+# out:      receives the notices
+# capacity: the notices out holds, at least one
+# ret:      the notices written, 0 when none is waiting, or a negative native code
+pub fun watch_read(port: *WatchPort, out: *os_shared.WatchNotice, capacity: usize) i64 {
+    if (port == nil || out == nil || capacity == 0) { ret EINVAL; }
+    if (port.event == 0)                            { ret EBADF; }
+    # reset before the slots are looked at, so a read that ends after its slot was passed signals again
+    ResetEvent(port.event);
+    var count: usize      = 0;
+    var slot:  *WatchSlot = port.head;
+    for (slot != nil) {
+        if (slot.reading && !watch_outstanding(slot)) {
+            if (count == capacity) {
+                # more than out holds: stay signalled for the next call
+                SetEvent(port.event);
+                brk;
+            }
+            val kind: u32 = watch_take(port, slot);
+            if (kind != 0) {
+                out[count].slot = slot::ptr;
+                out[count].kind = kind;
+                count           = count + 1;
+            }
+        }
+        slot = slot.next;
+    }
+    ret count::i64;
+}
+
 # cancel one outstanding request on resource. a request already finished is 0
 # ---
 # ret: 0, or a negative native code

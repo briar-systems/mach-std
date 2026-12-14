@@ -33,6 +33,7 @@ A target that claims a group exports every member listed here. `std.system.os` f
 | `HAS_SOCKETS` | sockets | stream, datagram and local sockets, their options and address codecs |
 | `HAS_PROCESS` | process | spawn, wait, status decoding, the environment, the executable's path, signal disposition, and the open-file limit |
 | `HAS_CPU_FEATURES` | cpu | the processor's instruction-set extensions, filled into `std.system.cpu.features.Features` for run-time dispatch |
+| `HAS_WATCH` | watch | notices that a directory's names or a file changed, read without polling |
 
 ## Members
 
@@ -155,6 +156,33 @@ The environment reads in the same two forms. `environ_native()` is the one captu
 
 `cpu_dit() i64` says whether the processor and kernel provide the aarch64 data-independent-timing mode (FEAT_DIT, PSTATE.DIT): 1 when present, 0 when absent, negative when the answer cannot be read (linux before the runtime captured envp). linux reads HWCAP_DIT (bit 24) from `AT_HWCAP` with the reader `cpu_features` uses, darwin asks sysctl for `hw.optional.arm.FEAT_DIT`, and every other isa returns `UNSUPPORTED`. `std.system.dit` is the consumer: at process start it turns the mode on when the link admits a secret multiply and refuses to start when this returns anything but 1, so an implementation must not report 1 without the mode. A user-supplied implementation for a kernel may read ID_AA64PFR0_EL1.DIT directly.
 
+### watch (`HAS_WATCH`)
+
+`WATCH_CHANGED`, `WATCH_ENTRIES`, `WATCH_FILE`, `WATCH_GONE`, `WATCH_LOST`, `WatchNotice`, `WatchPort`, `WatchSlot`, `watch_add`, `watch_add_native`, `watch_attend`, `watch_close`, `watch_drop`, `watch_leave`, `watch_open`, `watch_read`, `watch_waitable`
+
+A watcher (`WatchPort`) holds any number of watches (`WatchSlot`) and reads notices for them without waiting. Both are records the caller holds at a fixed address, the watcher from `watch_open` to `watch_close` and a slot from `watch_add` to `watch_drop`, and the implementation allocates nothing for a watch. Their fields are the implementation's own. A watcher belongs to the thread that opened it. `std.filesystem.watch` is the consumer.
+
+A notice is a hint. It says a slot's subject may differ from what the caller last read of it, not what happened: notices are coalesced, one may arrive for a change that left nothing different, and none carries a name. An implementation reports no fewer changes than this page says and may report more.
+
+`watch_add(port, slot, dir, path, kind) i64` watches what `path` names against `dir`, as every path primitive of the files group resolves one, and `watch_add_native` takes the name in `std.runtime.native.Unit`. `dir` and `path` are borrowed until `watch_drop`: an implementation may resolve the path again to see what it names now. `kind` is the subject:
+- `WATCH_ENTRIES`, the names a directory holds. A notice follows a name added, removed or renamed in it. A write to a file in it is not a change of its names.
+- `WATCH_FILE`, a file by its path. A notice follows a write, a status change, its removal, its replacement by another file and its appearing where none was, so the file need not exist, though the directory that holds it must. The path is followed and not the file, so the watch outlives a writer that renames a new file over the old one. linux and darwin follow a last component that is a symbolic link: a write to the file it names is reported, and so is the link coming to name another. What is followed is looked up again only when the link's own directory or the file it led to changes, so a link that names no file does not report that file appearing, and a chain of links does not report a later link of it being pointed elsewhere. windows watches the link as its directory holds it, and a write through it is not reported.
+
+No watch covers a directory's descendants.
+
+`watch_read(port, out, capacity) i64` writes the notices waiting into `out` and returns their count, 0 when none is waiting, without waiting for one. A `WatchNotice` is `{slot: ptr, kind: u32}`:
+- `WATCH_CHANGED`: the slot's subject may have changed.
+- `WATCH_GONE`: the slot's watch ended, because the directory it watched, or the one that held its file, was removed or moved. The slot reports nothing more and is still dropped with `watch_drop`. windows reports a removed directory and not a moved one, whose watch goes on from where it went.
+- `WATCH_LOST`, with a nil slot: the host dropped notices, and every slot of the watcher may have changed.
+
+`watch_drop(port, slot) i64` ends a watch and gives the slot back to the caller. A notice `watch_read` wrote for the slot before the drop is the caller's to discard, and none is written after it.
+
+`watch_waitable(port) Waitable` is what a wait watches beside others, signalled while a notice can be read. `watch_attend(port, queue, context) i64` has an `IoQueue`'s wait return once a notice can be read, with `context` as the event's context. The queue reports the watcher once: a second `watch_attend` arms it again, and reports at once when a notice is already waiting, so a caller reads until `watch_read` returns 0 and then attends again. `watch_leave(port, queue) i64` takes it off the queue.
+
+- linux: one inotify instance. A file is watched through the directory that holds it and filtered by its name, and slots of one directory share its inotify watch. A name that is a symbolic link gets a second inotify watch, of the file it names, taken again by the borrowed path whenever the name or that file changes hands. No descriptor is kept, since the kernel reports a removed directory only once nothing holds it open. inotify takes no directory descriptor, so a relative path against a `dir` other than the working directory is reached through `/proc/self/fd`. A full inotify queue is `WATCH_LOST`.
+- darwin: one kqueue of `EVFILT_VNODE` filters. A directory's names are watched on a descriptor of the directory. A file is watched on a descriptor of its own (`O_EVTONLY`, through a symbolic link) and on one of the directory that holds it. When that directory changes, or the file leaves, the slot compares the file its name leads to with the one it watches and opens the new one. A slot holds one or two descriptors, so the open-file limit bounds the watches.
+- windows: an overlapped `ReadDirectoryChangesW` per slot on a handle of the directory, the file's directory for a file, filtered by its name under the system's ordinal case table. Every read signals one manual-reset event, the watcher's waitable. A read that does not fit its buffer is `WATCH_CHANGED`. `watch_attend` associates the event with the queue's port through a wait completion packet (windows 8 and later) and is `ENOTSUP` without one.
+
 ## linux
 
 The linux layer makes system calls directly and links no C runtime, so the kernel is its platform: std requires Linux 5.10 or later on every architecture. The floor is std's alone, checked where std makes each call: nothing at startup, in the runtime entry or in the compiler asks for a kernel version. What every program reaches (startup, the page allocator, a panic: `mmap`, `munmap`, `mremap`, `madvise`, `mprotect`, `prlimit64`, `write`, `exit_group`, and `arch_prctl` on x86_64) is far older, so a program that uses none of the features below starts on an older kernel too. Below the floor a feature's call returns `ENOSYS`, which `error_kind` reads as `UNSUPPORTED`, the same as `ENOTSUP`, and nothing falls back. The calls newer than an architecture's own port, by the release that added them:
@@ -179,7 +207,7 @@ Calls whose presence depends on the kernel's configuration or the hardware, or t
 
 `std.system.os.wasi` selects one row per preview, and `std.system.capability` holds each row's groups, so a later preview is a module beside `std.system.os.wasi.preview1` with the same exports, selected in `std.system.os.wasi`, plus its row. What every preview shares (the constants, the native codes and the pages of linear memory) sits in `std.system.os.wasi.shared`.
 
-Preview 1 is threadless, so threads, the io queue, sockets and cpu features are not claimed. std.sync.atomic is the plain access on wasm32, and a mutex never contends. Everything built on threads (`std.sync.thread`, `condition`, `semaphore`, `channel`, `cancel`, `worker_pool`, `std.log`, `std.process.exec`, `std.io.runtime`, `std.io.lifecycle`) refuses the target, and so does `std.terminal`, which has no terminal control to run on: `std.system.capability.HAS_TERMINAL` reads false, so a consumer that would ask whether a descriptor is a terminal gates on it.
+Preview 1 is threadless, so threads, the io queue, sockets and cpu features are not claimed, and it has no notice of a change to a file, so neither is watch. std.sync.atomic is the plain access on wasm32, and a mutex never contends. Everything built on threads (`std.sync.thread`, `condition`, `semaphore`, `channel`, `cancel`, `worker_pool`, `std.log`, `std.process.exec`, `std.io.runtime`, `std.io.lifecycle`) refuses the target, and so does `std.terminal`, which has no terminal control to run on: `std.system.capability.HAS_TERMINAL` reads false, so a consumer that would ask whether a descriptor is a terminal gates on it.
 
 - **Paths.** The preview has no working directory and no absolute paths. An absolute path, or a relative one against `working_dir()`, lands on the preopen that holds its longest leading part, and a preopen named `.` or `/` holds whatever no longer one does. A path under no preopen is `ENOENT`. `getcwd` answers `/`.
 - **Unsupported members.** `getpid`, the spawns, `wait`, `wait_pid`, `terminate_child`, the open-file limit, `pipe`, `lock_fd`, `set_mode`, `set_mode_at`, `protect`, `lock`, `unlock`, `advise`, `sync_file` and metadata-only `retain_identity_at` return `ENOTSUP`, and `map_file` returns nil. `publication_capabilities` returns 0. `sync_fd` on a directory the host will not sync returns `ENOTSUP` (wasmtime syncs files only), so a `replace_bytes_atomic` there ends `published` with an unsupported flush.

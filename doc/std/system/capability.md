@@ -39,6 +39,7 @@ groups:
   sockets   stream, datagram and local sockets
   process   spawn, wait, process id, environment
   cpu       the processor's instruction-set extensions, for run-time dispatch
+  watch     notices that a directory's names or a file changed, without polling
 
 each target selects one row of group bits below, so a new target, a new wasi
 preview or a new group is one row or one bit. a target that is not listed provides nothing,
@@ -64,4 +65,5 @@ Source: [`src/system/capability.mach`](../../../src/system/capability.mach)
 | `HAS_FILE_MODES` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the files group's stat reports permission bits and set_mode changes them |
 | `HAS_TERMINAL` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the target has terminal control: whether a descriptor is a terminal, raw mode and single-key polls |
 | `HAS_CPU_FEATURES` | `bool` | `(GROUPS & CPU) != 0` | std.system.os fills std.system.cpu.features.Features on this target |
+| `HAS_WATCH` | `bool` | `(GROUPS & WATCH) != 0` | std.system.os tells a watcher that a directory's names or a file changed |
 

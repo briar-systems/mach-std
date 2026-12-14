@@ -309,6 +309,17 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `io_queue_poll` | `fun` | [`std.system.os.linux.shared.io_queue_poll`](linux/shared.md#io_queue_poll) | completions is also the kernel scratch buffer |
 | `io_queue_wake` | `fun` | [`std.system.os.linux.shared.io_queue_wake`](linux/shared.md#io_queue_wake) | nil is invalid use and a closed queue is EBADF on every platform |
 | `io_queue_close` | `fun` | [`std.system.os.linux.shared.io_queue_close`](linux/shared.md#io_queue_close) | close a queue's descriptors and mark it closed |
+| `WatchPort` | `rec` | [`std.system.os.linux.shared.WatchPort`](linux/shared.md#watchport) | a watcher: one inotify instance and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
+| `WatchSlot` | `rec` | [`std.system.os.linux.shared.WatchSlot`](linux/shared.md#watchslot) | one watch, held by its caller at a fixed address from watch_add to watch_drop |
+| `watch_open` | `fun` | [`std.system.os.linux.shared.watch_open`](linux/shared.md#watch_open) | open a watcher with no watches |
+| `watch_close` | `fun` | [`std.system.os.linux.shared.watch_close`](linux/shared.md#watch_close) | close a watcher, ending every watch added to it |
+| `watch_waitable` | `fun` | [`std.system.os.linux.shared.watch_waitable`](linux/shared.md#watch_waitable) | what a wait can watch beside others: readable once a notice can be read |
+| `watch_attend` | `fun` | [`std.system.os.linux.shared.watch_attend`](linux/shared.md#watch_attend) | have queue's wait return once the watcher has a notice to read |
+| `watch_leave` | `fun` | [`std.system.os.linux.shared.watch_leave`](linux/shared.md#watch_leave) | take the watcher off a queue watch_attend put it on |
+| `watch_add` | `fun` | [`std.system.os.linux.shared.watch_add`](linux/shared.md#watch_add) | watch what path names against dirfd, as kind says |
+| `watch_add_native` | `fun` | [`std.system.os.linux.shared.watch_add`](linux/shared.md#watch_add) | watch what path names against dirfd, as kind says |
+| `watch_drop` | `fun` | [`std.system.os.linux.shared.watch_drop`](linux/shared.md#watch_drop) | end a watch, whose slot its caller may then release |
+| `watch_read` | `fun` | [`std.system.os.linux.shared.watch_read`](linux/shared.md#watch_read) | read the notices waiting, without waiting for one |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.linux.shared.sock_set_rcvtimeo`](linux/shared.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.linux.shared.DNS_HOSTS_PATH`](linux/shared.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.linux.shared.random_fill`](linux/shared.md#random_fill) | random |
