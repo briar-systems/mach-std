@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.15.0] - 2026-12-14
+
+### Added
+
+- `std.collections.sized_vector`: `SizedVector[T, S]`, a vector whose length and capacity are of the unsigned type `S` the author chooses, from `u8` to `u512`, with the same API as `Vector`. Lengths, capacities and counts are `S`, and indices stay `usize`. Capacity never passes `S`'s maximum, and growth past it is refused with `A.Error.overflow`, leaving the vector unchanged. `SizedVector[i32, u32]` is 24 bytes where `Vector[i32]` is 32. In an array of vectors, such as a graph's adjacency lists, that halves LangArena Graph::BFS's DRAM fills. `Vector` is unchanged (#1282).
+- `std.collections.vector.storage`: the growth, reallocation, shrink and self-extend helpers `Vector` and `SizedVector` share (#1282).
+- `Writer` takes two optional callbacks, `fn_lend` and `fn_commit`, with `Window`, `writer.lend` and `writer.commit`. A writer that holds a buffer lends `format` its free space, so literal runs and fields copy straight in, with one lend and one commit per call. `Memory`, `Buffered` and `sprint`'s span lend. `print` formats straight into its buffered writer. A writer without them works as before. LangArena Etc::CacheSimulation's format and writer cost per call falls from 641 to 564 instructions (#1281).
+
 ## [10.14.3] - 2026-12-13
 
 ### Changed
