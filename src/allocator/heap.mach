@@ -82,10 +82,12 @@
 # native_source is only on a target with the pages capability.
 #
 # emptied spans of either kind are retained while the recent demand or the
-# budget covers them. a retained large span serves the next request it holds,
+# budget covers them, and one retained within the last two epochs is kept in
+# any case, since a workload that repeats takes it up again. a retained large span serves the next request it holds,
 # whole while the block fills half of it, else cut to the request when the
 # source cuts, and a large block growing past its span takes in the retained
-# piece of its own grant that follows it before asking the source
+# piece of its own grant that follows it, or else moves into a retained span
+# that holds it, before asking the source
 #
 # a source that cannot release, or refuses to, keeps its spans until dnit
 #
@@ -362,6 +364,10 @@ rec Local {
 # peak:        high water mark of `mapped`
 # origins:     grants obtained, the identity the next one takes
 # clock:       spans retained, the stamp the next one takes
+# since:       `clock` when this epoch began
+# horizon:     `clock` when the epoch before began, the stamp a retained span
+#              stays below once it went unused for a whole epoch, or 0 once
+#              shed found none below it
 # taken:       per class, blocks handed out through records since given back
 # given:       per class, blocks released through records since given back
 # large_taken: blocks that owned their span, handed out
@@ -395,6 +401,8 @@ pub rec Heap {
     peak:    usize;
     origins: usize;
     clock:   usize;
+    since:   usize;
+    horizon: usize;
 
     taken: [32]usize;
     given: [32]usize;
@@ -620,13 +628,21 @@ fun shed_one(h: *Heap, head: **Span, s: *Span) bool {
 }
 
 # release retained spans while over both bounds, the one retained longest first,
-# under the lock. each list holds its latest retired span at its head
+# until one was retained within the last two epochs, under the lock. each list
+# holds its latest retired span at its head. once every retained span is that
+# recent none can go until the epoch rolls, so the horizon drops to 0, which no
+# stamp is below, and the lists are not walked again meanwhile
 fun shed(h: *Heap) {
-    if (h.src.fn_release == nil || !over(h)) { ret; }
+    if (h.src.fn_release == nil || h.horizon == 0 || !over(h)) { ret; }
     var c: *Span = tail(h.cache);
     var e: *Span = tail(h.spans);
     for ((c != nil || e != nil) && over(h)) {
-        if (e == nil || (c != nil && c.retired < e.retired)) {
+        val older: bool = e == nil || (c != nil && c.retired < e.retired);
+        if ((older && c.retired >= h.horizon) || (!older && e.retired >= h.horizon)) {
+            h.horizon = 0;
+            brk;
+        }
+        if (older) {
             val prev: *Span = c.prev;
             val size: usize = c.size;
             if (shed_one(h, ?h.cache, c)) { h.cached = h.cached - size; }
@@ -660,9 +676,11 @@ fun span_taken(h: *Heap, size: usize) {
     h.moved = h.moved + size;
     if (h.moved < h.demand || h.moved < h.prior || h.moved < h.budget) { ret; }
 
-    h.prior  = h.demand;
-    h.demand = in_use;
-    h.moved  = 0;
+    h.prior   = h.demand;
+    h.demand  = in_use;
+    h.moved   = 0;
+    h.horizon = h.since;
+    h.since   = h.clock;
     shed(h);
 }
 
@@ -1010,33 +1028,15 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
     if (size > (0 - head) - page) { ret nil; }
 
     val total: usize = align_up(head + size, page);
+    val most:  usize = large_most(total, page);
     var data:  usize = head;
 
-    var spare: usize = (total >> LARGE_SPARE_SHIFT) & ~(page - 1);
-    if (spare > ~(0::usize) - total) { spare = 0; }
-    var most: usize = total + spare;
-    if (total <= ~(0::usize) - SPAN_ALIGN) {
-        val slot: usize = align_up(total, SPAN_ALIGN);
-        if (slot > most) { most = slot; }
-    }
-
     var s: *Span = nil;
-
-    # reuse the smallest retained span that serves the block: whole while the
-    # block fills half of it, else its first bytes cut off when the source cuts
     if (want < SPAN_ALIGN) {
-        val at:   usize = align_up(most, SPAN_ALIGN);
-        val cuts: bool  = h.src.cuts && at >= most && at <= ~(0::usize) - SPAN_ALIGN;
-        var c:    *Span = h.cache;
-        for (c != nil) {
-            val whole: bool = c.size >= total && total * 2 >= c.size;
-            val piece: bool = cuts && c.size >= at + SPAN_ALIGN;
-            if ((whole || piece) && (s == nil || c.size < s.size)) { s = c; }
-            c = c.next;
-        }
+        s = retained(h, total, most);
         if (s != nil) {
             uncache(h, s);
-            if (total * 2 < s.size) { cut(h, s, at); }
+            if (total * 2 < s.size) { cut(h, s, align_up(most, SPAN_ALIGN)); }
         }
     }
 
@@ -1075,7 +1075,40 @@ fun take_large(h: *Heap, size: usize, align: usize, zeroed: *bool) ptr {
     ret (s::usize + data)::ptr;
 }
 
-# grow large span s's block to `size` bytes without a copy, under the lock, or nil
+# the most bytes a span of `total` bytes holding one block asks for: an eighth
+# more, or `total` rounded to SPAN_ALIGN when that is more
+fun large_most(total: usize, page: usize) usize {
+    var spare: usize = (total >> LARGE_SPARE_SHIFT) & ~(page - 1);
+    if (spare > ~(0::usize) - total) { spare = 0; }
+    var most: usize = total + spare;
+    if (total <= ~(0::usize) - SPAN_ALIGN) {
+        val slot: usize = align_up(total, SPAN_ALIGN);
+        if (slot > most) { most = slot; }
+    }
+    ret most;
+}
+
+# the smallest retained span that serves a block of a span of `total` to `most`
+# bytes: whole while the block fills half of it, else its first bytes cut off
+# when the source cuts, or nil. under the lock
+fun retained(h: *Heap, total: usize, most: usize) *Span {
+    val at:   usize = align_up(most, SPAN_ALIGN);
+    val cuts: bool  = h.src.cuts && at >= most && at <= ~(0::usize) - SPAN_ALIGN;
+    var s:    *Span = nil;
+    var c:    *Span = h.cache;
+    for (c != nil) {
+        val whole: bool = c.size >= total && total * 2 >= c.size;
+        val piece: bool = cuts && c.size >= at + SPAN_ALIGN;
+        if ((whole || piece) && (s == nil || c.size < s.size)) { s = c; }
+        c = c.next;
+    }
+    ret s;
+}
+
+# grow large span s's block to `size` bytes without a copy, under the lock, or
+# nil, when neither the retained piece that follows it nor the source can, or a
+# retained span holds the block, which a move into it costs a copy of pages
+# already in use where the source would map fresh ones
 fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
     val page: usize = granule();
     if (size > (0 - s.data) - page) { ret nil; }
@@ -1087,7 +1120,8 @@ fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
     var g:   *Span = s;
     if (total > g.grant) { absorb(h, g, total, total + spare); }
     if (total > g.grant) {
-        if (h.src.fn_grow == nil) { ret nil; }
+        if (h.src.fn_grow == nil)                               { ret nil; }
+        if (retained(h, total, large_most(total, page)) != nil) { ret nil; }
 
         # the source may move the span, so its neighbours drop it first
         list_remove(?h.large, s);
@@ -1523,12 +1557,13 @@ fun resize(h: *Heap, l: *Local, p: ptr, old_size: usize, new_size: usize, align:
         if (grown != nil) { ret opt[ptr].some{(grown::usize + grown.data)::ptr}; }
     }
 
-    # in place while the request still fits and either keeps its class or
+    # in place while the request still fits and grows, keeps its class or
     # still uses half the block, so a caller that walks a size up and down
-    # does not copy on every step
+    # does not copy on every step, and a block that grows into its room is
+    # never moved to a smaller one
     if (new_size <= room) {
         val keeps: bool = class != CLASS_LARGE && want == class;
-        if (keeps || new_size * 2 > room) { ret opt[ptr].some{p}; }
+        if (keeps || new_size >= old_size || new_size * 2 > room) { ret opt[ptr].some{p}; }
     }
 
     val fresh: ptr = take(h, l, want, new_size, align, ?zeroed);
@@ -1744,6 +1779,8 @@ pub fun init(h: *Heap, src: *Source, budget: usize) err[A.Error] {
     h.peak        = 0;
     h.origins     = 0;
     h.clock       = 0;
+    h.since       = 0;
+    h.horizon     = 0;
     h.large_taken = 0;
     h.large_given = 0;
     h.large_live  = 0;
@@ -1881,9 +1918,11 @@ pub fun trim(h: *Heap) {
     if (h == nil) { ret; }
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
-    h.demand = h.mapped - h.held;
-    h.prior  = 0;
-    h.moved  = 0;
+    h.demand  = h.mapped - h.held;
+    h.prior   = 0;
+    h.moved   = 0;
+    h.horizon = h.clock;
+    h.since   = h.clock;
     shed(h);
 }
 
@@ -3575,6 +3614,66 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         trim(?h);
         if (mapped_bytes(?h) > SPAN_SIZE * 2) { ret 16; }
         if (!check(?h))                       { ret 17; }
+        ret 0;
+    }
+
+    # one cycle of a block grown in steps between other large blocks, all freed
+    # at its end, false on a refusal
+    #[testing]
+    fun grow_between(a: *A.Allocator) bool {
+        var others: [16]ptr;
+        var size:   usize             = 65536;
+        val first:  res[ptr, A.Error] = A.allocate_raw(a, size, 16);
+        if (sel first.err) { ret false; }
+        var p: ptr   = first.ok;
+        var i: usize = 0;
+        for (i < 16) {
+            val other: res[ptr, A.Error] = A.allocate_raw(a, SPAN_SIZE - 64, 16);
+            if (sel other.err) { ret false; }
+            others[i] = other.ok;
+            if (size < 1048576 && i % 4 == 3) {
+                val grown: res[ptr, A.Error] = A.reallocate_raw(a, p, size, size * 2, 16);
+                if (sel grown.err) { ret false; }
+                p    = grown.ok;
+                size = size * 2;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        for (i < 16) {
+            val gone: err[A.Error] = A.deallocate_raw(a, others[i], SPAN_SIZE - 64, 16);
+            if (sel gone.err) { ret false; }
+            i = i + 1;
+        }
+        val gone: err[A.Error] = A.deallocate_raw(a, p, size, 16);
+        ret !sel gone.err;
+    }
+
+    # a block grown every cycle between other large blocks moves into the spans
+    # the last cycle retained, so a cycle maps nothing once the first ones have
+    test heap__a_block_grown_every_cycle_reuses_the_retained_spans {
+        var src: Source;
+        native_source(?src);
+        var h:             Heap;
+        val err_heap_made: err[A.Error] = init(?h, ?src, 0);
+        if (sel err_heap_made.err) { ret 1; }
+        fin { dnit(?h); }
+
+        var a:                  A.Allocator;
+        val err_allocator_made: err[A.Error] = allocator(?a, ?h);
+        if (sel err_allocator_made.err) { ret 2; }
+
+        # the second cycle settles which retained span the block starts in
+        if (!grow_between(?a)) { ret 3; }
+        if (!grow_between(?a)) { ret 3; }
+        val peak:  usize = peak_mapped_bytes(?h);
+        var cycle: usize = 0;
+        for (cycle < 8) {
+            if (!grow_between(?a)) { ret 4; }
+            cycle = cycle + 1;
+        }
+        if (peak_mapped_bytes(?h) != peak) { ret 5; }
+        if (!check(?h))                    { ret 6; }
         ret 0;
     }
 
