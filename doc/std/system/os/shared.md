@@ -164,6 +164,7 @@ native wait queue state owned by the portable completion runtime
 
 | Field | Type | |
 | :--- | :--- | :--- |
+| `handle` | `usize` | the epoll or kqueue descriptor, or the completion port, which is also a Waitable ready while the queue holds anything its wait would take |
 | `wake_pending` | `usize` | 1 from the first wake request until a poll harvests the posted wake, so later requests in that window post nothing  wake_pending is a word because a signal handler can wake the queue, and word atomics take no lock on any target |
 
 ### ThreadBlock

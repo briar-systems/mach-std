@@ -18,7 +18,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | Functions | |
 | :--- | :--- |
 | [`watch_resize`](#watch_resize) | deliver RESIZE when the terminal is resized, from now until close |
-| [`waitable`](#waitable) | what a wait can watch beside its own objects to end when an event is pending: on posix the source's wait queue, readable once an event wakes it, which `wait(source, 0)` harvests; on windows an event signalled for each event and reset by the wait it ends |
+| [`waitable`](#waitable) | what a wait can watch beside its own objects to end when an event is pending: the source's wait queue, ready while it holds anything to take, an event's wake or anything else watched on it, which `wait(source, 0)` takes |
 | [`make`](#make) | claim the process's event source with its own wait queue |
 | [`make_runtime`](#make_runtime) | the source must close before the runtime whose queue it borrows |
 | [`capabilities`](#capabilities-1) | which kinds of event this target delivers |
@@ -132,9 +132,9 @@ once asked, since a caller that ends on any event would otherwise end on a resiz
 pub fun waitable(source: *Source) res[std.system.os.Waitable, std.io.error.Error]
 ```
 
-what a wait can watch beside its own objects to end when an event is pending: on posix the
-source's wait queue, readable once an event wakes it, which `wait(source, 0)` harvests; on
-windows an event signalled for each event and reset by the wait it ends
+what a wait can watch beside its own objects to end when an event is pending: the source's
+wait queue, ready while it holds anything to take, an event's wake or anything else watched
+on it, which `wait(source, 0)` takes
 
 | Parameter | |
 | :--- | :--- |
