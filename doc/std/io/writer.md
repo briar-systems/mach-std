@@ -171,10 +171,11 @@ the lending contract:
   exactly as if fn_write had been handed them and returned ok{n}, including
   in any provisional count the writer keeps. it cannot fail. bytes in the
   window past n are not part of the stream.
-- a window is valid only until the next call of any kind on the writer or
-  its context: fn_write, lend, commit, or the owner's flush, reset or
-  release. a caller commits what it wrote before it calls fn_write, and
-  lends again after, since a write may flush, grow or move the storage.
+- commit(n) consumes the window's first n bytes, and the rest of it stays
+  valid for later commits. any other call on the writer or its context
+  (fn_write, lend, or the owner's flush, reset or release) ends the window.
+  a caller commits what it wrote before it calls fn_write, and lends again
+  after, since a write may flush, grow or move the storage.
 - a piece that does not fit the window goes through fn_write, which applies
   the writer's own rules for it. lending is a shortcut for bytes the writer
   would take silently, never a second way to fail.
