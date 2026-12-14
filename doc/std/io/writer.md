@@ -24,6 +24,9 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 | [`WriteFailure`](#writefailure) | `rec` | a native failure and the bytes persisted before it |
 | [`WriteError`](#writeerror) | `tag` | every way a write can fail |
 | [`WriteFun`](#writefun) | `def` | write callback type |
+| [`Window`](#window) | `rec` | free space a writer lends: the next bytes of its stream go at buf[0, len) |
+| [`LendFun`](#lendfun) | `def` | lend callback type |
+| [`CommitFun`](#commitfun) | `def` | commit callback type |
 | [`Writer`](#writer) | `rec` | generic write interface |
 | [`Buffered`](#buffered) | `rec` | a writer that stages bytes in a caller-provided buffer |
 | [`Memory`](#memory) | `rec` | a writer into memory |
@@ -35,6 +38,8 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 | [`classify`](#classify) | a stall reported as a native error is the would_block case, which write() applies to every sink's failure and a caller that writes past a Writer applies to its own |
 | [`advance`](#advance) | add the bytes persisted by earlier calls to the error's prefix |
 | [`write`](#write) | write up to len bytes from buf |
+| [`lend`](#lend) | the free space w lends, empty for a writer without a buffer |
+| [`commit`](#commit) | make the first n bytes of the window lend returned written |
 | [`write_all`](#write_all) | write exactly len bytes from buf |
 | [`write_str`](#write_str) | write a null-terminated string |
 | [`reprefix`](#reprefix) | the same failure with its persisted prefix replaced |
@@ -94,21 +99,96 @@ write callback type
 | `len` |  | number of bytes to write, never zero |
 | `ret` |  | bytes accepted (zero when the sink stalls) or the failure |
 
+### Window
+
+```mach
+pub rec Window {
+    buf: *u8;
+    len: usize;
+}
+```
+
+free space a writer lends: the next bytes of its stream go at buf[0, len)
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `buf` | `*u8` | start of the free space, nil when len is zero |
+| `len` | `usize` | bytes free, contiguous from buf |
+
+### LendFun
+
+```mach
+pub def LendFun: fun(ptr) Window
+```
+
+lend callback type
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `ptr` |  | opaque context passed to the callback |
+| `ret` |  | the free space after the bytes written so far, possibly empty |
+
+### CommitFun
+
+```mach
+pub def CommitFun: fun(ptr, usize)
+```
+
+commit callback type
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `ptr` |  | opaque context passed to the callback |
+| `n` |  | bytes written at the front of the last lent window, at most its len |
+
 ### Writer
 
 ```mach
 pub rec Writer {
-    ctx:      ptr;
-    fn_write: WriteFun;
+    ctx:       ptr;
+    fn_write:  WriteFun;
+    fn_lend:   LendFun;
+    fn_commit: CommitFun;
 }
 ```
 
 generic write interface
 
+fn_write is the whole interface: every writer has it, and every outcome
+(acceptance, growth, flushing to an inner writer, stalls, failure) comes
+from it. a writer that holds a buffer may also lend it, so a caller that
+produces bytes a few at a time copies them straight into the buffer rather
+than calling fn_write per piece. fn_lend and fn_commit are set together or
+left nil, and nil means the writer lends nothing; a literal or a zeroed
+Writer that omits them is a writer without a buffer.
+
+the lending contract:
+- lend reports the contiguous free space where the next bytes of the stream
+  go. it has no effect and cannot fail: it never flushes, grows or writes.
+  when the writer cannot take bytes without doing one of those (full,
+  failed, at a limit, no storage) the window is empty.
+- commit(n) after a lend makes the first n bytes of that window written,
+  exactly as if fn_write had been handed them and returned ok{n}, including
+  in any provisional count the writer keeps. it cannot fail. bytes in the
+  window past n are not part of the stream.
+- commit(n) consumes the window's first n bytes, and the rest of it stays
+  valid for later commits. any other call on the writer or its context
+  (fn_write, lend, or the owner's flush, reset or release) ends the window.
+  a caller commits what it wrote before it calls fn_write, and lends again
+  after, since a write may flush, grow or move the storage.
+- a piece that does not fit the window goes through fn_write, which applies
+  the writer's own rules for it. lending is a shortcut for bytes the writer
+  would take silently, never a second way to fail.
+- all state lives behind ctx. a copy of a Writer, or one rebuilt from ctx
+  and fn_write alone, is the same writer, only without the shortcut.
+- a writer in front of another lends its own storage, never the inner's.
+
 | Field | Type | |
 | :--- | :--- | :--- |
-| `ctx` | `ptr` | opaque context passed to the write callback |
+| `ctx` | `ptr` | opaque context passed to every callback |
 | `fn_write` | `WriteFun` | write callback (ctx, buf, len) -> res[usize, WriteError] |
+| `fn_lend` | `LendFun` | lend callback, or nil when the writer holds no buffer |
+| `fn_commit` | `CommitFun` | commit callback, set exactly when fn_lend is |
 
 ### Buffered
 
@@ -243,6 +323,34 @@ write up to len bytes from buf
 | `buf` | buffer to write from |
 | `len` | maximum number of bytes to write |
 | **returns** | bytes accepted, or stalled, would_block or the native failure; ok{0} only for a zero-length request |
+
+### lend
+
+```mach
+#[inline("always")]
+pub fun lend(w: *Writer) Window
+```
+
+the free space w lends, empty for a writer without a buffer
+
+| Parameter | |
+| :--- | :--- |
+| `w` | writer to borrow from |
+| **returns** | a window valid until the next call on w, per the lending contract |
+
+### commit
+
+```mach
+#[inline("always")]
+pub fun commit(w: *Writer, n: usize)
+```
+
+make the first n bytes of the window lend returned written
+
+| Parameter | |
+| :--- | :--- |
+| `w` | writer the window came from |
+| `n` | bytes written at the front of the window, at most its len |
 
 ### write_all
 
