@@ -60,6 +60,7 @@ Source: [`src/system/panic.mach`](../../../src/system/panic.mach)
 ### panic_sink
 
 ```mach
+#[cold]
 #[noreturn]
 pub fun panic_sink(msg: *u8, len: usize)
 ```
@@ -97,6 +98,7 @@ returns either way. installing nil restores the default, which only parks.
 ### panic
 
 ```mach
+#[cold]
 #[noreturn]
 pub fun panic(msg: *u8)
 ```

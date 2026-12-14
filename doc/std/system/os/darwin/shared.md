@@ -464,6 +464,7 @@ trap this replaces ran none. `_exit` is declared `noreturn`, so nothing follows 
 ### abort
 
 ```mach
+#[cold]
 #[noreturn]
 pub fun abort()
 ```

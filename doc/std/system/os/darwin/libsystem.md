@@ -512,6 +512,7 @@ close a directory stream and the descriptor it owns
 ### fail_errno
 
 ```mach
+#[cold]
 pub fun fail_errno() i64
 ```
 

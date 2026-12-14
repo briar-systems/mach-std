@@ -1692,6 +1692,7 @@ exit would only end the calling thread, leaving the process alive.
 ### abort
 
 ```mach
+#[cold]
 #[noreturn]
 pub fun abort()
 ```
