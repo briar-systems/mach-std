@@ -2,7 +2,7 @@
 
 # std.collections.map
 
-generic hash map, open addressing with linear probing over control bytes
+generic hash map, open addressing over groups of eight control bytes
 
 THE KEY CONTRACT. `Map[K, V]` hashes and compares its keys by the key type's
 natural equality and hash, `std.collections.natural.eq[K]` and `hash[K]`,
@@ -27,19 +27,27 @@ than `Map`'s mixer, so reach for it where the keys are not the program's own.
 whether `Map` itself should be keyed is an open question, not settled here.
 
 THE LAYOUT. three buffers of `cap` slots: keys, values, and one control
-byte per slot. a control byte is `EMPTY`, `DELETED` (a tombstone), or the
-low seven bits of the key's hash with the high bit clear, which marks the
-slot full. a probe compares control bytes first, so a mismatch is rejected
-without touching the key buffer, and a miss on a full table walks one byte
-per slot. this is the groundwork for matching a group of control bytes at
-once with a vector compare; the byte layout is what that needs and it costs
-nothing to adopt now. a pointer key (a `str`) also keeps its full hash in the
-control buffer, after the control bytes, so a control-byte match compares
-hashes before it walks the key, and a growth moves keys without rehashing.
+byte per slot. a control byte is `EMPTY` (0xFF), `DELETED` (0x80, a
+tombstone), or the top seven bits of the key's hash with the high bit clear,
+which marks the slot full. the slots fall in aligned groups of eight, whose
+control bytes a probe reads as one word and matches against the hash's seven
+bits with word arithmetic, so a group's mismatches are rejected together
+without touching the key buffer. the probe starts at the group the hash's low
+bits choose and steps by a stride that grows a group each step, which visits
+every group, and ends at a group with an empty slot. a pointer key (a `str`)
+also keeps its full hash in the control buffer, after the control bytes, so
+a growth moves keys without rehashing them.
 
-capacity is always a power of two, so the slot for a hash and every probe
-step is a mask rather than a divide. the invariant is asserted where the
-capacity is set.
+the hash a stored function returns is multiplied by an odd constant first,
+so one whose high bits are all zero still fills the control byte.
+
+capacity is always a power of two of at least two groups, so the group for a
+hash and every probe step is a mask rather than a divide. the invariant is
+asserted where the capacity is set. full and deleted slots stay at most seven
+eighths of the capacity, so every probe meets an empty slot. a removed slot
+whose group still has an empty slot becomes empty again, since no probe has
+passed through that group, and only a removal from a full group leaves a
+tombstone.
 
 one core serves the three records: each carries a zero-size `policy` field,
 the public entry point hands its value to the core, and the core is
