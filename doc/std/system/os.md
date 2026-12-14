@@ -71,6 +71,8 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`spawn_redirected_native`](#spawn_redirected_native) | spawn_redirected from an executable, arguments and environment in native units |
 | [`spawn_redirected_in_native`](#spawn_redirected_in_native) | spawn_redirected_in from an executable, arguments, environment and directory in native units |
 | [`pipe`](#pipe) | a unidirectional pipe |
+| [`watch_add`](#watch_add) | watch what a UTF-8 path names against dir, as kind says |
+| [`watch_add_native`](#watch_add_native) | watch_add for a name in the host's native units, which reach the kernel unchanged |
 | [`realtime`](#realtime) | read the wall-clock time |
 | [`monotonic`](#monotonic) | read the monotonic clock |
 | [`error_message`](#error_message) | the native text for a code, "not an error" for one that is not negative |
@@ -691,6 +693,43 @@ a unidirectional pipe
 | `write_end` | the writing handle, written only on success |
 | **returns** | 0, or a negative native code |
 
+### watch_add
+
+Only where `capability.HAS_WATCH`.
+
+```mach
+pub fun watch_add(port: *impl.WatchPort, slot: *impl.WatchSlot, dir: usize, path: *u8, kind: u32) i64
+```
+
+watch what a UTF-8 path names against dir, as kind says
+
+WATCH_ENTRIES watches the names a directory holds: a notice follows a
+name added, removed or renamed in it, and none a write to a file in it.
+WATCH_FILE watches a file by its path: a notice follows a write, a status
+change, its removal, its replacement by another file and its appearing
+where none was, so the file need not exist, though its directory must.
+the last component is watched as its directory holds it, so a symbolic
+link there is watched as the link
+
+| Parameter | |
+| :--- | :--- |
+| `port` | the open watcher |
+| `slot` | receives the watch, and stays where it is until watch_drop |
+| `dir` | a directory handle, or working_dir() |
+| `kind` | WATCH_ENTRIES or WATCH_FILE |
+| **returns** | 0, or a negative native code, which leaves the slot not added |
+
+### watch_add_native
+
+Only where `capability.HAS_WATCH`.
+
+```mach
+pub fun watch_add_native(port: *impl.WatchPort, slot: *impl.WatchSlot, dir: usize, name: *Unit, kind: u32) i64
+```
+
+watch_add for a name in the host's native units, which reach the kernel
+unchanged
+
 ### realtime
 
 ```mach
@@ -875,6 +914,21 @@ it, otherwise the name of its kind
 | `io_queue_wait` |  | [`std.system.os.linux.shared.io_queue_wait`](os/linux/shared.md#io_queue_wait), [`std.system.os.darwin.shared.io_queue_wait`](os/darwin/shared.md#io_queue_wait), [`std.system.os.windows.shared.io_queue_wait`](os/windows/shared.md#io_queue_wait) or [`std.system.os.wasi.io_queue_wait`](os/wasi.md) | completion wait queue |
 | `io_queue_wake` |  | [`std.system.os.linux.shared.io_queue_wake`](os/linux/shared.md#io_queue_wake), [`std.system.os.darwin.shared.io_queue_wake`](os/darwin/shared.md#io_queue_wake), [`std.system.os.windows.shared.io_queue_wake`](os/windows/shared.md#io_queue_wake) or [`std.system.os.wasi.io_queue_wake`](os/wasi.md) | completion wait queue |
 | `io_queue_close` |  | [`std.system.os.linux.shared.io_queue_close`](os/linux/shared.md#io_queue_close), [`std.system.os.darwin.shared.io_queue_close`](os/darwin/shared.md#io_queue_close), [`std.system.os.windows.shared.io_queue_close`](os/windows/shared.md#io_queue_close) or [`std.system.os.wasi.io_queue_close`](os/wasi.md) | completion wait queue |
+| `WatchPort` |  | [`std.system.os.linux.shared.WatchPort`](os/linux/shared.md#watchport), [`std.system.os.darwin.shared.WatchPort`](os/darwin/shared.md#watchport), [`std.system.os.windows.shared.WatchPort`](os/windows/shared.md#watchport) or [`std.system.os.wasi.WatchPort`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `WatchSlot` |  | [`std.system.os.linux.shared.WatchSlot`](os/linux/shared.md#watchslot), [`std.system.os.darwin.shared.WatchSlot`](os/darwin/shared.md#watchslot), [`std.system.os.windows.shared.WatchSlot`](os/windows/shared.md#watchslot) or [`std.system.os.wasi.WatchSlot`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `WatchNotice` | `rec` | [`std.system.os.shared.WatchNotice`](os/shared.md#watchnotice) | watching: notices that a directory's names or a file changed, read without polling |
+| `WATCH_ENTRIES` | `val` | [`std.system.os.shared.WATCH_ENTRIES`](os/shared.md#constants) | watching: notices that a directory's names or a file changed, read without polling |
+| `WATCH_FILE` | `val` | [`std.system.os.shared.WATCH_FILE`](os/shared.md#constants) | watching: notices that a directory's names or a file changed, read without polling |
+| `WATCH_CHANGED` | `val` | [`std.system.os.shared.WATCH_CHANGED`](os/shared.md#constants) | watching: notices that a directory's names or a file changed, read without polling |
+| `WATCH_GONE` | `val` | [`std.system.os.shared.WATCH_GONE`](os/shared.md#constants) | watching: notices that a directory's names or a file changed, read without polling |
+| `WATCH_LOST` | `val` | [`std.system.os.shared.WATCH_LOST`](os/shared.md#constants) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_open` |  | [`std.system.os.linux.shared.watch_open`](os/linux/shared.md#watch_open), [`std.system.os.darwin.shared.watch_open`](os/darwin/shared.md#watch_open), [`std.system.os.windows.shared.watch_open`](os/windows/shared.md#watch_open) or [`std.system.os.wasi.watch_open`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_close` |  | [`std.system.os.linux.shared.watch_close`](os/linux/shared.md#watch_close), [`std.system.os.darwin.shared.watch_close`](os/darwin/shared.md#watch_close), [`std.system.os.windows.shared.watch_close`](os/windows/shared.md#watch_close) or [`std.system.os.wasi.watch_close`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_waitable` |  | [`std.system.os.linux.shared.watch_waitable`](os/linux/shared.md#watch_waitable), [`std.system.os.darwin.shared.watch_waitable`](os/darwin/shared.md#watch_waitable), [`std.system.os.windows.shared.watch_waitable`](os/windows/shared.md#watch_waitable) or [`std.system.os.wasi.watch_waitable`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_attend` |  | [`std.system.os.linux.shared.watch_attend`](os/linux/shared.md#watch_attend), [`std.system.os.darwin.shared.watch_attend`](os/darwin/shared.md#watch_attend), [`std.system.os.windows.shared.watch_attend`](os/windows/shared.md#watch_attend) or [`std.system.os.wasi.watch_attend`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_leave` |  | [`std.system.os.linux.shared.watch_leave`](os/linux/shared.md#watch_leave), [`std.system.os.darwin.shared.watch_leave`](os/darwin/shared.md#watch_leave), [`std.system.os.windows.shared.watch_leave`](os/windows/shared.md#watch_leave) or [`std.system.os.wasi.watch_leave`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_drop` |  | [`std.system.os.linux.shared.watch_drop`](os/linux/shared.md#watch_drop), [`std.system.os.darwin.shared.watch_drop`](os/darwin/shared.md#watch_drop), [`std.system.os.windows.shared.watch_drop`](os/windows/shared.md#watch_drop) or [`std.system.os.wasi.watch_drop`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
+| `watch_read` |  | [`std.system.os.linux.shared.watch_read`](os/linux/shared.md#watch_read), [`std.system.os.darwin.shared.watch_read`](os/darwin/shared.md#watch_read), [`std.system.os.windows.shared.watch_read`](os/windows/shared.md#watch_read) or [`std.system.os.wasi.watch_read`](os/wasi.md) | watching: notices that a directory's names or a file changed, read without polling |
 | `AF_INET` |  | [`std.system.os.linux.shared.AF_INET`](os/linux/shared.md#constants), [`std.system.os.darwin.shared.AF_INET`](os/darwin/shared.md#constants), [`std.system.os.windows.shared.AF_INET`](os/windows/shared.md#constants) or [`std.system.os.wasi.AF_INET`](os/wasi.md) | sockets |
 | `AF_INET6` |  | [`std.system.os.linux.shared.AF_INET6`](os/linux/shared.md#constants), [`std.system.os.darwin.shared.AF_INET6`](os/darwin/shared.md#constants), [`std.system.os.windows.shared.AF_INET6`](os/windows/shared.md#constants) or [`std.system.os.wasi.AF_INET6`](os/wasi.md) | sockets |
 | `SOCK_STREAM` |  | [`std.system.os.linux.shared.SOCK_STREAM`](os/linux/shared.md#constants), [`std.system.os.darwin.shared.SOCK_STREAM`](os/darwin/shared.md#constants), [`std.system.os.windows.shared.SOCK_STREAM`](os/windows/shared.md#constants) or [`std.system.os.wasi.SOCK_STREAM`](os/wasi.md) | sockets |

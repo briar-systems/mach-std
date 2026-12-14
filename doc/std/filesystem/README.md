@@ -29,6 +29,7 @@ The directory's root module is [`std.filesystem`](../filesystem.md).
 | [`native`](native.md) | filesystem helpers built on the os contract's stat, unlink and environment |
 | [`removal`](removal.md) | descriptor-relative recursive removal shared by namespace and transaction callers |
 | [`transaction`](transaction.md) | cooperative filesystem publication with explicit session ownership |
+| [`watch`](watch.md) | notices that a directory's names or a file changed, without polling |
 
 | Directory | |
 | :--- | :--- |

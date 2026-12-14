@@ -284,6 +284,17 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `io_queue_poll` | `fun` | [`std.system.os.darwin.shared.io_queue_poll`](darwin/shared.md#io_queue_poll) | collect ready completions, waiting up to timeout_ms |
 | `io_queue_wake` | `fun` | [`std.system.os.darwin.shared.io_queue_wake`](darwin/shared.md#io_queue_wake) | wake a thread waiting on queue |
 | `io_queue_close` | `fun` | [`std.system.os.darwin.shared.io_queue_close`](darwin/shared.md#io_queue_close) | close the kqueue behind queue, where closing a closed queue returns 0 |
+| `WatchPort` | `rec` | [`std.system.os.darwin.shared.WatchPort`](darwin/shared.md#watchport) | a watcher: a kqueue of its own and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
+| `WatchSlot` | `rec` | [`std.system.os.darwin.shared.WatchSlot`](darwin/shared.md#watchslot) | one watch, held by its caller at a fixed address from watch_add to watch_drop |
+| `watch_open` | `fun` | [`std.system.os.darwin.shared.watch_open`](darwin/shared.md#watch_open) | open a watcher with no watches |
+| `watch_close` | `fun` | [`std.system.os.darwin.shared.watch_close`](darwin/shared.md#watch_close) | close a watcher, ending every watch added to it |
+| `watch_waitable` | `fun` | [`std.system.os.darwin.shared.watch_waitable`](darwin/shared.md#watch_waitable) | what a wait can watch beside others: readable once a notice can be read |
+| `watch_attend` | `fun` | [`std.system.os.darwin.shared.watch_attend`](darwin/shared.md#watch_attend) | have queue's wait return once the watcher has a notice to read |
+| `watch_leave` | `fun` | [`std.system.os.darwin.shared.watch_leave`](darwin/shared.md#watch_leave) | take the watcher off a queue watch_attend put it on |
+| `watch_add` | `fun` | [`std.system.os.darwin.shared.watch_add`](darwin/shared.md#watch_add) | watch what path names against dirfd, as kind says |
+| `watch_drop` | `fun` | [`std.system.os.darwin.shared.watch_drop`](darwin/shared.md#watch_drop) | end a watch, whose slot its caller may then release |
+| `watch_read` | `fun` | [`std.system.os.darwin.shared.watch_read`](darwin/shared.md#watch_read) | read the notices waiting, without waiting for one |
+| `watch_add_native` | `fun` | [`std.system.os.darwin.shared.watch_add`](darwin/shared.md#watch_add) | watch what path names against dirfd, as kind says |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.darwin.shared.sock_set_rcvtimeo`](darwin/shared.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.darwin.shared.DNS_HOSTS_PATH`](darwin/shared.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.darwin.shared.random_fill`](darwin/shared.md#random_fill) | random |

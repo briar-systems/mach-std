@@ -297,6 +297,17 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `io_queue_wait` | `fun` | [`std.system.os.windows.shared.io_queue_wait`](windows/shared.md#io_queue_wait) | take one completion and discard it |
 | `io_queue_wake` | `fun` | [`std.system.os.windows.shared.io_queue_wake`](windows/shared.md#io_queue_wake) | nil is invalid use and a closed queue is EBADF on every platform |
 | `io_queue_close` | `fun` | [`std.system.os.windows.shared.io_queue_close`](windows/shared.md#io_queue_close) | close a queue's port |
+| `WatchPort` | `rec` | [`std.system.os.windows.shared.WatchPort`](windows/shared.md#watchport) | a watcher: an event every finished read signals and the slots reading, held by its caller at a fixed address from watch_open to watch_close |
+| `WatchSlot` | `rec` | [`std.system.os.windows.shared.WatchSlot`](windows/shared.md#watchslot) | one watch, held by its caller at a fixed address from watch_add to watch_drop |
+| `watch_open` | `fun` | [`std.system.os.windows.shared.watch_open`](windows/shared.md#watch_open) | open a watcher with no watches |
+| `watch_close` | `fun` | [`std.system.os.windows.shared.watch_close`](windows/shared.md#watch_close) | close a watcher, ending every watch added to it and leaving the queue it attends |
+| `watch_waitable` | `fun` | [`std.system.os.windows.shared.watch_waitable`](windows/shared.md#watch_waitable) | what a wait can watch beside others: signalled once a notice can be read |
+| `watch_attend` | `fun` | [`std.system.os.windows.shared.watch_attend`](windows/shared.md#watch_attend) | have queue's wait return once the watcher has a notice to read: a wait completion packet (windows 8 and later) makes the watcher's event a completion on the queue's port |
+| `watch_leave` | `fun` | [`std.system.os.windows.shared.watch_leave`](windows/shared.md#watch_leave) | take the watcher off a queue watch_attend put it on |
+| `watch_add` | `fun` | [`std.system.os.windows.shared.watch_add`](windows/shared.md#watch_add) | watch_add_native for a UTF-8 path, converted once |
+| `watch_drop` | `fun` | [`std.system.os.windows.shared.watch_drop`](windows/shared.md#watch_drop) | end a watch, whose slot its caller may then release |
+| `watch_read` | `fun` | [`std.system.os.windows.shared.watch_read`](windows/shared.md#watch_read) | read the notices waiting, without waiting for one |
+| `watch_add_native` | `fun` | [`std.system.os.windows.shared.watch_add_native`](windows/shared.md#watch_add_native) | watch what a native name names against dirfd, as kind says |
 | `io_queue_cancel` | `fun` | [`std.system.os.windows.shared.io_queue_cancel`](windows/shared.md#io_queue_cancel) | cancel one outstanding request on resource |
 | `sock_async_accept` | `fun` | [`std.system.os.windows.shared.sock_async_accept`](windows/shared.md#sock_async_accept) | start an overlapped AcceptEx on listener into accepted |
 | `sock_async_connect` | `fun` | [`std.system.os.windows.shared.sock_async_connect`](windows/shared.md#sock_async_connect) | start an overlapped ConnectEx to address on a bound socket |

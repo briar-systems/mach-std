@@ -19,6 +19,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`DirectoryCursor`](#directorycursor) | `rec` | an open enumeration of one directory descriptor's entries |
 | [`TlsLayout`](#tlslayout) | `rec` | where an architecture's psABI puts the thread-local block against the thread pointer, as the linker lays out local-exec offsets |
 | [`IoCompletion`](#iocompletion) | `rec` | context is opaque to the OS and zero is reserved for the runtime wake source source: the id of the source that registered the context, 0 for a wake |
+| [`WatchSlot`](#watchslot) | `rec` | one watch, held by its caller at a fixed address from watch_add to watch_drop |
+| [`WatchPort`](#watchport) | `rec` | a watcher: one inotify instance and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
 
 | Functions | |
 | :--- | :--- |
@@ -159,6 +161,14 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`io_queue_wait`](#io_queue_wait) | wait for one completion and discard it |
 | [`io_queue_wake`](#io_queue_wake) | nil is invalid use and a closed queue is EBADF on every platform |
 | [`io_queue_close`](#io_queue_close) | close a queue's descriptors and mark it closed |
+| [`watch_open`](#watch_open) | open a watcher with no watches |
+| [`watch_close`](#watch_close) | close a watcher, ending every watch added to it |
+| [`watch_waitable`](#watch_waitable) | what a wait can watch beside others: readable once a notice can be read |
+| [`watch_attend`](#watch_attend) | have queue's wait return once the watcher has a notice to read |
+| [`watch_leave`](#watch_leave) | take the watcher off a queue watch_attend put it on |
+| [`watch_add`](#watch_add) | watch what path names against dirfd, as kind says |
+| [`watch_drop`](#watch_drop) | end a watch, whose slot its caller may then release |
+| [`watch_read`](#watch_read) | read the notices waiting, without waiting for one |
 | [`sock_send`](#sock_send) | send data on a connected socket |
 | [`sock_recv`](#sock_recv) | receive data from a connected socket |
 | [`sock_peek_readable`](#sock_peek_readable) | peek at a stream socket without consuming or blocking |
@@ -444,6 +454,65 @@ pub rec IoCompletion {
 context is opaque to the OS and zero is reserved for the runtime wake source
 source: the id of the source that registered the context, 0 for a wake. it
         sits in the padding after events, so the record stays 32 bytes
+
+### WatchSlot
+
+```mach
+pub rec WatchSlot {
+    next:   *WatchSlot;
+    prev:   *WatchSlot;
+    port:   *WatchPort;
+    kind:   u32;
+    wd:     i32;
+    stamp:  u32;
+    length: u32;
+    name:   [256]u8;
+}
+```
+
+one watch, held by its caller at a fixed address from watch_add to watch_drop
+
+a file is watched through the directory that holds it, by its name there, so
+the watch outlives a file replaced by a rename over it. slots of one
+directory share its inotify watch
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `next` | `*WatchSlot` | the slot added before this one |
+| `prev` | `*WatchSlot` | the slot added after it |
+| `port` | `*WatchPort` | the watcher it is added to, nil when it is not added |
+| `kind` | `u32` | WATCH_ENTRIES or WATCH_FILE |
+| `wd` | `i32` | the inotify watch of its directory, -1 once that ended |
+| `stamp` | `u32` | the read pass that last reported it changed |
+| `length` | `u32` | the bytes of name |
+| `name` | `[256]u8` | for a file, its name in its directory |
+
+### WatchPort
+
+```mach
+pub rec WatchPort {
+    head:   *WatchSlot;
+    fd:     i32;
+    stamp:  u32;
+    at:     u32;
+    filled: u32;
+    resume: bool;
+    buffer: [WATCH_WORDS]u32;
+}
+```
+
+a watcher: one inotify instance and the slots watching through it, held by
+its caller at a fixed address from watch_open to watch_close
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `head` | `*WatchSlot` | the slots added, newest first |
+| `fd` | `i32` | the inotify descriptor, -1 when closed |
+| `stamp` | `u32` | the read pass, so a slot is reported changed once in each |
+| `at` | `u32` | the next unread byte of buffer |
+| `filled` | `u32` | the bytes of buffer the kernel wrote |
+| `resume` | `bool` | the last read ran out of room inside a record, which the next takes up |
+| `buffer` | `[WATCH_WORDS]u32` | records read from the kernel and not yet reported |
 
 ## Functions
 
@@ -2412,6 +2481,109 @@ close a queue's descriptors and mark it closed
 | :--- | :--- |
 | `queue` | the queue, its descriptors set to -1 whatever the closes return |
 | **returns** | 0, EINVAL for a nil queue, or the negative errno of the first close that failed |
+
+### watch_open
+
+```mach
+pub fun watch_open(port: *WatchPort) i64
+```
+
+open a watcher with no watches
+
+| Parameter | |
+| :--- | :--- |
+| `port` | receives the watcher |
+| **returns** | 0, or negative errno |
+
+### watch_close
+
+```mach
+pub fun watch_close(port: *WatchPort) i64
+```
+
+close a watcher, ending every watch added to it. a watcher already closed is 0
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | 0, EINVAL for nil, or negative errno |
+
+### watch_waitable
+
+```mach
+pub fun watch_waitable(port: *WatchPort) std.system.os.shared.Waitable
+```
+
+what a wait can watch beside others: readable once a notice can be read
+
+### watch_attend
+
+```mach
+pub fun watch_attend(port: *WatchPort, queue: *std.system.os.shared.IoQueue, context: u64) i64
+```
+
+have queue's wait return once the watcher has a notice to read. the queue
+reports it once: a call for a watcher already attending arms it again, and
+reports at once when a notice is waiting
+
+| Parameter | |
+| :--- | :--- |
+| `context` | the nonzero context the queue's event carries |
+| **returns** | 0, or negative errno |
+
+### watch_leave
+
+```mach
+pub fun watch_leave(port: *WatchPort, queue: *std.system.os.shared.IoQueue) i64
+```
+
+take the watcher off a queue watch_attend put it on
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | 0, also when it was not attending, or negative errno |
+
+### watch_add
+
+```mach
+pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64
+```
+
+watch what path names against dirfd, as kind says. a file need not exist,
+its directory must
+
+| Parameter | |
+| :--- | :--- |
+| `slot` | receives the watch, and stays where it is until watch_drop |
+| `kind` | WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path |
+| **returns** | 0, or negative errno, which leaves the slot not added |
+
+### watch_drop
+
+```mach
+pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64
+```
+
+end a watch, whose slot its caller may then release. notices already read
+for it are the caller's to discard
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | 0, EINVAL for a slot not added to port, or negative errno |
+
+### watch_read
+
+```mach
+pub fun watch_read(port: *WatchPort, out: *std.system.os.shared.WatchNotice, capacity: usize) i64
+```
+
+read the notices waiting, without waiting for one. a slot is reported
+changed once in a call however often its subject changed
+
+| Parameter | |
+| :--- | :--- |
+| `out` | receives the notices |
+| `capacity` | the notices out holds, at least one |
+| **returns** | the notices written, 0 when none is waiting, or negative errno |
 
 ### sock_send
 

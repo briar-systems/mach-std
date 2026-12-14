@@ -456,6 +456,16 @@ the calling thread's stack bounds, read without a system call
 | `io_queue_poll` | `fun` | [`std.system.os.linux.shared.io_queue_poll`](shared.md#io_queue_poll) | completions is also the kernel scratch buffer |
 | `io_queue_wake` | `fun` | [`std.system.os.linux.shared.io_queue_wake`](shared.md#io_queue_wake) | nil is invalid use and a closed queue is EBADF on every platform |
 | `io_queue_close` | `fun` | [`std.system.os.linux.shared.io_queue_close`](shared.md#io_queue_close) | close a queue's descriptors and mark it closed |
+| `WatchPort` | `rec` | [`std.system.os.linux.shared.WatchPort`](shared.md#watchport) | a watcher: one inotify instance and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
+| `WatchSlot` | `rec` | [`std.system.os.linux.shared.WatchSlot`](shared.md#watchslot) | one watch, held by its caller at a fixed address from watch_add to watch_drop |
+| `watch_open` | `fun` | [`std.system.os.linux.shared.watch_open`](shared.md#watch_open) | open a watcher with no watches |
+| `watch_close` | `fun` | [`std.system.os.linux.shared.watch_close`](shared.md#watch_close) | close a watcher, ending every watch added to it |
+| `watch_waitable` | `fun` | [`std.system.os.linux.shared.watch_waitable`](shared.md#watch_waitable) | what a wait can watch beside others: readable once a notice can be read |
+| `watch_attend` | `fun` | [`std.system.os.linux.shared.watch_attend`](shared.md#watch_attend) | have queue's wait return once the watcher has a notice to read |
+| `watch_leave` | `fun` | [`std.system.os.linux.shared.watch_leave`](shared.md#watch_leave) | take the watcher off a queue watch_attend put it on |
+| `watch_add` | `fun` | [`std.system.os.linux.shared.watch_add`](shared.md#watch_add) | watch what path names against dirfd, as kind says |
+| `watch_drop` | `fun` | [`std.system.os.linux.shared.watch_drop`](shared.md#watch_drop) | end a watch, whose slot its caller may then release |
+| `watch_read` | `fun` | [`std.system.os.linux.shared.watch_read`](shared.md#watch_read) | read the notices waiting, without waiting for one |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.linux.shared.sock_set_rcvtimeo`](shared.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.linux.shared.DNS_HOSTS_PATH`](shared.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.linux.shared.random_fill`](shared.md#random_fill) | random |
