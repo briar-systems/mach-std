@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.15.1] - 2026-12-14
+
+### Fixed
+
+- `scale.parse` and the float parsers built on it (`std.text.parse.parse_f64` and the binary32, binary16 and bfloat16 parsers) gave 0 for a decimal that misses the exact fast path and rounds up to a power of two, such as `18014398509481983` (2^54 - 1) and `1.2676506002282294e30`. The scaled path took the target binade from the value before rounding, which could sit one bit below the value's own lsb. The binade now comes from the rounded value. Reproduced on 10.14.2 and 10.15.0 (#1298).
+
 ## [10.15.0] - 2026-12-14
 
 ### Added
