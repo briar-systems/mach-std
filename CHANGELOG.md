@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.17.0] - 2026-12-14
+
+### Added
+
+- `format.put_f64(dst, n) usize` and `format.put_f32(dst, n) usize` write a float's shortest round-trip text straight into storage and return its length, the shape `put_u64` and `put_i64` have. `format.FLOAT_MAX` (24) bytes hold any value. `write_f64` and `write_f32` write through them. LangArena Json::Generate through mach-json takes 16% fewer instructions (#1311).
+
+### Changed
+
+- `Map` probes groups of eight control bytes at once, keeps its load at 7/8, hashes `str` keys sixteen bytes a step, reduces tombstones and inlines lookup. LangArena Distance::NGram takes 22% fewer cycles, Compress::LZWEncode 8% and Etc::CacheSimulation 11%. The API is unchanged (#1300).
+- The heap serves a small allocate and free on a fast path with no lock, binding scan or list move. A pair costs 159 instructions, down from 295. `allocate[T]` is inlined and bounds its count with one comparison. LangArena Binarytrees::Obj takes 40% fewer instructions and Calculator::Ast 25% (#1303).
+- A block the heap grows every cycle moves into a span the last cycle retained before asking the system for memory, a resize that grows within its room stays in place, and a span retained within the last two epochs is not shed. Json::ParseDom page faults fall from 17.6K to 1.8K. `Heap` gains two fields, `since` and `horizon` (#1307).
+
+### Fixed
+
+- On windows, `process.events.waitable` is the source's queue, so a process event wakes a wait on an `os.IoQueue` (#1306).
+
 ## [10.16.0] - 2026-12-14
 
 ### Added
