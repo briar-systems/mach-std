@@ -13,7 +13,7 @@ from pathlib import Path
 TEST = re.compile(r'^\s*test\s+[A-Za-z_]\w*\s*\{', re.M)
 # an import outside any gate, so the module refuses wherever what it names refuses
 IMPORT = re.compile(r'^(?:use|fwd) (?:\w+: )?(std(?:\.\w+)+);', re.M)
-GATE = re.compile(r'^(\s*(\$mach\.build\.sys|\$mach\.sys\.[a-z]+|capability\.HAS_[A-Z_]+|==|!=|&&|\|\|)\s*)+$')
+GATE = re.compile(r'^(\s*(\$mach\.build\.sys|\$mach\.sys\.[a-z]+|\$mach\.build\.arch|\$mach\.arch\.[a-z0-9_]+|capability\.HAS_[A-Z_]+|==|!=|&&|\|\|)\s*)+$')
 
 
 def refusals(text: str) -> list:
