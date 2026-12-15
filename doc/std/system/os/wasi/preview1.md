@@ -690,6 +690,7 @@ exit the process with the given code
 ### abort
 
 ```mach
+#[cold]
 #[noreturn]
 pub fun abort()
 ```

@@ -71,6 +71,8 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`write_float`](#write_float) | write a float of any ieee.Format row in shortest round-trippable decimal |
 | [`write_f64`](#write_f64) | write a 64-bit float in shortest round-trippable decimal |
 | [`write_f32`](#write_f32) | write a 32-bit float in shortest round-trippable decimal |
+| [`put_f64`](#put_f64) | write a 64-bit float in shortest round-trippable decimal into storage |
+| [`put_f32`](#put_f32) | write a 32-bit float in shortest round-trippable decimal into storage |
 | [`write_f16`](#write_f16) | write a 16-bit float in shortest round-trippable decimal |
 | [`write_float_hex`](#write_float_hex) | write a float of any ieee.Format row as a canonical C99 hex float |
 | [`write_f64_hex`](#write_f64_hex) | write a 64-bit float as a canonical C99 hex float, as write_float_hex |
@@ -96,6 +98,7 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `DECIMAL_MAX` | `usize` | `20` | the most bytes put_u64 or put_i64 writes |
+| `FLOAT_MAX` | `usize` | `24` | the most bytes put_f64 or put_f32 writes, as in `-2.2250738585072014e-308` |
 
 ## Types
 
@@ -390,6 +393,40 @@ shortest at f32's own precision: the f32 nearest 0.1 writes as `0.1`.
 | `w` | target writer |
 | `n` | value to format |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### put_f64
+
+```mach
+pub fun put_f64(dst: *u8, n: f64) usize
+```
+
+write a 64-bit float in shortest round-trippable decimal into storage
+
+the bytes write_f64 writes. writes exactly the bytes it returns, so FLOAT_MAX
+bytes hold any value.
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | storage for the text |
+| `n` | value to format |
+| **returns** | bytes written, starting at dst |
+
+### put_f32
+
+```mach
+pub fun put_f32(dst: *u8, n: f32) usize
+```
+
+write a 32-bit float in shortest round-trippable decimal into storage
+
+the bytes write_f32 writes, shortest at f32's own precision. writes exactly
+the bytes it returns, so FLOAT_MAX bytes hold any value.
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | storage for the text |
+| `n` | value to format |
+| **returns** | bytes written, starting at dst |
 
 ### write_f16
 

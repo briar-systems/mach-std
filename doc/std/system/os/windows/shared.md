@@ -1477,6 +1477,7 @@ end the process with the low 32 bits of code as its exit code, never returning
 ### abort
 
 ```mach
+#[cold]
 #[noreturn]
 pub fun abort()
 ```
