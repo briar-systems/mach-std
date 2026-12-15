@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.18.0] - 2026-12-14
+
+mach 8.11.1 or newer is required, for `#[cold]`.
+
+### Added
+
+- `SpawnOptions.detached` starts a child with no controlling terminal, in a session and process group of its own on posix and with no console on windows. `terminate_group` ends it and everything it started (#1315).
+- `std.system.cpu` reports `fma` on x86-64, detected at run time, so code built for a baseline target can choose a fused multiply-add path (#1317).
+
+### Changed
+
+- The error and failure paths of std are marked `#[cold]`, so they are laid out after the hot code and never inlined into it. `exit` and `terminate` are not marked (mach#5391).
+
 ## [10.17.0] - 2026-12-14
 
 ### Added
