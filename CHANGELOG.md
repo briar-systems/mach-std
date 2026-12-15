@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.18.1] - 2026-12-15
+
+### Changed
+
+- Each amortised collection keeps its growth in a private `#[cold]` function, so the fast path of `push`, `insert`, `extend`, `ensure` and `reserve` holds only the capacity test. This covers Vector, SizedVector, Deque, the binary heap, Map, the binary encoder and the growing writer. LangArena HuffEncode takes 9% fewer instructions (#1321).
+
 ## [10.18.0] - 2026-12-14
 
 mach 8.11.1 or newer is required, for `#[cold]`.
