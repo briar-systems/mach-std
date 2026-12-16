@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.18.2] - 2026-12-16
+
+### Changed
+
+- The heap's entry points share one local span allocation and release path, span transitions are kept apart from local block updates, and an allocated block comes back with its zero state known. The stack allocator keeps its cursor aligned and grows its commits geometrically. Custom, keyed and wide record maps reuse the full hashes they hold in place of hashing again (#1324).
+
 ## [10.18.1] - 2026-12-15
 
 ### Changed
