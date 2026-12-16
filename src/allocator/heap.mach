@@ -171,6 +171,13 @@ fun on_block(c: usize, n: usize) bool {
 # zeroed:  the region past `bump` is still as the source delivered it
 # next:    next span in whichever list holds it
 # prev:    previous span in whichever list holds it
+# below:   the piece of the same grant that ends where this one starts, while
+#          the heap holds it, else nil
+# above:   the piece of the same grant that starts where this one ends, while
+#          the heap holds it, else nil
+# left:    the subtree of retained spans that rank before it by size
+# right:   the subtree of retained spans that rank after it by size
+# height:  its height in the retained spans' size tree, 0 while not retained
 # local:   the record that holds the span, nil for none
 # seat:    the seat of the thread whose record holds it, nil for none or the
 #          heap's own, so a release can tell its own span without a lookup
@@ -194,6 +201,11 @@ rec Span {
     zeroed:  usize;
     next:    *Span;
     prev:    *Span;
+    below:   *Span;
+    above:   *Span;
+    left:    *Span;
+    right:   *Span;
+    height:  usize;
     local:   usize;
     seat:    usize;
     remote:  usize;
@@ -249,8 +261,9 @@ rec Local {
 # lock:        covers the core
 # shared:      the record of every thread that holds none, used under `lock`
 # orphans:     per class, spans no record holds that still have live blocks
-# spans:       empty class spans held for reuse
-# cache:       freed large spans held for reuse
+# spans:       empty class spans held for reuse, the latest retained first
+# cache:       freed large spans held for reuse, the latest retained first
+# sizes:       root of the tree of the spans in `cache`, ranked by size
 # large:       live spans holding one block reachable by address masking
 # huge:        live spans holding one block aligned at or past SPAN_ALIGN
 # held:        bytes in `spans` and `cache`
@@ -285,8 +298,9 @@ pub rec Heap {
     shared:  Local;
     orphans: [32]*Span;
 
-    spans: *Span;
-    cache: *Span;
+    spans: Queue;
+    cache: Queue;
+    sizes: *Span;
     large: *Span;
     huge:  *Span;
 
@@ -424,6 +438,146 @@ fun list_remove(head: **Span, s: *Span) {
     s.prev = nil;
 }
 
+# retained spans in the order they were retained, the latest at the head and
+# the one retained longest at the tail
+# ---
+# head: the span retained last, nil for none
+# tail: the span retained first, nil for none
+rec Queue {
+    head: *Span;
+    tail: *Span;
+}
+
+fun queue_push(q: *Queue, s: *Span) {
+    s.prev = nil;
+    s.next = q.head;
+    if (q.head != nil) { q.head.prev = s; }
+    or                 { q.tail = s; }
+    q.head = s;
+}
+
+fun queue_remove(q: *Queue, s: *Span) {
+    queue_close(q, s.prev, s.next);
+    s.next = nil;
+    s.prev = nil;
+}
+
+# join the spans either side of one that left queue q, which may be gone already
+fun queue_close(q: *Queue, prev: *Span, next: *Span) {
+    if (prev != nil) { prev.next = next; }
+    or               { q.head = next; }
+    if (next != nil) { next.prev = prev; }
+    or               { q.tail = prev; }
+}
+
+# whether retained span a ranks before b in the size tree: the smaller first,
+# and of one size the one retained last, so a fit takes the latest of the
+# smallest and the oldest stay for shed. every retained span has a stamp of its
+# own, so no two rank alike
+fun ranks_before(a: *Span, b: *Span) bool {
+    ret a.size < b.size || (a.size == b.size && a.retired > b.retired);
+}
+
+fun tree_height(t: *Span) usize {
+    if (t == nil) { ret 0; }
+    ret t.height;
+}
+
+fun tree_fix(t: *Span) {
+    val l: usize = tree_height(t.left);
+    val r: usize = tree_height(t.right);
+    if (l > r) { t.height = l + 1; }
+    or         { t.height = r + 1; }
+}
+
+fun tree_rotate_left(t: *Span) *Span {
+    val r: *Span = t.right;
+    t.right = r.left;
+    r.left  = t;
+    tree_fix(t);
+    tree_fix(r);
+    ret r;
+}
+
+fun tree_rotate_right(t: *Span) *Span {
+    val l: *Span = t.left;
+    t.left  = l.right;
+    l.right = t;
+    tree_fix(t);
+    tree_fix(l);
+    ret l;
+}
+
+# subtree t with its height set and its two sides restored to within one of each
+# other, when one side changed height by one at most
+fun tree_balance(t: *Span) *Span {
+    tree_fix(t);
+    val l: usize = tree_height(t.left);
+    val r: usize = tree_height(t.right);
+    if (l > r + 1) {
+        if (tree_height(t.left.left) < tree_height(t.left.right)) { t.left = tree_rotate_left(t.left); }
+        ret tree_rotate_right(t);
+    }
+    if (r > l + 1) {
+        if (tree_height(t.right.right) < tree_height(t.right.left)) { t.right = tree_rotate_right(t.right); }
+        ret tree_rotate_left(t);
+    }
+    ret t;
+}
+
+# subtree t with span s added
+fun tree_insert(t: *Span, s: *Span) *Span {
+    if (t == nil) {
+        s.left   = nil;
+        s.right  = nil;
+        s.height = 1;
+        ret s;
+    }
+    if (ranks_before(s, t)) { t.left = tree_insert(t.left, s); }
+    or                      { t.right = tree_insert(t.right, s); }
+    ret tree_balance(t);
+}
+
+# subtree t, not empty, without its first span, which goes to `first`
+fun tree_take_first(t: *Span, first: **Span) *Span {
+    if (t.left == nil) {
+        @first = t;
+        ret t.right;
+    }
+    t.left = tree_take_first(t.left, first);
+    ret tree_balance(t);
+}
+
+# subtree t, which holds span s, without it
+fun tree_remove(t: *Span, s: *Span) *Span {
+    if (t != s) {
+        if (ranks_before(s, t)) { t.left = tree_remove(t.left, s); }
+        or                      { t.right = tree_remove(t.right, s); }
+        ret tree_balance(t);
+    }
+    s.height = 0;
+    if (s.right == nil) { ret s.left; }
+    var next:  *Span = nil;
+    val right: *Span = tree_take_first(s.right, ?next);
+    next.left  = s.left;
+    next.right = right;
+    ret tree_balance(next);
+}
+
+# the first span of tree t at least `least` bytes long, or nil
+fun tree_fit(t: *Span, least: usize) *Span {
+    var fit: *Span = nil;
+    var n:   *Span = t;
+    for (n != nil) {
+        if (n.size >= least) {
+            fit = n;
+            n   = n.left;
+        }
+        or { n = n.right; }
+    }
+    ret fit;
+}
+
 # smallest class index that serves `size` bytes at `align`, or CLASS_LARGE
 #[inline("always")]
 fun class_of(h: *Heap, size: usize, align: usize) usize {
@@ -482,6 +636,11 @@ fun obtain(h: *Heap, least: usize, most: usize) *Span {
     s.used   = 0;
     s.next   = nil;
     s.prev   = nil;
+    s.below  = nil;
+    s.above  = nil;
+    s.left   = nil;
+    s.right  = nil;
+    s.height = 0;
     s.local  = 0;
     s.seat   = 0;
     s.remote = 0;
@@ -498,7 +657,9 @@ fun release(h: *Heap, s: *Span) i64 {
     if (h.src.fn_release == nil) { ret 0; }
 
     # a source may write over the header once it holds the span
-    val size: usize = s.size;
+    val size:  usize = s.size;
+    val below: *Span = s.below;
+    val above: *Span = s.above;
     s.magic = 0;
     val code: i64 = h.src.fn_release(h.src.ctx, s::ptr, s.grant);
     if (code != 0) {
@@ -506,6 +667,8 @@ fun release(h: *Heap, s: *Span) i64 {
         ret code;
     }
 
+    if (below != nil) { below.above = nil; }
+    if (above != nil) { above.below = nil; }
     h.mapped = h.mapped - size;
     ret 0;
 }
@@ -515,27 +678,39 @@ fun over(h: *Heap) bool {
     ret h.mapped > h.demand && h.mapped > h.prior && h.held > h.budget;
 }
 
-# release a retained span off its list, false when the source refuses it
-fun shed_one(h: *Heap, head: **Span, s: *Span) bool {
+# release retained span s off queue q, false when the source refuses it, which
+# leaves it where it was
+fun shed_one(h: *Heap, q: *Queue, s: *Span) bool {
     val size: usize = s.size;
-    list_remove(head, s);
-    if (release(h, s) != 0) {
-        list_push(head, s);
-        ret false;
-    }
+    val prev: *Span = s.prev;
+    val next: *Span = s.next;
+    if (release(h, s) != 0) { ret false; }
+    queue_close(q, prev, next);
     h.held = h.held - size;
     ret true;
 }
 
+# release retained large span s, false when the source refuses it
+fun shed_cached(h: *Heap, s: *Span) bool {
+    val size: usize = s.size;
+    h.sizes = tree_remove(h.sizes, s);
+    if (!shed_one(h, ?h.cache, s)) {
+        h.sizes = tree_insert(h.sizes, s);
+        ret false;
+    }
+    h.cached = h.cached - size;
+    ret true;
+}
+
 # release retained spans while over both bounds, the one retained longest first,
-# until one was retained within the last two epochs, under the lock. each list
-# holds its latest retired span at its head. once every retained span is that
+# until one was retained within the last two epochs, under the lock. each queue
+# holds the span retained longest at its tail. once every retained span is that
 # recent none can go until the epoch rolls, so the horizon drops to 0, which no
-# stamp is below, and the lists are not walked again meanwhile
+# stamp is below, and the queues are not looked at again meanwhile
 fun shed(h: *Heap) {
     if (h.src.fn_release == nil || h.horizon == 0 || !over(h)) { ret; }
-    var c: *Span = tail(h.cache);
-    var e: *Span = tail(h.spans);
+    var c: *Span = h.cache.tail;
+    var e: *Span = h.spans.tail;
     for ((c != nil || e != nil) && over(h)) {
         val older: bool = e == nil || (c != nil && c.retired < e.retired);
         if ((older && c.retired >= h.horizon) || (!older && e.retired >= h.horizon)) {
@@ -544,8 +719,7 @@ fun shed(h: *Heap) {
         }
         if (older) {
             val prev: *Span = c.prev;
-            val size: usize = c.size;
-            if (shed_one(h, ?h.cache, c)) { h.cached = h.cached - size; }
+            shed_cached(h, c);
             c = prev;
         }
         or {
@@ -554,13 +728,6 @@ fun shed(h: *Heap) {
             e = prev;
         }
     }
-}
-
-fun tail(s: *Span) *Span {
-    if (s == nil) { ret nil; }
-    var t: *Span = s;
-    for (t.next != nil) { t = t.next; }
-    ret t;
 }
 
 # stamp span s as retired now
@@ -593,7 +760,7 @@ fun retire_span(h: *Heap, s: *Span) {
     s.zeroed = 0;
     s.remote = 0;
     stamp(h, s);
-    list_push(?h.spans, s);
+    queue_push(?h.spans, s);
     h.held = h.held + s.size;
     shed(h);
 }
@@ -602,16 +769,23 @@ fun retire_span(h: *Heap, s: *Span) {
 fun retire_large(h: *Heap, s: *Span) {
     s.used   = 0;
     s.zeroed = 0;
+    cache(h, s);
+    shed(h);
+}
+
+# retain large span s, stamped as retired now, for a later request it can hold
+fun cache(h: *Heap, s: *Span) {
     stamp(h, s);
-    list_push(?h.cache, s);
+    queue_push(?h.cache, s);
+    h.sizes  = tree_insert(h.sizes, s);
     h.held   = h.held + s.size;
     h.cached = h.cached + s.size;
-    shed(h);
 }
 
 # take retained large span s off the cache
 fun uncache(h: *Heap, s: *Span) {
-    list_remove(?h.cache, s);
+    queue_remove(?h.cache, s);
+    h.sizes  = tree_remove(h.sizes, s);
     h.held   = h.held - s.size;
     h.cached = h.cached - s.size;
 }
@@ -632,12 +806,13 @@ fun cut(h: *Heap, s: *Span, at: usize) {
     rest.local  = 0;
     rest.seat   = 0;
     rest.remote = 0;
-    s.size      = at;
-    s.grant     = at;
-    stamp(h, rest);
-    list_push(?h.cache, rest);
-    h.held   = h.held + rest.size;
-    h.cached = h.cached + rest.size;
+    rest.below  = s;
+    rest.above  = s.above;
+    if (s.above != nil) { s.above.below = rest; }
+    s.above = rest;
+    s.size  = at;
+    s.grant = at;
+    cache(h, rest);
 }
 
 # shape an empty span to serve class c
@@ -713,9 +888,9 @@ fun core_span(h: *Heap, l: *Local, c: usize) *Span {
         s = h.orphans[c];
     }
 
-    s = h.spans;
+    s = h.spans.head;
     if (s != nil) {
-        list_remove(?h.spans, s);
+        queue_remove(?h.spans, s);
         h.held = h.held - s.size;
     }
     or {
@@ -732,12 +907,10 @@ fun core_span(h: *Heap, l: *Local, c: usize) *Span {
 # a class span from the smallest retained large span that holds one: whole at
 # SPAN_SIZE, else its first SPAN_SIZE bytes cut off when the source cuts, or nil
 fun carve(h: *Heap) *Span {
-    var best: *Span = nil;
-    var c:    *Span = h.cache;
-    for (c != nil) {
-        val fits: bool = c.size == SPAN_SIZE || (h.src.cuts && c.size >= 2 * SPAN_SIZE);
-        if (fits && (best == nil || c.size < best.size)) { best = c; }
-        c = c.next;
+    var best: *Span = tree_fit(h.sizes, SPAN_SIZE);
+    if (best != nil && best.size != SPAN_SIZE) {
+        best = nil;
+        if (h.src.cuts) { best = tree_fit(h.sizes, 2 * SPAN_SIZE); }
     }
     if (best == nil) { ret nil; }
     uncache(h, best);
@@ -1018,17 +1191,13 @@ fun large_most(total: usize, page: usize) usize {
 # bytes: whole while the block fills half of it, else its first bytes cut off
 # when the source cuts, or nil. under the lock
 fun retained(h: *Heap, total: usize, most: usize) *Span {
-    val at:   usize = align_up(most, SPAN_ALIGN);
-    val cuts: bool  = h.src.cuts && at >= most && at <= ~(0::usize) - SPAN_ALIGN;
-    var s:    *Span = nil;
-    var c:    *Span = h.cache;
-    for (c != nil) {
-        val whole: bool = c.size >= total && total * 2 >= c.size;
-        val piece: bool = cuts && c.size >= at + SPAN_ALIGN;
-        if ((whole || piece) && (s == nil || c.size < s.size)) { s = c; }
-        c = c.next;
-    }
-    ret s;
+    # past the smallest span that holds `total`, none is whole, and a piece
+    # needs one at least `at` and a SPAN_ALIGN long, which is larger still
+    val s: *Span = tree_fit(h.sizes, total);
+    if (s == nil || total * 2 >= s.size) { ret s; }
+    val at: usize = align_up(most, SPAN_ALIGN);
+    if (!h.src.cuts || at < most || at > ~(0::usize) - SPAN_ALIGN) { ret nil; }
+    ret tree_fit(h.sizes, at + SPAN_ALIGN);
 }
 
 # grow large span s's block to `size` bytes without a copy, under the lock, or
@@ -1061,6 +1230,12 @@ fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
         g.origin  = h.origins;
         h.origins = h.origins + 1;
         list_push(?h.large, g);
+
+        # a regrant is a grant of its own, so the pieces it was cut beside stay apart
+        if (g.below != nil) { g.below.above = nil; }
+        if (g.above != nil) { g.above.below = nil; }
+        g.below = nil;
+        g.above = nil;
     }
 
     if (total > g.size) {
@@ -1081,11 +1256,8 @@ fun grow_large(h: *Heap, s: *Span, size: usize) *Span {
 # it, when that piece takes it to `least` bytes, cutting the piece where `most`
 # rounded to SPAN_ALIGN leaves a piece of its own behind. under the lock
 fun absorb(h: *Heap, s: *Span, least: usize, most: usize) {
-    if (!h.src.cuts) { ret; }
-    val end: usize = s::usize + s.grant;
-    var n:   *Span = h.cache;
-    for (n != nil && (n::usize != end || n.origin != s.origin)) { n = n.next; }
-    if (n == nil || s.grant + n.grant < least) { ret; }
+    val n: *Span = s.above;
+    if (n == nil || n.height == 0 || s.grant + n.grant < least) { ret; }
 
     uncache(h, n);
     val at: usize = align_up(most - s.grant, SPAN_ALIGN);
@@ -1096,6 +1268,8 @@ fun absorb(h: *Heap, s: *Span, least: usize, most: usize) {
     h.mapped = h.mapped + (grant - s.size - n.size);
     s.grant  = grant;
     s.size   = grant;
+    s.above  = n.above;
+    if (n.above != nil)    { n.above.below = s; }
     if (h.mapped > h.peak) { h.peak = h.mapped; }
     n.magic = 0;
 }
@@ -1611,8 +1785,9 @@ pub fun init(h: *Heap, src: *Source, budget: usize) err[A.Error] {
         i            = i + 1;
     }
 
-    h.spans = nil;
-    h.cache = nil;
+    h.spans = Queue{};
+    h.cache = Queue{};
+    h.sizes = nil;
     h.large = nil;
     h.huge  = nil;
 
@@ -1733,10 +1908,13 @@ pub fun dnit(h: *Heap) err[A.Error] {
         i     = i + 1;
     }
 
-    first    = drain(h, ?h.spans, first);
-    first    = drain(h, ?h.cache, first);
+    first    = drain(h, ?h.spans.head, first);
+    first    = drain(h, ?h.cache.head, first);
     first    = drain(h, ?h.large, first);
     first    = drain(h, ?h.huge, first);
+    h.spans  = Queue{};
+    h.cache  = Queue{};
+    h.sizes  = nil;
     h.held   = 0;
     h.cached = 0;
 
@@ -1985,26 +2163,36 @@ pub fun check(h: *Heap) bool {
         i = i + 1;
     }
 
-    var s: *Span = h.spans;
+    if (!check_queue(?h.spans)) { ret false; }
+    var s: *Span = h.spans.head;
     for (s != nil) {
         if (s.magic != SPAN_MAGIC) { ret false; }
         if (s.owner != h::ptr)     { ret false; }
         if (s.used != 0)           { ret false; }
         if (s.local != 0)          { ret false; }
         if (s.seat != 0)           { ret false; }
+        if (s.height != 0)         { ret false; }
+        if (!check_pieces(s))      { ret false; }
         held = held + s.size;
         s    = s.next;
     }
 
-    var cached: usize = 0;
-    s = h.cache;
+    if (!check_queue(?h.cache)) { ret false; }
+    var cached:   usize = 0;
+    var retained: usize = 0;
+    s = h.cache.head;
     for (s != nil) {
-        if (s.magic != SPAN_MAGIC) { ret false; }
-        if (s.owner != h::ptr)     { ret false; }
-        if (s.used != 0)           { ret false; }
-        cached = cached + s.size;
-        s      = s.next;
+        if (s.magic != SPAN_MAGIC)      { ret false; }
+        if (s.owner != h::ptr)          { ret false; }
+        if (s.used != 0)                { ret false; }
+        if (s.class != CLASS_LARGE)     { ret false; }
+        if (tree_find(h.sizes, s) != s) { ret false; }
+        if (!check_pieces(s))           { ret false; }
+        cached   = cached + s.size;
+        retained = retained + 1;
+        s        = s.next;
     }
+    if (check_tree(h.sizes, nil, nil) != retained) { ret false; }
     held = held + cached;
 
     var large_live:   usize = 0;
@@ -2017,6 +2205,8 @@ pub fun check(h: *Heap) bool {
         if (s.used != 1)              { ret false; }
         if (s.data >= SPAN_ALIGN)     { ret false; }
         if (s.data + s.cap != s.size) { ret false; }
+        if (s.height != 0)            { ret false; }
+        if (!check_pieces(s))         { ret false; }
         large_live   = large_live + s.cap;
         large_blocks = large_blocks + 1;
         s            = s.next;
@@ -2049,6 +2239,65 @@ pub fun check(h: *Heap) bool {
     }
 
     ret true;
+}
+
+# whether queue q links both ways, ends at its tail and runs from the span
+# retained last to the one retained first
+fun check_queue(q: *Queue) bool {
+    var prev: *Span = nil;
+    var s:    *Span = q.head;
+    for (s != nil) {
+        if (s.prev != prev)                           { ret false; }
+        if (prev != nil && s.retired >= prev.retired) { ret false; }
+        prev = s;
+        s    = s.next;
+    }
+    ret q.tail == prev;
+}
+
+# whether span s and the pieces of its grant beside it point at each other and
+# meet where s starts and ends
+fun check_pieces(s: *Span) bool {
+    if (s.above != nil) {
+        if (s.above.below != s)                   { ret false; }
+        if (s.above.origin != s.origin)           { ret false; }
+        if (s.above::usize != s::usize + s.grant) { ret false; }
+    }
+    if (s.below != nil) {
+        if (s.below.above != s)                         { ret false; }
+        if (s.below.origin != s.origin)                 { ret false; }
+        if (s.below::usize + s.below.grant != s::usize) { ret false; }
+    }
+    ret true;
+}
+
+# span s if size tree t holds it, else nil
+fun tree_find(t: *Span, s: *Span) *Span {
+    var n: *Span = t;
+    for (n != nil && n != s) {
+        if (ranks_before(s, n)) { n = n.left; }
+        or                      { n = n.right; }
+    }
+    ret n;
+}
+
+# the spans of size subtree t, every one ranked after `low` and before `high`
+# where given, with true heights within one of each other on every node, or
+# the most a usize holds when it breaks any of that
+fun check_tree(t: *Span, low: *Span, high: *Span) usize {
+    if (t == nil) { ret 0; }
+    val bad: usize = ~(0::usize);
+    if (low != nil && !ranks_before(low, t))   { ret bad; }
+    if (high != nil && !ranks_before(t, high)) { ret bad; }
+    val l: usize = check_tree(t.left, low, t);
+    val r: usize = check_tree(t.right, t, high);
+    if (l == bad || r == bad) { ret bad; }
+    val lh: usize = tree_height(t.left);
+    val rh: usize = tree_height(t.right);
+    if (lh > rh + 1 || rh > lh + 1)     { ret bad; }
+    if (lh > rh && t.height != lh + 1)  { ret bad; }
+    if (lh <= rh && t.height != rh + 1) { ret bad; }
+    ret l + r + 1;
 }
 
 # check the spans record k holds and accumulate their live blocks per class
@@ -3521,6 +3770,101 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         }
         if (peak_mapped_bytes(?h) != peak) { ret 5; }
         if (!check(?h))                    { ret 6; }
+        ret 0;
+    }
+
+    # the retained span a large block of `size` bytes takes, found by walking
+    # every retained span: the smallest it fits whole, or a piece of when the
+    # source cuts, and of one size the one retained last
+    #[testing]
+    fun walked_fit(h: *Heap, size: usize) *Span {
+        val page:  usize = granule();
+        val total: usize = align_up(align_up(span_header_size(), MIN_ALIGN) + size, page);
+        val most:  usize = large_most(total, page);
+        val at:    usize = align_up(most, SPAN_ALIGN);
+        var fit:   *Span = nil;
+        var c:     *Span = h.cache.head;
+        for (c != nil) {
+            val whole: bool = c.size >= total && total * 2 >= c.size;
+            val piece: bool = h.src.cuts && c.size >= at + SPAN_ALIGN;
+            if ((whole || piece) && (fit == nil || c.size < fit.size)) { fit = c; }
+            c = c.next;
+        }
+        ret fit;
+    }
+
+    # large blocks of many sizes given back in a shuffled order and taken again
+    # each take the retained span a walk over all of them would choose
+    test heap__a_large_block_takes_the_retained_span_that_fits_best {
+        var src: Source;
+        native_source(?src);
+        var h: Heap;
+        # a budget past everything the test maps, so no retained span is shed
+        val err_heap_made: err[A.Error] = init(?h, ?src, 1073741824);
+        if (sel err_heap_made.err) { ret 1; }
+        fin { dnit(?h); }
+
+        var a:                  A.Allocator;
+        val err_allocator_made: err[A.Error] = allocator(?a, ?h);
+        if (sel err_allocator_made.err) { ret 2; }
+
+        var blocks: [256]ptr;
+        var sizes:  [256]usize;
+        var seed:   usize = 0x2545f4914f6cdd1d::u64::usize;
+        var i:      usize = 0;
+        for (i < 256) {
+            sizes[i] = MAX_SMALL + 1 + rand(?seed) % 1048576;
+            val got: res[ptr, A.Error] = A.allocate_raw(?a, sizes[i], 16);
+            if (sel got.err) { ret 3; }
+            blocks[i] = got.ok;
+            i         = i + 1;
+        }
+
+        # give them back in a shuffled order
+        i = 255;
+        for (i > 0) {
+            val j:    usize = rand(?seed) % (i + 1);
+            val p:    ptr   = blocks[i];
+            val size: usize = sizes[i];
+            blocks[i] = blocks[j];
+            sizes[i]  = sizes[j];
+            blocks[j] = p;
+            sizes[j]  = size;
+            i         = i - 1;
+        }
+        i = 0;
+        for (i < 256) {
+            val gone: err[A.Error] = A.deallocate_raw(?a, blocks[i], sizes[i], 16);
+            if (sel gone.err) { ret 4; }
+            i = i + 1;
+        }
+        if (!check(?h)) { ret 5; }
+
+        # take and give back blocks of new sizes, keeping every other one
+        var round: usize = 0;
+        for (round < 1024) {
+            val k:    usize             = round % 256;
+            val size: usize             = MAX_SMALL + 1 + rand(?seed) % 2097152;
+            val want: *Span             = walked_fit(?h, size);
+            val got:  res[ptr, A.Error] = A.allocate_raw(?a, size, 16);
+            if (sel got.err)                            { ret 6; }
+            if (want != nil && span_of(got.ok) != want) { ret 7; }
+            if (round % 2 == 0) {
+                val gone: err[A.Error] = A.deallocate_raw(?a, got.ok, size, 16);
+                if (sel gone.err) { ret 8; }
+            }
+            or {
+                if (round >= 512) {
+                    val gone: err[A.Error] = A.deallocate_raw(?a, blocks[k], sizes[k], 16);
+                    if (sel gone.err) { ret 9; }
+                }
+                blocks[k] = got.ok;
+                sizes[k]  = size;
+            }
+            if (round % 64 == 0 && !check(?h)) { ret 10; }
+            round = round + 1;
+        }
+        if (!check(?h)) { ret 11; }
         ret 0;
     }
 
