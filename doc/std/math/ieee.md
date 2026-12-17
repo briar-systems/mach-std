@@ -52,9 +52,9 @@ Source: [`src/math/ieee.mach`](../../../src/math/ieee.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `F16` | `Format` | `Format{mant_bits: 10, exp_bits: 5, bias: 15}` | binary16, the f16 type |
-| `F32` | `Format` | `Format{mant_bits: 23, exp_bits: 8, bias: 127}` | binary32, the f32 type |
-| `F64` | `Format` | `Format{mant_bits: 52, exp_bits: 11, bias: 1023}` | binary64, the f64 type |
+| `F16` | `Format` |  | binary16, the f16 type |
+| `F32` | `Format` |  | binary32, the f32 type |
+| `F64` | `Format` |  | binary64, the f64 type |
 | `F16_SIG_DIGITS` | `usize` | `(F16.bias + F16.mant_bits::i64 + 1 - ((F16.bias - 2) * 1233) / 4096)::usize` | max_sig_digits of each row, over its fields so storage can be declared from it |
 | `F32_SIG_DIGITS` | `usize` | `(F32.bias + F32.mant_bits::i64 + 1 - ((F32.bias - 2) * 1233) / 4096)::usize` |  |
 | `F64_SIG_DIGITS` | `usize` | `(F64.bias + F64.mant_bits::i64 + 1 - ((F64.bias - 2) * 1233) / 4096)::usize` |  |

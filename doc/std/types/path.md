@@ -15,15 +15,17 @@ posix only '/' separates ('\\' is a legal filename byte). construction
 (join, separator) emits the platform-preferred separator, and stored
 paths are never normalized.
 
-windows absolute roots: drive-letter roots ('C:\\', 'C:/') and UNC roots
-('\\\\server\\share') are recognized as absolute, and filename/parent/is_root
-never split inside them. a bare drive reference 'C:' (or 'C:foo') is
-drive-relative: it is a root unit (its own parent, empty filename) but is
-NOT absolute, matching Win32 where 'C:foo' resolves against the current
-directory on drive C. a UNC '\\\\server\\share' is one indivisible root unit
-(a bare '\\\\server' is not a usable path and is likewise treated as a whole
-root). join does no drive-relative special-casing: join("C:", "foo")
-inserts a separator yielding "C:\\foo".
+windows roots: drive-letter roots ('C:\\', 'C:/') and UNC roots
+('\\\\server\\share') are absolute, and filename/parent/is_root never split
+inside them. two forms depend on process state and are NOT absolute, as in
+Win32: a drive-relative 'C:' or 'C:foo' names a place under the current
+directory on drive C, and a rooted '\\foo' names a place at the root of the
+current drive. a bare drive 'C:' is still a root unit (its own parent, empty
+filename). a UNC '\\\\server\\share' is one indivisible root unit (a bare
+'\\\\server' is not a usable path and is likewise treated as a whole root).
+join does no drive-relative special-casing: join("C:", "foo") inserts a
+separator yielding "C:\\foo". resolve is the function that applies the
+windows rules for combining a base with a drive-relative or rooted path.
 
 nil contract: a nil Path means "no path". predicates other than is_empty
 answer false for nil (is_empty answers true), views return nil, and
@@ -36,6 +38,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | Type | | |
 | :--- | :--- | :--- |
 | [`Path`](#path) | `def` | a null-terminated filesystem path |
+| [`UriError`](#urierror) | `tag` | why a path and a file URI did not convert |
 
 | Functions | |
 | :--- | :--- |
@@ -53,8 +56,10 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | [`clone`](#clone) | duplicate a path using the provided allocator |
 | [`join`](#join) | join two path segments with the platform separator |
 | [`parent`](#parent) | return the parent directory of a path |
-| [`resolve`](#resolve) | resolve p against base: an absolute p is cloned verbatim, a relative p is joined onto base |
+| [`resolve`](#resolve) | resolve p against base, as the host resolves p from a current directory of base |
 | [`clean`](#clean) | lexically normalize a path: collapse `.`, resolve safe `..`, and squash separator runs, without touching the filesystem (mach#2998, mach-lsp#141) |
+| [`to_file_uri`](#to_file_uri) | convert an absolute path to a `file` URI by the host's rules (RFC 8089) |
+| [`from_file_uri`](#from_file_uri) | convert a `file` URI to the path it names by the host's rules (RFC 8089) |
 | [`native_len`](#native_len) | count the units of a native name before its terminator |
 | [`native_is_empty`](#native_is_empty) | check whether a native name is nil or zero-length |
 | [`native_is_root`](#native_is_root) | check whether a native name is exactly a root unit, the rule is_root applies |
@@ -78,6 +83,35 @@ pub def Path: str
 ```
 
 a null-terminated filesystem path
+
+### UriError
+
+```mach
+pub tag UriError: u8 {
+    alloc: std.allocator.Error;
+    scheme;
+    host;
+    relative;
+    device;
+    escape;
+    nul;
+}
+```
+
+why a path and a file URI did not convert
+
+the first case is the zero default, so a zero-initialized result reads as an
+allocation refusal.
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `alloc` | `std.allocator.Error` | the allocator refused, with its reason |
+| `scheme` |  | the URI's scheme is not `file` |
+| `host` |  | a host the other form cannot express: a URI host where paths have no hosts, or a UNC path with no server |
+| `relative` |  | the path, or the path the URI names on this host, is not absolute |
+| `device` |  | a windows device path, which names no file a URI can |
+| `escape` |  | a `%` not followed by two hex digits |
+| `nul` |  | an escape decodes to NUL, which a Path cannot hold |
 
 ## Functions
 
@@ -151,9 +185,12 @@ pub fun is_abs(p: Path) bool
 
 check whether a path is absolute
 
-a path is absolute when it begins with a separator (a posix or UNC root)
-or, on windows, with a drive-letter root 'X:\\' / 'X:/'. a bare drive
-reference 'C:' or 'C:foo' is drive-relative and is not absolute.
+an absolute path names one place whatever the process's current directory
+is. on posix that is a path beginning with a separator. on windows it is a
+drive root 'X:\\' / 'X:/' or a UNC root '\\\\server\\share' (any two leading
+separators, so device paths '\\\\?\\' and '\\\\.\\' too). a rooted '\\foo'
+depends on the current drive and a drive-relative 'C:' or 'C:foo' on that
+drive's current directory, so neither is absolute there.
 
 | Parameter | |
 | :--- | :--- |
@@ -292,8 +329,20 @@ return the parent directory of a path
 pub fun resolve(a: *std.allocator.Allocator, base: Path, p: Path) res[Path, std.allocator.Error]
 ```
 
-resolve p against base: an absolute p is cloned verbatim, a relative p is
-joined onto base
+resolve p against base, as the host resolves p from a current directory
+of base
+
+an absolute p is cloned verbatim, and a relative p is joined onto base. on
+windows two more forms follow Win32's rules:
+- a rooted p '\\x' lands at the root of base's drive or UNC share, so base
+  'D:\\a' gives 'D:\\x' and base '\\\\srv\\share\\a' gives '\\\\srv\\share\\x'. a
+  base with neither leaves p as it is
+- a drive-relative p 'C:x' resolves from base when base is on drive C, so
+  base 'C:\\a' gives 'C:\\a\\x'. from a base on any other drive it resolves at
+  the root of C, giving 'C:\\x', because the current directory Win32 keeps
+  per drive is process state this lexical function does not read
+a base that is a bare drive 'C:' is the current directory on C, so a
+relative p follows it with no separator: base 'C:' and p 'x' give 'C:x'.
 
 | Parameter | |
 | :--- | :--- |
@@ -343,6 +392,56 @@ An empty result is spelled `.`, so the return is always a usable path.
 | `a` | allocator for the returned path |
 | `p` | the path to normalize |
 | **returns** | the cleaned path, or the allocator's refusal |
+
+### to_file_uri
+
+```mach
+pub fun to_file_uri(a: *std.allocator.Allocator, p: Path) res[str, UriError]
+```
+
+convert an absolute path to a `file` URI by the host's rules (RFC 8089)
+
+a posix path '/a b/c' gives 'file:///a%20b/c'. on windows a drive path
+'C:\\a' gives 'file:///C:/a' and a UNC path '\\\\srv\\share\\a' gives
+'file://srv/share/a'. a device path '\\\\?\\' or '\\\\.\\' that names a drive
+or UNC path ('\\\\?\\C:\\a', '\\\\?\\UNC\\srv\\share\\a') gives that path's URI, and
+any other device path is refused. separators become '/', a drive letter and
+its ':' are written as they are, and every other byte outside RFC 3986's
+unreserved set is percent-encoded with upper-case hex.
+
+from_file_uri gives back exactly p for any posix path, and for a windows
+path spelled with '\\' separators and no device prefix.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the URI, released with str_free |
+| `p` | the absolute path |
+| **returns** | the owned URI, or why it was refused |
+
+### from_file_uri
+
+```mach
+pub fun from_file_uri(a: *std.allocator.Allocator, uri: str) res[Path, UriError]
+```
+
+convert a `file` URI to the path it names by the host's rules (RFC 8089)
+
+the scheme is matched without regard to case, and the path ends at a '?' or
+'#', since a query or fragment is not part of the file it names. an empty
+authority or 'localhost' names this machine. every percent escape is decoded.
+
+on posix the URI's path is the path, and a URI naming another host is
+refused. on windows any separator in the result is '\\': a path '/C:/a'
+gives 'C:\\a' (and '/C:' gives 'C:\\'), a host gives a UNC path, so
+'file://srv/share/a' gives '\\\\srv\\share\\a', and the form
+'file:////srv/share/a' reads the same. a path with neither a drive nor a
+host is refused as relative, since it names no one place on windows.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the path, released with str_free |
+| `uri` | the URI to read |
+| **returns** | the owned path, or why it was refused |
 
 ### native_len
 
