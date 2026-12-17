@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders as an owned UTF-8 `OwnedString`, so a program holds no host rules of its own. Home is `$HOME` on linux and darwin and `%USERPROFILE%` on windows. Config and cache are `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` when set and absolute on every host, otherwise `$HOME/.config` and `$HOME/.cache` on linux, `$HOME/Library/Application Support` and `$HOME/Library/Caches` on darwin, and `%APPDATA%` and `%LOCALAPPDATA%` on windows, joined with `std.types.path`. A variable that is unset, empty or relative is a `DirError` naming it, never an invented path. wasi has no user folders and reports the native `ENOTSUP` (#1330).
+- `std.process.env.state_dir` and `runtime_dir` find the user's state and runtime folders with the same `DirError` and per-host rules. State is `$XDG_STATE_HOME` when set and absolute on every host, otherwise `$HOME/.local/state` on linux, `$HOME/Library/Application Support` on darwin and `%LOCALAPPDATA%` on windows. Runtime is `$XDG_RUNTIME_DIR` when set and absolute on every host, otherwise darwin's per-user `$TMPDIR` and windows `%LOCALAPPDATA%`. linux has no other runtime folder and reports `DirError.unset` naming `XDG_RUNTIME_DIR`, so the caller picks its fallback. Neither is ever a shared folder such as `/tmp` (#1336).
 
 ## [10.18.2] - 2026-12-16
 
