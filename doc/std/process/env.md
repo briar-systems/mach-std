@@ -26,6 +26,8 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`home_dir`](#home_dir) | the user's home folder |
 | [`config_dir`](#config_dir) | the user's configuration folder |
 | [`cache_dir`](#cache_dir) | the user's cache folder |
+| [`state_dir`](#state_dir) | the user's state folder |
+| [`runtime_dir`](#runtime_dir) | the user's runtime folder |
 | [`environ_native`](#environ_native) | the environment in native units, the one capture: at startup on linux and darwin, at first use on windows, where hidden drive-current-directory entries are left out (see std.system.os.environ_native) |
 | [`environ`](#environ) | the environment in UTF-8, one projection of environ_native |
 | [`environ_dnit`](#environ_dnit) | release a listing environ returned: every entry, then the vector |
@@ -271,6 +273,48 @@ $XDG_CACHE_HOME when it is set and absolute, on every host. otherwise the
 host's default: linux $HOME/.cache, darwin $HOME/Library/Caches, and windows
 the known folder FOLDERID_LocalAppData. wasi has no user folders and reports
 the native ENOTSUP
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read, query or allocation failure |
+
+### state_dir
+
+```mach
+pub fun state_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
+```
+
+the user's state folder
+
+for data kept between runs that is not worth carrying to another machine,
+as logs and history. $XDG_STATE_HOME when it is set and absolute, on every
+host. otherwise the host's default: linux $HOME/.local/state, darwin
+$HOME/Library/Application Support, and windows the known folder
+FOLDERID_LocalAppData. wasi has no user folders and reports the native
+ENOTSUP
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read, query or allocation failure |
+
+### runtime_dir
+
+```mach
+pub fun runtime_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
+```
+
+the user's runtime folder
+
+private to the user, for sockets, pid files and other files that live only
+while the user's programs run, and never a shared folder such as /tmp.
+$XDG_RUNTIME_DIR when it is set and absolute, on every host. otherwise the
+user's temporary folder: darwin $TMPDIR, the per-user folder launchd gives
+each login, and windows %TMP%, else %TEMP%, in the order GetTempPath reads
+them. linux has no other such folder and reports unset naming
+XDG_RUNTIME_DIR, leaving the fallback, such as state_dir, to the caller.
+wasi has no user folders and reports the native ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
