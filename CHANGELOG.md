@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders as an owned UTF-8 `OwnedString`, so a program holds no host rules of its own. Config is `$XDG_CONFIG_HOME` and cache `$XDG_CACHE_HOME` on every host when set and absolute. An unset, empty or relative one falls through to the host default: `$HOME/.config` and `$HOME/.cache` on linux, `$HOME/Library/Application Support` and `$HOME/Library/Caches` on darwin, and the Known Folders `FOLDERID_RoamingAppData` and `FOLDERID_LocalAppData` on windows. Home is `$HOME` on linux and darwin and `FOLDERID_Profile` on windows. std now imports from `shell32.dll` and `ole32.dll` on windows. An unset, empty or relative `$HOME` is a `DirError` naming it, never an invented path, and a refused known folder query is `DirError.native`. wasi has no user folders and reports `ENOTSUP` (#1330).
 
+## [10.19.0] - 2026-12-17
+
+### Added
+
+- `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders. Each takes `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` when it is set and absolute on every system, then the platform's own place: `~/.config` and `~/.cache` on Linux, `~/Library/Application Support` and `~/Library/Caches` on macOS, and the RoamingAppData, LocalAppData and Profile known folders on Windows. A failure names the variable that was unset or relative, or the platform's error (#1330).
+
+### Fixed
+
+- A macOS thread that ends no longer faults in the exit wipe, which read its thread-local key with the descriptor offset in the high half (#1329).
+- Taking a large block from a heap that retains many freed spans finds one by size in a balanced tree instead of walking every span, so a program that freed a lot no longer pays up to 22 ms for each later large allocation (#1327).
+
 ## [10.18.2] - 2026-12-16
 
 ### Changed
