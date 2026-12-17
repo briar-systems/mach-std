@@ -249,11 +249,10 @@ pub fun config_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
 
 the user's configuration folder
 
-linux follows the XDG base directory specification: $XDG_CONFIG_HOME when
-it is set and absolute, otherwise $HOME/.config. darwin is
-$HOME/Library/Application Support. windows asks for the known folder
-FOLDERID_RoamingAppData. wasi has no user folders and reports the native
-ENOTSUP
+$XDG_CONFIG_HOME when it is set and absolute, on every host. otherwise the
+host's default: linux $HOME/.config, darwin $HOME/Library/Application
+Support, and windows the known folder FOLDERID_RoamingAppData. wasi has no
+user folders and reports the native ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
@@ -268,10 +267,10 @@ pub fun cache_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
 
 the user's cache folder
 
-linux follows the XDG base directory specification: $XDG_CACHE_HOME when it
-is set and absolute, otherwise $HOME/.cache. darwin is $HOME/Library/Caches.
-windows asks for the known folder FOLDERID_LocalAppData. wasi has no user
-folders and reports the native ENOTSUP
+$XDG_CACHE_HOME when it is set and absolute, on every host. otherwise the
+host's default: linux $HOME/.cache, darwin $HOME/Library/Caches, and windows
+the known folder FOLDERID_LocalAppData. wasi has no user folders and reports
+the native ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
