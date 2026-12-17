@@ -7,9 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.20.0] - 2026-12-17
+
 ### Added
 
-- `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders as an owned UTF-8 `OwnedString`, so a program holds no host rules of its own. Config is `$XDG_CONFIG_HOME` and cache `$XDG_CACHE_HOME` on every host when set and absolute. An unset, empty or relative one falls through to the host default: `$HOME/.config` and `$HOME/.cache` on linux, `$HOME/Library/Application Support` and `$HOME/Library/Caches` on darwin, and the Known Folders `FOLDERID_RoamingAppData` and `FOLDERID_LocalAppData` on windows. Home is `$HOME` on linux and darwin and `FOLDERID_Profile` on windows. std now imports from `shell32.dll` and `ole32.dll` on windows. An unset, empty or relative `$HOME` is a `DirError` naming it, never an invented path, and a refused known folder query is `DirError.native`. wasi has no user folders and reports `ENOTSUP` (#1330).
+- `std.process.env.state_dir` and `runtime_dir` find the user's state and runtime folders, the same way `config_dir` and `cache_dir` do.
+  - State is `XDG_STATE_HOME` when set and absolute, then `~/.local/state` on Linux, `~/Library/Application Support` on macOS and the LocalAppData known folder on Windows.
+  - Runtime is `XDG_RUNTIME_DIR`, then the user's temp folder: `TMPDIR` on macOS, and `TMP` then `TEMP` on Windows. Linux has no fallback, so an unset `XDG_RUNTIME_DIR` is reported as unset.
+  - wasi reports `ENOTSUP` for both (#1336).
+- `std.types.path.to_file_uri` and `from_file_uri` convert a path to a `file:` URI and back by RFC 8089 and the host's rules: drive letters as `file:///C:/a`, UNC shares as `file://server/share`, `\\?\` device paths as the path they name, and percent-encoding. A failure is a typed `UriError` (#1334).
+
+### Fixed
+
+- On Windows, `path.resolve` follows Windows' own rules. A rooted `\x` goes to the root of the base's drive or share, and a drive-relative `C:x` resolves from the base when it's on drive C, otherwise from C's root. `is_abs` is false for `\x`, which depends on the current drive (#1333).
+- The generated reference is current again, without the design notes #1325 moved out of it.
 
 ## [10.19.0] - 2026-12-17
 
