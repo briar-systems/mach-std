@@ -6,7 +6,8 @@ code shared across all windows ISA implementations
 
 windows has no stable syscall interface. all OS interaction goes through
 kernel32.dll and ntdll.dll via ext fun declarations, plus ws2_32.dll for
-sockets, bcrypt.dll for system entropy, advapi32.dll for access control, and
+sockets, bcrypt.dll for system entropy, advapi32.dll for access control,
+shell32.dll and ole32.dll for known folders, and
 api-ms-win-core-synch-l1-2-0.dll for the wait-on-address family. every import
 carries an explicit `#[library]` attribute naming its providing DLL, so the PE
 import directory attributes each to the right DLL rather than the first
@@ -148,6 +149,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`set_thread_priority`](#set_thread_priority) | move the calling thread to a priority level by its thread priority |
 | [`getcwd`](#getcwd) | get the current working directory |
 | [`getcwd_native`](#getcwd_native) | getcwd in UTF-16 units, as the W API gives the path: a directory whose path holds an unpaired surrogate is reported as it is |
+| [`known_folder`](#known_folder) | a known folder's path in UTF-8, as SHGetKnownFolderPath gives it for the current user |
 | [`executable_path_native`](#executable_path_native) | get the absolute path of the running executable in UTF-16 units, as GetModuleFileNameW gives it: a path that holds an unpaired surrogate is reported as it is |
 | [`executable_path`](#executable_path) | get the absolute path of the running executable in UTF-8 |
 | [`getenv`](#getenv) | look up an environment variable by name |
@@ -2083,6 +2085,26 @@ pub fun getcwd_native(buf: *u16, size: usize) i64
 
 getcwd in UTF-16 units, as the W API gives the path: a directory whose path
 holds an unpaired surrogate is reported as it is. size counts units
+
+### known_folder
+
+```mach
+pub fun known_folder(id: ptr, buf: *u8, size: usize) i64
+```
+
+a known folder's path in UTF-8, as SHGetKnownFolderPath gives it for the
+current user
+
+below size the path is copied with its terminator, otherwise nothing is
+written and its full length is returned. a path with no UTF-8 spelling is
+EINVAL
+
+| Parameter | |
+| :--- | :--- |
+| `id` | the folder's KNOWNFOLDERID, 16 bytes in the GUID layout |
+| `buf` | destination buffer |
+| `size` | buffer capacity in bytes, including room for the terminator |
+| **returns** | length of the path in bytes, excluding the terminator, or a negative native code: the mapped Win32 error, or the negative HRESULT of any other refusal |
 
 ### executable_path_native
 

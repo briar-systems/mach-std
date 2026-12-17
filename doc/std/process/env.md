@@ -12,6 +12,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | :--- | :--- | :--- |
 | [`EnvError`](#enverror) | `tag` | why an environment read failed |
 | [`Listed`](#listed) | `tag` | one entry of the UTF-8 environment listing, mirroring std.filesystem's Listed |
+| [`DirError`](#direrror) | `tag` | why a user folder could not be found |
 
 | Functions | |
 | :--- | :--- |
@@ -22,6 +23,9 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`value`](#value) | read an environment variable into a freshly allocated string |
 | [`current_dir`](#current_dir) | read the current working directory into a freshly allocated string |
 | [`executable_path`](#executable_path) | read the absolute path of the running executable into a freshly allocated string |
+| [`home_dir`](#home_dir) | the user's home folder |
+| [`config_dir`](#config_dir) | the user's configuration folder |
+| [`cache_dir`](#cache_dir) | the user's cache folder |
 | [`environ_native`](#environ_native) | the environment in native units, the one capture: at startup on linux and darwin, at first use on windows, where hidden drive-current-directory entries are left out (see std.system.os.environ_native) |
 | [`environ`](#environ) | the environment in UTF-8, one projection of environ_native |
 | [`environ_dnit`](#environ_dnit) | release a listing environ returned: every entry, then the vector |
@@ -65,6 +69,28 @@ one entry of the UTF-8 environment listing, mirroring std.filesystem's Listed
 | :--- | :--- | :--- |
 | `variable` | `str` | the entry as NAME=value in UTF-8 |
 | `unspellable` | `NativeName` | an entry with no UTF-8 spelling, which only windows can hold, as its variable name in native units, which get_native reads |
+
+### DirError
+
+```mach
+pub tag DirError: u8 {
+    env:      EnvError;
+    alloc:    std.allocator.Error;
+    unset:    str;
+    relative: str;
+    native:   i64;
+}
+```
+
+why a user folder could not be found
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `env` | `EnvError` | a variable could not be read |
+| `alloc` | `std.allocator.Error` | the joined path could not be acquired |
+| `unset` | `str` | the variable the host's rule ends at is unset or empty, by name |
+| `relative` | `str` | that variable holds a path that is not absolute, by name |
+| `native` | `i64` | the platform refused the query: a failed windows known folder query, or ENOTSUP on a host with no user folders |
 
 ## Functions
 
@@ -197,6 +223,59 @@ executable path and reports the native ENOTSUP
 | :--- | :--- |
 | `a` | allocator for the result |
 | **returns** | the owned executable path, or the native or allocation failure |
+
+### home_dir
+
+```mach
+pub fun home_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
+```
+
+the user's home folder
+
+linux and darwin read $HOME, and an unset or empty $HOME is reported, since
+std reads no user database without libc. windows asks for the known folder
+FOLDERID_Profile. wasi has no user folders and reports the native ENOTSUP
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| **returns** | the owned folder path, unset or relative naming the variable when it is unset, empty or not absolute, or the read, query or allocation failure |
+
+### config_dir
+
+```mach
+pub fun config_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
+```
+
+the user's configuration folder
+
+$XDG_CONFIG_HOME when it is set and absolute, on every host. otherwise the
+host's default: linux $HOME/.config, darwin $HOME/Library/Application
+Support, and windows the known folder FOLDERID_RoamingAppData. wasi has no
+user folders and reports the native ENOTSUP
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read, query or allocation failure |
+
+### cache_dir
+
+```mach
+pub fun cache_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
+```
+
+the user's cache folder
+
+$XDG_CACHE_HOME when it is set and absolute, on every host. otherwise the
+host's default: linux $HOME/.cache, darwin $HOME/Library/Caches, and windows
+the known folder FOLDERID_LocalAppData. wasi has no user folders and reports
+the native ENOTSUP
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read, query or allocation failure |
 
 ### environ_native
 

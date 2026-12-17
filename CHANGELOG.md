@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders as an owned UTF-8 `OwnedString`, so a program holds no host rules of its own. Config is `$XDG_CONFIG_HOME` and cache `$XDG_CACHE_HOME` on every host when set and absolute. An unset, empty or relative one falls through to the host default: `$HOME/.config` and `$HOME/.cache` on linux, `$HOME/Library/Application Support` and `$HOME/Library/Caches` on darwin, and the Known Folders `FOLDERID_RoamingAppData` and `FOLDERID_LocalAppData` on windows. Home is `$HOME` on linux and darwin and `FOLDERID_Profile` on windows. std now imports from `shell32.dll` and `ole32.dll` on windows. An unset, empty or relative `$HOME` is a `DirError` naming it, never an invented path, and a refused known folder query is `DirError.native`. wasi has no user folders and reports `ENOTSUP` (#1330).
+
 ## [10.18.2] - 2026-12-16
 
 ### Changed
