@@ -48,6 +48,8 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | [`has_separator`](#has_separator) | check whether p contains any path separator |
 | [`is_empty`](#is_empty) | check whether a path is empty or nil |
 | [`is_abs`](#is_abs) | check whether a path is absolute |
+| [`posix_is_abs`](#posix_is_abs) | check whether a path is absolute by posix rules, whatever the target |
+| [`windows_is_abs`](#windows_is_abs) | check whether a path is absolute by windows rules, whatever the target |
 | [`is_root`](#is_root) | check whether a path is a root unit |
 | [`seg_count`](#seg_count) | count the net directory depth of a path |
 | [`filename`](#filename) | return the final component of a path |
@@ -195,6 +197,37 @@ drive's current directory, so neither is absolute there.
 | Parameter | |
 | :--- | :--- |
 | **returns** | true when p is absolute |
+
+### posix_is_abs
+
+```mach
+pub fun posix_is_abs(p: Path) bool
+```
+
+check whether a path is absolute by posix rules, whatever the target
+
+for a path that belongs to a posix host, such as one a posix rule names
+while it is read elsewhere. is_abs is this on posix targets
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | true when p begins with '/' |
+
+### windows_is_abs
+
+```mach
+pub fun windows_is_abs(p: Path) bool
+```
+
+check whether a path is absolute by windows rules, whatever the target
+
+for a path that belongs to a windows host. both '/' and '\\' separate, and
+only a drive root or a UNC root is absolute, as is_abs describes. is_abs is
+this on windows targets
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | true when p is a drive root or UNC root path |
 
 ### is_root
 
