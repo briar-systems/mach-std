@@ -78,6 +78,7 @@ pub tag DirError: u8 {
     alloc:    std.allocator.Error;
     unset:    str;
     relative: str;
+    native:   i64;
 }
 ```
 
@@ -89,6 +90,7 @@ why a user folder could not be found
 | `alloc` | `std.allocator.Error` | the joined path could not be acquired |
 | `unset` | `str` | the variable the host's rule ends at is unset or empty, by name |
 | `relative` | `str` | that variable holds a path that is not absolute, by name |
+| `native` | `i64` | the platform refused the query: a failed windows known folder query, or ENOTSUP on a host with no user folders |
 
 ## Functions
 
@@ -230,13 +232,14 @@ pub fun home_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
 
 the user's home folder
 
-linux and darwin read $HOME, windows %USERPROFILE%. wasi has no user folders
-and reports the native ENOTSUP
+linux and darwin read $HOME, and an unset or empty $HOME is reported, since
+std reads no user database without libc. windows asks for the known folder
+FOLDERID_Profile. wasi has no user folders and reports the native ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
 | `a` | allocator for the result |
-| **returns** | the owned folder path, unset or relative naming the variable when it is unset, empty or not absolute, or the read or allocation failure |
+| **returns** | the owned folder path, unset or relative naming the variable when it is unset, empty or not absolute, or the read, query or allocation failure |
 
 ### config_dir
 
@@ -246,14 +249,16 @@ pub fun config_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
 
 the user's configuration folder
 
-$XDG_CONFIG_HOME when it is set and absolute, on every host. otherwise
-linux $HOME/.config, darwin $HOME/Library/Application Support, windows
-%APPDATA%. wasi has no user folders and reports the native ENOTSUP
+linux follows the XDG base directory specification: $XDG_CONFIG_HOME when
+it is set and absolute, otherwise $HOME/.config. darwin is
+$HOME/Library/Application Support. windows asks for the known folder
+FOLDERID_RoamingAppData. wasi has no user folders and reports the native
+ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
 | `a` | allocator for the result |
-| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read or allocation failure |
+| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read, query or allocation failure |
 
 ### cache_dir
 
@@ -263,14 +268,15 @@ pub fun cache_dir(a: *std.allocator.Allocator) res[OwnedString, DirError]
 
 the user's cache folder
 
-$XDG_CACHE_HOME when it is set and absolute, on every host. otherwise linux
-$HOME/.cache, darwin $HOME/Library/Caches, windows %LOCALAPPDATA%. wasi has
-no user folders and reports the native ENOTSUP
+linux follows the XDG base directory specification: $XDG_CACHE_HOME when it
+is set and absolute, otherwise $HOME/.cache. darwin is $HOME/Library/Caches.
+windows asks for the known folder FOLDERID_LocalAppData. wasi has no user
+folders and reports the native ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
 | `a` | allocator for the result |
-| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read or allocation failure |
+| **returns** | the owned folder path, unset or relative naming the host's variable when it is unset, empty or not absolute, or the read, query or allocation failure |
 
 ### environ_native
 

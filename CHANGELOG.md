@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders as an owned UTF-8 `OwnedString`, so a program holds no host rules of its own. Home is `$HOME` on linux and darwin and `%USERPROFILE%` on windows. Config and cache are `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` when set and absolute on every host, otherwise `$HOME/.config` and `$HOME/.cache` on linux, `$HOME/Library/Application Support` and `$HOME/Library/Caches` on darwin, and `%APPDATA%` and `%LOCALAPPDATA%` on windows, joined with `std.types.path`. A variable that is unset, empty or relative is a `DirError` naming it, never an invented path. wasi has no user folders and reports the native `ENOTSUP` (#1330).
+- `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders as an owned UTF-8 `OwnedString`, so a program holds no host rules of its own. Each host follows its own rule. linux follows the XDG base directory specification: `$HOME`, `$XDG_CONFIG_HOME` else `$HOME/.config`, and `$XDG_CACHE_HOME` else `$HOME/.cache`, where an `XDG_*` variable that is unset, empty or relative is passed over. darwin reads `$HOME`, `$HOME/Library/Application Support` and `$HOME/Library/Caches`. windows asks the Known Folders API for `FOLDERID_Profile`, `FOLDERID_RoamingAppData` and `FOLDERID_LocalAppData`, so std now imports from `shell32.dll` and `ole32.dll`. An unset, empty or relative `$HOME` is a `DirError` naming it, never an invented path, and a refused known folder query is `DirError.native`. wasi has no user folders and reports `ENOTSUP` (#1330).
 
 ## [10.18.2] - 2026-12-16
 
