@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.20.1] - 2026-12-17
+
+10.20.0 was tagged but never published: its Windows tests failed in CD. 10.20.1 is that release, with the fix below.
+
+### Added
+
+- `std.types.path.posix_is_abs` and `windows_is_abs` judge a path by one host's rules on any target. `is_abs` picks the running target's (#1336).
+
+### Fixed
+
+- `std.process.env` judges each host's folder rules by that host's own absolute paths, not the running host's (#1336).
+
 ## [10.20.0] - 2026-12-17
 
 ### Added
