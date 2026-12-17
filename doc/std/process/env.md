@@ -309,12 +309,12 @@ the user's runtime folder
 
 private to the user, for sockets, pid files and other files that live only
 while the user's programs run, and never a shared folder such as /tmp.
-$XDG_RUNTIME_DIR when it is set and absolute, on every host. otherwise
-darwin $TMPDIR, the per-user folder launchd gives each login, and windows
-the known folder FOLDERID_LocalAppData, since %TEMP% may name a shared
-folder and is swept by the host. linux has no other such folder and reports
-unset naming XDG_RUNTIME_DIR, leaving the fallback, such as state_dir, to
-the caller. wasi has no user folders and reports the native ENOTSUP
+$XDG_RUNTIME_DIR when it is set and absolute, on every host. otherwise the
+user's temporary folder: darwin $TMPDIR, the per-user folder launchd gives
+each login, and windows %TMP%, else %TEMP%, in the order GetTempPath reads
+them. linux has no other such folder and reports unset naming
+XDG_RUNTIME_DIR, leaving the fallback, such as state_dir, to the caller.
+wasi has no user folders and reports the native ENOTSUP
 
 | Parameter | |
 | :--- | :--- |
