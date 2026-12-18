@@ -20,7 +20,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `char` | `module` | [`std.types.char`](../types/char.md) | ascii character classification and case conversion over single bytes |
 | `size` | `module` | [`std.types.size`](../types/size.md) | pointer-width-sized integer types |
 | `string` | `module` | [`std.types.string`](../types/string.md) | null-terminated string queries and allocating constructors |
-| `view` | `module` | [`std.types.view`](../types/view.md) | a length-counted view over a sub-range of a larger buffer |
+| `view` | `module` | [`std.types.view`](../types/view.md) | a length-counted view over a sub-range of a larger buffer, and the searches over byte spans |
 | `path` | `module` | [`std.types.path`](../types/path.md) | path manipulation helpers |
 | `slice` | `module` | [`std.collections.slice`](../collections/slice.md) | slice over a contiguous sequence of elements |
 | `vector` | `module` | [`std.collections.vector`](../collections/vector.md) | resizable dynamic array backed by an allocator |
