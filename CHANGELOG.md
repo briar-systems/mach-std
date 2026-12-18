@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.21.1] - 2026-12-18
+
+10.21.0 was tagged but never published: two `std.filesystem.transaction` tests failed in CD on darwin-aarch64 and windows-aarch64, from a miscompile in mach 8.18.0 and 8.19.0. 10.21.1 is that release and needs mach 8.19.1, which fixes it.
+
+### Fixed
+
+- std needs mach 8.19.1 or later. On aarch64, mach 8.18.0 and 8.19.0 could return a failed `res`, `opt` or `err` as a success, which made `commit_replacing_owned` accept a replacement it should refuse.
+
 ## [10.21.0] - 2026-12-18
 
 std needs mach 8.19.0 or later, the first release whose calls under `#[extension("avx2")]` keep 256-bit values intact, which the new search kernels rely on.
