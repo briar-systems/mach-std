@@ -13,7 +13,9 @@ the span_ searches take a pointer, the offset to start at and the span's
 length, so a scan resumes past its last hit without a new view, and the
 view_ searches run them over a whole View. they read only the bytes below the
 length, which may hold zero bytes. where the build's vector unit packs lanes
-they test 16 bytes at a time, and a build without one reads machine words.
+they test 16 bytes at a time, and on x86_64 a long span takes 32 bytes at a
+time when the processor has avx2. a build without a vector unit reads
+machine words.
 
 Source: [`src/types/view.mach`](../../../src/types/view.mach)
 
