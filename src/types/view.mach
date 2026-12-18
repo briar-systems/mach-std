@@ -1,16 +1,26 @@
-# a length-counted view over a sub-range of a larger buffer
+# a length-counted view over a sub-range of a larger buffer, and the searches over byte spans
 #
 # a View borrows the bytes it points into and owns nothing: constructing and
 # comparing never allocate or mutate. it names text that ends mid-buffer,
 # where a null-terminated str cannot exist without copying (a span of source
 # text, the head of a dotted path, a literal with its quotes stripped).
+#
+# the span_ searches take a pointer, the offset to start at and the span's
+# length, so a scan resumes past its last hit without a new view, and the
+# view_ searches run them over a whole View. they read only the bytes below the
+# length, which may hold zero bytes. where the build's vector unit packs lanes
+# they test 16 bytes at a time, and on x86_64 a long span takes 32 bytes at a
+# time when the processor has avx2. a build without a vector unit reads
+# machine words.
 
+use std.math.bits;
+use std.simd.unit;
 use std.types.bool.bool;
 use std.types.bool.false;
+use std.types.bool.true;
 use std.types.char.char;
 use std.types.option.opt;
 use std.types.size.usize;
-use std.types.string.str;
 
 # a borrowed view over len chars starting at data
 # ---
@@ -38,7 +48,7 @@ pub fun view(data: *char, len: usize) View {
 # v:   the view
 # s:   null-terminated string to compare against
 # ret: true iff `s` has exactly `v.len` bytes and every byte matches
-pub fun view_eq_str(v: View, s: str) bool {
+pub fun view_eq_str(v: View, s: *char) bool {
     var i: usize = 0;
     for (i < v.len) {
         if (s[i] == 0)         { ret false; }
@@ -55,13 +65,16 @@ pub fun view_eq_str(v: View, s: str) bool {
 # c:   character to find
 # ret: the index of the first occurrence, or none
 pub fun view_index_char(v: View, c: char) opt[usize] {
-    var i: usize = 0;
-    for (i < v.len) {
-        if (v.data[i] == c) { ret opt[usize].some{i}; }
-        i = i + 1;
-    }
+    ret span_index_char(v.data, 0, v.len, c);
+}
 
-    ret opt[usize].none{};
+# find the last occurrence of a character within the view
+# ---
+# v:   the view to search
+# c:   character to find
+# ret: the index of the last occurrence, or none
+pub fun view_last_index_char(v: View, c: char) opt[usize] {
+    ret span_last_index_char(v.data, 0, v.len, c);
 }
 
 # check whether the view contains a character
@@ -74,13 +87,934 @@ pub fun view_contains_char(v: View, c: char) bool {
     ret sel opt_view_index_char.some;
 }
 
+# find the first occurrence of a pattern within the view
+# ---
+# v:   the view to search
+# sub: the pattern to find
+# ret: the index of the first occurrence, or none. an empty sub matches at 0
+pub fun view_index_of(v: View, sub: View) opt[usize] {
+    ret span_index_of(v.data, 0, v.len, sub.data, sub.len);
+}
+
+# find the last occurrence of a pattern within the view
+# ---
+# v:   the view to search
+# sub: the pattern to find
+# ret: the index of the last occurrence, or none. an empty sub matches at the length of v
+pub fun view_last_index_of(v: View, sub: View) opt[usize] {
+    ret span_last_index_of(v.data, 0, v.len, sub.data, sub.len);
+}
+
+# count the occurrences of a character within the view
+# ---
+# v:   the view to search
+# c:   character to count
+# ret: how many characters of v are c
+pub fun view_count_char(v: View, c: char) usize {
+    ret span_count_char(v.data, 0, v.len, c);
+}
+
+# find the first occurrence of a character in a span
+# ---
+# data: pointer to the span's first character, read only below len
+# from: offset to begin searching at
+# len:  number of characters in the span
+# c:    character to find
+# ret:  the index of the first c at or after from, or none
+pub fun span_index_char(data: *char, from: usize, len: usize, c: char) opt[usize] {
+    ret found(index_char(data, from, len, c), len);
+}
+
+# find the last occurrence of a character in a span
+# ---
+# data: pointer to the span's first character, read only below len
+# from: offset of the first character searched
+# len:  number of characters in the span
+# c:    character to find
+# ret:  the index of the last c at or after from, or none
+pub fun span_last_index_char(data: *char, from: usize, len: usize, c: char) opt[usize] {
+    ret found(last_index_char(data, from, len, c), len);
+}
+
+# find the first occurrence of a pattern in a span
+#
+# the pattern's two rarest characters, by a fixed ranking of how common each
+# byte is, are compared at a block of positions at once, and only positions
+# matching both are compared in full.
+# ---
+# data:        pointer to the span's first character, read only below len
+# from:        offset of the first position a match may start at
+# len:         number of characters in the span
+# pattern:     pointer to the pattern's first character
+# pattern_len: number of characters in the pattern
+# ret:         the index of the first match starting at or after from, or none. an empty pattern matches at from
+#              when from is at most len
+pub fun span_index_of(data: *char, from: usize, len: usize, pattern: *char, pattern_len: usize) opt[usize] {
+    if (from > len)       { ret opt[usize].none{}; }
+    if (pattern_len == 0) { ret opt[usize].some{from}; }
+    ret found(index_of(data, from, len, pattern, pattern_len), len);
+}
+
+# find the last occurrence of a pattern in a span
+# ---
+# data:        pointer to the span's first character, read only below len
+# from:        offset of the first position a match may start at
+# len:         number of characters in the span
+# pattern:     pointer to the pattern's first character
+# pattern_len: number of characters in the pattern
+# ret:         the index of the last match starting at or after from, or none. an empty pattern matches at len
+#              when from is at most len
+pub fun span_last_index_of(data: *char, from: usize, len: usize, pattern: *char, pattern_len: usize) opt[usize] {
+    if (from > len)       { ret opt[usize].none{}; }
+    if (pattern_len == 0) { ret opt[usize].some{len}; }
+    ret found(last_index_of(data, from, len, pattern, pattern_len), len);
+}
+
+# count the occurrences of a character in a span
+# ---
+# data: pointer to the span's first character, read only below len
+# from: offset of the first character counted
+# len:  number of characters in the span
+# c:    character to count
+# ret:  how many characters at or after from are c
+pub fun span_count_char(data: *char, from: usize, len: usize, c: char) usize {
+    if (from >= len)      { ret 0; }
+    $if (unit.LANES == 0) { ret count_char_words(data, from, len, c); }
+    $or {
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            if (len - from >= WIDE_SPAN && wide()) { ret count_char_wide(data, from, len, c); }
+        }
+        ret count_char_lanes[u8x16, u64x2](data, from, len, c, splat16(c));
+    }
+}
+
+# a kernel's answer, where len means nothing was found
+fun found(at: usize, len: usize) opt[usize] {
+    if (at == len) { ret opt[usize].none{}; }
+    ret opt[usize].some{at};
+}
+
+# the first c in data[from, len), or len
+fun index_char(data: *char, from: usize, len: usize, c: char) usize {
+    if (from >= len)      { ret len; }
+    $if (unit.LANES == 0) { ret index_char_words(data, from, len, c); }
+    $or {
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            if (len - from >= WIDE_SPAN && wide()) { ret index_char_wide(data, from, len, c); }
+        }
+        ret index_char_lanes[u8x16, u64x2](data, from, len, c, splat16(c));
+    }
+}
+
+# the last c in data[from, len), or len
+fun last_index_char(data: *char, from: usize, len: usize, c: char) usize {
+    if (from >= len)      { ret len; }
+    $if (unit.LANES == 0) { ret last_index_char_words(data, from, len, c); }
+    $or {
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            if (len - from >= WIDE_SPAN && wide()) { ret last_index_char_wide(data, from, len, c); }
+        }
+        ret last_index_char_lanes[u8x16, u64x2](data, from, len, c, splat16(c));
+    }
+}
+
+# the first match of a non-empty pattern starting in data[from, len), or len
+fun index_of(data: *char, from: usize, len: usize, pattern: *char, m: usize) usize {
+    if (m > len || from > len - m) { ret len; }
+    if (m == 1)                    { ret index_char(data, from, len, pattern[0]); }
+    val at: Rare = rarest(pattern, m);
+    $if (unit.LANES == 0) { ret index_of_words(data, from, len, pattern, m, at); }
+    $or {
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            if (len - from >= WIDE_SPAN && wide()) { ret index_of_wide(data, from, len, pattern, m, at); }
+        }
+        ret index_of_narrow(data, from, len, pattern, m, at);
+    }
+}
+
+# the last match of a non-empty pattern starting in data[from, len), or len. candidates are where the reverse
+# character search finds the pattern's rarest character
+fun last_index_of(data: *char, from: usize, len: usize, pattern: *char, m: usize) usize {
+    if (m > len || from > len - m) { ret len; }
+    if (m == 1)                    { ret last_index_char(data, from, len, pattern[0]); }
+    val r:   usize = rarest(pattern, m).a;
+    var end: usize = len - m + 1;
+    for (end > from) {
+        val k: usize = last_index_char(data, from + r, end + r, pattern[r]);
+        if (k == end + r)                   { ret len; }
+        if (same(?data[k - r], pattern, m)) { ret k - r; }
+        end = k - r;
+    }
+    ret len;
+}
+
+# two positions of a pattern, its rarest character's and the rarest other one's
+rec Rare {
+    a: usize;
+    b: usize;
+}
+
+# the two positions of a pattern of at least two characters whose characters RANK ranks rarest. comparing a
+# candidate on its rarest characters first leaves the fewest to compare in full
+fun rarest(pattern: *char, m: usize) Rare {
+    var a: usize = 0;
+    var b: usize = 1;
+    if (RANK[pattern[1]::usize] < RANK[pattern[0]::usize]) {
+        a = 1;
+        b = 0;
+    }
+    var i: usize = 2;
+    for (i < m) {
+        val r: u8 = RANK[pattern[i]::usize];
+        if (r < RANK[pattern[a]::usize]) {
+            b = a;
+            a = i;
+        }
+        or (r < RANK[pattern[b]::usize]) { b = i; }
+        i = i + 1;
+    }
+    ret Rare{a: a, b: b};
+}
+
+# each byte's rank by how often it occurs, 0 the rarest, measured once over equal parts of source code, prose,
+# executables and system logs. a search only orders candidates by it, so a poor guess costs time, never a match
+val RANK: [256]u8 = [256]u8{
+    253, 193, 178, 163, 168, 160, 153, 142, 173, 170, 239, 110, 132, 134, 152, 208,
+    172, 124, 95, 79, 117, 182, 90, 77, 144, 64, 58, 73, 88, 69, 131, 157,
+    255, 116, 209, 179, 188, 140, 93, 165, 205, 201, 166, 138, 228, 216, 234, 185,
+    244, 240, 229, 221, 213, 226, 225, 212, 215, 204, 242, 171, 121, 231, 136, 101,
+    156, 210, 169, 197, 227, 222, 181, 162, 235, 207, 70, 147, 218, 187, 191, 196,
+    199, 106, 190, 206, 217, 183, 159, 150, 155, 127, 87, 192, 128, 195, 71, 224,
+    211, 249, 214, 243, 245, 254, 232, 223, 230, 246, 130, 194, 241, 233, 248, 247,
+    236, 149, 250, 251, 252, 238, 200, 202, 198, 219, 143, 174, 186, 180, 63, 96,
+    148, 81, 39, 176, 177, 184, 91, 40, 100, 220, 21, 203, 89, 189, 72, 55,
+    122, 12, 16, 18, 57, 66, 14, 13, 68, 11, 7, 9, 32, 30, 2, 10,
+    86, 6, 0, 8, 28, 24, 1, 3, 74, 4, 23, 15, 35, 20, 5, 19,
+    107, 26, 22, 17, 48, 61, 92, 47, 126, 60, 119, 37, 84, 97, 103, 76,
+    175, 137, 94, 141, 146, 164, 125, 145, 112, 109, 50, 27, 82, 43, 62, 49,
+    115, 51, 98, 36, 42, 31, 44, 38, 105, 33, 34, 75, 29, 25, 41, 113,
+    123, 54, 108, 85, 65, 80, 56, 83, 167, 161, 45, 120, 99, 67, 52, 118,
+    129, 59, 78, 139, 53, 46, 135, 104, 154, 114, 151, 102, 111, 133, 158, 237
+};
+
+# whether n characters at a and b are equal, sixteen at a time where the build packs lanes
+fun same(a: *char, b: *char, n: usize) bool {
+    $if (unit.LANES == 1) {
+        if (n >= 16) {
+            var at: usize = 0;
+            for (n - at > 16) {
+                if (any[u8x16, u64x2](load[u8x16](a, at) != load[u8x16](b, at))) { ret false; }
+                at = at + 16;
+            }
+            ret !any[u8x16, u64x2](load[u8x16](a, n - 16) != load[u8x16](b, n - 16));
+        }
+    }
+    var i: usize = 0;
+    for (i < n) {
+        if (a[i] != b[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the byte lane a set bit of a little-endian word falls in, lowest and highest
+fun lane_low(w: u64) usize {
+    ret (bits.ctz(w) >> 3)::usize;
+}
+
+fun lane_high(w: u64) usize {
+    ret ((63 - bits.clz(w)) >> 3)::usize;
+}
+
+# the sum of a word's eight bytes
+fun byte_sum(w: u64) usize {
+    val pairs: u64 = (w & 0x00ff_00ff_00ff_00ff) + ((w >> 8) & 0x00ff_00ff_00ff_00ff);
+    ret ((pairs * 0x0001_0001_0001_0001) >> 48)::usize;
+}
+
+# the lane kernels, over a vector V of byte lanes read as the words W: u8x16 as u64x2, or u8x32 as u64x4 where
+# avx2 is enabled. a block test ors a compare mask's words, which the compiler reads as one test of every lane
+
+# V's lanes from data[at], at any alignment
+#[inline("always")]
+fun load[V](data: *char, at: usize) V {
+    ret ((?data[at])::*V)[0];
+}
+
+# whether any lane of a compare mask is set
+#[inline("always")]
+fun any[V, W](m: V) bool {
+    val w: W = m:~W;
+    $if ($length_of(W) == 2) { ret (w[0] | w[1]) != 0; }
+    $or                      { ret (w[0] | w[1] | w[2] | w[3]) != 0; }
+}
+
+# the lowest set lane of a compare mask with one set
+#[inline("always")]
+fun lowest[V, W](m: V) usize {
+    val w: W = m:~W;
+    if (w[0] != 0)           { ret lane_low(w[0]); }
+    $if ($length_of(W) == 2) { ret 8 + lane_low(w[1]); }
+    $or {
+        if (w[1] != 0) { ret 8 + lane_low(w[1]); }
+        if (w[2] != 0) { ret 16 + lane_low(w[2]); }
+        ret 24 + lane_low(w[3]);
+    }
+}
+
+# the highest set lane of a compare mask with one set
+#[inline("always")]
+fun highest[V, W](m: V) usize {
+    val w: W = m:~W;
+    $if ($length_of(W) == 2) {
+        if (w[1] != 0) { ret 8 + lane_high(w[1]); }
+    }
+    $or {
+        if (w[3] != 0) { ret 24 + lane_high(w[3]); }
+        if (w[2] != 0) { ret 16 + lane_high(w[2]); }
+        if (w[1] != 0) { ret 8 + lane_high(w[1]); }
+    }
+    ret lane_high(w[0]);
+}
+
+# the sum of a counter vector's lanes
+#[inline("always")]
+fun lane_sum[V, W](acc: V) usize {
+    val w: W = acc:~W;
+    $if ($length_of(W) == 2) { ret byte_sum(w[0]) + byte_sum(w[1]); }
+    $or                      { ret byte_sum(w[0]) + byte_sum(w[1]) + byte_sum(w[2]) + byte_sum(w[3]); }
+}
+
+# four blocks a step under one test, then a block a step, then the characters left
+#[inline("always")]
+fun index_char_lanes[V, W](data: *char, from: usize, len: usize, c: char, vc: V) usize {
+    val s: usize = $size_of(V);
+    var i: usize = from;
+    for (i + 4 * s <= len) {
+        val m0: V = load[V](data, i) == vc;
+        val m1: V = load[V](data, i + s) == vc;
+        val m2: V = load[V](data, i + 2 * s) == vc;
+        val m3: V = load[V](data, i + 3 * s) == vc;
+        if (any[V, W](m0 | m1 | m2 | m3)) {
+            if (any[V, W](m0)) { ret i + lowest[V, W](m0); }
+            if (any[V, W](m1)) { ret i + s + lowest[V, W](m1); }
+            if (any[V, W](m2)) { ret i + 2 * s + lowest[V, W](m2); }
+            ret i + 3 * s + lowest[V, W](m3);
+        }
+        i = i + 4 * s;
+    }
+    for (i + s <= len) {
+        val m: V = load[V](data, i) == vc;
+        if (any[V, W](m)) { ret i + lowest[V, W](m); }
+        i = i + s;
+    }
+    for (i < len) {
+        if (data[i] == c) { ret i; }
+        i = i + 1;
+    }
+    ret len;
+}
+
+# index_char_lanes from the end down
+#[inline("always")]
+fun last_index_char_lanes[V, W](data: *char, from: usize, len: usize, c: char, vc: V) usize {
+    val s: usize = $size_of(V);
+    var j: usize = len;
+    for (j >= from + 4 * s) {
+        val b:  usize = j - 4 * s;
+        val m0: V     = load[V](data, b) == vc;
+        val m1: V     = load[V](data, b + s) == vc;
+        val m2: V     = load[V](data, b + 2 * s) == vc;
+        val m3: V     = load[V](data, b + 3 * s) == vc;
+        if (any[V, W](m0 | m1 | m2 | m3)) {
+            if (any[V, W](m3)) { ret b + 3 * s + highest[V, W](m3); }
+            if (any[V, W](m2)) { ret b + 2 * s + highest[V, W](m2); }
+            if (any[V, W](m1)) { ret b + s + highest[V, W](m1); }
+            ret b + highest[V, W](m0);
+        }
+        j = b;
+    }
+    for (j >= from + s) {
+        val b: usize = j - s;
+        val m: V     = load[V](data, b) == vc;
+        if (any[V, W](m)) { ret b + highest[V, W](m); }
+        j = b;
+    }
+    for (j > from) {
+        j = j - 1;
+        if (data[j] == c) { ret j; }
+    }
+    ret len;
+}
+
+# a matching lane's counter rises by one a block, so the counters are summed before 255 blocks can wrap one
+#[inline("always")]
+fun count_char_lanes[V, W](data: *char, from: usize, len: usize, c: char, vc: V) usize {
+    val s:     usize = $size_of(V);
+    var total: usize = 0;
+    var i:     usize = from;
+    for (len - i >= s) {
+        var blocks: usize = (len - i) / s;
+        if (blocks > 255) { blocks = 255; }
+        val stop: usize = i + blocks * s;
+        var acc:  V;
+        for (i < stop) {
+            acc = acc - (load[V](data, i) == vc);
+            i   = i + s;
+        }
+        total = total + lane_sum[V, W](acc);
+    }
+    for (i < len) {
+        if (data[i] == c) { total = total + 1; }
+        i = i + 1;
+    }
+    ret total;
+}
+
+# the first position a candidate word marks where the whole pattern matches, or none
+#[inline("always")]
+fun confirm_word(data: *char, at: usize, candidates: u64, pattern: *char, m: usize, none: usize) usize {
+    var rest: u64 = candidates;
+    for (rest != 0) {
+        val bit: u64   = bits.ctz(rest);
+        val k:   usize = at + (bit >> 3)::usize;
+        if (same(?data[k], pattern, m)) { ret k; }
+        rest = rest & ~(0xff::u64 << bit);
+    }
+    ret none;
+}
+
+# the first position a candidate mask marks where the whole pattern matches, or none
+#[inline("always")]
+fun confirm[V, W](data: *char, at: usize, h: V, pattern: *char, m: usize, none: usize) usize {
+    val w: W     = h:~W;
+    var k: usize = confirm_word(data, at, w[0], pattern, m, none);
+    if (k != none) { ret k; }
+    k = confirm_word(data, at + 8, w[1], pattern, m, none);
+    $if ($length_of(W) == 4) {
+        if (k != none) { ret k; }
+        k = confirm_word(data, at + 16, w[2], pattern, m, none);
+        if (k != none) { ret k; }
+        k = confirm_word(data, at + 24, w[3], pattern, m, none);
+    }
+    ret k;
+}
+
+# candidates are the positions where the pattern's two rarest characters match, two blocks of positions a step
+# under one test, then a block a step, then one position a step. the pattern fits the span from `from`
+#[inline("always")]
+fun index_of_lanes[V, W](data: *char, from: usize, len: usize, pattern: *char, m: usize, at: Rare, va: V, vb: V) usize {
+    val s:   usize = $size_of(V);
+    val end: usize = len - m + 1;
+    var i:   usize = from;
+    for (i + 2 * s <= end) {
+        val h0: V = (load[V](data, i + at.a) == va) & (load[V](data, i + at.b) == vb);
+        val h1: V = (load[V](data, i + s + at.a) == va) & (load[V](data, i + s + at.b) == vb);
+        if (any[V, W](h0 | h1)) {
+            val k0: usize = confirm[V, W](data, i, h0, pattern, m, len);
+            if (k0 != len) { ret k0; }
+            val k1: usize = confirm[V, W](data, i + s, h1, pattern, m, len);
+            if (k1 != len) { ret k1; }
+        }
+        i = i + 2 * s;
+    }
+    for (i + s <= end) {
+        val h: V = (load[V](data, i + at.a) == va) & (load[V](data, i + at.b) == vb);
+        if (any[V, W](h)) {
+            val k: usize = confirm[V, W](data, i, h, pattern, m, len);
+            if (k != len) { ret k; }
+        }
+        i = i + s;
+    }
+    for (i < end) {
+        if (data[i + at.a] == pattern[at.a] && same(?data[i], pattern, m)) { ret i; }
+        i = i + 1;
+    }
+    ret len;
+}
+
+# the 16-lane kernels' own pieces, which exist only where the build packs lanes
+$if (unit.LANES == 1) {
+    #[inline("always")]
+    fun splat16(c: char) u8x16 {
+        ret u8x16{c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c};
+    }
+
+    # the substring kernel is a call of its own, so the search around it keeps its registers
+    #[inline("never")]
+    fun index_of_narrow(data: *char, from: usize, len: usize, pattern: *char, m: usize, at: Rare) usize {
+        ret index_of_lanes[u8x16, u64x2](data, from, len, pattern, m, at, splat16(pattern[at.a]), splat16(pattern[at.b]));
+    }
+}
+
+# the word kernels, for a build whose vector unit packs no lanes. they read machine words only at aligned addresses
+val WORD:  usize = $size_of(usize);
+val ONES:  usize = ~(0::usize) / 0xff;
+val SEVEN: usize = ONES * 0x7f;
+
+# the top bit of each zero byte of a word, exact in every byte
+fun zero_bytes(w: usize) usize {
+    ret ~(((w & SEVEN) + SEVEN) | w | SEVEN);
+}
+
+fun aligned(data: *char, at: usize) bool {
+    ret ((data::usize + at) & (WORD - 1)) == 0;
+}
+
+fun word(data: *char, at: usize) usize {
+    ret ((?data[at])::*usize)[0];
+}
+
+fun index_char_words(data: *char, from: usize, len: usize, c: char) usize {
+    val rep: usize = ONES * c::usize;
+    var i:   usize = from;
+    for (i < len && !aligned(data, i)) {
+        if (data[i] == c) { ret i; }
+        i = i + 1;
+    }
+    for (len - i >= WORD) {
+        val z: usize = zero_bytes(word(data, i) ^ rep);
+        if (z != 0) { ret i + lane_low(z::u64); }
+        i = i + WORD;
+    }
+    for (i < len) {
+        if (data[i] == c) { ret i; }
+        i = i + 1;
+    }
+    ret len;
+}
+
+fun last_index_char_words(data: *char, from: usize, len: usize, c: char) usize {
+    val rep: usize = ONES * c::usize;
+    var j:   usize = len;
+    for (j > from && !aligned(data, j)) {
+        j = j - 1;
+        if (data[j] == c) { ret j; }
+    }
+    for (j - from >= WORD) {
+        val b: usize = j - WORD;
+        val z: usize = zero_bytes(word(data, b) ^ rep);
+        if (z != 0) { ret b + lane_high(z::u64); }
+        j = b;
+    }
+    for (j > from) {
+        j = j - 1;
+        if (data[j] == c) { ret j; }
+    }
+    ret len;
+}
+
+# each byte of the counter word gains one per matching byte, summed before 255 words can wrap one
+fun count_char_words(data: *char, from: usize, len: usize, c: char) usize {
+    val rep:   usize = ONES * c::usize;
+    var total: usize = 0;
+    var i:     usize = from;
+    for (i < len && !aligned(data, i)) {
+        if (data[i] == c) { total = total + 1; }
+        i = i + 1;
+    }
+    for (len - i >= WORD) {
+        var words: usize = (len - i) / WORD;
+        if (words > 255) { words = 255; }
+        val stop: usize = i + words * WORD;
+        var acc:  usize = 0;
+        for (i < stop) {
+            acc = acc + (zero_bytes(word(data, i) ^ rep) >> 7);
+            i   = i + WORD;
+        }
+        total = total + byte_sum(acc::u64);
+    }
+    for (i < len) {
+        if (data[i] == c) { total = total + 1; }
+        i = i + 1;
+    }
+    ret total;
+}
+
+# candidates are the positions the character search finds the pattern's rarest character at
+fun index_of_words(data: *char, from: usize, len: usize, pattern: *char, m: usize, at: Rare) usize {
+    val r:   usize = at.a;
+    val end: usize = len - m + 1;
+    var i:   usize = from;
+    for (i < end) {
+        val k: usize = index_char_words(data, i + r, end + r, pattern[r]);
+        if (k == end + r)                   { ret len; }
+        if (same(?data[k - r], pattern, m)) { ret k - r; }
+        i = k - r + 1;
+    }
+    ret len;
+}
+
 # a view compares equal only to the exact bytes it covers
 test view_eq_str__length_and_content {
-    val s: str = "hello";
+    val s: *char = "hello";
     if (!view_eq_str(view(s, 5), "hello")) { ret 1; }
     if (view_eq_str(view(s, 4), "hello"))  { ret 2; }
     if (view_eq_str(view(s, 5), "hell"))   { ret 3; }
     if (view_eq_str(view(s, 5), "helLo"))  { ret 4; }
     if (!view_eq_str(view(s, 0), ""))      { ret 5; }
     ret 0;
+}
+
+# the 32-lane kernels, taken for a long span on a processor with avx2
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    use std.system.cpu;
+    use isa: std.system.cpu.features;
+
+    # a span shorter than this stays on the 16-lane kernels, which cost no feature check
+    val WIDE_SPAN: usize = 256;
+
+    fun wide() bool {
+        ret isa.SELECTED_AVX2 || cpu.features().avx2;
+    }
+
+    #[inline("always")]
+    fun splat32(c: char) u8x32 {
+        ret u8x32{c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c};
+    }
+
+    #[extension("avx2")]
+    fun index_char_wide(data: *char, from: usize, len: usize, c: char) usize {
+        ret index_char_lanes[u8x32, u64x4](data, from, len, c, splat32(c));
+    }
+
+    #[extension("avx2")]
+    fun last_index_char_wide(data: *char, from: usize, len: usize, c: char) usize {
+        ret last_index_char_lanes[u8x32, u64x4](data, from, len, c, splat32(c));
+    }
+
+    #[extension("avx2")]
+    fun count_char_wide(data: *char, from: usize, len: usize, c: char) usize {
+        ret count_char_lanes[u8x32, u64x4](data, from, len, c, splat32(c));
+    }
+
+    #[extension("avx2")]
+    fun index_of_wide(data: *char, from: usize, len: usize, pattern: *char, m: usize, at: Rare) usize {
+        ret index_of_lanes[u8x32, u64x4](data, from, len, pattern, m, at, splat32(pattern[at.a]), splat32(pattern[at.b]));
+    }
+}
+
+# a search kernel's shape, so each kernel runs through one checker
+#[testing]
+def CharSearch: fun(*char, usize, usize, char) usize;
+
+#[testing]
+def PatternSearch: fun(*char, usize, usize, *char, usize) usize;
+
+# a span's own bytes, 0 to 49 and zero among them, none of which a test searches for
+#[testing]
+fun background(i: usize) char {
+    ret ((i * 13) % 50)::char;
+}
+
+# the character tests search for
+#[testing]
+val NEEDLE: char = 200;
+
+#[testing]
+val SPAN: usize = 320;
+
+# the substring kernels as one shape, each guarding what its kernel assumes
+#[testing]
+fun pattern_search(data: *char, from: usize, len: usize, pattern: *char, m: usize) usize {
+    ret index_of(data, from, len, pattern, m);
+}
+
+#[testing]
+fun pattern_search_words(data: *char, from: usize, len: usize, pattern: *char, m: usize) usize {
+    if (m > len || from > len - m) { ret len; }
+    ret index_of_words(data, from, len, pattern, m, rarest(pattern, m));
+}
+
+$if (unit.LANES == 1) {
+    #[testing]
+    fun index_char_narrow(data: *char, from: usize, len: usize, c: char) usize {
+        ret index_char_lanes[u8x16, u64x2](data, from, len, c, splat16(c));
+    }
+
+    #[testing]
+    fun last_index_char_narrow(data: *char, from: usize, len: usize, c: char) usize {
+        ret last_index_char_lanes[u8x16, u64x2](data, from, len, c, splat16(c));
+    }
+
+    #[testing]
+    fun count_char_narrow(data: *char, from: usize, len: usize, c: char) usize {
+        ret count_char_lanes[u8x16, u64x2](data, from, len, c, splat16(c));
+    }
+
+    #[testing]
+    fun pattern_search_narrow(data: *char, from: usize, len: usize, pattern: *char, m: usize) usize {
+        if (m > len || from > len - m) { ret len; }
+        ret index_of_narrow(data, from, len, pattern, m, rarest(pattern, m));
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[testing]
+    fun pattern_search_wide(data: *char, from: usize, len: usize, pattern: *char, m: usize) usize {
+        if (m > len || from > len - m) { ret len; }
+        ret index_of_wide(data, from, len, pattern, m, rarest(pattern, m));
+    }
+}
+
+# a match at every offset of a span, with a second one after it, and spans that end on either side of it
+#[testing]
+fun check_index_char(find: CharSearch) i32 {
+    var buf: [320]char;
+    var i:   usize = 0;
+    for (i < SPAN) {
+        buf[i] = background(i);
+        i      = i + 1;
+    }
+    var pos: usize = 0;
+    for (pos < SPAN) {
+        val later: usize = pos + 1 + pos % 37;
+        buf[pos] = NEEDLE;
+        if (later < SPAN)                                                  { buf[later] = NEEDLE; }
+        if (find(?buf[0], 0, SPAN, NEEDLE) != pos)                         { ret 1; }
+        if (find(?buf[0], pos, SPAN, NEEDLE) != pos)                       { ret 2; }
+        if (find(?buf[0], 0, pos + 1, NEEDLE) != pos)                      { ret 3; }
+        if (find(?buf[0], 0, pos, NEEDLE) != pos)                          { ret 4; }
+        if (later < SPAN && find(?buf[0], pos + 1, SPAN, NEEDLE) != later) { ret 5; }
+        buf[pos] = background(pos);
+        if (later < SPAN) { buf[later] = background(later); }
+        pos = pos + 1;
+    }
+    ret 0;
+}
+
+# check_index_char from the other end
+#[testing]
+fun check_last_index_char(find: CharSearch) i32 {
+    var buf: [320]char;
+    var i:   usize = 0;
+    for (i < SPAN) {
+        buf[i] = background(i);
+        i      = i + 1;
+    }
+    var pos: usize = 0;
+    for (pos < SPAN) {
+        val gap: usize = 1 + pos % 37;
+        buf[pos] = NEEDLE;
+        if (pos >= gap)                                               { buf[pos - gap] = NEEDLE; }
+        if (find(?buf[0], 0, SPAN, NEEDLE) != pos)                    { ret 1; }
+        if (find(?buf[0], pos, SPAN, NEEDLE) != pos)                  { ret 2; }
+        if (find(?buf[0], 0, pos + 1, NEEDLE) != pos)                 { ret 3; }
+        if (find(?buf[0], pos + 1, SPAN, NEEDLE) != SPAN)             { ret 4; }
+        if (pos >= gap && find(?buf[0], 0, pos, NEEDLE) != pos - gap) { ret 5; }
+        if (pos >= gap)                                               { buf[pos - gap] = background(pos - gap); }
+        buf[pos] = background(pos);
+        pos      = pos + 1;
+    }
+    ret 0;
+}
+
+# counts of the needle and of zero against one byte at a time, over spans long enough that every counter is
+# summed more than once
+#[testing]
+fun check_count_char(count: CharSearch) i32 {
+    var buf: [9000]char;
+    var i:   usize = 0;
+    for (i < 9000) {
+        buf[i] = NEEDLE;
+        if (i % 7 == 3) { buf[i] = 0; }
+        i = i + 1;
+    }
+    val froms: [7]usize = [7]usize{0, 1, 5, 0, 3, 0, 17};
+    val lens:  [7]usize = [7]usize{9000, 9000, 8999, 15, 3, 0, 4113};
+    var k:     usize    = 0;
+    for (k < 7) {
+        var needles: usize = 0;
+        var zeros:   usize = 0;
+        var j:       usize = froms[k];
+        for (j < lens[k]) {
+            if (buf[j] == NEEDLE) { needles = needles + 1; }
+            or                    { zeros = zeros + 1; }
+            j = j + 1;
+        }
+        if (count(?buf[0], froms[k], lens[k], NEEDLE) != needles) { ret 1; }
+        if (count(?buf[0], froms[k], lens[k], 0) != zeros)        { ret 2; }
+        k = k + 1;
+    }
+    ret 0;
+}
+
+# a pattern of each length at every offset, with a decoy just before it that matches everywhere but one
+# position the candidate test does not compare, and spans that end on either side of it
+#[testing]
+fun check_index_of(find: PatternSearch, shortest: usize) i32 {
+    val lengths: [8]usize = [8]usize{1, 2, 3, 4, 5, 16, 17, 40};
+    var buf:     [320]char;
+    var pat:     [40]char;
+    var decoy:   [40]char;
+    var i:       usize    = 0;
+    for (i < SPAN) {
+        buf[i] = background(i);
+        i      = i + 1;
+    }
+    var n: usize = 0;
+    for (n < 8) {
+        val m: usize = lengths[n];
+        n = n + 1;
+        if (m < shortest) { cnt; }
+        var k: usize = 0;
+        for (k < m) {
+            pat[k]   = (100 + (k * 7) % 40)::char;
+            decoy[k] = pat[k];
+            k        = k + 1;
+        }
+        if (m >= 3) {
+            val at:   Rare  = rarest(?pat[0], m);
+            var miss: usize = 0;
+            for (miss == at.a || miss == at.b) { miss = miss + 1; }
+            decoy[miss] = 60;
+        }
+        var pos: usize = 0;
+        for (pos + m <= SPAN) {
+            k = 0;
+            for (k < m) {
+                buf[pos + k] = pat[k];
+                if (m >= 3 && pos >= m) { buf[pos - m + k] = decoy[k]; }
+                k = k + 1;
+            }
+            if (find(?buf[0], 0, SPAN, ?pat[0], m) != pos)                { ret 1; }
+            if (find(?buf[0], pos, SPAN, ?pat[0], m) != pos)              { ret 2; }
+            if (find(?buf[0], 0, pos + m, ?pat[0], m) != pos)             { ret 3; }
+            if (find(?buf[0], 0, pos + m - 1, ?pat[0], m) != pos + m - 1) { ret 4; }
+            if (find(?buf[0], pos + 1, SPAN, ?pat[0], m) != SPAN)         { ret 5; }
+            k = 0;
+            for (k < m) {
+                buf[pos + k] = background(pos + k);
+                if (m >= 3 && pos >= m) { buf[pos - m + k] = background(pos - m + k); }
+                k = k + 1;
+            }
+            pos = pos + 1;
+        }
+    }
+    ret 0;
+}
+
+test span_index_char__every_offset_and_kernel {
+    var code: i32 = check_index_char(index_char);
+    if (code != 0) { ret code; }
+    code = check_index_char(index_char_words);
+    if (code != 0) { ret 10 + code; }
+    $if (unit.LANES == 1) {
+        code = check_index_char(index_char_narrow);
+        if (code != 0) { ret 20 + code; }
+    }
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) {
+            code = check_index_char(index_char_wide);
+            if (code != 0) { ret 30 + code; }
+        }
+    }
+    ret 0;
+}
+
+test span_last_index_char__every_offset_and_kernel {
+    var code: i32 = check_last_index_char(last_index_char);
+    if (code != 0) { ret code; }
+    code = check_last_index_char(last_index_char_words);
+    if (code != 0) { ret 10 + code; }
+    $if (unit.LANES == 1) {
+        code = check_last_index_char(last_index_char_narrow);
+        if (code != 0) { ret 20 + code; }
+    }
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) {
+            code = check_last_index_char(last_index_char_wide);
+            if (code != 0) { ret 30 + code; }
+        }
+    }
+    ret 0;
+}
+
+test span_count_char__across_counter_sums {
+    var code: i32 = check_count_char(span_count_char);
+    if (code != 0) { ret code; }
+    code = check_count_char(count_char_words);
+    if (code != 0) { ret 10 + code; }
+    $if (unit.LANES == 1) {
+        code = check_count_char(count_char_narrow);
+        if (code != 0) { ret 20 + code; }
+    }
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) {
+            code = check_count_char(count_char_wide);
+            if (code != 0) { ret 30 + code; }
+        }
+    }
+    ret 0;
+}
+
+test span_index_of__every_offset_length_and_kernel {
+    var code: i32 = check_index_of(pattern_search, 1);
+    if (code != 0) { ret code; }
+    code = check_index_of(pattern_search_words, 2);
+    if (code != 0) { ret 10 + code; }
+    $if (unit.LANES == 1) {
+        code = check_index_of(pattern_search_narrow, 2);
+        if (code != 0) { ret 20 + code; }
+    }
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) {
+            code = check_index_of(pattern_search_wide, 2);
+            if (code != 0) { ret 30 + code; }
+        }
+    }
+    ret 0;
+}
+
+# overlapping partial matches, the last of several, empty and oversized patterns and empty spans
+test span_index_of__overlaps_last_and_empty {
+    val s: *char = "aaabaaaab";
+    if (at_or(span_index_of("aaaab", 0, 5, "aab", 3), 9) != 2)         { ret 1; }
+    if (at_or(span_index_of("abaabab", 0, 7, "abab", 4), 9) != 3)      { ret 2; }
+    if (at_or(span_last_index_of("abcabcab", 0, 8, "abc", 3), 9) != 3) { ret 3; }
+    if (at_or(span_last_index_of("aaaa", 0, 4, "aa", 2), 9) != 2)      { ret 4; }
+    if (at_or(span_last_index_of("xaab", 2, 4, "aab", 3), 9) != 9)     { ret 5; }
+    if (at_or(span_index_of(s, 3, 9, "", 0), 99) != 3)                 { ret 6; }
+    if (at_or(span_index_of(s, 10, 9, "", 0), 99) != 99)               { ret 7; }
+    if (at_or(span_last_index_of(s, 0, 9, "", 0), 99) != 9)            { ret 8; }
+    if (at_or(span_index_of("ab", 0, 2, "abc", 3), 99) != 99)          { ret 9; }
+    if (at_or(span_index_char(nil, 0, 0, 'a'), 99) != 99)              { ret 10; }
+    if (span_count_char(nil, 0, 0, 'a') != 0)                          { ret 11; }
+    if (at_or(view_index_of(view(s, 9), view("ab", 2)), 99) != 2)      { ret 12; }
+    if (at_or(view_last_index_of(view(s, 9), view("ab", 2)), 99) != 7) { ret 13; }
+    if (view_count_char(view(s, 9), 'a') != 7)                         { ret 14; }
+    if (at_or(view_last_index_char(view(s, 9), 'b'), 99) != 8)         { ret 15; }
+
+    # the last match in a long span, with a decoy after it
+    var buf: [320]char;
+    var i:   usize = 0;
+    for (i < SPAN) {
+        buf[i] = background(i);
+        i      = i + 1;
+    }
+    val pat: *char = "needle in a haystack";
+    var pos: usize = 0;
+    for (pos + 40 <= SPAN) {
+        var k: usize = 0;
+        for (k < 20) {
+            buf[pos + k]      = pat[k];
+            buf[pos + 20 + k] = pat[k];
+            k                 = k + 1;
+        }
+        buf[pos + 39] = 'K';
+        if (at_or(span_last_index_of(?buf[0], 0, SPAN, pat, 20), 999) != pos) { ret 16; }
+        k = 0;
+        for (k < 40) {
+            buf[pos + k] = background(pos + k);
+            k            = k + 1;
+        }
+        pos = pos + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun at_or(o: opt[usize], none: usize) usize {
+    if (sel o.some) { ret o.some; }
+    ret none;
 }

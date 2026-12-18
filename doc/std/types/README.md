@@ -12,5 +12,5 @@
 | [`result`](result.md) | the canonical result tag: res[T, E] |
 | [`size`](size.md) | pointer-width-sized integer types |
 | [`string`](string.md) | null-terminated string queries and allocating constructors |
-| [`view`](view.md) | a length-counted view over a sub-range of a larger buffer |
+| [`view`](view.md) | a length-counted view over a sub-range of a larger buffer, and the searches over byte spans |
 

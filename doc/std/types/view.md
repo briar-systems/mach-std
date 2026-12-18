@@ -2,12 +2,20 @@
 
 # std.types.view
 
-a length-counted view over a sub-range of a larger buffer
+a length-counted view over a sub-range of a larger buffer, and the searches over byte spans
 
 a View borrows the bytes it points into and owns nothing: constructing and
 comparing never allocate or mutate. it names text that ends mid-buffer,
 where a null-terminated str cannot exist without copying (a span of source
 text, the head of a dotted path, a literal with its quotes stripped).
+
+the span_ searches take a pointer, the offset to start at and the span's
+length, so a scan resumes past its last hit without a new view, and the
+view_ searches run them over a whole View. they read only the bytes below the
+length, which may hold zero bytes. where the build's vector unit packs lanes
+they test 16 bytes at a time, and on x86_64 a long span takes 32 bytes at a
+time when the processor has avx2. a build without a vector unit reads
+machine words.
 
 Source: [`src/types/view.mach`](../../../src/types/view.mach)
 
@@ -20,7 +28,16 @@ Source: [`src/types/view.mach`](../../../src/types/view.mach)
 | [`view`](#view-1) | construct a View over `len` chars starting at `data` |
 | [`view_eq_str`](#view_eq_str) | compare a view against a null-terminated string for byte equality |
 | [`view_index_char`](#view_index_char) | find the first occurrence of a character within the view |
+| [`view_last_index_char`](#view_last_index_char) | find the last occurrence of a character within the view |
 | [`view_contains_char`](#view_contains_char) | check whether the view contains a character |
+| [`view_index_of`](#view_index_of) | find the first occurrence of a pattern within the view |
+| [`view_last_index_of`](#view_last_index_of) | find the last occurrence of a pattern within the view |
+| [`view_count_char`](#view_count_char) | count the occurrences of a character within the view |
+| [`span_index_char`](#span_index_char) | find the first occurrence of a character in a span |
+| [`span_last_index_char`](#span_last_index_char) | find the last occurrence of a character in a span |
+| [`span_index_of`](#span_index_of) | find the first occurrence of a pattern in a span |
+| [`span_last_index_of`](#span_last_index_of) | find the last occurrence of a pattern in a span |
+| [`span_count_char`](#span_count_char) | count the occurrences of a character in a span |
 
 ---
 
@@ -61,7 +78,7 @@ construct a View over `len` chars starting at `data`
 ### view_eq_str
 
 ```mach
-pub fun view_eq_str(v: View, s: str) bool
+pub fun view_eq_str(v: View, s: *char) bool
 ```
 
 compare a view against a null-terminated string for byte equality
@@ -86,6 +103,20 @@ find the first occurrence of a character within the view
 | `c` | character to find |
 | **returns** | the index of the first occurrence, or none |
 
+### view_last_index_char
+
+```mach
+pub fun view_last_index_char(v: View, c: char) opt[usize]
+```
+
+find the last occurrence of a character within the view
+
+| Parameter | |
+| :--- | :--- |
+| `v` | the view to search |
+| `c` | character to find |
+| **returns** | the index of the last occurrence, or none |
+
 ### view_contains_char
 
 ```mach
@@ -99,4 +130,132 @@ check whether the view contains a character
 | `v` | the view to search |
 | `c` | character to find |
 | **returns** | true if c appears within v |
+
+### view_index_of
+
+```mach
+pub fun view_index_of(v: View, sub: View) opt[usize]
+```
+
+find the first occurrence of a pattern within the view
+
+| Parameter | |
+| :--- | :--- |
+| `v` | the view to search |
+| `sub` | the pattern to find |
+| **returns** | the index of the first occurrence, or none. an empty sub matches at 0 |
+
+### view_last_index_of
+
+```mach
+pub fun view_last_index_of(v: View, sub: View) opt[usize]
+```
+
+find the last occurrence of a pattern within the view
+
+| Parameter | |
+| :--- | :--- |
+| `v` | the view to search |
+| `sub` | the pattern to find |
+| **returns** | the index of the last occurrence, or none. an empty sub matches at the length of v |
+
+### view_count_char
+
+```mach
+pub fun view_count_char(v: View, c: char) usize
+```
+
+count the occurrences of a character within the view
+
+| Parameter | |
+| :--- | :--- |
+| `v` | the view to search |
+| `c` | character to count |
+| **returns** | how many characters of v are c |
+
+### span_index_char
+
+```mach
+pub fun span_index_char(data: *char, from: usize, len: usize, c: char) opt[usize]
+```
+
+find the first occurrence of a character in a span
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the span's first character, read only below len |
+| `from` | offset to begin searching at |
+| `len` | number of characters in the span |
+| `c` | character to find |
+| **returns** | the index of the first c at or after from, or none |
+
+### span_last_index_char
+
+```mach
+pub fun span_last_index_char(data: *char, from: usize, len: usize, c: char) opt[usize]
+```
+
+find the last occurrence of a character in a span
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the span's first character, read only below len |
+| `from` | offset of the first character searched |
+| `len` | number of characters in the span |
+| `c` | character to find |
+| **returns** | the index of the last c at or after from, or none |
+
+### span_index_of
+
+```mach
+pub fun span_index_of(data: *char, from: usize, len: usize, pattern: *char, pattern_len: usize) opt[usize]
+```
+
+find the first occurrence of a pattern in a span
+
+the pattern's two rarest characters, by a fixed ranking of how common each
+byte is, are compared at a block of positions at once, and only positions
+matching both are compared in full.
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the span's first character, read only below len |
+| `from` | offset of the first position a match may start at |
+| `len` | number of characters in the span |
+| `pattern` | pointer to the pattern's first character |
+| `pattern_len` | number of characters in the pattern |
+| **returns** | the index of the first match starting at or after from, or none. an empty pattern matches at from when from is at most len |
+
+### span_last_index_of
+
+```mach
+pub fun span_last_index_of(data: *char, from: usize, len: usize, pattern: *char, pattern_len: usize) opt[usize]
+```
+
+find the last occurrence of a pattern in a span
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the span's first character, read only below len |
+| `from` | offset of the first position a match may start at |
+| `len` | number of characters in the span |
+| `pattern` | pointer to the pattern's first character |
+| `pattern_len` | number of characters in the pattern |
+| **returns** | the index of the last match starting at or after from, or none. an empty pattern matches at len when from is at most len |
+
+### span_count_char
+
+```mach
+pub fun span_count_char(data: *char, from: usize, len: usize, c: char) usize
+```
+
+count the occurrences of a character in a span
+
+| Parameter | |
+| :--- | :--- |
+| `data` | pointer to the span's first character, read only below len |
+| `from` | offset of the first character counted |
+| `len` | number of characters in the span |
+| `c` | character to count |
+| **returns** | how many characters at or after from are c |
 
