@@ -31,7 +31,7 @@ Uses types from [`std.math.ieee`](../ieee.md).
 | :--- | :--- | :--- | :--- |
 | `POW10_MIN` | `i64` | `-348` | the least decimal exponent the table spans |
 | `POW10_MAX` | `i64` | `347` | the greatest decimal exponent the table spans |
-| `POW10_U64` | `[20]u64` |  | 10^k for k up to 19 |
+| `POW10_U64` | `[20]u64` | `[20]u64{...}` | 10^k for k up to 19 |
 | `FIXED_MAX` | `i64` | `18` | the most digits fixed and decimals decide |
 
 ## Types

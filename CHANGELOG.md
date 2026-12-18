@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.21.0] - 2026-12-18
+
+std needs mach 8.19.0 or later, the first release whose calls under `#[extension("avx2")]` keep 256-bit values intact, which the new search kernels rely on.
+
+### Added
+
+- `std.types.view` searches a span of bytes with vector loads: `span_index_char`, `span_last_index_char`, `span_index_of`, `span_last_index_of` and `span_count_char` over a pointer and length, with `View` forms `view_last_index_char`, `view_index_of`, `view_last_index_of` and `view_count_char`. A substring search filters on the pattern's two rarest bytes. x86_64 takes 32-byte AVX2 kernels when the CPU has them, and a target with no vector unit scans a machine word at a time. Finding a rare literal in 200 MB takes about 10 ms on one core (#1344).
+
+### Changed
+
+- `str_index_of`, `str_index_of_from`, `str_last_index_of`, `str_index_char`, `str_last_index_char`, `view_index_char`, and through them `str_find` and `str_contains`, run on the span searches. None compares at every offset any more (#1344).
+- The API reference is regenerated with mach 8.19.0, which writes an aggregate constant's value as its type and `{...}`.
+
 ## [10.20.1] - 2026-12-17
 
 10.20.0 was tagged but never published: its Windows tests failed in CD. 10.20.1 is that release, with the fix below.
