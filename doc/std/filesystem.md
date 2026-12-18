@@ -124,9 +124,9 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | `KIND_FILE` | `Kind` | `1` |  |
 | `KIND_DIR` | `Kind` | `2` |  |
 | `KIND_SYMLINK` | `Kind` | `3` |  |
-| `STDIN` | `File` |  | the standard streams, as already-open files |
-| `STDOUT` | `File` |  |  |
-| `STDERR` | `File` |  |  |
+| `STDIN` | `File` | `File{...}` | the standard streams, as already-open files |
+| `STDOUT` | `File` | `File{...}` |  |
+| `STDERR` | `File` | `File{...}` |  |
 
 ## Types
 
