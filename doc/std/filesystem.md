@@ -34,6 +34,7 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`Metadata`](#metadata) | `rec` | portable file metadata |
 | [`SecretBytes`](#secretbytes) | `rec` | a file's bytes in secret-welded storage |
 | [`Listed`](#listed) | `tag` | one read_dir entry: its name in UTF-8, or, for an entry with no UTF-8 spelling, which only a windows directory can hold, its name in native units (std.runtime.native.view.NativeName) so the native forms can reach it |
+| [`Entry`](#entry) | `rec` | one read_dir_entries entry: what read_dir lists for it, beside the kind the directory itself reports, read without following a symlink |
 | [`TempFile`](#tempfile) | `rec` | a created temporary file and its path |
 | [`NativeTempFile`](#nativetempfile) | `rec` | a created temporary file named in native units |
 
@@ -98,8 +99,10 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`symlink`](#symlink) | create a symbolic link at linkpath pointing to target |
 | [`symlink_native`](#symlink_native) | create a symbolic link by names in native units, as symlink does |
 | [`read_dir`](#read_dir) | list the entries of a directory, excluding "." and ".." |
+| [`read_dir_entries`](#read_dir_entries) | list the entries of a directory with the kind of each, excluding "." and ".." |
 | [`read_dir_native`](#read_dir_native) | read_dir for a directory named in native units, every entry named in them |
 | [`listed_dnit`](#listed_dnit) | release a read_dir result: every name, then the vector |
+| [`entries_dnit`](#entries_dnit) | release a read_dir_entries result: every name, then the vector |
 | [`native_names_dnit`](#native_names_dnit) | release a read_dir_native result: every name, then the vector |
 | [`create_dir_all`](#create_dir_all) | create a directory and every missing parent (mkdir -p) |
 | [`create_dir_all_native`](#create_dir_all_native) | create_dir_all for a name in native units, its parents walked in the same units |
@@ -229,6 +232,24 @@ one read_dir entry: its name in UTF-8, or, for an entry with no UTF-8
 spelling, which only a windows directory can hold, its name in native units
 (std.runtime.native.view.NativeName) so the native forms can reach it. each
 is owned by the caller's allocator
+
+### Entry
+
+```mach
+pub rec Entry {
+    listed: Listed;
+    kind:   opt[Kind];
+}
+```
+
+one read_dir_entries entry: what read_dir lists for it, beside the kind the
+directory itself reports, read without following a symlink. on windows every
+reparse point is a symlink, as metadata_link classifies it there
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `listed` | `Listed` | the entry's name, owned by the caller's allocator as in read_dir |
+| `kind` | `opt[Kind]` | the entry's kind, none where the filesystem reports no type for it (DT_UNKNOWN), which metadata_link then answers |
 
 ### TempFile
 
@@ -1028,6 +1049,24 @@ the first refusal, with a cursor or descriptor cleanup failure kept beside it.
 | `p` | directory path |
 | **returns** | the child entries, or why they could not be listed |
 
+### read_dir_entries
+
+```mach
+pub fun read_dir_entries(a: *std.allocator.Allocator, p: Path) res[Vector[Entry], FsError]
+```
+
+list the entries of a directory with the kind of each, excluding "." and ".."
+
+the entries, their order, their ownership and every failure are read_dir's.
+the kinds come from the directory listing itself, so a walk asks
+metadata_link only for an entry whose kind is none
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the vector and each name |
+| `p` | directory path |
+| **returns** | the child entries, released with entries_dnit, or why they could not be listed |
+
 ### read_dir_native
 
 ```mach
@@ -1047,6 +1086,14 @@ pub fun listed_dnit(entries: *Vector[Listed])
 ```
 
 release a read_dir result: every name, then the vector
+
+### entries_dnit
+
+```mach
+pub fun entries_dnit(entries: *Vector[Entry])
+```
+
+release a read_dir_entries result: every name, then the vector
 
 ### native_names_dnit
 

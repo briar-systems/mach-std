@@ -797,6 +797,16 @@ fun kind_from_mode(mode: u32) Kind {
     ret KIND_OTHER;
 }
 
+# classify a directory cursor's DT_* type hint into a Kind, none for DT_UNKNOWN
+fun kind_from_hint(type_hint: u8) opt[Kind] {
+    if (type_hint == 0)  { ret opt[Kind].none{}; }
+    if (type_hint == 4)  { ret opt[Kind].some{KIND_DIR}; }
+    if (type_hint == 8)  { ret opt[Kind].some{KIND_FILE}; }
+    if (type_hint == 10) { ret opt[Kind].some{KIND_SYMLINK}; }
+
+    ret opt[Kind].some{KIND_OTHER};
+}
+
 # build Metadata from a filled stat buffer
 fun meta_from_stat(st: *os.stat_t) Metadata {
     var created:    opt[Time] = opt[Time].none{};
@@ -1145,6 +1155,42 @@ pub fun read_dir(a: *A.Allocator, p: Path) res[Vector[Listed], FsError] {
     ret res[Vector[Listed], FsError].ok{entries};
 }
 
+# one read_dir_entries entry: what read_dir lists for it, beside the kind the
+# directory itself reports, read without following a symlink. on windows every
+# reparse point is a symlink, as metadata_link classifies it there
+# ---
+# listed: the entry's name, owned by the caller's allocator as in read_dir
+# kind:   the entry's kind, none where the filesystem reports no type for it
+#         (DT_UNKNOWN), which metadata_link then answers
+pub rec Entry {
+    listed: Listed;
+    kind:   opt[Kind];
+}
+
+# list the entries of a directory with the kind of each, excluding "." and ".."
+#
+# the entries, their order, their ownership and every failure are read_dir's.
+# the kinds come from the directory listing itself, so a walk asks
+# metadata_link only for an entry whose kind is none
+# ---
+# a:   allocator for the vector and each name
+# p:   directory path
+# ret: the child entries, released with entries_dnit, or why they could not be listed
+pub fun read_dir_entries(a: *A.Allocator, p: Path) res[Vector[Entry], FsError] {
+    if (a == nil || p == nil) { ret res[Vector[Entry], FsError].err{refusal(io_error.INVALID, io_error.OP_OPEN)}; }
+    var name:      os.NativePath;
+    val converted: i64 = os.native_path(p, ?name);
+    if (converted < 0) { ret res[Vector[Entry], FsError].err{native(converted, io_error.OP_OPEN)}; }
+    var entries:    Vector[Entry] = vector.init[Entry](a);
+    val err_listed: err[FsError]  = directory_listing[Entry](a, name.units, ?entries, read_entries);
+    os.native_path_dnit(?name);
+    if (sel err_listed.err) {
+        entries_dnit(?entries);
+        ret res[Vector[Entry], FsError].err{err_listed.err};
+    }
+    ret res[Vector[Entry], FsError].ok{entries};
+}
+
 # read_dir for a directory named in native units, every entry named in them
 # ---
 # ret: the child names, released with native_names_dnit
@@ -1163,12 +1209,25 @@ pub fun read_dir_native(a: *A.Allocator, p: *Unit) res[Vector[NativeName], FsErr
 pub fun listed_dnit(entries: *Vector[Listed]) {
     var i: usize = 0;
     for (i < entries.len) {
-        val entry: Listed = entries.data[i];
-        if (sel entry.name)        { str_free(entries.a, entry.name); }
-        or (sel entry.unspellable) { native_name_free(entries.a, entry.unspellable); }
+        listed_free(entries.a, entries.data[i]);
         i = i + 1;
     }
     vector.dnit[Listed](entries);
+}
+
+# release a read_dir_entries result: every name, then the vector
+pub fun entries_dnit(entries: *Vector[Entry]) {
+    var i: usize = 0;
+    for (i < entries.len) {
+        listed_free(entries.a, entries.data[i].listed);
+        i = i + 1;
+    }
+    vector.dnit[Entry](entries);
+}
+
+fun listed_free(a: *A.Allocator, entry: Listed) {
+    if (sel entry.name)        { str_free(a, entry.name); }
+    or (sel entry.unspellable) { native_name_free(a, entry.unspellable); }
 }
 
 # release a read_dir_native result: every name, then the vector
@@ -1225,36 +1284,57 @@ fun directory_cleanup_error(result: err[FsError], code: i64) err[FsError] {
     ret result;
 }
 
-# the UTF-8 cursor's entries, an entry it refuses for having no UTF-8
-# spelling listed by its native name
+# the UTF-8 cursor's entries as read_dir lists them
 fun read_listed(a: *A.Allocator, cursor: *os.DirectoryCursor, entries: *Vector[Listed]) err[FsError] {
+    ret listed_walk[Listed](a, cursor, entries, listed_alone);
+}
+
+# the UTF-8 cursor's entries as read_dir_entries lists them
+fun read_entries(a: *A.Allocator, cursor: *os.DirectoryCursor, entries: *Vector[Entry]) err[FsError] {
+    ret listed_walk[Entry](a, cursor, entries, listed_entry);
+}
+
+# the UTF-8 cursor's entries, each made by `make` from its name and the
+# cursor's DT_* type hint, an entry the cursor refuses for having no UTF-8
+# spelling listed by its native name. a name `out` cannot take is released
+fun listed_walk[T](a: *A.Allocator, cursor: *os.DirectoryCursor, out: *Vector[T], make: fun(Listed, u8) T) err[FsError] {
     for {
         var entry: os.DirectoryEntry;
         val next:  i64 = os.directory_next(cursor, ?entry);
         if (next == 0) { ret err[FsError].ok{}; }
+
+        var listed:    Listed;
+        var type_hint: u8 = entry.type_hint;
         if (next < 0) {
             var refused: os.NativeEntry;
             if (os.directory_refused_native(cursor, ?refused) != 1) { ret err[FsError].err{native(next, io_error.OP_READ)}; }
-            val res_copied: res[NativeName, FsError] = native_name_copy(a, refused);
-            if (sel res_copied.err) { ret err[FsError].err{res_copied.err}; }
-            val res_pushed: res[usize, A.Error] = vector.push[Listed](entries, Listed.unspellable{res_copied.ok});
-            if (sel res_pushed.err) {
-                native_name_free(a, res_copied.ok);
-                ret err[FsError].err{FsError.alloc{res_pushed.err}};
-            }
-            cnt;
+            val res_native: res[NativeName, FsError] = native_name_copy(a, refused);
+            if (sel res_native.err) { ret err[FsError].err{res_native.err}; }
+            listed    = Listed.unspellable{res_native.ok};
+            type_hint = refused.type_hint;
         }
-        if (dot_name[u8](entry.name)) { cnt; }
-        val res_copied: res[str, StrError] = str_copy(a, entry.name);
-        if (sel res_copied.err) { ret err[FsError].err{str_error(res_copied.err)}; }
-        val owned:      str                 = res_copied.ok;
-        val res_pushed: res[usize, A.Error] = vector.push[Listed](entries, Listed.name{owned});
+        or (dot_name[u8](entry.name)) { cnt; }
+        or {
+            val res_copied: res[str, StrError] = str_copy(a, entry.name);
+            if (sel res_copied.err) { ret err[FsError].err{str_error(res_copied.err)}; }
+            listed = Listed.name{res_copied.ok};
+        }
+
+        val res_pushed: res[usize, A.Error] = vector.push[T](out, make(listed, type_hint));
         if (sel res_pushed.err) {
-            str_free(a, owned);
+            listed_free(a, listed);
             ret err[FsError].err{FsError.alloc{res_pushed.err}};
         }
     }
     ret err[FsError].ok{};
+}
+
+fun listed_alone(listed: Listed, type_hint: u8) Listed {
+    ret listed;
+}
+
+fun listed_entry(listed: Listed, type_hint: u8) Entry {
+    ret Entry{listed: listed, kind: kind_from_hint(type_hint)};
 }
 
 fun read_native(a: *A.Allocator, cursor: *os.DirectoryCursor, names: *Vector[NativeName]) err[FsError] {
@@ -2415,6 +2495,20 @@ fun native_listing_reach(base: str, tail: *Unit, tail_length: usize, spelling: s
     var entries: Vector[Listed] = res_listed.ok;
     fin { listed_dnit(?entries); }
     if (entries.len != 3) { ret 6; }
+
+    # read_dir_entries lists the same three, an unspellable one included, each a file
+    val res_kinded: res[Vector[Entry], FsError] = read_dir_entries(?a, based);
+    if (sel res_kinded.err) { ret 15; }
+    var kinded: Vector[Entry] = res_kinded.ok;
+    fin { entries_dnit(?kinded); }
+    if (kinded.len != 3) { ret 16; }
+    i = 0;
+    for (i < kinded.len) {
+        val kind: opt[Kind] = kinded.data[i].kind;
+        if (sel kind.some && kind.some != KIND_FILE) { ret 17; }
+        i = i + 1;
+    }
+
     var good:        usize = 0;
     var unspellable: usize = 0;
     i = 0;
@@ -3150,6 +3244,50 @@ test temp_name_build__inserts_one_separator_and_refuses_past_the_buffer {
     if (!sel res_over.err.io)                           { ret 8; }
     if (res_over.err.io.kind != io_error.NAME_TOO_LONG) { ret 8; }
     if (tracking.live != 0)                             { ret 9; }
+    ret 0;
+}
+
+# each kind read_dir_entries reports is the one metadata_link finds for the entry
+test read_dir_entries__kinds_match_metadata_link {
+    var st: fixed.FixedState;
+    var a:  A.Allocator;
+    fixed.make(?a, ?st, ?listing_reach_backing[0], 65536);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 1; }
+    fin { scratch_remove(?scratch); }
+    var dir_path:  os.ScratchPath;
+    var file_path: os.ScratchPath;
+    var sub_path:  os.ScratchPath;
+    var link_path: os.ScratchPath;
+    val dir:       str = os.scratch_path(?scratch, "kinds", ?dir_path);
+    val file:      str = os.scratch_path(?scratch, "kinds/file", ?file_path);
+    val sub:       str = os.scratch_path(?scratch, "kinds/sub", ?sub_path);
+    val link:      str = os.scratch_path(?scratch, "kinds/link", ?link_path);
+    if (refused(create_dir(dir, 0o700)))              { ret 2; }
+    if (refused_fs(write_bytes(file, "f", 1, 0o600))) { ret 3; }
+    if (refused(create_dir(sub, 0o700)))              { ret 4; }
+    if (refused(symlink("file", link)))               { ret 5; }
+
+    val res_listed: res[Vector[Entry], FsError] = read_dir_entries(?a, dir);
+    if (sel res_listed.err) { ret 6; }
+    var entries: Vector[Entry] = res_listed.ok;
+    fin { entries_dnit(?entries); }
+    if (entries.len != 3) { ret 7; }
+    var i: usize = 0;
+    for (i < entries.len) {
+        val entry: Entry = entries.data[i];
+        i = i + 1;
+        var at: str = nil;
+        if (listed_is(entry.listed, "file")) { at = file; }
+        or (listed_is(entry.listed, "sub"))  { at = sub; }
+        or (listed_is(entry.listed, "link")) { at = link; }
+        or                                   { ret 8; }
+        if (sel entry.kind.none)             { cnt; }
+
+        val res_found: res[Metadata, io_error.Error] = metadata_link(at);
+        if (sel res_found.err)                    { ret 9; }
+        if (res_found.ok.kind != entry.kind.some) { ret 10; }
+    }
     ret 0;
 }
 
