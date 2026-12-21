@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.22.0] - 2026-12-21
+
+### Added
+
+- `std.filesystem.read_dir_entries` lists a directory like `read_dir`, with each entry's `Kind` as the directory listing reports it, so a walk no longer needs `metadata_link` for every entry. The kind is none where the filesystem reports no type (DT_UNKNOWN). On windows every reparse point is a symlink, as `metadata_link` classifies it there. Results are released with `entries_dnit` (#1345).
+
 ## [10.21.1] - 2026-12-18
 
 10.21.0 was tagged but never published: two `std.filesystem.transaction` tests failed in CD on darwin-aarch64 and windows-aarch64, from a miscompile in mach 8.18.0 and 8.19.0. 10.21.1 is that release and needs mach 8.19.1, which fixes it.
