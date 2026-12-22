@@ -1,18 +1,160 @@
-# what follows a thread's creation on linux, the same on every architecture
+# thread creation, join and detach on linux, and the calling thread's block
 #
-# std releases the threads it makes itself, and the backend of
-# std.system.os.linux.hosted those the host made. creation is in the module of
-# each architecture.
+# this is the whole protocol, written once. what takes instructions of its own,
+# the thread pointer, the clone into the new thread and the exit off a stack
+# that is gone, comes from the architecture's module, which states:
+#
+# - TLS_LAYOUT, where its psABI puts the thread-local block
+# - thread_pointer and thread_pointer_set, the calling thread's thread pointer
+# - thread_clone, which starts a thread at _std_thread_main on a given stack
+# - thread_leave, which releases the calling thread's stack and ends it
 
 use std.sync.atomic;
+use std.types.bool.bool;
 use std.types.size.usize;
 
+use std.system.os.linux.handoff;
 use std.system.os.linux.hosted;
 use std.system.os.linux.shared;
 use os_shared: std.system.os.shared;
 
 $if ($mach.build.sys != $mach.sys.linux) {
     $error("std.system.os.linux.thread: requires linux target");
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    use arch: std.system.os.linux.x86_64;
+}
+$or ($mach.build.arch == $mach.arch.aarch64) {
+    use arch: std.system.os.linux.aarch64;
+}
+$or ($mach.build.arch == $mach.arch.riscv64) {
+    use arch: std.system.os.linux.riscv64;
+}
+$or ($mach.build.arch == $mach.arch.riscv32) {
+    use arch: std.system.os.linux.riscv32;
+}
+$or {
+    $error("std.system.os.linux.thread: unsupported architecture");
+}
+
+val CLONE_FLAGS: usize = shared.CLONE_VM | shared.CLONE_FS | shared.CLONE_FILES | shared.CLONE_SIGHAND | shared.CLONE_THREAD | shared.CLONE_SYSVSEM | shared.CLONE_SETTLS;
+
+# what a cloned thread starts from. thread_spawn writes it where the thread's
+# stack pointer starts, and it goes with the stack
+# ---
+# task:       the work and its owner
+# stack:      the stack mapping's base, guard included
+# stack_size: the mapping's size in bytes
+# gate:       the words both sides wait on
+rec Handoff {
+    task:       handoff.Task;
+    stack:      usize;
+    stack_size: usize;
+    gate:       handoff.Gate;
+}
+
+# the body of a cloned thread, which the architecture's thread_clone enters by
+# this symbol with the stack pointer thread_spawn gave it as the argument
+# ---
+# h: the handoff, on the thread's own stack
+#[symbol("_std_thread_main")]
+fun thread_main(h: *Handoff) {
+    val detached: bool = handoff.gate_pass(?h.gate, h.task.name) && handoff.task_run(?h.task);
+
+    # the stack and the area above it are unmapped next, so the block goes now
+    thread_exit_wipe();
+    arch.thread_leave(h.stack, h.stack_size, h.task.reclaimable, h.task.owner::usize, h.task.owner_size, detached);
+}
+
+# create a new thread sharing the current address space
+#
+# clone shares the memory, files, filesystem state and signals. the thread's
+# area, its block and its copy of the executable's thread-local template, sits
+# at the top of its stack mapping, above the handoff, and clone installs its
+# thread pointer before its first instruction. the thread wipes its thread-local
+# block and unmaps the area with the stack as it ends.
+#
+# a process a loader started gets its threads from the backend instead
+# (std.system.os.linux.hosted)
+# ---
+# f:             the routine to run
+# arg:           its argument
+# state:         the join state, 0, which the thread sets to 1 as it ends unless
+#                a detach changed it first
+# reclaimable:   0, set to 1 once the thread needs nothing the owner holds. a
+#                detached thread leaves it and unmaps owner instead
+# owner:         the block that holds the words above
+# owner_size:    its size in bytes
+# name:          the diagnostic name, empty for none
+# stack_reserve: the usable stack in bytes, a multiple of the page size
+# stack_commit:  must be 0 for a cloned thread
+# native:        receives the handle thread_join and thread_detach take
+# ret:           the thread id, or a negative errno with no thread left behind
+pub fun thread_spawn(
+    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
+    owner: ptr, owner_size: usize, name: *u8,
+    stack_reserve: usize, stack_commit: usize, native: *usize,
+) i64 {
+    val task: handoff.Task = handoff.Task{
+        f:           f,
+        arg:         arg,
+        state:       state,
+        reclaimable: reclaimable,
+        owner:       owner,
+        owner_size:  owner_size,
+        name:        name,
+    };
+
+    # a loader's thread-locals exist only on threads the host creates
+    if (!shared.thread_pointer_owned()) {
+        ret hosted.thread_spawn(thread_exit_wipe, ?task, stack_reserve, stack_commit, native);
+    }
+
+    # the area rides above the usable stack, in whole pages of its own
+    val page:      usize = shared.page_size();
+    val area_size: usize = shared.thread_area_size(arch.TLS_LAYOUT);
+    val area_span: usize = (area_size + page - 1) & ~(page - 1);
+    if (stack_reserve > ~(0::usize) - area_span) { ret shared.ENOMEM; }
+    val reserve:          usize = stack_reserve + area_span;
+    var stack:            usize = 0;
+    val allocation_error: i64   = shared.thread_stack_allocate(reserve, stack_commit, ?stack);
+    if (allocation_error < 0) { ret allocation_error; }
+
+    val stack_size: usize                  = shared.thread_stack_size(reserve);
+    val area:       usize                  = stack + stack_size - area_size;
+    val block:      *os_shared.ThreadBlock = shared.thread_area_build(area, arch.TLS_LAYOUT);
+    shared.thread_block_bound(block, stack + shared.THREAD_STACK_GUARD, area);
+
+    # the thread starts with its stack pointer here, so it keeps the 16 bytes
+    # every psABI aligns a stack to
+    val h: *Handoff = ((area - $size_of(Handoff)) & ~(15::usize))::*Handoff;
+    @h = Handoff{task: task, stack: stack, stack_size: stack_size};
+
+    val tid: i64 = arch.thread_clone(CLONE_FLAGS, h::usize, shared.thread_pointer_of(block, arch.TLS_LAYOUT));
+    if (tid < 0) {
+        shared.deallocate(stack::ptr, stack_size);
+        ret tid;
+    }
+
+    # a refused thread ends by itself, and the caller may drop its words only
+    # after that
+    val setup_error: i64 = handoff.gate_settle(?h.gate);
+    if (setup_error < 0) {
+        reclaim_wait(reclaimable);
+        ret setup_error;
+    }
+
+    @native = 0;
+    handoff.gate_open(?h.gate);
+    ret tid;
+}
+
+# wait for a cloned thread to set its reclaim word, the last thing it does
+# ---
+# reclaimable: the word given to thread_spawn
+fun reclaim_wait(reclaimable: *i64) {
+    for (atomic.load(reclaimable) == 0) { shared.thread_wait(reclaimable, 0); }
 }
 
 # wait for a thread thread_spawn made to end and its stack to be released
@@ -23,9 +165,7 @@ $if ($mach.build.sys != $mach.sys.linux) {
 # ret:         0, or the backend's negative errno on a loader-hosted thread
 pub fun thread_join(native: usize, reclaimable: *i64) i64 {
     if (!shared.thread_pointer_owned()) { ret hosted.thread_join(native); }
-    for (atomic.load(reclaimable) == 0) {
-        shared.thread_wait(reclaimable, 0);
-    }
+    reclaim_wait(reclaimable);
     ret 0;
 }
 
@@ -53,4 +193,59 @@ pub fun thread_detach(native: usize) i64 {
 pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
     if (shared.thread_pointer_owned()) { ret shared.ENOTSUP; }
     ret hosted.thread_exit_arm(f, arg);
+}
+
+# install block as the calling thread's, through its thread pointer
+#
+# a block thread_spawn or main_thread_block laid out carries the executable's
+# thread-locals beside it. one laid out anywhere else reaches none
+# ---
+# block: the block to install, kept valid while it is installed
+# ret:   0, or the negative errno the kernel refused with where setting the
+#        thread pointer is a system call
+pub fun thread_block_enter(block: *os_shared.ThreadBlock) i64 {
+    shared.thread_block_prepare(block);
+    ret arch.thread_pointer_set(shared.thread_pointer_of(block, arch.TLS_LAYOUT));
+}
+
+# the calling thread's block, found from the thread pointer without a system
+# call
+#
+# this is std's block where std owns the thread pointer. on a thread a C runtime
+# owns, the main thread under a loader or a thread C code created, it is memory
+# of that runtime. std reads nothing through that one, and its address still
+# names the thread. a thread whose thread pointer is 0 faults here on x86_64,
+# which only a raw clone that sets it so can make
+# ---
+# ret: the block, never nil
+pub fun thread_block() *os_shared.ThreadBlock {
+    ret shared.thread_block_at(arch.thread_pointer(), arch.TLS_LAYOUT);
+}
+
+# the main thread's block, in an area with its thread-local block when the
+# executable has thread-locals, else the static fallback
+# ---
+# fallback: a static block to use when there are no thread-locals
+# ret:      the block to install, or nil when the area could not be mapped
+pub fun main_thread_block(fallback: *os_shared.ThreadBlock) *os_shared.ThreadBlock {
+    ret shared.main_thread_block(fallback, arch.TLS_LAYOUT);
+}
+
+# wipe the calling thread's thread-local block as the thread ends
+pub fun thread_exit_wipe() {
+    # with no template the thread pointer is not read: a program that replaced
+    # mach_thread_setup never set it
+    if (!shared.thread_tls_present()) { ret; }
+    shared.thread_tls_wipe(arch.thread_pointer(), arch.TLS_LAYOUT);
+}
+
+# the calling thread's stack bounds, read without a system call
+# ---
+# low:  receives the lowest address, written only when known
+# high: receives the highest address plus one, written only when known
+# ret:  whether the bounds are known (see shared.stack_bounds_of)
+pub fun stack_bounds(low: *usize, high: *usize) bool {
+    var block: *os_shared.ThreadBlock = nil;
+    if (shared.thread_pointer_owned()) { block = thread_block(); }
+    ret shared.stack_bounds_of(block, low, high);
 }

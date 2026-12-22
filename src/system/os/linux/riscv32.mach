@@ -1,29 +1,15 @@
-# riscv32-specific linux OS primitives
+# riscv32-specific linux thread primitives
 #
-# provides thread creation and the thread pointer's block, which require
-# arch-specific assembly. everything else is in shared.mach.
+# the instructions std.system.os.linux.thread builds threads from: the thread
+# pointer, the clone into a new thread and the exit off its stack. everything
+# else is in shared.mach.
 
-use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.size.isize;
 use std.types.size.usize;
 
-use std.system.os.linux.hosted;
 use std.system.os.linux.shared;
-use os_shared: std.system.os.shared;
-
-# imported unaliased so the clone-flag constants bind under their bare names
-# into this module's comptime context. `THREAD_CLONE_FLAGS` then folds at
-# compile time (a module-qualified `shared.CLONE_*` member path is not
-# comptime-evaluable, so the global would otherwise have no constant value).
-use std.system.os.linux.shared.CLONE_VM;
-use std.system.os.linux.shared.CLONE_FILES;
-use std.system.os.linux.shared.CLONE_FS;
-use std.system.os.linux.shared.CLONE_SETTLS;
-use std.system.os.linux.shared.CLONE_SIGHAND;
-use std.system.os.linux.shared.CLONE_SYSVSEM;
-use std.system.os.linux.shared.CLONE_THREAD;
 
 $if ($mach.build.sys != $mach.sys.linux) {
     $error("std.system.os.linux.riscv32: requires linux target");
@@ -33,11 +19,35 @@ $if ($mach.build.arch != $mach.arch.riscv32) {
     $error("std.system.os.linux.riscv32: requires riscv32 target");
 }
 
-val THREAD_CLONE_FLAGS: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS;
+# variant I with the thread-local block at tp, the block below it
+pub val TLS_LAYOUT: shared.TlsLayout = shared.TlsLayout{below: false, tcb: 0};
 
-# entered by a direct branch from the child side of clone, with the stack pointer at
-# the handoff words thread_spawn left on the child's stack, which it hands the
-# thread's body as its argument
+# the calling thread's tp
+# ---
+# ret: the thread pointer
+pub fun thread_pointer() usize {
+    var tp: usize = 0;
+    asm rv32i {
+        sw tp, {tp}
+    }
+    ret tp;
+}
+
+# set the calling thread's tp
+#
+# the compiler reserves tp, so mach code never writes it otherwise
+# ---
+# tp:  the thread pointer
+# ret: 0, since setting tp cannot fail
+pub fun thread_pointer_set(tp: usize) i64 {
+    asm rv32i {
+        lw tp, {tp}
+    }
+    ret 0;
+}
+
+# where a clone's child goes, with the stack pointer at what thread_clone was
+# given. it hands that address to the thread's body as its argument
 #[naked]
 #[symbol("_std_thread_trampoline")]
 fun thread_trampoline() {
@@ -48,63 +58,72 @@ fun thread_trampoline() {
     }
 }
 
-# the handoff block thread_spawn leaves on the child's stack: nine 4-byte
-# words, then the three i64 words the parent waits on at their 8-byte alignment
-val HANDOFF_SETUP:       usize = 40;
-val HANDOFF_RUN:         usize = 48;
-val HANDOFF_SETUP_ERROR: usize = 56;
-val HANDOFF_SIZE:        usize = 64;
-
-# the thread's body, given the handoff words: the start routine and its
-# argument, the join state, the reclaim word, the owner's block and the stack's
-# extent, the name, then the setup, run and setup error words the parent waits on
-#[symbol("_std_thread_main")]
-fun thread_main(handoff: *usize) {
-    val fn_addr:          usize = @handoff;
-    val arg_addr:         usize = @((handoff::usize + 4)::*usize);
-    val state_addr:       usize = @((handoff::usize + 8)::*usize);
-    var reclaimable_addr: usize = @((handoff::usize + 12)::*usize);
-    var owner_base:       usize = @((handoff::usize + 16)::*usize);
-    var owner_size:       usize = @((handoff::usize + 20)::*usize);
-    var stack_base:       usize = @((handoff::usize + 24)::*usize);
-    var stack_size:       usize = @((handoff::usize + 28)::*usize);
-    val name_addr:        usize = @((handoff::usize + 32)::*usize);
-    val setup_addr:       usize = handoff::usize + HANDOFF_SETUP;
-    val run_addr:         usize = handoff::usize + HANDOFF_RUN;
-    val setup_error_addr: usize = handoff::usize + HANDOFF_SETUP_ERROR;
-
-    val setup: *i64 = setup_addr::*i64;
-    val run:   *i64 = run_addr::*i64;
-    atomic.store(setup_error_addr::*i64, shared.thread_set_name(name_addr::*u8));
-    atomic.store(setup, 1);
-    shared.thread_wake(setup);
-    for (atomic.load(run) == 0) { shared.thread_wait(run, 0); }
-
-    var detached: i64 = 0;
-    if (atomic.load(run) > 0) {
-        val fn_ptr: fun(*u8) = fn_addr::fun(*u8);
-        fn_ptr(arg_addr::*u8);
-        val state:    *i64 = state_addr::*i64;
-        var expected: i64  = 0;
-        if (!atomic.cas(state, ?expected, 1)) { detached = 1; }
+# start a thread that runs _std_thread_main(stack) on that stack
+#
+# the two sides are told apart in registers alone. with CLONE_VM the child's
+# frame pointer still addresses the parent's frame, so a stack local written by
+# both would race (issue #195). the child leaves for the trampoline off its own
+# stack, and only the parent goes on here. the fence orders what the stack holds
+# before the clone.
+#
+# a conditional branch reaches only a numeric local label, not a symbol, so the
+# parent skips over the child's tail. the kernel takes tls before ctid on this
+# architecture
+# ---
+# flags: the CLONE_* flags, CLONE_VM and CLONE_SETTLS among them
+# stack: the child's stack pointer, 16-aligned, and the body's argument. what
+#        the body reads there is written before the call
+# tp:    the child's thread pointer
+# ret:   the thread id, or the negative errno clone refused with
+pub fun thread_clone(flags: usize, stack: usize, tp: usize) i64 {
+    var raw: usize = 0;
+    asm rv32i {
+        fence
+        lw a0, {flags}
+        lw a1, {stack}
+        li a2, 0
+        lw a3, {tp}
+        li a4, 0
+        li a7, 220                 # SYS_clone
+        ecall
+        bnez a0, 1f                # parent (tid != 0): skip the child dispatch
+        tail _std_thread_trampoline # child (a0 == 0): jump to trampoline (no return)
+    1:
+        sw a0, {raw}               # parent: tid, or negative errno on failure
     }
 
-    # the stack and the area above it are unmapped below, so the block goes now
-    thread_exit_wipe();
+    # a tid is positive and an error is in the kernel's -4095 to -1 range
+    ret raw::isize::i64;
+}
 
-    # detached is an i64 holding 0 or 1, so its low word is the whole value, and
-    # the reclaim word is an i64 set to 1 as two word stores, the high one zero
+# release the calling thread's stack and end the thread
+#
+# nothing is left to run on once the stack is unmapped, so this is one block that
+# keeps every value in a register. the reclaim word is an i64, set to 1 as two
+# word stores, the high one zero
+# ---
+# stack:       the base of the stack mapping, guard included
+# stack_size:  the mapping's size in bytes
+# reclaimable: the word a joiner waits on, set to 1 and woken once the stack is
+#              gone, unless the thread is detached
+# owner:       the owner's block, unmapped when the thread is detached
+# owner_size:  the block's size in bytes
+# detached:    whether no joiner is left
+#[noreturn]
+pub fun thread_leave(stack: usize, stack_size: usize, reclaimable: *i64, owner: usize, owner_size: usize, detached: bool) {
+    var unjoined: usize = detached::usize;
+    #[noreturn]
     asm rv32i {
-        lw s1, {stack_base}
+        lw s1, {stack}
         lw s2, {stack_size}
-        lw s3, {reclaimable_addr}
-        lw s4, {owner_base}
+        lw s3, {reclaimable}
+        lw s4, {owner}
         lw s5, {owner_size}
-        lw s6, {detached}
+        lw s6, {unjoined}
 
         mv a0, s1
         mv a1, s2
-        li a7, 215           # SYS_munmap
+        li a7, 215                 # SYS_munmap
         ecall
 
         bnez s6, 1f
@@ -114,200 +133,23 @@ fun thread_main(handoff: *usize) {
         sw a0, 0(s3)
         fence
         mv a0, s3
-        li a1, 1            # FUTEX_WAKE
+        li a1, 1                   # FUTEX_WAKE
         li a2, 1
         li a3, 0
         li a4, 0
         li a5, 0
-        li a7, 422          # SYS_futex_time64
+        li a7, 422                 # SYS_futex_time64
         ecall
         j 2f
     1:
         mv a0, s4
         mv a1, s5
-        li a7, 215          # SYS_munmap
+        li a7, 215                 # SYS_munmap
         ecall
     2:
         li a0, 0
-        li a7, 93            # SYS_exit
+        li a7, 93                  # SYS_exit
         ecall
+        ebreak
     }
-    asm rv32i { ebreak }
-}
-
-# create a new thread sharing the current address space
-#
-# uses clone with shared VM, FS, files, and signals. target-owned stack metadata
-# and portable owner pointers ride on the child stack without global handoff.
-# the child's area, its block and its copy of the executable's thread-local
-# template, sits at the top of its stack mapping, above the handoff words, and
-# clone installs its thread pointer before the child's first instruction. the
-# trampoline wipes the thread-local block and unmaps the area with the stack at
-# exit.
-# ---
-# ret: thread ID on success, or negative errno on failure
-pub fun thread_spawn(
-    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
-    owner: ptr, owner_size: usize, name: *u8,
-    stack_reserve: usize, stack_commit: usize, native: *usize,
-) i64 {
-    # a loader's thread-locals exist only on threads the host creates
-    if (!shared.thread_pointer_owned()) {
-        ret hosted.thread_spawn(
-            thread_exit_wipe, f, arg, state, reclaimable, owner, owner_size, name,
-            stack_reserve, stack_commit, native,
-        );
-    }
-
-    # the area rides above the usable stack, in whole pages of its own
-    val area_size: usize = shared.thread_area_size(TLS_LAYOUT);
-    val area_span: usize = (area_size + shared.page_size() - 1) & ~(shared.page_size() - 1);
-    if (stack_reserve > ~(0::usize) - area_span) { ret -12; }
-    val reserve:          usize = stack_reserve + area_span;
-    var stack_base:       usize = 0;
-    val allocation_error: i64   = shared.thread_stack_allocate(reserve, stack_commit, ?stack_base);
-    if (allocation_error < 0) { ret allocation_error; }
-
-    val stack_size: usize                  = shared.thread_stack_size(reserve);
-    val stack_top:  usize                  = stack_base + stack_size;
-    val area:       usize                  = stack_top - area_size;
-    val block:      *os_shared.ThreadBlock = shared.thread_area_build(area, TLS_LAYOUT);
-    val child_sp:   usize                  = area - HANDOFF_SIZE;
-    shared.thread_block_bound(block, stack_base + shared.THREAD_STACK_GUARD, area);
-    @(child_sp::*usize)                       = f::usize;
-    @((child_sp + 4)::*usize)                 = arg::usize;
-    @((child_sp + 8)::*usize)                 = state::usize;
-    @((child_sp + 12)::*usize)                = reclaimable::usize;
-    @((child_sp + 16)::*usize)                = owner::usize;
-    @((child_sp + 20)::*usize)                = owner_size;
-    @((child_sp + 24)::*usize)                = stack_base;
-    @((child_sp + 28)::*usize)                = stack_size;
-    @((child_sp + 32)::*usize)                = name::usize;
-    @((child_sp + HANDOFF_SETUP)::*i64)       = 0;
-    @((child_sp + HANDOFF_RUN)::*i64)         = 0;
-    @((child_sp + HANDOFF_SETUP_ERROR)::*i64) = 0;
-
-    var flags:     usize = THREAD_CLONE_FLAGS;
-    var stack_ptr: usize = child_sp;
-    var tls:       usize = shared.thread_pointer_of(block, TLS_LAYOUT);
-    var result:    i64   = 0;
-
-    # parent/child discrimination must stay in registers: under CLONE_VM the
-    # child's frame pointer still addresses the parent frame, so a shared stack
-    # local would race (both sides writing the same slot, see issue #195). a
-    # conditional branch reaches only a numeric local label on riscv, not a
-    # symbol, so the parent (a0 != 0) skips via bnez to local label 1, and the
-    # child (a0 == 0) falls through to a `tail` to the trampoline symbol (no
-    # return). clone arg order on riscv is (flags, stack, ptid, tls, ctid).
-    # ptid and ctid are zero here.
-    var raw: usize = 0;
-    asm rv32i { fence }
-    asm rv32i {
-        lw a0, {flags}
-        lw a1, {stack_ptr}
-        li a2, 0
-        lw a3, {tls}
-        li a4, 0
-        li a7, 220           # SYS_clone
-        ecall
-        bnez a0, 1f          # parent (tid != 0): skip the child dispatch
-        tail _std_thread_trampoline   # child (a0 == 0): jump to trampoline (no return)
-    1:
-        sw a0, {raw}         # parent: tid, or negative errno on failure
-    }
-    # a tid is positive and an error is in the kernel's -4095 to -1 range
-    result = raw::isize::i64;
-
-    if (result < 0) {
-        shared.deallocate(stack_base::ptr, stack_size);
-        ret result;
-    }
-
-    val setup:       *i64 = (child_sp + HANDOFF_SETUP)::*i64;
-    val run:         *i64 = (child_sp + HANDOFF_RUN)::*i64;
-    val setup_error: *i64 = (child_sp + HANDOFF_SETUP_ERROR)::*i64;
-    for (atomic.load(setup) == 0) { shared.thread_wait(setup, 0); }
-    if (atomic.load(setup_error) < 0) {
-        val r: i64 = atomic.load(setup_error);
-        atomic.store(run, -1);
-        shared.thread_wake(run);
-        for (atomic.load(reclaimable) == 0) { shared.thread_wait(reclaimable, 0); }
-        ret r;
-    }
-
-    @native = 0;
-    atomic.store(run, 1);
-    shared.thread_wake(run);
-    ret result;
-}
-
-# variant I with the thread-local block at tp, the block below it
-val TLS_LAYOUT: shared.TlsLayout = shared.TlsLayout{below: false, tcb: 0};
-
-# install block as the calling thread's, as the tp just above it
-#
-# a block thread_spawn or main_thread_block laid out carries the thread-local
-# block above it. one laid out anywhere else reaches no thread-locals.
-# the compiler reserves tp, so mach code never writes it otherwise. a loader
-# sets it before the entry point, and the runtime then leaves the main thread's
-# alone
-# ---
-# block: the block to install, kept valid while it is installed
-# ret:   0, since setting tp cannot fail
-pub fun thread_block_enter(block: *os_shared.ThreadBlock) i64 {
-    shared.thread_block_prepare(block);
-    var addr: usize = shared.thread_pointer_of(block, TLS_LAYOUT);
-    asm rv32i {
-        lw tp, {addr}
-    }
-    ret 0;
-}
-
-# the calling thread's block, just below tp, without a system call
-#
-# this is found from the thread pointer whoever owns it: std's block where std
-# owns it, and memory of a C runtime's thread on the main thread under a loader
-# or a thread C code created. std reads nothing through that one, and its
-# address still names the thread
-# ---
-# ret: the block below the thread pointer
-pub fun thread_block() *os_shared.ThreadBlock {
-    ret shared.thread_block_at(thread_pointer(), TLS_LAYOUT);
-}
-
-# the calling thread's tp
-fun thread_pointer() usize {
-    var pointer: usize = 0;
-    asm rv32i {
-        sw tp, {pointer}
-    }
-    ret pointer;
-}
-
-# the main thread's block, in an area with its thread-local block when the
-# executable has thread-locals, else the static fallback
-# ---
-# fallback: a static block to use when there are no thread-locals
-# ret:      the block to install, or nil when the area could not be mapped
-pub fun main_thread_block(fallback: *os_shared.ThreadBlock) *os_shared.ThreadBlock {
-    ret shared.main_thread_block(fallback, TLS_LAYOUT);
-}
-
-# wipe the calling thread's thread-local block as the thread ends
-pub fun thread_exit_wipe() {
-    # with no template the thread pointer is not read: a program that replaced
-    # mach_thread_setup never set it
-    if (!shared.thread_tls_present()) { ret; }
-    shared.thread_tls_wipe(thread_pointer(), TLS_LAYOUT);
-}
-
-# the calling thread's stack bounds, read without a system call
-# ---
-# low:  receives the lowest address, written only when known
-# high: receives the highest address plus one, written only when known
-# ret:  whether the bounds are known (see shared.stack_bounds_of)
-pub fun stack_bounds(low: *usize, high: *usize) bool {
-    var block: *os_shared.ThreadBlock = nil;
-    if (shared.thread_pointer_owned()) { block = thread_block(); }
-    ret shared.stack_bounds_of(block, low, high);
 }
