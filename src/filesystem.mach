@@ -582,16 +582,20 @@ $if (capability.HAS_PAGES) {
 
     # read an entire open file straight into secret-welded storage
     #
-    # stats the handle for its size, allocates welded storage once, and has the
-    # kernel read into it through std.io.file.secret.read_at, so the bytes never
-    # pass through public memory. reads are positioned from offset zero, so the
-    # handle's position neither matters nor moves, and the handle stays open
-    # for the caller to close. a caller that checks the file before trusting it
-    # checks and reads this one handle. the caller owns the result and releases
-    # it with std.memory.secret.deallocate(data, size). the file must support
-    # positioned reads. a file that shrinks between the stat and the read is
-    # reported as read{eof} with the bytes that were delivered, and the storage
-    # is wiped and released before any error returns.
+    # has the kernel read into welded storage through std.io.file.secret.read_at,
+    # so the bytes never pass through public memory. reads are positioned from
+    # offset zero, so the handle's position neither matters nor moves, and the
+    # handle stays open for the caller to close. a caller that checks the file
+    # before trusting it checks and reads this one handle.
+    #
+    # only a regular file is read, anything else is io UNSUPPORTED. a nonzero
+    # stat'ed size is allocated once and read up to that size, so bytes appended
+    # after the stat are not read, and a file holding fewer (sysfs reports a
+    # page) yields what it holds. a file that reports no size, as procfs files
+    # do, is read to its end into storage that grows, so an empty file also needs
+    # storage the host can lock. the caller owns the result and releases it with
+    # std.memory.secret.deallocate(data, size). the storage is wiped and
+    # released before any error returns.
     # ---
     # f:   open file to read
     # ret: the file contents in welded storage, or why they could not be read
@@ -599,31 +603,78 @@ $if (capability.HAS_PAGES) {
         var st: os.stat_t;
         val sr: i64 = os.stat(f.handle.value, ?st);
         if (sr < 0) { ret res[SecretBytes, FsError].err{FsError.io{os.error(sr, io_error.OP_OPTION)}}; }
+        if ((fsnative.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) {
+            ret res[SecretBytes, FsError].err{FsError.io{io_error.make(io_error.UNSUPPORTED, io_error.OP_READ)}};
+        }
         if (st.st_size < 0 || st.st_size::u64 > (-1)::usize::u64) {
             ret res[SecretBytes, FsError].err{FsError.io{io_error.make(io_error.RANGE, io_error.OP_READ)}};
         }
-        val size: usize = st.st_size::usize;
-        if (size == 0) { ret res[SecretBytes, FsError].ok{SecretBytes{data: nil, size: 0}}; }
 
         # a host that refuses to lock the storage surfaces as io with OP_LOCK
+        val hint: usize = st.st_size::usize;
+        var cap:  usize = hint;
+        if (hint == 0) { cap = SECRET_UNSIZED_BYTES; }
         var data:     *^u8                = nil;
-        val err_made: err[io_error.Error] = secret_memory.allocate(size, ?data);
+        val err_made: err[io_error.Error] = secret_memory.allocate(cap, ?data);
         if (sel err_made.err) { ret res[SecretBytes, FsError].err{FsError.io{err_made.err}}; }
 
         var total: usize = 0;
-        for (total < size) {
-            val res_read_at: res[usize, io_error.Error] = secret_file.read_at(f.handle, ?data[total], size - total, total::u64);
+        for {
+            if (total == cap) {
+                if (hint != 0) { brk; }
+                if (cap > (-1)::usize / 2) {
+                    secret_memory.deallocate(data, cap);
+                    ret res[SecretBytes, FsError].err{FsError.io{io_error.make(io_error.RANGE, io_error.OP_READ)}};
+                }
+                val err_grown: err[io_error.Error] = secret_resize(?data, cap, cap * 2);
+                if (sel err_grown.err) {
+                    secret_memory.deallocate(data, cap);
+                    ret res[SecretBytes, FsError].err{FsError.io{err_grown.err}};
+                }
+                cap = cap * 2;
+            }
+
+            val res_read_at: res[usize, io_error.Error] = secret_file.read_at(f.handle, ?data[total], cap - total, total::u64);
             if (sel res_read_at.err) {
-                secret_memory.deallocate(data, size);
+                secret_memory.deallocate(data, cap);
                 ret res[SecretBytes, FsError].err{FsError.read{m_reader.native_failure(total, res_read_at.err)}};
             }
-            if (res_read_at.ok == 0) {
-                secret_memory.deallocate(data, size);
-                ret res[SecretBytes, FsError].err{FsError.read{ReadError.eof{total}}};
-            }
+            if (res_read_at.ok == 0) { brk; }
             total = total + res_read_at.ok;
         }
-        ret res[SecretBytes, FsError].ok{SecretBytes{data: data, size: size}};
+
+        # the owner releases by size, so the storage holds exactly the content
+        if (total != cap) {
+            val err_fit: err[io_error.Error] = secret_resize(?data, cap, total);
+            if (sel err_fit.err) {
+                secret_memory.deallocate(data, cap);
+                ret res[SecretBytes, FsError].err{FsError.io{err_fit.err}};
+            }
+        }
+        ret res[SecretBytes, FsError].ok{SecretBytes{data: data, size: total}};
+    }
+
+    # the first storage for a file that reports no size, doubled as it fills
+    val SECRET_UNSIZED_BYTES: usize = 4096;
+
+    # move welded bytes into storage of another size, releasing the old
+    # ---
+    # data: the storage, replaced on success and left as it was on failure
+    # size: its current byte count
+    # next: the new byte count, zero for none. the bytes that fit are kept
+    # ret:  ok, or why no new storage could be had
+    fun secret_resize(data: **^u8, size: usize, next: usize) err[io_error.Error] {
+        var moved:    *^u8                = nil;
+        val err_made: err[io_error.Error] = secret_memory.allocate(next, ?moved);
+        if (sel err_made.err) { ret err_made; }
+
+        var kept: usize = size;
+        if (next < size) { kept = next; }
+        memory.copy[^u8](moved, @data, kept);
+
+        secret_memory.deallocate(@data, size);
+        @data = moved;
+        ret err[io_error.Error].ok{};
     }
 
     # read an entire file by path straight into secret-welded storage
@@ -3611,6 +3662,30 @@ $if (capability.HAS_ENTROPY && capability.HAS_PAGES) {
         if (sel res_empty.err)                                  { ret 7; }
         if (res_empty.ok.data != nil || res_empty.ok.size != 0) { ret 8; }
         ret 0;
+    }
+
+    $if ($mach.build.sys == $mach.sys.linux) {
+        # procfs reports no size and sysfs reports a page, and both are read to
+        # their end. a source that is not a regular file is refused
+        test read_secret__reads_files_whose_size_misleads {
+            secret_memory.accept_unlocked();
+
+            val res_proc: res[SecretBytes, FsError] = read_secret("/proc/version");
+            if (sel res_proc.err)      { ret 1; }
+            if (res_proc.ok.size == 0) { ret 2; }
+            secret_memory.deallocate(res_proc.ok.data, res_proc.ok.size);
+
+            val res_sys: res[SecretBytes, FsError] = read_secret("/sys/kernel/uevent_seqnum");
+            if (sel res_sys.err)                                 { ret 3; }
+            if (res_sys.ok.size == 0 || res_sys.ok.size >= 4096) { ret 4; }
+            secret_memory.deallocate(res_sys.ok.data, res_sys.ok.size);
+
+            val res_device: res[SecretBytes, FsError] = read_secret("/dev/null");
+            if (!sel res_device.err)                            { ret 5; }
+            if (!sel res_device.err.io)                         { ret 5; }
+            if (res_device.err.io.kind != io_error.UNSUPPORTED) { ret 6; }
+            ret 0;
+        }
     }
 }
 
