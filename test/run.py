@@ -125,6 +125,7 @@ SUITES = (
     with_target("dit"),
     fixture("entropy-darwin"),
     fixture("events-darwin"),
+    with_target("foreground", tools=("python3",)),
     with_mach("freestanding", tools=("xargs", "nproc"), hosts=LINUX),
     with_mach("heap-cache"),
     with_target("process-status", tools=(os.environ.get("CC", "cc"),)),

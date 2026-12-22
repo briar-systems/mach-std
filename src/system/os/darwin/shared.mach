@@ -34,6 +34,7 @@ val SIGABRT: i32   = 6;
 val SIGKILL: i32   = 9;
 val SIGTERM: i32   = 15;
 val SIGPIPE: i32   = 13;
+val SIGTTOU: u32   = 22;
 val SIG_DFL: usize = 0;
 val SIG_IGN: usize = 1;
 
@@ -1366,6 +1367,47 @@ pub fun getsid(pid: i64) i64 {
     ret session::i64;
 }
 
+# hand the controlling terminal from one process group to another
+#
+# only the group that has it gives it, so a background process never takes the
+# terminal from whatever is using it. the caller is in the background once its
+# group is not the one with the terminal, and the terminal would stop it for the
+# change unless it blocks SIGTTOU
+# ---
+# from: the group that must have the terminal now
+# to:   the group to give it to
+# ret:  0, also where there is no terminal or another group has it, or negative errno
+fun terminal_pass(from: i64, to: i64) i64 {
+    val tty: i64 = open(AT_FDCWD, "/dev/tty", O_RDWR | O_CLOEXEC, 0);
+    if (tty == ENXIO || tty == ENOENT) { ret 0; }
+    if (tty < 0)                       { ret tty; }
+    fin { close(tty::i32); }
+
+    # a group that has ended has the terminal no more, and the number the system gives
+    # then is no group's
+    val holder: i32 = ls.tcgetpgrp(tty::i32);
+    if (holder < 0)                                               { ret ls.fail_errno(); }
+    if (holder::i64 != from && probe_group(holder::i64) != ESRCH) { ret 0; }
+
+    val stopping: u32 = 1 << (SIGTTOU - 1);
+    var before:   u32 = 0;
+    if (ls.sigprocmask(ls.SIG_BLOCK, ?stopping, ?before) != 0) { ret ls.fail_errno(); }
+    var passed: i64 = 0;
+    if (ls.tcsetpgrp(tty::i32, to::i32) != 0) { passed = ls.fail_errno(); }
+    ls.sigprocmask(ls.SIG_SETMASK, ?before, nil);
+    ret passed;
+}
+
+# take the terminal back from a group spawn_redirected_in_foreground gave it to,
+# whether or not anything is left of the group
+# ---
+# group: the child's group
+# ret:   0, also when the group does not have the terminal, or negative errno
+pub fun terminal_reclaim(group: i64) i64 {
+    if (group <= 0) { ret EINVAL; }
+    ret terminal_pass(group, getpgid(0));
+}
+
 # signal every process in a group without reaping any of them
 #
 # unlike terminate_child, there is no waitid ownership probe first: a process
@@ -1609,12 +1651,34 @@ pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: Environmen
     ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_DETACHED);
 }
 
+# spawn a child as spawn_redirected_in_grouped does, with its group given the
+# terminal this process's group has
+#
+# the child takes the terminal itself before its exec, so it never reads as a
+# background process and is never stopped for it. a process with no controlling
+# terminal, or one whose own group is in the background, has none to give, and the
+# child is then merely grouped. terminal_reclaim takes the terminal back
+# ---
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       working directory for the child, or nil to inherit
+# stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
+# stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
+# stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
+# ret:       child PID on success, or negative errno. the child's pgid equals its pid
+pub fun spawn_redirected_in_foreground(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_FOREGROUND);
+}
+
 # how a spawn places its child: in this process's group and session, as the
-# leader of a new group, or as the leader of a new session with no
-# controlling terminal (which also leads its own group)
-val SPAWN_PLAIN:    i32 = 0;
-val SPAWN_GROUPED:  i32 = 1;
-val SPAWN_DETACHED: i32 = 2;
+# leader of a new group, as the leader of a new session with no controlling
+# terminal (which also leads its own group), or as the leader of a new group that
+# has this group's terminal
+val SPAWN_PLAIN:      i32 = 0;
+val SPAWN_GROUPED:    i32 = 1;
+val SPAWN_DETACHED:   i32 = 2;
+val SPAWN_FOREGROUND: i32 = 3;
 
 # pipe records are complete before child readiness is observable
 fun group_handshake(fd: i32, status: *i64, sending: bool) i64 {
@@ -1693,9 +1757,11 @@ fun spawn_redirected_in_impl(pathname: *u8, argv: **u8, envp: Environment, cwd: 
     }
     if (pid == 0) {
         if (mode != SPAWN_PLAIN) {
-            var status: i64 = close(ready[0]);
-            if (status >= 0 && mode == SPAWN_GROUPED)                     { status = setpgid(0, 0); }
-            if (status >= 0 && mode == SPAWN_DETACHED && ls.setsid() < 0) { status = ls.fail_errno(); }
+            var status:       i64 = close(ready[0]);
+            val parent_group: i64 = getpgid(0);
+            if (status >= 0 && (mode == SPAWN_GROUPED || mode == SPAWN_FOREGROUND)) { status = setpgid(0, 0); }
+            if (status >= 0 && mode == SPAWN_DETACHED && ls.setsid() < 0)           { status = ls.fail_errno(); }
+            if (status >= 0 && mode == SPAWN_FOREGROUND)                            { status = terminal_pass(parent_group, getpid()); }
             val sent:   i64 = group_handshake(ready[1], ?status, true);
             val closed: i64 = close(ready[1]);
             if (status < 0 || sent < 0 || closed < 0) { ls._exit(126); }
