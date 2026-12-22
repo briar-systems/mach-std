@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.23.0] - 2026-12-22
+
+### Added
+
+- `std.system.cpu.features()` reports `f16c` on x86-64, the conversions between `f16` and `f32` lanes, and only where the system saves the AVX state (briar-systems/mach#5502).
+
 ## [10.22.0] - 2026-12-21
 
 ### Added
