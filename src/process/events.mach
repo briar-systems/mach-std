@@ -45,9 +45,9 @@ pub val SERVICE_STOP: Kind = 0;
 pub val CONSOLE_CLOSE: Kind = 1;
 # SIGTERM on posix, Ctrl-Break on windows
 pub val TERMINATE: Kind = 2;
-# SIGINT on posix, Ctrl-C on windows
+# SIGINT on posix, Ctrl-C on windows. a posix process started ignoring it never delivers it
 pub val INTERRUPT: Kind = 3;
-# SIGHUP, on posix alone
+# SIGHUP, on posix alone. a process started ignoring it, as nohup starts one, never delivers it
 pub val RELOAD: Kind = 4;
 # the terminal was resized, delivered only once watch_resize asks for it
 pub val RESIZE: Kind = 5;
@@ -110,6 +110,12 @@ $if ($mach.build.sys != $mach.sys.windows) {
     # terminate, interrupt and reload, and the set of the three
     val SIGNALS:      [3]i32 = [3]i32{15, 2, 1};
     val SIGNALS_MASK: u64    = (1 << (15 - 1)) | (1 << (2 - 1)) | (1 << (1 - 1));
+
+    # whether a process that ignores the signal goes on ignoring it while a source is open.
+    # nohup and a shell's background job ignore SIGHUP and SIGINT for a program the terminal
+    # is not to end, and an ignore reaches the children it starts. SIGTERM is sent to one
+    # process on purpose, so it is always delivered
+    val SIGNALS_KEPT: [3]bool = [3]bool{false, true, true};
 }
 
 # the signal handler reads and writes these, so they are words, whose atomics
@@ -124,6 +130,8 @@ var global_queue:       usize = 0;
 var global_owned_queue: os.IoQueue;
 # the actions terminate, interrupt and reload had before the source was opened
 var global_native: [3]os.SignalAction;
+# which of the three the source replaced, false for one left ignored
+var global_replaced: [3]bool;
 # the action SIGWINCH had before watch_resize, and whether it is watched
 var global_resize_native: os.SignalAction;
 var global_resize:        usize = 0;
@@ -222,6 +230,35 @@ fun handler_pinned() bool {
     ret atomic.load_word(?global_ending) != 0;
 }
 
+$if ($mach.build.sys != $mach.sys.windows) {
+    # install native_event for one of SIGNALS, unless the process is to go on ignoring it
+    # ---
+    # i:   the signal's place in SIGNALS
+    # ret: 0, or the native refusal with the action as it was
+    fun signal_replace(i: usize) i64 {
+        global_replaced[i] = false;
+        if (SIGNALS_KEPT[i]) {
+            val ignored: i64 = os.signal_ignored(SIGNALS[i]);
+            if (ignored < 0)  { ret ignored; }
+            if (ignored != 0) { ret 0; }
+        }
+
+        val result: i64 = os.signal_install(SIGNALS[i], native_event::usize, SIGNALS_MASK, false, ?global_native[i]);
+        if (result < 0) { ret result; }
+        global_replaced[i] = true;
+        ret 0;
+    }
+
+    # put back the action signal_replace replaced, if it did
+    # ---
+    # i:   the signal's place in SIGNALS
+    # ret: 0, or the native refusal
+    fun signal_return(i: usize) i64 {
+        if (!global_replaced[i]) { ret 0; }
+        ret os.signal_restore(SIGNALS[i], ?global_native[i]);
+    }
+}
+
 # install native_event for terminate, interrupt and reload, keeping the actions it replaces
 # ---
 # ret: 0, or the native refusal with every action as it was
@@ -233,11 +270,11 @@ fun native_install() i64 {
     $or {
         var i: usize = 0;
         for (i < 3) {
-            val result: i64 = os.signal_install(SIGNALS[i], native_event::usize, SIGNALS_MASK, false, ?global_native[i]);
+            val result: i64 = signal_replace(i);
             if (result < 0) {
                 for (i > 0) {
                     i = i - 1;
-                    os.signal_restore(SIGNALS[i], ?global_native[i]);
+                    signal_return(i);
                 }
                 ret result;
             }
@@ -260,7 +297,7 @@ fun native_restore() i64 {
         var i:      usize = 3;
         for (i > 0) {
             i = i - 1;
-            val restored: i64 = os.signal_restore(SIGNALS[i], ?global_native[i]);
+            val restored: i64 = signal_return(i);
             if (restored < 0 && result == 0) { result = restored; }
         }
         ret result;
@@ -360,6 +397,10 @@ fun refusal(kind: io_error.Kind, operation: io_error.Operation) err[io_error.Err
 }
 
 # claim the process's event source with its own wait queue
+#
+# a SIGINT or SIGHUP the process ignores when the source opens stays ignored, for it and
+# for the children it starts, so a program run under nohup or as a shell's background job
+# is not ended by its terminal
 # ---
 # source: the source to fill, which close releases
 # ret:    BUSY when another source owns the process, or the native failure
@@ -402,6 +443,8 @@ fun runtime_release(context: ptr, completion: *io_runtime.Completion) {}
 
 # claim the process's event source on a runtime's wait queue. the source must
 # close before the runtime whose queue it borrows
+#
+# an ignored SIGINT or SIGHUP stays ignored, as make leaves it
 #
 # an event that becomes pending ends the runtime's wait with zero completions,
 # as a caller wake does: the caller drains with next after every wait return,
@@ -685,6 +728,10 @@ test process_events__coalescing_and_priority_are_deterministic {
 }
 
 test process_events__native_delivery_wakes_a_standalone_source {
+    # a test run may itself ignore these, which an open source would respect
+    $if ($mach.build.sys != $mach.sys.windows) {
+        if (os.signal_install(2, 0, 0, false, nil) < 0 || os.signal_install(1, 0, 0, false, nil) < 0) { ret 8; }
+    }
     var source: Source;
     if (!ok_err(make(?source))) { ret 1; }
     var signals: [3]i32;
@@ -730,6 +777,32 @@ test process_events__native_delivery_wakes_a_standalone_source {
     }
     if (!closed(?source)) { ret 7; }
     ret 0;
+}
+
+$if ($mach.build.sys != $mach.sys.windows) {
+    # an ignored SIGINT or SIGHUP is neither delivered nor changed by an open source, and an
+    # ignored SIGTERM is delivered and ignored again after the close
+    test process_events__an_ignored_interrupt_or_hangup_stays_ignored {
+        var i: usize = 0;
+        for (i < 3) {
+            if (os.signal_install(SIGNALS[i], 1, 0, false, nil) < 0) { ret 1; }
+            i = i + 1;
+        }
+        var source: Source;
+        if (!ok_err(make(?source)))                                 { ret 2; }
+        if (os.signal_ignored(1) != 1 || os.signal_ignored(2) != 1) { ret 3; }
+        if (native_raise(1) < 0 || native_raise(2) < 0)             { ret 4; }
+        if (!next_is_absent(?source))                               { ret 5; }
+        if (native_raise(15) < 0 || !waited_pending(?source, -1))   { ret 6; }
+        if (!next_is(?source, TERMINATE))                           { ret 7; }
+        if (!closed(?source))                                       { ret 8; }
+        i = 0;
+        for (i < 3) {
+            if (os.signal_ignored(SIGNALS[i]) != 1) { ret 9; }
+            i = i + 1;
+        }
+        ret 0;
+    }
 }
 
 # asks the process to terminate once the test's thread is blocked. the request
