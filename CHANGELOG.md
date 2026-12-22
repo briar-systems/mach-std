@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.24.0] - 2026-12-22
+
+std needs mach 8.23.0 or later, the first release with the `bf16` type.
+
+### Added
+
+- `bf16` (bfloat16) is supported wherever `f16` is (#1352):
+  - `std.format` renders one in a `{}` hole and through `write_value` as the shortest decimal that rounds to it, and has `write_bf16`, `write_bf16_hex`, `write_bf16_g` and `write_bf16_f`, with the work storage types `BF16WriteWork` and `BF16WriteGWork`.
+  - `std.text.parse` has `parse_bf16`, `parse_bf16_len`, `parse_bf16_exact`, `parse_bf16_hex`, `parse_bf16_hex_len` and `parse_bf16_hex_exact`, each rounding once at bf16's own precision, and `BF16ParseWork`.
+  - `std.math.ieee` has the `BF16` format row, `BF16_SIG_DIGITS` and `BF16_LIMBS`.
+  - `std.derive` takes a record with a `bf16` field.
+
 ## [10.23.0] - 2026-12-22
 
 ### Added

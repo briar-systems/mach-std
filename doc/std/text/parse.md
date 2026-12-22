@@ -13,6 +13,7 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`ParseError`](#parseerror) | `tag` | every way a number parse can fail |
 | [`Radix`](#radix) | `tag` | which literal form a float parse reads |
 | [`F16ParseWork`](#f16parsework) | `def` | parse_float work storage for each row, a u32 array a caller declares and passes as ?work[0]: PARSE_BIGNUMS bignums of the row's limbs, the length parse_float_work gives |
+| [`BF16ParseWork`](#bf16parsework) | `def` |  |
 | [`F32ParseWork`](#f32parsework) | `def` |  |
 | [`F64ParseWork`](#f64parsework) | `def` |  |
 
@@ -45,6 +46,9 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_f16`](#parse_f16) | parse a 16-bit floating point number prefix from a string |
 | [`parse_f16_len`](#parse_f16_len) | parse a 16-bit floating point number prefix from the first `len` bytes of `s` |
 | [`parse_f16_exact`](#parse_f16_exact) | parse a 16-bit floating point number from a string, requiring full consumption |
+| [`parse_bf16`](#parse_bf16) | parse a bfloat16 prefix from a string |
+| [`parse_bf16_len`](#parse_bf16_len) | parse a bfloat16 prefix from the first `len` bytes of `s` |
+| [`parse_bf16_exact`](#parse_bf16_exact) | parse a bfloat16 from a string, requiring full consumption |
 | [`parse_f64_hex`](#parse_f64_hex) | parse a 64-bit C99 hex float prefix from a string |
 | [`parse_f64_hex_len`](#parse_f64_hex_len) | parse a 64-bit C99 hex float prefix from the first `len` bytes of `s` |
 | [`parse_f64_hex_exact`](#parse_f64_hex_exact) | parse a 64-bit C99 hex float from a string, requiring full consumption |
@@ -54,6 +58,9 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_f16_hex`](#parse_f16_hex) | parse a 16-bit C99 hex float prefix from a string |
 | [`parse_f16_hex_len`](#parse_f16_hex_len) | parse a 16-bit C99 hex float prefix from the first `len` bytes of `s` |
 | [`parse_f16_hex_exact`](#parse_f16_hex_exact) | parse a 16-bit C99 hex float from a string, requiring full consumption |
+| [`parse_bf16_hex`](#parse_bf16_hex) | parse a bfloat16 C99 hex float prefix from a string |
+| [`parse_bf16_hex_len`](#parse_bf16_hex_len) | parse a bfloat16 C99 hex float prefix from the first `len` bytes of `s` |
+| [`parse_bf16_hex_exact`](#parse_bf16_hex_exact) | parse a bfloat16 C99 hex float from a string, requiring full consumption |
 
 ---
 
@@ -104,6 +111,12 @@ pub def F16ParseWork:  [PARSE_BIGNUMS * ieee.F16_LIMBS]u32
 parse_float work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: PARSE_BIGNUMS bignums of the row's limbs, the length
 parse_float_work gives
+
+### BF16ParseWork
+
+```mach
+pub def BF16ParseWork: [PARSE_BIGNUMS * ieee.BF16_LIMBS]u32
+```
 
 ### F32ParseWork
 
@@ -534,6 +547,49 @@ parse a 16-bit floating point number from a string, requiring full consumption
 | `s` | string to parse |
 | **returns** | the parsed value, or an error message |
 
+### parse_bf16
+
+```mach
+pub fun parse_bf16(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 prefix from a string
+
+correctly rounded at bf16's own precision, never through a wider format.
+otherwise as parse_f64.
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_len
+
+```mach
+pub fun parse_bf16_len(s: str, len: usize) res[bf16, ParseError]
+```
+
+parse a bfloat16 prefix from the first `len` bytes of `s`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the bytes to parse |
+| `len` | the number of bytes available in s |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_exact
+
+```mach
+pub fun parse_bf16_exact(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 from a string, requiring full consumption
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
 ### parse_f64_hex
 
 ```mach
@@ -660,6 +716,50 @@ pub fun parse_f16_hex_exact(s: str) res[f16, ParseError]
 ```
 
 parse a 16-bit C99 hex float from a string, requiring full consumption
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_hex
+
+```mach
+pub fun parse_bf16_hex(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 C99 hex float prefix from a string
+
+`0x` then hex digits with an optional point and an optional `p` exponent, as
+parse_float describes, rounded half to even at bf16's own precision. skips
+leading whitespace and stops at the first character past the float.
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_hex_len
+
+```mach
+pub fun parse_bf16_hex_len(s: str, len: usize) res[bf16, ParseError]
+```
+
+parse a bfloat16 C99 hex float prefix from the first `len` bytes of `s`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the bytes to parse |
+| `len` | the number of bytes available in s |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_hex_exact
+
+```mach
+pub fun parse_bf16_hex_exact(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 C99 hex float from a string, requiring full consumption
 
 | Parameter | |
 | :--- | :--- |

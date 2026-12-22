@@ -7,7 +7,7 @@ ieee 754 binary interchange formats as data
 every float conversion in std (std.text.parse and std.format) reads its width
 from a Format row rather than from code: one exact decimal parse, one hex
 parse, one shortest writer and one fixed-precision writer serve every row, so a
-further binary format (bfloat16, binary128) is one more row. a value travels as
+further binary format (binary128) is one more row. a value travels as
 its bit pattern in the low end of a u128, wide enough for any row up to
 binary128. everything rounding and the subnormal range need is derived from
 the three fields here.
