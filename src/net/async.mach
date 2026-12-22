@@ -43,8 +43,8 @@ $if (capability.HAS_CLOCK && capability.HAS_SOCKETS) {
     #[testing]
     use std.allocator.testing;
     use std.io.lifecycle;
+    use openings:   std.io.opening;
     use io_runtime: std.io.runtime;
-    use std.net.async.retired;
     use std.net.async.types;
     use std.net.ip;
     use socket_api: std.net.socket;
@@ -947,7 +947,7 @@ pub fun detach(driver: *Driver, stream: *tcp.Stream) res[Detached, io_error.Erro
         ret res[Detached, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_CLOSE)};
     }
     val handle: io_handle.SocketHandle = stream.handle;
-    if (!retired.reserve(handle.value)) {
+    if (!openings.reserve(handle.value)) {
         ret res[Detached, io_error.Error].err{exhausted(io_error.OP_CLOSE)};
     }
     mutex.lock(?driver.lock);
@@ -963,7 +963,7 @@ pub fun detach(driver: *Driver, stream: *tcp.Stream) res[Detached, io_error.Erro
     if (code < 0) {
         ret res[Detached, io_error.Error].err{os.error(code, io_error.OP_CLOSE)};
     }
-    retired.retire(handle.value, handle.opening);
+    openings.retire(handle.value, handle.opening);
     stream.handle = io_handle.invalid_socket();
     ret res[Detached, io_error.Error].ok{Detached{stream: tcp.Stream{handle: io_handle.socket(handle.value)}}};
 }
@@ -1976,6 +1976,113 @@ test async_network__a_socket_closed_outside_the_driver_never_hijacks_its_reused_
     if (!ok_err(dnit(?driver)))               { ret 22; }
     if (!ok_bool(io_runtime.close(?runtime))) { ret 23; }
     if (!ok_err(io_runtime.dnit(?runtime)))   { ret 24; }
+    ret 0;
+}
+
+# how much of a socket its driver has seen when the socket is closed without it
+#[testing]
+val UNSEEN:  u8 = 0;
+#[testing]
+val IDLE:    u8 = 1;
+#[testing]
+val WAITING: u8 = 2;
+
+# close a socket without its driver, let another take its native value with a
+# datagram already queued, and submit through the old handle before the driver
+# has seen the new socket. nothing of the old one may reach that datagram
+# ---
+# seen: how much of the old socket the driver has seen
+# ret:  0, or the step that failed
+#[testing]
+fun old_handle_submits_first(seen: u8) i32 {
+    var pa: allocator.Allocator;
+    page.make(?pa);
+    var runtime: io_runtime.Runtime;
+    if (!ok_err(io_runtime.init(?runtime, ?pa, 16))) { ret 1; }
+    var driver: Driver;
+    if (!ok_err(init(?driver, ?runtime))) { ret 2; }
+    var scope: cancel.Scope;
+    if (!scope_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 3; }
+    val res_stale: res[udp.Socket, io_error.Error] = bind_datagram(ip.endpoint(127, 0, 0, 1, 0));
+    if (sel res_stale.err) { ret 4; }
+    var stale:      udp.Socket                      = res_stale.ok;
+    val res_sender: res[udp.Socket, io_error.Error] = bind_datagram(ip.endpoint(127, 0, 0, 1, 0));
+    if (sel res_sender.err) { ret 5; }
+    var sender: udp.Socket = res_sender.ok;
+
+    var storage: [192]u8;
+    var packets: [3]types.Packet;
+    var i:       usize = 0;
+    for (i < 3) {
+        packets[i].buffer   = ?storage[i * 64];
+        packets[i].capacity = 64;
+        i                   = i + 1;
+    }
+
+    # an idle socket has finished a receive, and a waiting one has one pending
+    var output:   [4]io_runtime.Completion;
+    var expected: usize = 2;
+    var datagram: [4]u8 = [4]u8{7, 0, 0, 0};
+    if (seen != UNSEEN) {
+        if (!ok_token(submit_receive_batch(?driver, ?scope, ?stale, ?packets[0], 1, 900))) { ret 6; }
+        if (seen == IDLE) {
+            val res_own: res[ip.Endpoint, io_error.Error] = udp.local_endpoint(?stale);
+            if (sel res_own.err) { ret 7; }
+            val res_first: res[usize, io_error.Error] = udp.send_to(?sender, ?datagram[0], 4, res_own.ok);
+            if (sel res_first.err)                                                    { ret 8; }
+            if (!waited_one(wait(?driver, ?output[0], 1, -1)) || output[0].has_error) { ret 9; }
+        }
+        or { expected = 3; }
+    }
+
+    var fresh: udp.Socket;
+    if (!replace_socket(?stale, ?fresh)) {
+        # only windows cannot choose the value a new socket gets
+        $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+        $or                                        { ret 10; }
+    }
+    val res_fresh: res[ip.Endpoint, io_error.Error] = udp.local_endpoint(?fresh);
+    if (sel res_fresh.err) { ret 11; }
+    val res_sent: res[usize, io_error.Error] = udp.send_to(?sender, ?datagram[0], 4, res_fresh.ok);
+    if (sel res_sent.err)                                                              { ret 12; }
+    if (!ok_token(submit_receive_batch(?driver, ?scope, ?stale, ?packets[1], 1, 901))) { ret 13; }
+    if (!ok_token(submit_receive_batch(?driver, ?scope, ?fresh, ?packets[2], 1, 902))) { ret 14; }
+
+    var done: usize = 0;
+    for (done < expected) {
+        val res_batch: res[usize, io_error.Error] = wait(?driver, ?output[0], 4, -1);
+        if (sel res_batch.err) { ret 15; }
+        var j: usize = 0;
+        for (j < res_batch.ok) {
+            val completion: *io_runtime.Completion = ?output[j];
+            if (completion.context == 902) {
+                if (completion.has_error || completion.items != 1 || packets[2].length != 4 || storage[128] != 7) { ret 16; }
+            }
+            or (!completion.has_error || completion.error.kind != io_error.CLOSED || completion.error.code != 0) { ret 17; }
+            j = j + 1;
+        }
+        done = done + res_batch.ok;
+    }
+
+    if (!ok_token(submit_datagram_close(?driver, ?scope, ?fresh, 903)))       { ret 18; }
+    if (!waited_one(wait(?driver, ?output[0], 1, -1)) || output[0].has_error) { ret 19; }
+    udp.socket_close(?sender);
+    if (!scope_ok(cancel.dnit(?scope)))       { ret 20; }
+    if (!ok_err(dnit(?driver)))               { ret 21; }
+    if (!ok_bool(io_runtime.close(?runtime))) { ret 22; }
+    if (!ok_err(io_runtime.dnit(?runtime)))   { ret 23; }
+    ret 0;
+}
+
+# a socket closed outside its driver is told from the one that took its value
+# even when the old handle submits before the driver has seen the new socket
+test async_network__an_old_handle_submitting_first_never_reaches_the_new_socket {
+    val waiting: i32 = old_handle_submits_first(WAITING);
+    if (waiting != 0) { ret waiting; }
+    val idle: i32 = old_handle_submits_first(IDLE);
+    if (idle != 0) { ret 30 + idle; }
+    val unseen: i32 = old_handle_submits_first(UNSEEN);
+    if (unseen != 0) { ret 60 + unseen; }
     ret 0;
 }
 

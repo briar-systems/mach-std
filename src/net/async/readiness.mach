@@ -19,10 +19,10 @@ use std.allocator;
 use std.allocator.page;
 #[testing]
 use std.allocator.testing;
+use openings: std.io.opening;
 use std.io.runtime;
 use std.memory;
 use std.memory.table;
-use std.net.async.retired;
 use std.net.async.types;
 use std.sync.mutex;
 use std.system.os.shared;
@@ -110,8 +110,9 @@ pub rec Protocol {
     attempt: fun(*Backend, *Resource, *Operation) bool;
     # the first sight of a native handle: 0 when the backend drives it
     admit: fun(*Backend, usize) i64;
-    # handles carry openings, so a registration that vanished means the socket
-    # was closed outside the driver and its operations complete stale
+    # handles carry openings, so an operation is checked against the socket its
+    # value names now before each try, and a registration that vanished means
+    # the socket was closed outside the driver and its operations complete stale
     openings: bool;
 }
 
@@ -536,6 +537,9 @@ fun unwatch_owned(backend: *Backend, resource: *Resource) {
 # closed, and it gives up only the registration it still owns: the new socket
 # has none from this backend yet, because the stale resource is dropped before
 # the new one is armed
+# ---
+# backend:  the backend, locked
+# resource: the active resource, released on return
 fun drop_stale(backend: *Backend, resource: *Resource) {
     fail_resource(backend, resource, types.STATUS_STALE);
     if (resource.close_index != NONE) {
@@ -564,6 +568,23 @@ pub fun close_resource(backend: *Backend, native: usize) i64 {
     }
 
     ret socket_close(native);
+}
+
+# drop a resource whose native value another socket has taken over since its
+# handle was opened, so none of its operations reaches that socket. the value's
+# opening tells, since epoll and kqueue say nothing until a rearm and kqueue
+# not even then
+# ---
+# backend:  the backend, locked
+# resource: the active resource, released when this returns true
+# ret:      whether it was dropped
+fun drop_replaced(backend: *Backend, resource: *Resource) bool {
+    if (!openings.stale(resource.resource, resource.opening)) { ret false; }
+    # the registration closed with the old socket. one found under the value now
+    # is the new socket's, which another driver on this queue may have made
+    set_watched(backend, resource, false);
+    drop_stale(backend, resource);
+    ret true;
 }
 
 # the ready table is held at least at the operation table's size, reserved
@@ -791,6 +812,7 @@ fun arm_resource(backend: *Backend, resource: *Resource) {
     }
     # the registration vanishes only when every descriptor for the socket is
     # closed, so the socket this resource tracked was closed outside the driver
+    # and something std did not open holds its value. epoll alone reports it
     if (status == sys.ENOENT && resource.watched && backend.protocol.openings) {
         set_watched(backend, resource, false);
         drop_stale(backend, resource);
@@ -812,8 +834,11 @@ fun arm_resource(backend: *Backend, resource: *Resource) {
     resource.armed = true;
 }
 
-# try the queued operations each signalled lane allows, in order, then rearm
+# try the queued operations each signalled lane allows, in order, then rearm. a
+# resource whose value names another socket by now is dropped untried, so the
+# caller must not use it afterwards
 fun drive_resource(backend: *Backend, resource: *Resource, events: u32) {
+    if (drop_replaced(backend, resource)) { ret; }
     val failure: bool = (events & (sys.IO_EVENT_ERROR | sys.IO_EVENT_HANGUP)) != 0;
     if ((events & sys.IO_EVENT_READ) != 0 || failure) {
         var progress: bool = true;
@@ -830,27 +855,33 @@ fun drive_resource(backend: *Backend, resource: *Resource, events: u32) {
     arm_resource(backend, resource);
 }
 
-# whether a handle under opening names a socket this backend knows was closed
-# and reused, or detached
+# whether a handle under opening names a socket that was closed and its value
+# reused, or detached
 # ---
 # backend: the backend, locked
 # native:  the native socket
-# opening: the handle's opening
-# ret:     true when the handle is stale
+# opening: the handle's opening, 0 for a backend whose handles carry none
+# ret:     true when the handle must be refused
 pub fun stale(backend: *Backend, native: usize, opening: u64) bool {
     val known: *Resource = resource_lookup(backend, native);
-    if (known != nil && opening == known.opening) { ret known.retired; }
-    if (known != nil && opening < known.opening)  { ret true; }
-    ret retired.stale(native, opening);
+    if (known != nil && (opening < known.opening || (known.retired && opening == known.opening))) { ret true; }
+    ret openings.stale(native, opening);
 }
 
 fun prepare(backend: *Backend, native: usize, opening: u64, kind: runtime.Kind, context: u64, lane: u8, token: *types.Token, resource_out: **Resource, operation_out: **Operation) i64 {
     if (backend == nil || token == nil || resource_out == nil || operation_out == nil) { ret invalid(); }
-    if (resource_lookup(backend, native) == nil) {
+
+    # an old handle may be the first to show that its socket was replaced, and
+    # what that socket left pending completes with the refusal. a newer handle
+    # takes the resource over in resource_acquire
+    var known: *Resource = resource_lookup(backend, native);
+    if (known != nil && opening <= known.opening && drop_replaced(backend, known)) { known = nil; }
+    if (stale(backend, native, opening))                                           { ret types.STATUS_STALE; }
+    if (known == nil || known.opening != opening) {
         val admitted: i64 = backend.protocol.admit(backend, native);
         if (admitted < 0) { ret admitted; }
     }
-    if (stale(backend, native, opening)) { ret types.STATUS_STALE; }
+
     var created:  bool      = false;
     val resource: *Resource = resource_acquire(backend, native, opening, ?created);
     if (resource == nil)  { ret sys.ENOMEM; }
@@ -874,23 +905,26 @@ fun prepare(backend: *Backend, native: usize, opening: u64, kind: runtime.Kind, 
     ret 0;
 }
 
-# claim an operation on a socket and queue it on a lane
-#
-# a refused submission may have dropped a stale resource, so it trims too
+# claim an operation and queue it on its socket's lane. a refused submission may
+# have dropped a replaced resource, so it trims, and wakes the waiter for the
+# operations that completed with it
 # ---
 # backend:       the backend, locked
 # native:        the native socket
-# opening:       the handle's opening
+# opening:       the handle's opening, 0 for a backend whose handles carry none
 # kind:          the operation kind
 # context:       the caller's context, carried to the completion
-# lane:          LANE_READ, LANE_WRITE or LANE_NONE
+# lane:          the lane it queues on, LANE_NONE for a close
 # token:         receives the operation's token
-# resource_out:  receives the resource
-# operation_out: receives the operation
+# resource_out:  receives the resource it acts on
+# operation_out: receives the operation, its backend part zeroed
 # ret:           0, or a negative native error or STATUS_STALE
 pub fun begin(backend: *Backend, native: usize, opening: u64, kind: runtime.Kind, context: u64, lane: u8, token: *types.Token, resource_out: **Resource, operation_out: **Operation) i64 {
     val status: i64 = prepare(backend, native, opening, kind, context, lane, token, resource_out, operation_out);
-    if (status < 0) { trim_locked(backend); }
+    if (status < 0) {
+        trim_locked(backend);
+        if (backend.queued_count != 0) { sys.io_queue_wake(backend.queue); }
+    }
     ret status;
 }
 
@@ -1141,10 +1175,12 @@ pub fun cancel(backend: *Backend, token: types.Token, finished: *opt[types.Nativ
         resource.close_index = NONE;
         unlink(backend, resource, operation);
         operation_release(backend, token.index);
-        fail_resource(backend, resource, sys.ECANCELED);
-        unwatch_owned(backend, resource);
-        socket_close(resource.resource);
-        resource_release_unwatched(backend, resource);
+        if (!drop_replaced(backend, resource)) {
+            fail_resource(backend, resource, sys.ECANCELED);
+            unwatch_owned(backend, resource);
+            socket_close(resource.resource);
+            resource_release_unwatched(backend, resource);
+        }
         trim_locked(backend);
         mutex.unlock(?backend.lock);
         sys.io_queue_wake(backend.queue);

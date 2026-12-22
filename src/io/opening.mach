@@ -1,0 +1,161 @@
+# which socket holds each native value, as openings
+#
+# a native socket value names another socket once the first one closed, and the
+# system says nothing of it. an opening is the stamp std.io.handle puts on each
+# socket it wraps, drawn from one counter, so of two handles to one value the
+# older opening is the socket that is gone. this module keeps, for each value, a
+# floor: every opening at or below it is stale. std draws an opening for every
+# socket it opens or accepts, local ones included, which raises the value's
+# floor to just below the new opening, and detaching a stream from its driver
+# raises it to the stream's own
+#
+# the floors are arrays indexed by the value, so asking takes no lock and makes
+# no system call. each chunk is twice the one before, made when a value first
+# falls in it and kept for the life of the process
+
+use std.sync.atomic;
+use std.system.capability;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+$if (capability.HAS_SOCKETS) {
+    use std.system.os;
+}
+
+var last: i64 = 0;
+
+# draw the opening of the socket that now holds a native value, which makes
+# every earlier opening of that value stale. a chunk the system has no memory
+# for leaves the earlier ones unmarked
+# ---
+# value: the native socket
+# ret:   the opening, never 0 and larger than any drawn before
+pub fun next(value: usize) u64 {
+    val drawn: i64 = atomic.fetch_add(?last, 1) + 1;
+    $if (capability.HAS_SOCKETS) {
+        raise(value, drawn - 1);
+    }
+    ret drawn::u64;
+}
+
+$if (capability.HAS_SOCKETS) {
+    # the first chunk fills one 4 KiB page
+    val FIRST_BITS: usize = 9;
+    val FIRST:      usize = 1 << FIRST_BITS;
+
+    # the values covered stop at FIRST * (2^CHUNKS - 1), 268 million, which is
+    # past any socket a process can hold and within a 32-bit address space
+    val CHUNKS: usize = 19;
+    val LIMIT:  usize = FIRST * ((1 << CHUNKS) - 1);
+
+    # each chunk's address, 0 until it is made
+    var chunks: [CHUNKS]usize;
+
+    # the floor of a value
+    # ---
+    # value:  the native socket
+    # create: make the chunk it lies in when there is none
+    # ret:    the floor, or nil for a value past LIMIT and one whose chunk does
+    #         not exist or cannot be made
+    fun floor_of(value: usize, create: bool) *i64 {
+        if (value >= LIMIT) { ret nil; }
+
+        # chunk i holds FIRST << i values, so a value offset by FIRST has its
+        # chunk in its top bit and its place in the bits below
+        val offset: usize = value + FIRST;
+        var index:  usize = 0;
+        for ((offset >> (FIRST_BITS + 1 + index)) != 0) { index = index + 1; }
+        val count: usize = FIRST << index;
+
+        var chunk: usize = atomic.load_word(?chunks[index]);
+        if (chunk == 0) {
+            if (!create) { ret nil; }
+            val size:  usize = count * $size_of(i64);
+            val fresh: ptr   = os.allocate(size);
+            if (fresh == nil) { ret nil; }
+            # another thread's chunk wins, and the swap has loaded its address
+            if (atomic.cas_word(?chunks[index], ?chunk, fresh::usize)) { chunk = fresh::usize; }
+            or                                                         { os.deallocate(fresh, size); }
+        }
+        ret ?(chunk::*i64)[offset - count];
+    }
+
+    # raise a value's floor, which never falls
+    # ---
+    # ret: false when the floor cannot be kept
+    fun raise(value: usize, floor: i64) bool {
+        val kept: *i64 = floor_of(value, true);
+        if (kept == nil) { ret false; }
+        var observed: i64 = atomic.load(kept);
+        for (observed < floor) {
+            if (atomic.cas(kept, ?observed, floor)) { ret true; }
+        }
+        ret true;
+    }
+
+    # make sure retire of a value cannot fail, before anything is given up
+    # ---
+    # value: the native socket
+    # ret:   false when its floor cannot be kept, and nothing changes
+    pub fun reserve(value: usize) bool {
+        ret floor_of(value, true) != nil;
+    }
+
+    # make every handle to a value at or below an opening stale
+    # ---
+    # value:   the native socket, for which reserve has returned true
+    # opening: the newest opening given up
+    pub fun retire(value: usize, opening: u64) {
+        raise(value, opening::i64);
+    }
+
+    # whether the socket a handle was opened for no longer holds its value, or
+    # the handle was retired
+    # ---
+    # value:   the handle's native socket
+    # opening: the handle's opening, 0 for one that carries none and so is never
+    #          stale
+    # ret:     true when the handle must not be used
+    pub fun stale(value: usize, opening: u64) bool {
+        if (opening == 0) { ret false; }
+        val kept: *i64 = floor_of(value, false);
+        if (kept == nil) { ret false; }
+        ret opening <= atomic.load(kept)::u64;
+    }
+
+    test opening__a_newer_opening_makes_the_value_s_older_ones_stale {
+        # both sides of the first chunk's end, and one far past it
+        val values: [4]usize = [4]usize{40, FIRST - 1, FIRST, 70000};
+        var i:      usize    = 0;
+        for (i < 4) {
+            val value: usize = values[i];
+            val first: u64   = next(value);
+            if (stale(value, first)) { ret 1; }
+            val other: u64 = next(value + 1);
+            if (stale(value, first)) { ret 2; }
+            val second: u64 = next(value);
+            if (second <= other || other <= first)               { ret 3; }
+            if (!stale(value, first))                            { ret 4; }
+            if (stale(value, second) || stale(value + 1, other)) { ret 5; }
+            i = i + 1;
+        }
+        ret 0;
+    }
+
+    test opening__a_retired_opening_is_stale_and_an_absent_one_never_is {
+        val value:   usize = 41;
+        val retired: u64   = next(value);
+        if (!reserve(value)) { ret 1; }
+        retire(value, retired);
+        if (!stale(value, retired)) { ret 2; }
+        if (stale(value, 0))        { ret 3; }
+        val adopted: u64 = next(value);
+        # a floor never falls
+        retire(value, retired);
+        if (stale(value, adopted) || !stale(value, retired)) { ret 4; }
+        if (reserve(LIMIT) || stale(LIMIT, 1))               { ret 5; }
+        ret 0;
+    }
+}
