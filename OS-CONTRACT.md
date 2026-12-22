@@ -53,6 +53,8 @@ A target that claims a group exports every member listed here. `std.system.os` f
 
 `Timespec`, `monotonic`, `realtime`, `sleep`
 
+`sleep(nsec: i64)` suspends the calling thread. A signal the process handles meanwhile neither ends it early nor starts it over: linux sleeps to a deadline on the monotonic clock and darwin sleeps on for the time left.
+
 ### entropy (`HAS_ENTROPY`)
 
 `RANDOM_FILL_SECRET_MAX`, `random_fill`, `random_fill_secret`
@@ -137,6 +139,8 @@ Test builds see a scratch directory on top of the files group, all of it `#[test
 ### io queue (`HAS_IO_QUEUE`)
 
 `IoQueue`, `Waitable`, `io_queue_close`, `io_queue_create`, `io_queue_wait`, `io_queue_wake`
+
+A signal is no reason for `io_queue_wait` to end. An interrupted wait goes on for the time left, so the wait never returns a code `error_kind` classifies as `INTERRUPTED`, nor reports the signal as a timeout. A handler that has something to report posts `io_queue_wake`, which ends the wait. `std.process.events` delivers its events that way.
 
 An `IoQueue`'s `handle` is also an `os.Waitable`: a wait that watches it beside other objects ends while the queue holds anything its own wait would take, a wake, a completion, a watched child's end or an attended watcher's notice, and taking that from the queue lets it rest again. linux and darwin poll the epoll or kqueue descriptor for reading. windows waits on the completion port, a kernel queue object signalled while it holds a packet, whoever posted it. Win32 does not document a wait on a port. The kernel signals it for every packet alike, and a `std.process.events` test checks a posted wake against it on every windows run. `std.process.events.waitable` is this handle on every system.
 
