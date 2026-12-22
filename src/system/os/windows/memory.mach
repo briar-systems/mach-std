@@ -1,0 +1,472 @@
+# pages: allocation, reservation, protection, locking and file mappings
+
+use std.memory;
+use std.sync.atomic;
+use os_shared: std.system.os.shared;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use std.system.os.windows.descriptor.get_handle;
+use std.system.os.windows.errors.EBADF;
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.win32_error;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.ERROR_WORKING_SET_QUOTA;
+use std.system.os.windows.win32.GetLastError;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+
+# VirtualAlloc types
+val MEM_COMMIT:  u32 = 0x1000;
+val MEM_RESERVE: u32 = 0x2000;
+val MEM_RELEASE: u32 = 0x8000;
+
+# VirtualProtect / VirtualAlloc protection
+val PAGE_NOACCESS:          u32 = 0x01;
+val PAGE_READONLY:          u32 = 0x02;
+val PAGE_READWRITE:         u32 = 0x04;
+val PAGE_EXECUTE:           u32 = 0x10;
+val PAGE_EXECUTE_READ:      u32 = 0x20;
+val PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+# file mapping access rights
+val FILE_MAP_READ:    u32 = 0x0004;
+val FILE_MAP_WRITE:   u32 = 0x0002;
+val FILE_MAP_EXECUTE: u32 = 0x0020;
+
+#[library("kernel32")]
+ext fun VirtualAlloc(p0: ptr, p1: usize, p2: u32, p3: u32) ptr;
+#[library("kernel32")]
+ext fun VirtualFree(p0: ptr, p1: usize, p2: u32) i32;
+#[library("kernel32")]
+ext fun VirtualQuery(p0: ptr, p1: *MemoryInfo, p2: usize) usize;
+
+# MEMORY_BASIC_INFORMATION, what VirtualQuery reports of a run of pages
+rec MemoryInfo {
+    base:               ptr;
+    allocation_base:    ptr;
+    allocation_protect: u32;
+    partition:          u16;
+    region:             usize;
+    state:              u32;
+    protect:            u32;
+    kind:               u32;
+}
+
+#[library("kernel32")]
+ext fun VirtualProtect(p0: ptr, p1: usize, p2: u32, p3: *u32) i32;
+#[library("kernel32")]
+ext fun VirtualLock(p0: ptr, p1: usize) i32;
+#[library("kernel32")]
+ext fun VirtualUnlock(p0: ptr, p1: usize) i32;
+#[library("kernel32")]
+ext fun GetCurrentProcess() isize;
+#[library("kernel32")]
+ext fun GetProcessWorkingSetSize(p0: isize, p1: *usize, p2: *usize) i32;
+#[library("kernel32")]
+ext fun SetProcessWorkingSetSize(p0: isize, p1: usize, p2: usize) i32;
+
+#[library("kernel32")]
+ext fun CreateFileMappingA(p0: isize, p1: ptr, p2: u32, p3: u32, p4: u32, p5: ptr) isize;
+#[library("kernel32")]
+ext fun MapViewOfFile(p0: isize, p1: u32, p2: u32, p3: u32, p4: usize) ptr;
+#[library("kernel32")]
+ext fun UnmapViewOfFile(p0: ptr) i32;
+#[library("kernel32")]
+ext fun FlushViewOfFile(p0: ptr, p1: usize) i32;
+
+# POSIX prot flags to Win32 page protection
+fun prot_to_win32(prot: u32) u32 {
+    if (prot == 0) { ret PAGE_NOACCESS; }
+    val r: bool = (prot & 1) != 0;
+    val w: bool = (prot & 2) != 0;
+    val x: bool = (prot & 4) != 0;
+    if (x && w) { ret PAGE_EXECUTE_READWRITE; }
+    or (x && r) { ret PAGE_EXECUTE_READ; }
+    or (x)      { ret PAGE_EXECUTE; }
+    or (w)      { ret PAGE_READWRITE; }
+    or (r)      { ret PAGE_READONLY; }
+    or          { ret PAGE_NOACCESS; }
+}
+
+# commit size bytes of fresh zero-filled read-write pages
+# ---
+# size: the byte count, rounded up to whole pages by the system
+# ret:  the pages, released with deallocate, or nil when size is 0 or the
+#       system refuses
+pub fun allocate(size: usize) ptr {
+    if (size == 0) {
+        ret nil;
+    }
+    # reserve a power of two of four times the size so grow commits in place
+    var span: usize = size;
+    if (size <= ~(0::usize) / 8) {
+        span = 1;
+        for (span < size * 4) { span = span * 2; }
+    }
+    val base: ptr = reserve(span);
+    if (base == nil) { ret nil; }
+    if (commit(base, size) < 0) {
+        deallocate(base, span);
+        ret nil;
+    }
+    ret base;
+}
+
+# release pages allocate returned
+# ---
+# p:    the start allocate returned, or nil to do nothing
+# size: the size allocate was given, 0 to do nothing
+# ret:  0, or a negative native code
+pub fun deallocate(p: ptr, size: usize) i64 {
+    if (p == nil || size == 0) {
+        ret 0;
+    }
+    if (VirtualFree(p, 0, MEM_RELEASE) != 0) { ret 0; }
+    ret last_error();
+}
+
+# grow a mapping in place by committing its reservation past it, never moved
+#
+# the reservation allocate made has no record but the system's, so VirtualQuery
+# bounds it
+# ---
+# p:        the mapping
+# size:     its size, whole pages
+# new_size: the size wanted, whole pages and larger than size
+# align:    the alignment a moved start would keep, unused
+# ret:      p when grown, or nil with the mapping untouched
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr {
+    if (p == nil || new_size <= size) { ret nil; }
+    val tail: ptr   = (p::usize + size)::ptr;
+    val more: usize = new_size - size;
+    var info: MemoryInfo;
+    if (VirtualQuery(tail, ?info, $size_of(MemoryInfo)) == 0)                         { ret nil; }
+    if (info.allocation_base != p || info.state != MEM_RESERVE || info.region < more) { ret nil; }
+    if (commit(tail, more) < 0)                                                       { ret nil; }
+    ret p;
+}
+
+# reserve address space with nothing committed, for commit to make usable a
+# piece at a time
+# ---
+# size: the byte count, rounded up to whole pages by the system
+# ret:  the reservation, released whole with deallocate, or nil when size is 0
+#       or the system refuses
+pub fun reserve(size: usize) ptr {
+    if (size == 0) {
+        ret nil;
+    }
+    ret VirtualAlloc(nil, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+# commit reserved pages read-write, charged against the commit limit
+# ---
+# p:    page-aligned start inside a reservation
+# size: bytes to commit
+# ret:  0, or a negative native code
+pub fun commit(p: ptr, size: usize) i64 {
+    if (VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE) != nil) { ret 0; }
+    ret last_error();
+}
+
+# map storage for secret-welded data: span locked bytes between two reserved,
+# uncommitted guard pages, page aligned and zero-filled
+#
+# VirtualLock keeps the span resident within the process's minimum working
+# set, growing it when needed, and a refused lock is reported as one, never
+# served unlocked
+# ---
+# span:    usable bytes, a nonzero multiple of page
+# page:    the page size
+# out:     receives the first usable byte, one page past the reservation's start
+# locking: set when the failure was the system refusing to lock the span
+# ret:     0, or the negated errno of the step that failed, with nothing mapped
+pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64 {
+    @locking = false;
+    val total:    usize = span + 2 * page;
+    val reserved: ptr   = VirtualAlloc(nil, total, MEM_RESERVE, PAGE_NOACCESS);
+    if (reserved == nil) { ret last_error(); }
+    val data: ptr = (reserved::usize + page)::ptr;
+    var code: i64 = 0;
+    if (VirtualAlloc(data, span, MEM_COMMIT, PAGE_READWRITE) == nil) { code = last_error(); }
+    or {
+        code = lock(data, span);
+        if (code < 0) { @locking = true; }
+    }
+    if (code < 0) {
+        VirtualFree(reserved, 0, MEM_RELEASE);
+        ret code;
+    }
+    @out = data;
+    ret 0;
+}
+
+# move an allocation into fresh pages of a new size, copying what fits
+# ---
+# p:        the allocation, or nil to allocate new_size bytes
+# old_size: its size
+# new_size: the size wanted, 0 to release p
+# ret:      the new allocation, nil when new_size is 0 and p was released,
+#           or nil when the system refuses, leaving p allocated
+pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr {
+    if (p == nil) {
+        ret allocate(new_size);
+    }
+    if (new_size == 0) {
+        deallocate(p, old_size);
+        ret nil;
+    }
+    val new_p: ptr = allocate(new_size);
+    if (new_p == nil) {
+        ret nil;
+    }
+    var copy_size: usize = old_size;
+    if (new_size < copy_size) {
+        copy_size = new_size;
+    }
+    memory.raw_copy(new_p, p, copy_size);
+    deallocate(p, old_size);
+    ret new_p;
+}
+
+# windows heap simulation: reserve large region, commit on extend
+var _brk_base: usize = 0;
+var _brk_end:  usize = 0;
+
+# the current end of the heap region, reserving the region on first use
+# ---
+# ret: the end of the committed region, or 0 when the reservation is refused
+pub fun heap_region_base() usize {
+    if (_brk_base != 0) {
+        ret _brk_end;
+    }
+    val p: ptr = VirtualAlloc(nil, os_shared.HEAP_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
+    if (p == nil) {
+        ret 0;
+    }
+    _brk_base = p::usize;
+    _brk_end  = _brk_base;
+    ret _brk_end;
+}
+
+# commit the heap region up to addr
+# ---
+# addr: the new end wanted
+# ret:  the end after the call, unchanged when addr is not past it, lies
+#       beyond the reservation or cannot be committed, or 0 when there is no
+#       region
+pub fun heap_region_extend(addr: usize) usize {
+    if (_brk_base == 0) {
+        heap_region_base();
+        if (_brk_base == 0) {
+            ret 0;
+        }
+    }
+    if (addr <= _brk_end) {
+        ret _brk_end;
+    }
+    if (addr > _brk_base + os_shared.HEAP_RESERVE) {
+        ret _brk_end;
+    }
+    val size: usize = addr - _brk_end;
+    val p:    ptr   = VirtualAlloc(_brk_end::ptr, size, MEM_COMMIT, PAGE_READWRITE);
+    if (p == nil) {
+        ret _brk_end;
+    }
+    _brk_end = addr;
+    ret _brk_end;
+}
+
+# change the protection of a range of pages
+# ---
+# p:    the first page
+# size: the byte count
+# prot: PROT_READ, PROT_WRITE and PROT_EXEC combined, or PROT_NONE
+# ret:  0, or a negative native code
+pub fun protect(p: ptr, size: usize, prot: u32) i64 {
+    var old_prot: u32 = 0;
+    if (VirtualProtect(p, size, prot_to_win32(prot), ?old_prot) != 0) { ret 0; }
+    ret last_error();
+}
+
+var _working_set_lock: i64 = 0;
+
+fun working_set_spin_lock() {
+    var expected: i64 = 0;
+    for (!atomic.cas(?_working_set_lock, ?expected, 1)) {
+        expected = 0;
+    }
+}
+
+fun working_set_spin_unlock() {
+    atomic.store(?_working_set_lock, 0);
+}
+
+fun locked_page_span(p: ptr, size: usize, out: *usize) bool {
+    if (size == 0) { ret false; }
+    val page:      usize = page_size();
+    val offset:    usize = p::usize & (page - 1);
+    val max_usize: usize = ~(0::usize);
+    if (size > max_usize - offset) { ret false; }
+    val raw: usize = offset + size;
+    if (raw > max_usize - (page - 1)) { ret false; }
+    @out = (raw + (page - 1)) & ~(page - 1);
+    ret true;
+}
+
+# keep a range of pages resident with VirtualLock, growing the process working
+# set when the default quota is reached
+# ---
+# p:    the first byte of the range
+# size: bytes in the range
+# ret:  0, or a negative native code
+pub fun lock(p: ptr, size: usize) i64 {
+    if (VirtualLock(p, size) != 0) { ret 0; }
+    var err:  u32   = GetLastError();
+    var span: usize = 0;
+    if (err != ERROR_WORKING_SET_QUOTA || !locked_page_span(p, size, ?span)) {
+        ret win32_error(err);
+    }
+    # windows leaves at least 8 pages of minimum working set headroom for its own locks
+    val headroom: usize = 8 * page_size();
+    # keep both working-set bounds below ~(0::usize), which SetProcessWorkingSetSize treats as empty-working-set
+    val max_limit: usize = ~(0::usize) - 1;
+    if (span > max_limit - headroom) { ret win32_error(err); }
+    val extra: usize = span + headroom;
+
+    working_set_spin_lock();
+    if (VirtualLock(p, size) != 0) {
+        working_set_spin_unlock();
+        ret 0;
+    }
+    err = GetLastError();
+    if (err == ERROR_WORKING_SET_QUOTA) {
+        val process: isize = GetCurrentProcess();
+        var min_ws:  usize = 0;
+        var max_ws:  usize = 0;
+        if (GetProcessWorkingSetSize(process, ?min_ws, ?max_ws) != 0) {
+            if (min_ws <= max_limit - extra) {
+                val new_min: usize = min_ws + extra;
+                var new_max: usize = max_limit;
+                if (max_ws <= max_limit - extra) { new_max = max_ws + extra; }
+                if (new_max < new_min)           { new_max = new_min; }
+                if (SetProcessWorkingSetSize(process, new_min, new_max) != 0 &&
+                    VirtualLock(p, size) != 0) {
+                    working_set_spin_unlock();
+                    ret 0;
+                }
+                err = GetLastError();
+            }
+        }
+        or {
+            err = GetLastError();
+        }
+    }
+    working_set_spin_unlock();
+    ret win32_error(err);
+}
+
+# release a range lock took
+# ---
+# p:    the first byte of the range
+# size: bytes in the range
+# ret:  0, or a negative native code
+pub fun unlock(p: ptr, size: usize) i64 {
+    if (VirtualUnlock(p, size) != 0) { ret 0; }
+    ret last_error();
+}
+
+# accept a memory usage hint, which windows does not act on
+# ---
+# p:      the first byte of the range
+# size:   bytes in the range
+# advice: the hint, ignored
+# ret:    always 0
+pub fun advise(p: ptr, size: usize, advice: u32) i64 {
+    ret 0;
+}
+
+# the page size, a fixed 4096
+# ---
+# ret: the size in bytes
+pub fun page_size() usize {
+    ret 4096;
+}
+
+# the alignment map_file requires of an offset, the 64 KiB allocation granularity
+# MapViewOfFile demands
+# ---
+# ret: the alignment in bytes
+pub fun map_alignment() usize {
+    ret 65536;
+}
+
+# map a file descriptor into memory via CreateFileMapping + MapViewOfFile
+# ---
+# fd:     file descriptor to map
+# offset: offset into the file, a multiple of map_alignment()
+# size:   number of bytes to map
+# prot:   protection flags (PROT_READ, PROT_WRITE, PROT_EXEC)
+# out:    the mapped region, written only on success
+# ret:    0, or a negative native code, EINVAL for a size of 0
+pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32, out: *ptr) i64 {
+    if (size == 0) { ret EINVAL; }
+    val h: isize = get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) { ret EBADF; }
+
+    val page_prot: u32   = prot_to_win32(prot);
+    val map_end:   usize = offset + size;
+    val mapping:   isize = CreateFileMappingA(h, nil, page_prot, (map_end >> 32)::u32, map_end::u32, nil);
+    if (mapping == 0) { ret last_error(); }
+
+    var access: u32 = 0;
+    if ((prot & 4) != 0 && (prot & 2) != 0) {
+        access = FILE_MAP_WRITE | FILE_MAP_EXECUTE;
+    }
+    or ((prot & 4) != 0) {
+        access = FILE_MAP_READ | FILE_MAP_EXECUTE;
+    }
+    or ((prot & 2) != 0) {
+        access = FILE_MAP_WRITE;
+    }
+    or {
+        access = FILE_MAP_READ;
+    }
+    val p: ptr = MapViewOfFile(mapping, access, (offset >> 32)::u32, offset::u32, size);
+
+    # the view keeps the mapping object alive, and closing may replace the error
+    var result: i64 = 0;
+    if (p == nil) { result = last_error(); }
+    CloseHandle(mapping);
+    if (result < 0) { ret result; }
+    @out = p;
+    ret 0;
+}
+
+# flush a memory-mapped region to its backing file via FlushViewOfFile
+# ---
+# p:    pointer to the mapped region
+# size: size of the region in bytes
+# ret:  0 on success, or negative errno
+pub fun sync_file(p: ptr, size: usize) i64 {
+    if (p == nil || size == 0) {
+        ret 0;
+    }
+    if (FlushViewOfFile(p, size) != 0) { ret 0; }
+    ret last_error();
+}
+
+# unmap a view map_file returned
+# ---
+# p:    the view
+# size: its size, which must not be 0
+# ret:  0, EINVAL for a nil view or a zero size, or a negative native code
+pub fun unmap_file(p: ptr, size: usize) i64 {
+    if (p == nil || size == 0)   { ret EINVAL; }
+    if (UnmapViewOfFile(p) != 0) { ret 0; }
+    ret last_error();
+}

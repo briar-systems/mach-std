@@ -1,0 +1,153 @@
+# the realtime and monotonic clocks, sleeping and the FILETIME conversion
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.isize;
+
+use std.system.os.windows.errors.EIO;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.FILETIME;
+use std.system.os.windows.win32.INFINITE;
+use std.system.os.windows.win32.WAIT_OBJECT_0;
+use std.system.os.windows.win32.WaitForSingleObject;
+
+# FILETIME epoch offset (100-ns intervals from 1601-01-01 to 1970-01-01)
+val FILETIME_UNIX_EPOCH: i64 = 116444736000000000;
+
+#[library("kernel32")]
+ext fun GetSystemTimeAsFileTime(p0: *u8);
+#[library("kernel32")]
+ext fun QueryPerformanceCounter(p0: *i64) i32;
+#[library("kernel32")]
+ext fun QueryPerformanceFrequency(p0: *i64) i32;
+
+#[library("kernel32")]
+pub ext fun Sleep(p0: u32);
+
+#[library("kernel32")]
+ext fun CreateWaitableTimerExW(p0: ptr, p1: *u16, p2: u32, p3: u32) isize;
+#[library("kernel32")]
+ext fun SetWaitableTimer(p0: isize, p1: *i64, p2: i32, p3: ptr, p4: ptr, p5: i32) i32;
+
+# a time as clock_gettime reports it
+# ---
+# tv_sec:  whole seconds
+# tv_nsec: nanoseconds past tv_sec, below one second
+pub rec timespec {
+    tv_sec:  i64;
+    tv_nsec: i64;
+}
+
+pub val CLOCK_REALTIME:  i32 = 0;
+pub val CLOCK_MONOTONIC: i32 = 1;
+
+# FILETIME to unix seconds + nanoseconds
+pub fun filetime_to_unix(ft: FILETIME, sec: *i64, nsec: *i64) {
+    val ticks:      i64 = ft.dwLowDateTime::i64 | (ft.dwHighDateTime::i64 << 32);
+    val unix_ticks: i64 = ticks - FILETIME_UNIX_EPOCH;
+    var seconds:    i64 = unix_ticks / 10000000;
+    var rest:       i64 = unix_ticks % 10000000;
+    # a time before the epoch rounds to the earlier second, its nanoseconds never negative
+    if (rest < 0) {
+        seconds = seconds - 1;
+        rest    = rest + 10000000;
+    }
+    @sec  = seconds;
+    @nsec = rest * 100;
+}
+
+# the FILETIME for ticks of 100 ns past the windows epoch
+#[testing]
+fun filetime_of(ticks: i64) FILETIME {
+    ret FILETIME{dwLowDateTime: (ticks & 0xffffffff)::u32, dwHighDateTime: (ticks >> 32)::u32};
+}
+
+# a time after 1970 splits into seconds and nanoseconds, a time before it rounds
+# to the earlier second with non-negative nanoseconds, and a whole second before
+# it carries none
+test filetime_to_unix__a_time_before_the_epoch_takes_the_earlier_second {
+    var sec:  i64 = 0;
+    var nsec: i64 = 0;
+    filetime_to_unix(filetime_of(FILETIME_UNIX_EPOCH + 15000000), ?sec, ?nsec);
+    if (sec != 1 || nsec != 500000000) { ret 1; }
+    filetime_to_unix(filetime_of(FILETIME_UNIX_EPOCH - 15), ?sec, ?nsec);
+    if (sec != -1 || nsec != 999998500) { ret 2; }
+    filetime_to_unix(filetime_of(FILETIME_UNIX_EPOCH - 10000000), ?sec, ?nsec);
+    if (sec != -1 || nsec != 0) { ret 3; }
+    ret 0;
+}
+
+val CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x00000002;
+val TIMER_ALL_ACCESS:                      u32 = 0x001F0003;
+
+fun sleep_coarse(nsec: i64) {
+    var remaining: i64 = nsec / 1000000;
+    if (nsec % 1000000 != 0) { remaining = remaining + 1; }
+    for (remaining > 0) {
+        var chunk: i64 = remaining;
+        if (chunk >= INFINITE::i64) { chunk = INFINITE::i64 - 1; }
+        Sleep(chunk::u32);
+        remaining = remaining - chunk;
+    }
+}
+
+# suspend execution for the given number of nanoseconds
+# ---
+# nsec: nanoseconds to sleep
+pub fun sleep(nsec: i64) {
+    if (nsec <= 0) { ret; }
+    # high-resolution waitable timer avoids 15.6 ms system clock quantization
+    val timer: isize = CreateWaitableTimerExW(nil, nil, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer == 0) {
+        sleep_coarse(nsec);
+        ret;
+    }
+    var ticks: i64 = nsec / 100;
+    if (nsec % 100 != 0) { ticks = ticks + 1; }
+    val max_chunk: i64  = 36000000000;
+    var ok:        bool = true;
+    for (ticks > 0 && ok) {
+        var chunk: i64 = ticks;
+        if (chunk > max_chunk) { chunk = max_chunk; }
+        var due: i64 = -chunk;
+        if (SetWaitableTimer(timer, ?due, 0, nil, nil, 0) == 0
+            || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) {
+            ok = false;
+        }
+        or {
+            ticks = ticks - chunk;
+        }
+    }
+    CloseHandle(timer);
+    if (!ok && ticks > 0) {
+        var rest: i64 = 0x7fffffffffffffff;
+        if (ticks <= rest / 100) { rest = ticks * 100; }
+        sleep_coarse(rest);
+    }
+}
+
+# read a clock. CLOCK_MONOTONIC reads the performance counter and any other id
+# the system wall clock
+# ---
+# clock_id: the CLOCK_ id
+# ts:       filled on success
+# ret:      0, or EIO when the performance counter has no frequency
+pub fun clock_gettime(clock_id: i32, ts: *timespec) i64 {
+    if (clock_id == CLOCK_MONOTONIC) {
+        var count: i64 = 0;
+        var freq:  i64 = 0;
+        QueryPerformanceCounter(?count);
+        QueryPerformanceFrequency(?freq);
+        if (freq == 0) {
+            ret EIO;
+        }
+        ts.tv_sec  = count / freq;
+        ts.tv_nsec = ((count % freq) * 1000000000) / freq;
+        ret 0;
+    }
+    var ft: FILETIME;
+    GetSystemTimeAsFileTime((?ft)::*u8);
+    filetime_to_unix(ft, ?ts.tv_sec, ?ts.tv_nsec);
+    ret 0;
+}

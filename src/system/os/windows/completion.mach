@@ -1,0 +1,223 @@
+# the native completion queue, an I/O completion port and the packets read from
+# it
+
+use os_shared: std.system.os.shared;
+use std.system.os.shared.IO_EVENT_WAKE;
+use std.system.os.shared.IoCompletion;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use std.system.os.windows.errors.EBADF;
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.ENOTSUP;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.ntstatus_error;
+use std.system.os.windows.errors.win32_error;
+use std.system.os.windows.win32.CancelIoEx;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.ERROR_NOT_FOUND;
+use std.system.os.windows.win32.GetLastError;
+use std.system.os.windows.win32.INFINITE;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+use std.system.os.windows.win32.INVALID_SOCKET;
+use std.system.os.windows.win32.IO_STATUS_BLOCK;
+use std.system.os.windows.win32.NtSetInformationFileFun;
+use std.system.os.windows.win32.WAIT_TIMEOUT;
+use std.system.os.windows.win32.ntdll_procedure;
+
+#[library("kernel32")]
+ext fun CreateIoCompletionPort(p0: isize, p1: isize, p2: usize, p3: u32) isize;
+#[library("kernel32")]
+ext fun PostQueuedCompletionStatus(p0: isize, p1: u32, p2: usize, p3: ptr) i32;
+#[library("kernel32")]
+ext fun GetQueuedCompletionStatus(p0: isize, p1: *u32, p2: *usize, p3: *ptr, p4: u32) i32;
+
+# a completion key is the source id at bit 32, plus the restored bit and a
+# 31-bit negated status for a restored completion
+val IO_COMPLETION_RESTORED:     usize = 0x8000000000000000;
+val IO_COMPLETION_STATUS_MASK:  usize = 0x7fffffff;
+val IO_COMPLETION_SOURCE_SHIFT: usize = 32;
+
+# create an io completion port for queue
+# ---
+# queue: receives the queue
+# ret:   0, or a negative native code
+pub fun io_queue_create(queue: *os_shared.IoQueue) i64 {
+    if (queue == nil) { ret EINVAL; }
+    queue.handle       = 0;
+    queue.wake         = 0;
+    queue.wake_pending = 0;
+    val port: isize = CreateIoCompletionPort(INVALID_HANDLE_VALUE, 0, 0, 0);
+    if (port == 0) { ret win32_error(GetLastError()); }
+    queue.handle = port::usize;
+    ret 0;
+}
+
+# every completion for resource reports source
+# ---
+# queue:    the queue
+# resource: the socket or file
+# source:   the id its completions carry
+# ret:      0, or a negative native code
+pub fun io_queue_attach(queue: *os_shared.IoQueue, resource: usize, source: u16) i64 {
+    if (queue == nil || queue.handle == 0 || resource == INVALID_SOCKET || source == 0) { ret EINVAL; }
+    val key:      usize = source::usize << IO_COMPLETION_SOURCE_SHIFT;
+    val attached: isize = CreateIoCompletionPort(resource::isize, queue.handle::isize, key, 0);
+    if (attached == 0)                   { ret win32_error(GetLastError()); }
+    if (attached::usize != queue.handle) { ret EINVAL; }
+    ret 0;
+}
+
+rec FILE_COMPLETION_INFORMATION {
+    port: isize;
+    key:  usize;
+}
+
+val FILE_REPLACE_COMPLETION_INFORMATION: u32 = 61;
+
+# resource leaves the completion port it is attached to, so another queue can
+# attach it. the resource must have no request outstanding. windows 8.1 and
+# later replace a handle's port this way
+# ---
+# queue:    the queue
+# resource: the socket or file
+# ret:      0, or a negative native code
+pub fun io_queue_detach(queue: *os_shared.IoQueue, resource: usize) i64 {
+    if (queue == nil || queue.handle == 0 || resource == INVALID_SOCKET) { ret EINVAL; }
+    val procedure: ptr = ntdll_procedure("NtSetInformationFile");
+    if (procedure == nil) { ret ENOTSUP; }
+    val set_information: NtSetInformationFileFun     = procedure::usize::NtSetInformationFileFun;
+    var information:     FILE_COMPLETION_INFORMATION = FILE_COMPLETION_INFORMATION{port: 0, key: 0};
+    var status_block:    IO_STATUS_BLOCK;
+    val status:          i32                         = set_information(resource::isize, ?status_block, (?information)::ptr, $size_of(FILE_COMPLETION_INFORMATION)::u32, FILE_REPLACE_COMPLETION_INFORMATION);
+    if (status < 0) { ret ntstatus_error(status); }
+    ret 0;
+}
+
+# context is the stable OVERLAPPED address, flags carries transferred bytes and
+# source comes from the completion key
+# ---
+# queue:       the queue
+# completions: receives the completions
+# capacity:    records completions holds
+# timeout_ms:  milliseconds to wait, -1 for no limit, below it is EINVAL
+# ret:         completions filled, 0 on timeout, or a negative native code
+pub fun io_queue_poll(queue: *os_shared.IoQueue, completions: *IoCompletion, capacity: usize, timeout_ms: i32) i64 {
+    if (queue == nil || queue.handle == 0 || completions == nil || capacity == 0 || capacity > 0x7fffffff || timeout_ms < -1) { ret EINVAL; }
+    var count: usize = 0;
+    for (count < capacity) {
+        var bytes:      u32   = 0;
+        var key:        usize = 0;
+        var overlapped: ptr   = nil;
+        var timeout:    u32   = 0;
+        if (count == 0) {
+            timeout = INFINITE;
+            if (timeout_ms >= 0) { timeout = timeout_ms::u32; }
+        }
+        val ok: i32 = GetQueuedCompletionStatus(queue.handle::isize, ?bytes, ?key, ?overlapped, timeout);
+        if (overlapped == nil) {
+            if (ok == 0) {
+                val code: u32 = GetLastError();
+                if (code == WAIT_TIMEOUT) { ret count::i64; }
+                if (count != 0)           { ret count::i64; }
+                ret win32_error(code);
+            }
+            # the one posted wake packet was taken, so a later request posts again
+            os_shared.io_wake_harvested(queue);
+            completions[count].context = 0;
+            completions[count].events  = IO_EVENT_WAKE;
+            completions[count].status  = 0;
+            completions[count].flags   = key::u64;
+            completions[count].source  = 0;
+        }
+        or {
+            completions[count].context = overlapped::usize::u64;
+            completions[count].events  = 0;
+            completions[count].status  = 0;
+            if ((key & IO_COMPLETION_RESTORED) != 0) {
+                completions[count].status = -((key & IO_COMPLETION_STATUS_MASK)::i64);
+            }
+            or (ok == 0) { completions[count].status = last_error(); }
+            completions[count].flags  = bytes::u64;
+            completions[count].source = ((key >> IO_COMPLETION_SOURCE_SHIFT) & 0xffff)::u16;
+        }
+        count = count + 1;
+    }
+    ret count::i64;
+}
+
+# take one completion and discard it
+# ---
+# queue:      the queue
+# timeout_ms: the wait in milliseconds, -1 for none
+# ret:        1 when a completion was taken, 0 on timeout, or a negative native
+#             code
+pub fun io_queue_wait(queue: *os_shared.IoQueue, timeout_ms: i32) i64 {
+    var completion: IoCompletion;
+    ret io_queue_poll(queue, ?completion, 1, timeout_ms);
+}
+
+# wake a thread waiting on the queue
+# ---
+# queue: the queue
+# ret:   0, EINVAL for nil, EBADF for a closed queue, or a negative native code
+pub fun io_queue_wake(queue: *os_shared.IoQueue) i64 {
+    if (queue == nil)                    { ret EINVAL; }
+    if (queue.handle == 0)               { ret EBADF; }
+    if (!os_shared.io_wake_claim(queue)) { ret 0; }
+    if (PostQueuedCompletionStatus(queue.handle::isize, 0, 1, nil) == 0) {
+        os_shared.io_wake_harvested(queue);
+        ret win32_error(GetLastError());
+    }
+    ret 0;
+}
+
+# move one dequeued packet to the tail without changing its portable status
+#
+# the net.async backends no longer call this: their cancel is asynchronous, and
+# restoring foreign packets reorders them behind later ones. its presence is
+# not a recommendation to drain and restore a shared queue
+# ---
+# queue:      the queue
+# completion: the packet
+# ret:        0, or a negative native code
+pub fun io_queue_restore(queue: *os_shared.IoQueue, completion: IoCompletion) i64 {
+    if (queue == nil || queue.handle == 0) { ret EINVAL; }
+    if (completion.context == 0) {
+        if ((completion.events & IO_EVENT_WAKE) == 0) { ret EINVAL; }
+        ret io_queue_wake(queue);
+    }
+    if (completion.events != 0 || completion.status > 0 || completion.status < -0x7fffffff || completion.flags > 0xffffffff) { ret EINVAL; }
+    if (completion.source == 0)                                                                                              { ret EINVAL; }
+    val key: usize = IO_COMPLETION_RESTORED | (completion.source::usize << IO_COMPLETION_SOURCE_SHIFT) | (-completion.status)::usize;
+    if (PostQueuedCompletionStatus(queue.handle::isize, completion.flags::u32, key, completion.context::usize::ptr) == 0) {
+        ret win32_error(GetLastError());
+    }
+    ret 0;
+}
+
+# close a queue's port. a queue already closed is 0
+# ---
+# queue: the queue
+# ret:   0, EINVAL for nil, or a negative native code
+pub fun io_queue_close(queue: *os_shared.IoQueue) i64 {
+    if (queue == nil)                          { ret EINVAL; }
+    if (queue.handle == 0)                     { ret 0; }
+    if (CloseHandle(queue.handle::isize) == 0) { ret win32_error(GetLastError()); }
+    queue.handle = 0;
+    queue.wake   = 0;
+    ret 0;
+}
+
+# cancel one outstanding request on resource. a request already finished is 0
+# ---
+# resource:   the native socket
+# overlapped: the request's OVERLAPPED
+# ret:        0, or a negative native code
+pub fun io_queue_cancel(resource: usize, overlapped: ptr) i64 {
+    if (resource == INVALID_SOCKET || overlapped == nil) { ret EINVAL; }
+    if (CancelIoEx(resource::isize, overlapped) != 0)    { ret 0; }
+    val code: u32 = GetLastError();
+    if (code == ERROR_NOT_FOUND) { ret 0; }
+    ret win32_error(code);
+}

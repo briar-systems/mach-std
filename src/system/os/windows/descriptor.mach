@@ -1,0 +1,344 @@
+# std's descriptors over native handles
+#
+# the registry that maps one to the other, closing, pipes and inheritance
+
+use std.sync.atomic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use std.system.os.windows.errors.EBADF;
+use std.system.os.windows.errors.EMFILE;
+use std.system.os.windows.errors.ENOMEM;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.GetProcessHeap;
+use std.system.os.windows.win32.GetStdHandle;
+use std.system.os.windows.win32.HANDLE_FLAG_INHERIT;
+use std.system.os.windows.win32.HEAP_ZERO_MEMORY;
+use std.system.os.windows.win32.HeapAlloc;
+use std.system.os.windows.win32.HeapFree;
+use std.system.os.windows.win32.INFINITE;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+use std.system.os.windows.win32.STD_ERROR_HANDLE;
+use std.system.os.windows.win32.STD_INPUT_HANDLE;
+use std.system.os.windows.win32.STD_OUTPUT_HANDLE;
+use std.system.os.windows.win32.SetHandleInformation;
+use std.system.os.windows.win32.WaitOnAddress;
+use std.system.os.windows.win32.WakeByAddressSingle;
+
+#[library("kernel32")]
+pub ext fun CreatePipe(p0: *isize, p1: *isize, p2: ptr, p3: u32) i32;
+
+# portable constants
+pub val STDIN_FD:        i32 = 0;
+pub val STDOUT_FD:       i32 = 1;
+pub val STDERR_FD:       i32 = 2;
+pub val DIR_SCAN_START:  u8  = 0;
+pub val DIR_SCAN_ACTIVE: u8  = 1;
+pub val DIR_SCAN_END:    u8  = 2;
+
+# locked: the LOCK_SH or LOCK_EX lock_fd holds on the file, or 0
+pub rec FdEntry {
+    handle:          isize;
+    lock:            i64;
+    next_free:       i32;
+    locked:          i32;
+    directory_state: u8;
+    append:          bool;
+}
+
+rec FdSegment   { entries: [1024]FdEntry; }
+rec FdDirectory { segments: [1024]*FdSegment; }
+
+# published pages live until process exit so wait addresses never move.
+var _fd_directories:     [2048]*FdDirectory;
+var _fd_first_directory: FdDirectory;
+var _fd_first_segment:   FdSegment;
+var _fd_count:           usize = 3;
+var _fd_free:            i32   = -1;
+var _initialized:        bool  = false;
+var _fd_lock:            i64   = 0;
+
+fun fd_spin_lock() {
+    var expected: i64 = 0;
+    for (!atomic.cas(?_fd_lock, ?expected, 1)) {
+        expected = 0;
+    }
+}
+
+fun fd_spin_unlock() {
+    atomic.store(?_fd_lock, 0);
+}
+
+fun ensure_fds() {
+    if (_initialized) { ret; }
+    _fd_directories[0]                  = ?_fd_first_directory;
+    _fd_first_directory.segments[0]     = ?_fd_first_segment;
+    _fd_first_segment.entries[0].handle = GetStdHandle(STD_INPUT_HANDLE);
+    _fd_first_segment.entries[1].handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    _fd_first_segment.entries[2].handle = GetStdHandle(STD_ERROR_HANDLE);
+    _initialized                        = true;
+}
+
+# callers hold the registry lock while reading its page index.
+fun fd_entry_locked(fd: i32) *FdEntry {
+    if (fd < 0 || fd::usize >= _fd_count) { ret nil; }
+    val index:     usize        = fd::usize;
+    val directory: *FdDirectory = _fd_directories[index >> 20];
+    val segment:   *FdSegment   = directory.segments[(index >> 10) & 1023];
+    ret ?segment.entries[index & 1023];
+}
+
+pub fun fd_entry(fd: i32) *FdEntry {
+    fd_spin_lock();
+    ensure_fds();
+    val entry: *FdEntry = fd_entry_locked(fd);
+    fd_spin_unlock();
+    ret entry;
+}
+
+pub fun handle_lock(fd: i32) bool {
+    val entry: *FdEntry = fd_entry(fd);
+    if (entry == nil) { ret false; }
+    var expected: i64 = 0;
+    for (!atomic.cas(?entry.lock, ?expected, 1)) {
+        var busy: i64 = 1;
+        WaitOnAddress((?entry.lock)::ptr, (?busy)::ptr, 8, INFINITE);
+        expected = 0;
+    }
+    ret true;
+}
+
+pub fun handle_unlock(fd: i32) {
+    val entry: *FdEntry = fd_entry(fd);
+    atomic.store(?entry.lock, 0);
+    WakeByAddressSingle((?entry.lock)::ptr);
+}
+
+pub fun fd_page_allocate(size: usize) ptr {
+    ret HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+}
+
+# build missing pages privately and publish only a complete slot path.
+fun fd_grow(index: usize, allocate_zeroed_page: fun(usize) ptr) *FdEntry {
+    val root:      usize        = index >> 20;
+    val page:      usize        = (index >> 10) & 1023;
+    var directory: *FdDirectory = _fd_directories[root];
+    val fresh:     bool         = directory == nil;
+    if (fresh) {
+        directory = allocate_zeroed_page($size_of(FdDirectory))::*FdDirectory;
+        if (directory == nil) { ret nil; }
+    }
+    var segment: *FdSegment = directory.segments[page];
+    if (segment == nil) {
+        segment = allocate_zeroed_page($size_of(FdSegment))::*FdSegment;
+        if (segment == nil) {
+            if (fresh) { HeapFree(GetProcessHeap(), 0, directory::ptr); }
+            ret nil;
+        }
+        directory.segments[page] = segment;
+    }
+    if (fresh) { _fd_directories[root] = directory; }
+    ret ?segment.entries[index & 1023];
+}
+
+pub fun alloc_fd(h: isize) i32 {
+    ret alloc_fd_using(h, false, fd_page_allocate);
+}
+
+pub fun alloc_fd_using(h: isize, append: bool, allocate_zeroed_page: fun(usize) ptr) i32 {
+    fd_spin_lock();
+    ensure_fds();
+    var fd:    i32      = _fd_free;
+    var entry: *FdEntry = nil;
+    if (fd >= 0) {
+        entry    = fd_entry_locked(fd);
+        _fd_free = entry.next_free;
+    }
+    or {
+        if (_fd_count == 0x80000000) {
+            fd_spin_unlock();
+            ret EMFILE::i32;
+        }
+        entry = fd_grow(_fd_count, allocate_zeroed_page);
+        if (entry == nil) {
+            fd_spin_unlock();
+            ret ENOMEM::i32;
+        }
+        fd        = _fd_count::i32;
+        _fd_count = _fd_count + 1;
+    }
+    entry.handle          = h;
+    entry.directory_state = DIR_SCAN_START;
+    entry.append          = append;
+    entry.locked          = 0;
+    fd_spin_unlock();
+    ret fd;
+}
+
+# the native handle behind one of std's descriptors, for a kernel32 call that
+# takes a HANDLE, such as a console mode query on os.stdout()
+# ---
+# fd:  the descriptor
+# ret: its handle, or INVALID_HANDLE_VALUE when fd names nothing open
+pub fun native_handle(fd: i32) isize {
+    ret get_handle(fd);
+}
+
+pub fun get_handle(fd: i32) isize {
+    fd_spin_lock();
+    ensure_fds();
+    val entry: *FdEntry = fd_entry_locked(fd);
+    var h:     isize    = INVALID_HANDLE_VALUE;
+    if (entry != nil) { h = entry.handle; }
+    fd_spin_unlock();
+    ret h;
+}
+
+fun free_fd(fd: i32) {
+    fd_spin_lock();
+    val entry: *FdEntry = fd_entry_locked(fd);
+    if (entry != nil && entry.handle != INVALID_HANDLE_VALUE) {
+        entry.directory_state = DIR_SCAN_START;
+        entry.handle          = INVALID_HANDLE_VALUE;
+        entry.next_free       = _fd_free;
+        _fd_free              = fd;
+    }
+    fd_spin_unlock();
+}
+
+# close a descriptor and its handle
+# ---
+# fd:  the open descriptor
+# ret: 0, EBADF for a descriptor not open, or a negative native code
+pub fun close(fd: i32) i64 {
+    if (!handle_lock(fd)) { ret EBADF; }
+    val h: isize = get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        handle_unlock(fd);
+        ret EBADF;
+    }
+    free_fd(fd);
+    if (CloseHandle(h) == 0) {
+        val close_error: i64 = last_error();
+        handle_unlock(fd);
+        ret close_error;
+    }
+    handle_unlock(fd);
+    ret 0;
+}
+
+# choose whether child processes inherit a handle
+# ---
+# fd:          the descriptor
+# inheritable: whether a child inherits it
+# ret:         0 on success, or negative errno
+pub fun set_inheritable(fd: i32, inheritable: bool) i64 {
+    if (!handle_lock(fd)) { ret EBADF; }
+    val handle: isize = get_handle(fd);
+    var status: i64   = EBADF;
+    if (handle != INVALID_HANDLE_VALUE) {
+        var flags: u32 = 0;
+        if (inheritable) { flags = HANDLE_FLAG_INHERIT; }
+        status = 0;
+        if (SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags) == 0) { status = last_error(); }
+    }
+    handle_unlock(fd);
+    ret status;
+}
+
+# create a unidirectional pipe
+# ---
+# fds: pointer to two i32s. fds[0] = read end, fds[1] = write end
+# ret: 0 on success, or negative errno
+pub fun pipe(fds: *i32) i64 {
+    var read_h:  isize = 0;
+    var write_h: isize = 0;
+    if (CreatePipe(?read_h, ?write_h, nil, 0) == 0) {
+        ret last_error();
+    }
+    val rfd: i32 = alloc_fd(read_h);
+    if (rfd < 0) {
+        CloseHandle(read_h);
+        CloseHandle(write_h);
+        ret rfd::i64;
+    }
+    val wfd: i32 = alloc_fd(write_h);
+    if (wfd < 0) {
+        free_fd(rfd);
+        CloseHandle(read_h);
+        CloseHandle(write_h);
+        ret wfd::i64;
+    }
+    fds[0] = rfd;
+    fds[1] = wfd;
+    ret 0;
+}
+
+#[testing]
+fun fd_no_page(size: usize) ptr {
+    ret nil;
+}
+
+#[testing]
+fun fd_no_segment(size: usize) ptr {
+    if (size == $size_of(FdSegment)) { ret nil; }
+    ret fd_page_allocate(size);
+}
+
+test fd_registry__failed_growth_leaves_the_registry_intact {
+    fd_spin_lock();
+    ensure_fds();
+    val count: usize    = _fd_count;
+    val free:  i32      = _fd_free;
+    val first: *FdEntry = fd_entry_locked(0);
+    var bad:   i32      = 0;
+    if (_fd_directories[2047] != nil)              { bad = 1; }
+    if (fd_grow(0x7fffffff, fd_no_page) != nil)    { bad = 2; }
+    if (_fd_directories[2047] != nil)              { bad = 3; }
+    if (fd_grow(0x7fffffff, fd_no_segment) != nil) { bad = 4; }
+    if (_fd_directories[2047] != nil || _fd_count != count || _fd_free != free
+        || fd_entry_locked(0) != first) { bad = 5; }
+    fd_spin_unlock();
+    ret bad;
+}
+
+test fd_registry__allocation_failure_preserves_capacity_and_ownership {
+    var fds:  [2048]i32;
+    var used: usize = 0;
+    var bad:  i32   = 0;
+    for (_fd_free >= 0 || (_fd_count & 1023) != 0) {
+        if (used == 2048) {
+            bad = 1;
+            brk;
+        }
+        val fd: i32 = alloc_fd(1);
+        if (fd < 0) {
+            bad = 2;
+            brk;
+        }
+        fds[used] = fd;
+        used      = used + 1;
+    }
+    val count: usize = _fd_count;
+    if (bad == 0) {
+        if (alloc_fd_using(1, false, fd_no_page) != ENOMEM::i32) { bad = 3; }
+        if (_fd_count != count || _fd_free != -1)                { bad = 4; }
+        val fd: i32 = alloc_fd(1);
+        if (fd < 0) { bad = 5; }
+        or {
+            if (fd::usize != count || get_handle(fd) != 1) { bad = 6; }
+            free_fd(fd);
+        }
+    }
+    var i: usize = 0;
+    for (i < used) {
+        if (get_handle(fds[i]) != 1) { bad = 7; }
+        free_fd(fds[i]);
+        i = i + 1;
+    }
+    ret bad;
+}
