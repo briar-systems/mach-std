@@ -54,6 +54,8 @@ use std.io.file.Request;
 #[testing]
 use std.io.file.Root;
 #[testing]
+use std.io.file.TransferError;
+#[testing]
 use std.io.file.TransferReport;
 #[testing]
 use std.io.file.WATCH_CREATED;
@@ -173,7 +175,7 @@ fun ok_mapping(r: res[Mapping, io_error.Error]) bool {
 }
 
 #[testing]
-fun ok_transfer(r: res[TransferReport, io_error.Error]) bool {
+fun ok_transfer(r: res[TransferReport, TransferError]) bool {
     ret sel r.ok;
 }
 
@@ -917,11 +919,11 @@ test io_file__portable_transfer_reports_fallback_and_preserves_offsets {
     fin { root_close(?root); }
     val res_destination: res[stream.File, io_error.Error] = open_confined(?root, "transfer-destination", options);
     if (sel res_destination.err) { ret 5; }
-    var destination: stream.File                         = res_destination.ok;
-    val res_copied:  res[TransferReport, io_error.Error] = transfer(source, destination, 1, 2, 3);
-    val res_tail:    res[TransferReport, io_error.Error] = transfer(source, destination, 4, 0, 10);
+    var destination: stream.File                        = res_destination.ok;
+    val res_copied:  res[TransferReport, TransferError] = transfer(source, destination, 1, 2, 3);
+    val res_tail:    res[TransferReport, TransferError] = transfer(source, destination, 4, 0, 10);
     var data:        [6]u8;
-    val res_read_at: res[usize, io_error.Error]          = read_at(destination, (?data)::*u8, 6, 0);
+    val res_read_at: res[usize, io_error.Error]         = read_at(destination, (?data)::*u8, 6, 0);
     stream.close(?source);
     stream.close(?destination);
     root_close(?root);
@@ -936,6 +938,82 @@ test io_file__portable_transfer_reports_fallback_and_preserves_offsets {
     if (sel res_read_at.err)                                   { ret 7; }
     if (!bytes_equal((?data)::*u8, "efbcd_"::*u8, 6))          { ret 7; }
     ret 0;
+}
+
+# a refused span and a destination that takes no writes report that nothing was
+# written
+test io_file__a_transfer_that_writes_nothing_reports_zero_bytes {
+    var area: os.Scratch;
+    if (os.scratch_make(?area) < 0) { ret 90; }
+    fin { filesystem.scratch_remove(?area); }
+    var path_buffer: os.ScratchPath;
+    val path:        Path = os.scratch_path(?area, "transfer-refused", ?path_buffer);
+    if (fs_write_refused(filesystem.write_bytes(path, "abcdef", 6, 0o600))) { ret 1; }
+    val res_opened: res[stream.File, io_error.Error] = filesystem.open(path);
+    if (sel res_opened.err) { ret 2; }
+    var file: stream.File = res_opened.ok;
+    fin { stream.close(?file); }
+
+    val res_span: res[TransferReport, TransferError] = transfer(file, file, 0x7fffffffffffffff, 0, 1);
+    if (sel res_span.ok)                                                        { ret 3; }
+    if (res_span.err.bytes != 0 || res_span.err.error.kind != io_error.INVALID) { ret 4; }
+    val res_unwritable: res[TransferReport, TransferError] = transfer(file, file, 0, 3, 3);
+    if (sel res_unwritable.ok)                                                                    { ret 5; }
+    if (res_unwritable.err.bytes != 0 || res_unwritable.err.error.operation != io_error.OP_WRITE) { ret 6; }
+    ret 0;
+}
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    # the process's own memory around an unmapped page is a file whose reads
+    # and writes stop part way
+    test io_file__a_transfer_that_fails_part_way_reports_what_it_wrote {
+        val ps:  usize = os.page_size();
+        val map: ptr   = os.allocate(4 * ps);
+        if (map == nil) { ret 1; }
+        val base: usize = map::usize;
+        if (os.deallocate((base + ps)::ptr, ps) < 0) { ret 2; }
+        val first: *u8 = map::*u8;
+        first[0]      = 'a';
+        first[ps - 1] = 'z';
+
+        var raw: usize = os.INVALID_HANDLE;
+        if (os.open(os.working_dir(), "/proc/self/mem", os.O_RDWR, 0, ?raw) < 0) { ret 77; }
+        var mem: stream.File = stream.File{handle: io_handle.FileHandle{value: raw}};
+        fin { stream.close(?mem); }
+
+        var area: os.Scratch;
+        if (os.scratch_make(?area) < 0) { ret 90; }
+        fin { filesystem.scratch_remove(?area); }
+        var path_buffer: os.ScratchPath;
+        val path:        Path                             = os.scratch_path(?area, "transfer-partial", ?path_buffer);
+        val res_created: res[stream.File, io_error.Error] = filesystem.create(path, 0o600);
+        if (sel res_created.err) { ret 3; }
+        var file: stream.File = res_created.ok;
+
+        # the read of the second page fails after the first one was written
+        val res_read: res[TransferReport, TransferError] = transfer(mem, file, base::u64, 0, 2 * ps);
+        stream.close(?file);
+        if (sel res_read.ok)                                                              { ret 4; }
+        if (res_read.err.bytes != ps || res_read.err.error.operation != io_error.OP_READ) { ret 5; }
+        val res_opened: res[stream.File, io_error.Error] = filesystem.open(path);
+        if (sel res_opened.err) { ret 6; }
+        file = res_opened.ok;
+        fin { stream.close(?file); }
+        var edges:     [2]u8;
+        val res_first: res[usize, io_error.Error] = read_at(file, ?edges[0], 1, 0);
+        val res_last:  res[usize, io_error.Error] = read_at(file, ?edges[1], 1, ps::u64 - 1);
+        val res_past:  res[usize, io_error.Error] = read_at(file, ?edges[1], 1, ps::u64);
+        if (!ok_usize(res_first) || !ok_usize(res_last)) { ret 7; }
+        if (edges[0] != 'a' || edges[1] != 'z')          { ret 8; }
+        if (!(sel res_past.ok && res_past.ok == 0))      { ret 9; }
+
+        # the last two pages are read whole, and the write of the second one fails
+        val res_write: res[TransferReport, TransferError] = transfer(mem, mem, (base + 2 * ps)::u64, base::u64, 2 * ps);
+        if (sel res_write.ok)                                                                { ret 10; }
+        if (res_write.err.bytes != ps || res_write.err.error.operation != io_error.OP_WRITE) { ret 11; }
+        if (first[0] != 0 || first[ps - 1] != 0)                                             { ret 12; }
+        ret 0;
+    }
 }
 
 #[testing]
