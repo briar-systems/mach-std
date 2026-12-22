@@ -17,10 +17,11 @@
 #   misuse     a stale ref, a foreign chunk, a held or in-flight violation, or
 #              a concurrent entry
 # an account refused as exhausted or memory is registered, when it asks, at most
-# once and in FIFO order. each release wakes the oldest waiter: it moves to the
-# ready list, `ready` drains ready handles oldest first, and the optional notify
-# callback runs once per account woken. without notify a release makes no
-# callbacks and never allocates.
+# once and in FIFO order. the oldest waiter is woken by each release, by a close
+# that returns a reservation and by the close of a woken account that has not
+# asked again: it moves to the ready list, `ready` drains ready handles oldest
+# first, and the optional notify callback runs once per account woken. without
+# notify a release makes no callbacks and never allocates.
 #
 # a secret class is backed by welded storage from std.memory.secret, held as a
 # borrow so the pool itself carries no welded pointer: its chunks carry no plain
@@ -206,6 +207,7 @@ pub rec Account {
     open:           bool;
     waiting:        bool;
     is_ready:       bool;
+    woken:          bool;
     prev:           *Account;
     next:           *Account;
 }
@@ -849,6 +851,7 @@ fun wake_one(pool: *Pool) {
     or                          { pool.ready_head = account; }
     pool.ready_tail  = account;
     account.is_ready = true;
+    account.woken    = true;
     pool.ready_count = pool.ready_count + 1;
     if (pool.notify != nil) { pool.notify(pool.notify_context, account.handle); }
 }
@@ -893,6 +896,8 @@ fun acquire_locked(pool: *Pool, account: *Account, request: Request, register: b
     if (account == nil || account.pool != pool || !account.open || !request_valid(pool, request)) {
         ret refusal(Status.error{}, misused(pool));
     }
+    # asking again is what a wake-up was for
+    account.woken = false;
     val class_index: u16   = select_class(pool, request);
     val align:       usize = effective_align(request.align);
     var bytes:       usize = 0;
@@ -1262,6 +1267,13 @@ pub fun account_init(pool: *Pool, account: *Account, handle: u64, budgets: Budge
 }
 
 # close an account holding no chunks, unlinking any registration
+#
+# the oldest waiter is woken when the account returns a reservation, and again
+# when it was woken and closes without having asked again
+# ---
+# pool:    the pool
+# account: an open account of this pool
+# ret:     none, or misuse
 pub fun account_dnit(pool: *Pool, account: *Account) Reason {
     if (pool == nil || !enter(pool)) { ret Reason.misuse{}; }
     if (account == nil || account.pool != pool || !account.open || account.chunks != 0) {
@@ -1271,12 +1283,19 @@ pub fun account_dnit(pool: *Pool, account: *Account) Reason {
     }
     if (account.waiting)  { unlink_wait(pool, account); }
     if (account.is_ready) { unlink_ready(pool, account); }
+
+    val unused_wake: bool = account.woken;
+    val returned:    bool = account.reserve != 0;
     pool.reserved_total = pool.reserved_total - account.reserve;
     pool.slots_reserved = pool.slots_reserved - account.reserved_slots;
     pool.accounts       = pool.accounts - 1;
     account.open        = false;
     account.pool        = nil;
     trim_locked(pool);
+
+    # a returned reservation and a wake nobody used each serve the next waiter
+    if (returned)    { wake_one(pool); }
+    if (unused_wake) { wake_one(pool); }
     leave(pool);
     ret Reason.none{};
 }
@@ -2876,6 +2895,44 @@ $if (capability.HOSTED) {
         }
         if (pool.waiters != 0) { ret 14; }
         account_dnit(?pool, ?holder);
+        ret 0;
+    }
+
+    test buffers__a_close_that_frees_budget_or_drops_a_wake_wakes_the_next_waiter {
+        var arena: Arena;
+        if (!arena_init(?arena, 1 << 20)) { ret 1; }
+        fin { arena_dnit(?arena); }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 512, align: 0, secret: false, high_water: 0},
+        };
+        var pool: Pool;
+        if (!init(?pool, config(?classes[0], 1, 512), ?arena.counted)) { ret 2; }
+        fin { dnit(?pool); }
+        var holder:  Account;
+        var waiters: [3]Account;
+        if (!is_none(account_init(?pool, ?holder, 100, budgets_of(4096), 512))) { ret 3; }
+        var i: usize = 0;
+        for (i < 3) {
+            if (!is_none(account_init(?pool, ?waiters[i], i::u64, budgets_of(4096), 0))) { ret 4; }
+            val refused: Acquired = acquire(?pool, ?waiters[i], ask(1), true);
+            if (!sel refused.reason.exhausted) { ret 5; }
+            i = i + 1;
+        }
+
+        # the returned reservation wakes the oldest
+        if (!is_none(account_dnit(?pool, ?holder)))     { ret 6; }
+        if (pool.waiters != 2 || pool.ready_count != 1) { ret 7; }
+
+        # closed while still on the ready list
+        if (!is_none(account_dnit(?pool, ?waiters[0]))) { ret 8; }
+        if (pool.waiters != 1 || pool.ready_count != 1) { ret 9; }
+
+        # drained and then closed without asking again
+        var handles: [4]u64;
+        if (ready(?pool, ?handles[0], 4) != 1 || handles[0] != 1) { ret 10; }
+        if (!is_none(account_dnit(?pool, ?waiters[1])))           { ret 11; }
+        if (ready(?pool, ?handles[0], 4) != 1 || handles[0] != 2) { ret 12; }
+        if (!is_none(account_dnit(?pool, ?waiters[2])))           { ret 13; }
         ret 0;
     }
 
