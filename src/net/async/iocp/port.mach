@@ -448,34 +448,31 @@ pub fun acquire_locked(backend: *Backend, resource: usize, opening: u64, associa
     ret 0;
 }
 
-# a socket with a shutdown or close submitted takes no further requests but a close
+# the refusal a socket's shutdown or close gives a new request of kind
 # ---
 # backend: the backend, locked
-# sock:    the socket record index
-# ret:     true while the socket has a shutdown or close
-pub fun controlled_locked(backend: *Backend, sock: u32) bool {
-    ret socket_record(backend, sock).control != iocp.NONE;
+# sock:    the socket record
+# kind:    the kind asking to join
+# ret:     0 when the request may join, ENOTCONN once a close is submitted, or
+#          EPIPE for a write or a second shutdown after a shutdown
+pub fun refusal_locked(backend: *Backend, sock: u32, kind: runtime.Kind) i64 {
+    if (!iocp.forbids(?backend.core, ?backend.operations, sock, kind)) { ret 0; }
+    val control: u32 = socket_record(backend, sock).control;
+    if (header_at(backend, control::usize).link.kind == runtime.CLOSE) { ret windows.ENOTCONN; }
+    ret windows.EPIPE;
 }
 
-# the socket record a request joins, or the refusal. backend.lock stays held on success
-# ---
-# backend:  the backend
-# resource: the native socket
-# opening:  the handle's opening
-# sock:     receives the socket record index
-# ret:      0 with the lock held, or the refusal with it released
-pub fun admit(backend: *Backend, resource: usize, opening: u64, sock: *u32) i64 {
+# the socket record a request of kind joins, or the refusal. backend.lock stays held on success
+pub fun admit(backend: *Backend, resource: usize, opening: u64, kind: runtime.Kind, sock: *u32) i64 {
     mutex.lock(?backend.lock);
     val acquired: i64 = acquire_locked(backend, resource, opening, true, sock);
     if (acquired < 0) {
         unlock(backend);
         ret acquired;
     }
-    if (controlled_locked(backend, @sock)) {
-        unlock(backend);
-        ret windows.ENOTCONN;
-    }
-    ret 0;
+    val refused: i64 = refusal_locked(backend, @sock, kind);
+    if (refused < 0) { unlock(backend); }
+    ret refused;
 }
 
 # a read, readiness wait or write over one borrowed buffer
@@ -492,7 +489,7 @@ pub fun admit(backend: *Backend, resource: usize, opening: u64, sock: *u32) i64 
 pub fun submit_buffer(backend: *Backend, resource: usize, opening: u64, buffer: *u8, length: usize, context: u64, kind: runtime.Kind, token: *types.Token) i64 {
     if (backend == nil || token == nil || resource == INVALID_SOCKET || (buffer == nil && length != 0) || length > 0xffffffff) { ret invalid(); }
     var sock:     u32 = iocp.NONE;
-    val admitted: i64 = admit(backend, resource, opening, ?sock);
+    val admitted: i64 = admit(backend, resource, opening, kind, ?sock);
     if (admitted < 0) { ret admitted; }
     var state: u8 = iocp.ACTIVE;
     if (iocp.must_defer(?backend.core, sock, kind)) { state = iocp.DEFERRED; }
@@ -514,8 +511,9 @@ pub fun submit_buffer(backend: *Backend, resource: usize, opening: u64, buffer: 
     ret result;
 }
 
-# join a shutdown or close to its socket as the socket's control, and act on what
-# it makes due. a close takes over from a shutdown and cancels it with the rest
+# join a shutdown or close to its socket as the socket's control, and act on
+# what it makes due. a close takes over from a shutdown, which settles
+# cancelled with the writes it was waiting for
 fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u64, kind: runtime.Kind, token: *types.Token) i64 {
     if (backend == nil || token == nil || resource == INVALID_SOCKET) { ret invalid(); }
     mutex.lock(?backend.lock);
@@ -525,9 +523,10 @@ fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u6
         unlock(backend);
         ret acquired;
     }
-    if (kind == runtime.SHUTDOWN && controlled_locked(backend, sock)) {
+    val refused: i64 = refusal_locked(backend, sock, kind);
+    if (refused < 0) {
         unlock(backend);
-        ret windows.EBUSY;
+        ret refused;
     }
     val operation: *Header = claim_locked(backend, sock, kind, resource, context, iocp.CONTROL_PENDING, token);
     if (operation == nil) {
@@ -537,10 +536,9 @@ fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u6
     if (kind == runtime.CLOSE) {
         var current: u32 = socket_record(backend, sock).ops_head;
         for (current != iocp.NONE) {
-            val pending: *Header = header_at(backend, current::usize);
-            # a waiting shutdown is cancelled, the close itself is not
-            val control: bool = current != operation.index;
-            if (iocp.abort(?backend.core, ?backend.operations, current, control, windows.ECANCELED)) {
+            val pending:    *Header = header_at(backend, current::usize);
+            val superseded: bool    = current != operation.index;
+            if (iocp.abort(?backend.core, ?backend.operations, current, superseded, windows.ECANCELED)) {
                 windows.io_queue_cancel(resource, (?pending.overlapped)::ptr);
             }
             current = pending.link.sock_next;
