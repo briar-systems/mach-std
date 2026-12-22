@@ -142,9 +142,10 @@ pub rec OutputFailure {
 # not_found:   the name is on no directory of the search list
 # ungrouped:   the child was not spawned into a group, so no group can be signalled
 # unsupported: process groups do not exist on this platform
-# query:       the name was found nowhere, and at least one candidate could not
-#              be examined (the last such failure); the search continues past
-#              a refused query the way execvp does, so a hit still wins
+# query:       no candidate can be spawned, and at least one could not be examined
+#              or is a file this process may not execute (the last such failure,
+#              PERMISSION for the latter). the search continues past such a
+#              candidate the way execvp does, so a hit still wins
 pub tag Error: u8 {
     native: Failure;
     output: OutputFailure;
@@ -1303,6 +1304,25 @@ fun spellings_dnit(a: *A.Allocator, spellings: *Spellings) {
     owned_dnit(?spellings.extensions);
 }
 
+# whether a candidate is a file this process can spawn
+#
+# posix keeps the right to execute on the file, and it is checked for the real
+# user, who differs from the effective one only in a set-id program. windows
+# spells the right in the extension, which the spellings carry
+# ---
+# candidate: the path to examine
+# ret:       true or false when it is a file or is none, or the refusal that
+#            keeps it from being examined or executed
+fun spawnable(candidate: str) res[bool, io_error.Error] {
+    val res_file: res[bool, io_error.Error] = filesystem.is_file(candidate);
+    if (sel res_file.err) { ret res_file; }
+    if (!res_file.ok)     { ret res_file; }
+
+    val allowed: i64 = os.access(os.working_dir(), candidate, os.X_OK, 0);
+    if (allowed < 0) { ret res[bool, io_error.Error].err{os.error(allowed, io_error.OP_OPTION)}; }
+    ret res[bool, io_error.Error].ok{true};
+}
+
 # resolve a program name against a caller-supplied search list
 #
 # the search policy, with the environment read left to `resolve`. a caller with
@@ -1321,6 +1341,10 @@ fun spellings_dnit(a: *A.Allocator, spellings: *Spellings) {
 # returning the borrowed argument for pathed names would make ownership depend
 # on the value, which is how a caller ends up leaking one path and double
 # freeing the other.
+#
+# a file this process may not execute is passed over, so it cannot shadow the
+# program behind it. it is reported, as `query`, only when nothing further along
+# the list can be spawned.
 #
 # a refused copy anywhere in the walk is the allocator's error, never a
 # directory silently skipped: a search that could not look everywhere does
@@ -1369,10 +1393,10 @@ pub fun resolve_in(a: *A.Allocator, name: str, search: str) res[str, Error] {
         for (s < spellings.count) {
             val res_joined: res[path.Path, A.Error] = path.join(a, dir, spellings.names[s]);
             if (sel res_joined.err) { ret res[str, Error].err{Error.alloc{res_joined.err}}; }
-            val candidate:   str                       = res_joined.ok;
-            val res_present: res[bool, io_error.Error] = filesystem.is_file(candidate);
-            if (sel res_present.ok && res_present.ok) { ret res[str, Error].ok{candidate}; }
-            if (sel res_present.err)                  { opt_refused_query = opt[io_error.Error].some{res_present.err}; }
+            val candidate:     str                       = res_joined.ok;
+            val res_spawnable: res[bool, io_error.Error] = spawnable(candidate);
+            if (sel res_spawnable.ok && res_spawnable.ok) { ret res[str, Error].ok{candidate}; }
+            if (sel res_spawnable.err)                    { opt_refused_query = opt[io_error.Error].some{res_spawnable.err}; }
             A.deallocate[u8](a, candidate, str_len(candidate) + 1);
             s = s + 1;
         }
@@ -2027,8 +2051,8 @@ test resolve_in__first_entry_wins {
     var fb: os.ScratchPath;
     os.scratch_path(?scratch, "a/std_exec_resolve_dup.tmp", ?fa);
     os.scratch_path(?scratch, "b/std_exec_resolve_dup.tmp", ?fb);
-    filesystem.write_bytes((?fa[0])::str, "a", 1, 0o644);
-    filesystem.write_bytes((?fb[0])::str, "b", 1, 0o644);
+    filesystem.write_bytes((?fa[0])::str, "a", 1, 0o755);
+    filesystem.write_bytes((?fb[0])::str, "b", 1, 0o755);
 
     var bad: u8 = 0;
 
@@ -2065,7 +2089,7 @@ test resolve_in__current_directory_is_never_searched {
     # the file must sit in the working directory to show it is not searched: it
     # takes the scratch directory's name, which no other process holds
     val leaf:        str                     = path.filename(os.scratch_dir(?scratch));
-    val err_written: err[filesystem.FsError] = filesystem.write_bytes(leaf, "x", 1, 0o644);
+    val err_written: err[filesystem.FsError] = filesystem.write_bytes(leaf, "x", 1, 0o755);
     if (sel err_written.err) { ret 3; }
     fin { filesystem.remove_file(leaf); }
 
@@ -2106,7 +2130,7 @@ test resolve_in__unsearchable_entry_is_query_unless_a_later_entry_hits {
     filesystem.create_dir(readable, 0o755);
     var fr: os.ScratchPath;
     os.scratch_path(?scratch, "readable/std_exec_resolve_denied.tmp", ?fr);
-    filesystem.write_bytes((?fr[0])::str, "r", 1, 0o644);
+    filesystem.write_bytes((?fr[0])::str, "r", 1, 0o755);
 
     var fd: os.ScratchPath;
     os.scratch_path(?scratch, "denied/std_exec_resolve_denied.tmp", ?fd);
@@ -2121,6 +2145,45 @@ test resolve_in__unsearchable_entry_is_query_unless_a_later_entry_hits {
     val res_after: res[str, Error] = resolve_in(?a, leaf, list_of(?a, denied, readable));
     if (!resolved_to(res_after, (?fr[0])::str)) { ret 4; }
     ret 0;
+}
+
+# a file without the execute right does not shadow the program behind it, and
+# when nothing is behind it the refusal says why rather than `not_found`.
+# windows has no such right to withhold
+$if ($mach.build.sys != $mach.sys.windows) {
+    test resolve_in__passes_over_a_file_it_may_not_execute {
+        var buf: [16384]u8;
+        var fst: fixed.FixedState;
+        var a:   A.Allocator;
+        fixed.make(?a, ?fst, ?buf[0], 16384);
+
+        var scratch: os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 1; }
+        fin { filesystem.scratch_remove(?scratch); }
+        val leaf:    str = "std_exec_resolve_plain.tmp";
+        var dp:      os.ScratchPath;
+        var dr:      os.ScratchPath;
+        val plain:   str = os.scratch_path(?scratch, "plain", ?dp);
+        val program: str = os.scratch_path(?scratch, "program", ?dr);
+        filesystem.create_dir(plain, 0o755);
+        filesystem.create_dir(program, 0o755);
+
+        var fp: os.ScratchPath;
+        var fr: os.ScratchPath;
+        os.scratch_path(?scratch, "plain/std_exec_resolve_plain.tmp", ?fp);
+        os.scratch_path(?scratch, "program/std_exec_resolve_plain.tmp", ?fr);
+        filesystem.write_bytes((?fp[0])::str, "p", 1, 0o644);
+        filesystem.write_bytes((?fr[0])::str, "r", 1, 0o755);
+
+        val res_behind: res[str, Error] = resolve_in(?a, leaf, list_of(?a, plain, program));
+        if (!resolved_to(res_behind, (?fr[0])::str)) { ret 2; }
+
+        val res_alone: res[str, Error] = resolve_in(?a, leaf, plain);
+        if (!sel res_alone.err)                              { ret 3; }
+        if (!sel res_alone.err.query)                        { ret 4; }
+        if (res_alone.err.query.kind != io_error.PERMISSION) { ret 5; }
+        ret 0;
+    }
 }
 
 # a refused copy is the allocator's error and leaves nothing behind, at the
