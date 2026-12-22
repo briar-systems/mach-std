@@ -48,6 +48,8 @@ $if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && c
     use std.io.stream;
     use std.process.env;
     use std.sync.cancel;
+    #[testing]
+    use std.sync.thread;
     use std.system.os;
 }
 $or {
@@ -1019,7 +1021,8 @@ pub rec Supervised {
 # how long wait_within gives a group it asked to stop before it kills what is left
 pub val STOP_GRACE: duration.Duration = 2 * duration.SECOND;
 
-# how often a supervised wait looks at the child and the clock
+# how often a supervised wait looks again where nothing would wake it: a group being
+# stopped, or a child with no watch left to fire
 val SUPERVISE_POLL: duration.Duration = 2 * duration.MILLISECOND;
 
 # stop a grouped child and every process in its group, and reap the child
@@ -1079,6 +1082,112 @@ fun stop_alone(child: Child) res[ExitStatus, Error] {
     ret wait(child);
 }
 
+# the context of a supervised child's exit on its wait queue
+val EXIT_CONTEXT: u64 = 1;
+
+# the cancel hook of a supervised wait
+# ---
+# context: the wait queue the supervisor sleeps on
+# why:     the reason the scope ended, which the supervisor reads itself
+fun wake_supervisor(context: ptr, why: cancel.Reason) {
+    os.io_queue_wake(context::*os.IoQueue);
+}
+
+# end a supervised wait's registration, waiting out a cancel that claimed it
+# ---
+# registration: the wait's registration, attached or never attached
+fun supervision_detach(registration: *cancel.Registration) {
+    val detached: cancel.Transition = cancel.unregister(registration);
+    if (sel detached.ok && !detached.ok) { cancel.registration_wait(registration); }
+}
+
+# how long a supervised wait may sleep, in milliseconds
+# ---
+# scope:    the scope whose deadline bounds the sleep
+# watching: whether the child's end still wakes the queue
+# ret:      the time left to the deadline rounded up, -1 with a watch and no
+#           deadline, SUPERVISE_POLL without a watch or without a clock reading
+fun supervision_limit_ms(scope: *cancel.Scope, watching: bool) i32 {
+    val poll_ms: i32 = duration.duration_msec(SUPERVISE_POLL)::i32;
+    if (!watching) { ret poll_ms; }
+
+    val res_deadline: cancel.DeadlineQuery = cancel.get_deadline(scope);
+    if (sel res_deadline.err)     { ret poll_ms; }
+    if (sel res_deadline.ok.none) { ret -1; }
+    val res_now: tm.InstantClock = tm.instant();
+    if (sel res_now.err) { ret poll_ms; }
+
+    # a deadline too far off for the wait's range is reached over several sleeps
+    val at: tm.Instant = res_deadline.ok.some.at;
+    if (at.sec - res_now.ok.sec > 1000000) { ret 1000000000; }
+    val left: duration.Duration = tm.instant_sub(at, res_now.ok);
+    if (left <= 0) { ret 0; }
+    ret ((left + duration.MILLISECOND - 1) / duration.MILLISECOND)::i32;
+}
+
+# a supervised wait the system refused, which keeps the child
+# ---
+# code:  the negative native code
+# child: the child still to be reaped
+# ret:   the typed wait error
+fun supervision_refused(code: i64, child: Child) Error {
+    ret Error.native{Failure{kind: os.error_kind(code), code: code, operation: os.PROCESS_OP_WAIT, child: child}};
+}
+
+# block until a child ends or its scope does
+#
+# the wait sleeps on a queue that the child's end and the scope's cancel wake,
+# with the scope's deadline as its timeout. it polls every SUPERVISE_POLL only
+# where the system has no process watch, or once the watch has fired
+# ---
+# child: the child to wait for
+# scope: the scope that bounds the wait
+# ret:   the reaped child's status, none once the scope left active with the
+#        child still running, or a typed error retaining the child
+fun await_exit(child: Child, scope: *cancel.Scope) res[opt[ExitStatus], Error] {
+    var queue:   os.IoQueue;
+    val created: i64 = os.io_queue_create(?queue);
+    if (created < 0) { ret res[opt[ExitStatus], Error].err{supervision_refused(created, child)}; }
+    fin { os.io_queue_close(?queue); }
+
+    # watch first and probe after, so an end between the two still wakes the queue
+    var watch:     ExitWatch             = ExitWatch{child: child, resource: -1};
+    val res_watch: res[ExitWatch, Error] = watch_exit(?queue, child, EXIT_CONTEXT);
+    if (sel res_watch.err) {
+        # only a system with no process watch is polled instead
+        if (!sel res_watch.err.native)                         { ret res[opt[ExitStatus], Error].err{res_watch.err}; }
+        if (res_watch.err.native.kind != io_error.UNSUPPORTED) { ret res[opt[ExitStatus], Error].err{res_watch.err}; }
+    }
+    or { watch = res_watch.ok; }
+    fin { unwatch_exit(?queue, ?watch); }
+
+    # a scope that has already ended refuses the hook, and the first pass sees why
+    var registration: cancel.Registration;
+    cancel.registration_make(?registration);
+    cancel.attach(scope, ?registration, wake_supervisor, (?queue)::ptr);
+    fin { supervision_detach(?registration); }
+
+    var watching: bool = watch.resource >= 0;
+    for {
+        val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
+        if (sel res_probe.err)     { ret res[opt[ExitStatus], Error].err{res_probe.err}; }
+        if (sel res_probe.ok.some) { ret res[opt[ExitStatus], Error].ok{res_probe.ok}; }
+
+        # the child is still running, so ask whether it is still allowed to
+        val res_now: tm.InstantClock = tm.instant();
+        # a clock failure only skips this pass's expiry check, the next pass retries and an explicit cancel still ends the scope
+        if (sel res_now.ok) { cancel.expire(scope, res_now.ok); }
+        val why: cancel.Reason = cancel.reason(scope);
+        if (!sel why.active) { ret res[opt[ExitStatus], Error].ok{opt[ExitStatus].none{}}; }
+
+        var completion: os.IoCompletion;
+        val taken:      i64 = os.io_queue_poll(?queue, ?completion, 1, supervision_limit_ms(scope, watching));
+        if (taken < 0) { ret res[opt[ExitStatus], Error].err{supervision_refused(taken, child)}; }
+        # the watch fires once, and a system may report the exit before the child can be reaped
+        if (taken > 0 && completion.context == EXIT_CONTEXT) { watching = false; }
+    }
+}
+
 # run a child to completion under a cancellation scope, terminating its whole
 # group if the scope ends first
 #
@@ -1092,6 +1201,9 @@ fun stop_alone(child: Child) res[ExitStatus, Error] {
 # the group is asked to stop first, SIGTERM on linux and darwin, so its processes can
 # clean up. what is left of it STOP_GRACE later is killed, so a process that ignores the
 # request, the child or one it started, outlives the scope by that much at most.
+#
+# the wait sleeps until the child ends, the scope is cancelled or its deadline
+# passes. meanwhile the scope holds a registration of this call.
 #
 # successful supervision reaps the child. a wait or termination failure returns
 # its retained child for explicit retry or cleanup, alongside the original cause.
@@ -1110,20 +1222,10 @@ pub fun wait_within(child: Child, scope: *cancel.Scope) res[Supervised, Error] {
         ret res[Supervised, Error].err{Error.native{Failure{kind: io_error.INVALID, operation: os.PROCESS_OP_WAIT, child: child}}};
     }
 
-    for {
-        val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
-        if (sel res_probe.err) { ret res[Supervised, Error].err{res_probe.err}; }
-        if (sel res_probe.ok.some) {
-            ret res[Supervised, Error].ok{Supervised{status: res_probe.ok.some, reason: cancel.reason(scope)}};
-        }
-
-        # the child is still running, so ask whether it is still allowed to
-        val res_now: tm.InstantClock = tm.instant();
-        # a clock failure only skips this poll's expiry check, the next poll retries and an explicit cancel still ends the scope
-        if (sel res_now.ok) { cancel.expire(scope, res_now.ok); }
-        val why: cancel.Reason = cancel.reason(scope);
-        if (!sel why.active) { brk; }
-        os.sleep(SUPERVISE_POLL);
+    val res_ended: res[opt[ExitStatus], Error] = await_exit(child, scope);
+    if (sel res_ended.err) { ret res[Supervised, Error].err{res_ended.err}; }
+    if (sel res_ended.ok.some) {
+        ret res[Supervised, Error].ok{Supervised{status: res_ended.ok.some, reason: cancel.reason(scope)}};
     }
 
     var res_stopped: res[ExitStatus, Error];
@@ -2521,6 +2623,43 @@ test kill_group__stops_the_group_and_group_alive_follows_it {
 
 # a child that finishes inside its deadline is reported as its own outcome, not
 # as a termination
+#[testing]
+fun cancel_after_a_moment(arg: *u8) {
+    os.sleep(50000000);
+    cancel.cancel(arg::*cancel.Scope);
+}
+
+# with no deadline nothing but the watch or the cancel can end the sleep
+test wait_within__a_cancel_from_another_thread_ends_the_wait {
+    var scope: cancel.Scope;
+    val made:  cancel.Operation = cancel.make_root(?scope, opt[tm.Instant].none{});
+    if (!sel made.ok) { ret 1; }
+
+    var reading: [4]usize = read_input_argv();
+    var input:   usize    = os.INVALID_HANDLE;
+    var feed:    usize    = os.INVALID_HANDLE;
+    if (os.pipe(?input, ?feed) < 0) { ret 2; }
+    var options: SpawnOptions = spawn_options();
+    options.stdin = input;
+    val res_spawn: res[Child, Error] = spawn_with_options(long_running_path(), (?reading[0])::**u8, Environment.inherit{}, options);
+    os.close(input);
+    if (sel res_spawn.err) { ret 3; }
+
+    var canceller: thread.Thread;
+    thread.spawn_with(cancel_after_a_moment, (?scope)::*u8, ?canceller);
+    if (canceller.tid < 0) { ret 4; }
+    val res_supervised: res[Supervised, Error] = wait_within(res_spawn.ok, ?scope);
+    thread.join(?canceller);
+    os.close(feed);
+
+    if (sel res_supervised.err) { ret 5; }
+    val sup: Supervised = res_supervised.ok;
+    if (!sup.terminated || !sel sup.reason.cancelled) { ret 6; }
+    val gone: cancel.Operation = cancel.dnit(?scope);
+    if (!sel gone.ok) { ret 7; }
+    ret 0;
+}
+
 test wait_within__child_finishing_first_is_not_terminated {
     var scope:     cancel.Scope;
     val res_clock: tm.InstantClock = tm.instant();
