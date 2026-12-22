@@ -3,10 +3,18 @@
 # threading model
 # each scope's lock guards its state, its registrations and its children's
 # sibling links. attach and unregister take only their scope's lock, and
-# make_child and dnit take the parent's (dnit then the scope's own).
+# make_child, dnit and dnit_wait take the parent's (the last two then the
+# scope's own).
 # a cancel walks the subtree top-down, holding a parent's lock while it visits
 # that parent's children. locks are only ever taken parent before child.
-# finish and reason take no lock.
+# finish, registration_wait and reason take no lock.
+#
+# reclaiming storage
+# a cancel that claimed a registration reads it until its hooks have returned,
+# and holds the scope the registration was attached to until then. unregister
+# never waits for that and dnit answers busy, so both are safe in a callback or
+# under a lock a callback takes. registration_wait and dnit_wait block until the
+# cancel is done, so neither may be called there.
 #
 # a shared scope serializes attach and unregister across every thread using
 # it, and a shared parent serializes make_child and dnit. servers should
@@ -50,7 +58,7 @@ pub tag Reason: u8 { active; cancelled; timed_out; destroyed; invalid; }
 #            parented to itself, or a scope that was never made
 # destroyed: the scope (or the parent) has already been destroyed
 # busy:      a scope refused destruction while children, registrations, waiters,
-#            running callbacks or in-flight callers remain, or a
+#            its own running callbacks or in-flight callers remain, or a
 #            registration refused a wait while a scope still lists it
 pub tag StateError: u8 { invalid; destroyed; busy; }
 
@@ -100,7 +108,12 @@ val REG_COMPLETED: i64 = 3;
 val REG_CLAIMING:  i64 = 4;
 val REG_DETACHING: i64 = 5;
 val REG_AWAITED:   i64 = 6;
-val GATE_CLOSED:   i64 = -1;
+
+# a scope's gate counts what still uses it. a sleeping dnit_wait adds
+# GATE_AWAITED, far above any count, and a destroyed scope holds GATE_CLOSED
+val GATE_IDLE:    i64 = 0;
+val GATE_AWAITED: i64 = 1 << 62;
+val GATE_CLOSED:  i64 = -1;
 
 # a caller-owned slot that ties a cancellation callback to a scope
 #
@@ -133,8 +146,8 @@ pub rec Registration {
 
 # a caller-owned node in a cancellation tree, fixed in memory once made
 #
-# prepare it with make_root or make_child and release it with dnit. the fields
-# are internal.
+# prepare it with make_root or make_child and release it with dnit or
+# dnit_wait. the fields are internal.
 # ---
 # root:               root of the tree, the scope itself for a root
 # parent:             parent scope, nil for a root
@@ -146,8 +159,9 @@ pub rec Registration {
 # deadline_owner:     scope that declared the effective deadline
 # state:              active, cancelled, timed out or destroyed, changed atomically
 # waiters:            threads blocked in wait on this scope
-# gate:               in-flight callers, or GATE_CLOSED once destroyed
-# callback_count:     claimed callbacks still running, kept on the root
+# gate:               in-flight callers plus registrations of this scope a cancel
+#                     claimed and has not finished with, plus GATE_AWAITED while
+#                     dnit_wait sleeps on it, or GATE_CLOSED once destroyed
 # lock:               guards state, registrations and the children's sibling links
 pub rec Scope {
     root:               *Scope;
@@ -161,7 +175,6 @@ pub rec Scope {
     state:              i64;
     waiters:            i64;
     gate:               i64;
-    callback_count:     i64;
     lock:               mutex.Mutex;
 }
 
@@ -190,14 +203,17 @@ pub fun make_root(scope: *Scope, deadline: opt[time.Instant]) Operation {
     scope.deadline           = deadline;
     scope.deadline_owner     = nil;
     if (sel deadline.some) { scope.deadline_owner = scope; }
-    scope.state          = ACTIVE;
-    scope.waiters        = 0;
-    scope.gate           = 0;
-    scope.callback_count = 0;
-    scope.lock           = mutex.make();
+    scope.state   = ACTIVE;
+    scope.waiters = 0;
+    scope.gate    = GATE_IDLE;
+    scope.lock    = mutex.make();
     ret Operation.ok{};
 }
 
+# count one more use of a scope, which keeps it from being destroyed
+# ---
+# scope: scope to use, may be nil
+# ret:   false for a nil or destroyed scope
 fun scope_enter(scope: *Scope) bool {
     if (scope == nil) { ret false; }
     for (true) {
@@ -209,8 +225,14 @@ fun scope_enter(scope: *Scope) bool {
     ret false;
 }
 
+# end one counted use of a scope
+#
+# the scope may be destroyed and reclaimed as soon as the count drops, so past
+# that only the gate's address is used
 fun scope_leave(scope: *Scope) {
-    atomic.fetch_sub(?scope.gate, 1);
+    val gate:   *i64 = ?scope.gate;
+    val before: i64  = atomic.fetch_sub(gate, 1);
+    if (before == GATE_AWAITED + 1) { os.thread_wake(gate); }
 }
 
 # child deadlines inherit the earliest absolute monotonic ancestor deadline
@@ -253,11 +275,11 @@ pub fun make_child(scope: *Scope, parent: *Scope, deadline: opt[time.Instant]) O
     or (sel deadline.some) {
         scope.deadline_owner = scope;
     }
-    scope.state          = atomic.load(?parent.state);
-    scope.waiters        = 0;
-    scope.gate           = 0;
-    scope.callback_count = 0;
-    scope.lock           = mutex.make();
+    scope.state   = atomic.load(?parent.state);
+    scope.waiters = 0;
+    scope.gate    = GATE_IDLE;
+    scope.lock    = mutex.make();
+
     if (parent.first_child != nil) { parent.first_child.prev_sibling = scope; }
     parent.first_child = scope;
     mutex.unlock(?parent.lock);
@@ -449,10 +471,20 @@ fun wake_scope(scope: *Scope) {
     }
 }
 
+# move one locked scope out of active and claim its registrations
+#
+# each claim counts as a use of the scope, which transition ends once the
+# registration's hooks have returned. a registration being unregistered stays
+# listed for its unregister to remove
+# ---
+# current:   locked scope to mark
+# reason:    state to move it to
+# callbacks: head of the claim list, which the claimed registrations join
 fun mark_scope_locked(current: *Scope, reason: i64, callbacks: **Registration) {
     if (atomic.load(?current.state) != ACTIVE) { ret; }
     atomic.store(?current.state, reason);
     wake_scope(current);
+
     var claimed:      i64           = 0;
     var registration: *Registration = current.first_registration;
     current.first_registration = nil;
@@ -462,7 +494,6 @@ fun mark_scope_locked(current: *Scope, reason: i64, callbacks: **Registration) {
         if (atomic.cas(?registration.state, ?expected, REG_CANCELLED)) {
             registration.prev   = nil;
             registration.next   = @callbacks;
-            registration.scope  = nil;
             registration.reason = reason;
             @callbacks          = registration;
             claimed             = claimed + 1;
@@ -475,8 +506,9 @@ fun mark_scope_locked(current: *Scope, reason: i64, callbacks: **Registration) {
         }
         registration = next;
     }
+
     # counted before the lock drops so destroy never sees an unlisted claim uncounted
-    atomic.fetch_add(?current.root.callback_count, claimed);
+    atomic.fetch_add(?current.gate, claimed);
 }
 
 # entered holding scope's lock, returns having released it
@@ -514,12 +546,15 @@ fun mark_tree_locked(scope: *Scope, reason: i64, callbacks: **Registration) {
     }
 }
 
-# ret: true when this call moved the scope out of active, false when it was
-#      already cancelled or timed out, destroyed once the scope is gone
+# move a scope and its subtree out of active, then run the claimed callbacks
+# ---
+# scope:  scope to move
+# reason: state to move it to
+# ret:    true when this call moved the scope out of active, false when it was
+#         already cancelled or timed out, destroyed once the scope is gone
 fun transition(scope: *Scope, reason: i64) Transition {
     if (scope == nil)        { ret Transition.err{StateError.invalid{}}; }
     if (!scope_enter(scope)) { ret Transition.err{StateError.destroyed{}}; }
-    val root:      *Scope        = scope.root;
     var callbacks: *Registration = nil;
     mutex.lock(?scope.lock);
     if (atomic.load(?scope.state) != ACTIVE) {
@@ -529,22 +564,25 @@ fun transition(scope: *Scope, reason: i64) Transition {
     }
     mark_tree_locked(scope, reason, ?callbacks);
 
-    var ran:          i64           = 0;
+    # the storage is the caller's again once completed, so every field is read first
     var registration: *Registration = callbacks;
     for (registration != nil) {
+        val owner:           *Scope        = registration.scope;
         val next:            *Registration = registration.next;
         val callback:        CancelFun     = registration.callback;
         val completion:      CancelFun     = registration.completion;
         val context:         ptr           = registration.context;
         val callback_reason: Reason        = reason_of(registration.reason);
-        registration.root = nil;
+        registration.root  = nil;
+        registration.scope = nil;
+
         callback(context, callback_reason);
         if (completion::usize == 0) { registration_complete(registration); }
         or                          { completion(context, callback_reason); }
-        ran          = ran + 1;
+
+        scope_leave(owner);
         registration = next;
     }
-    atomic.fetch_sub(?root.callback_count, ran);
 
     scope_leave(scope);
     ret Transition.ok{true};
@@ -650,47 +688,105 @@ pub fun waiter_count(scope: *Scope) i64 {
     ret count;
 }
 
+# lock a scope for destruction: its parent's lock, which guards the sibling
+# links, then its own
+fun lock_family(scope: *Scope) {
+    if (scope.parent != nil) { mutex.lock(?scope.parent.lock); }
+    mutex.lock(?scope.lock);
+}
+
 fun unlock_family(scope: *Scope) {
     mutex.unlock(?scope.lock);
     if (scope.parent != nil) { mutex.unlock(?scope.parent.lock); }
 }
 
-# destruction rejects children, live registrations, waiters, and callbacks
+# destroy a scope nothing uses and unlink it from its parent
 # ---
-# ret: ok once the scope is destroyed, invalid for a nil or never-made scope,
-#      destroyed when it already was, busy while children, registrations,
-#      waiters, running callbacks or in-flight callers remain
+# scope: scope whose family is locked, with no children or registrations
+# idle:  the value its gate holds when nothing uses it
+# ret:   false, with nothing changed, while something still does
+fun close_locked(scope: *Scope, idle: i64) bool {
+    var expected: i64 = idle;
+    if (!atomic.cas(?scope.gate, ?expected, GATE_CLOSED)) { ret false; }
+
+    if (scope.parent != nil) {
+        if (scope.prev_sibling != nil) { scope.prev_sibling.next_sibling = scope.next_sibling; }
+        or                             { scope.parent.first_child = scope.next_sibling; }
+        if (scope.next_sibling != nil) { scope.next_sibling.prev_sibling = scope.prev_sibling; }
+    }
+    atomic.store(?scope.state, DESTROYED);
+    ret true;
+}
+
+# destroy a scope, refusing while anything still uses it
+#
+# this never waits. a call that only just returned on another thread can still
+# count for a moment, a cancel of this scope above all, so an owner that has
+# ended every use but may race a cancel calls dnit_wait
+# ---
+# scope: scope to destroy
+# ret:   ok once the scope is destroyed, invalid for a nil or never-made scope,
+#        destroyed when it already was, busy while children, registrations,
+#        waiters, its own running callbacks or in-flight callers remain, with
+#        the scope unchanged and still linked in its parent
 pub fun dnit(scope: *Scope) Operation {
     if (scope == nil || scope.root == nil) { ret Operation.err{StateError.invalid{}}; }
-    # the parent's lock guards the sibling links, taken before the scope's own
-    val parent: *Scope = scope.parent;
-    if (parent != nil) { mutex.lock(?parent.lock); }
-    mutex.lock(?scope.lock);
+
+    lock_family(scope);
     if (atomic.load(?scope.state) == DESTROYED) {
         unlock_family(scope);
         ret Operation.err{StateError.destroyed{}};
     }
-    if (scope.first_child != nil || scope.first_registration != nil || atomic.load(?scope.waiters) != 0 || atomic.load(?scope.root.callback_count) != 0) {
+    if (scope.first_child != nil || scope.first_registration != nil || !close_locked(scope, GATE_IDLE)) {
         unlock_family(scope);
         ret Operation.err{StateError.busy{}};
     }
-    var expected: i64 = 0;
-    if (!atomic.cas(?scope.gate, ?expected, GATE_CLOSED)) {
-        unlock_family(scope);
-        ret Operation.err{StateError.busy{}};
-    }
-    if (parent != nil) {
-        if (scope.prev_sibling != nil) {
-            scope.prev_sibling.next_sibling = scope.next_sibling;
-        }
-        or {
-            parent.first_child = scope.next_sibling;
-        }
-        if (scope.next_sibling != nil) { scope.next_sibling.prev_sibling = scope.prev_sibling; }
-    }
-    atomic.store(?scope.state, DESTROYED);
     unlock_family(scope);
     ret Operation.ok{};
+}
+
+# destroy a scope once the calls and callbacks that still use it have returned
+#
+# the owner destroys the scope's children and unregisters its registrations
+# first, and no thread starts another call on it. this then waits for every
+# callback a cancel claimed from the scope and every call in flight on it. a
+# blocked `wait` is such a call, so a scope that is still active and waited on is
+# cancelled first. a callback of the scope, or a caller holding a lock such a
+# callback takes, must not call it, since the callback could then never return
+# ---
+# scope: scope to destroy
+# ret:   ok once the scope is destroyed, invalid for a nil or never-made scope,
+#        destroyed when it already was, busy while children or registrations
+#        remain, with the scope unchanged and still linked in its parent
+pub fun dnit_wait(scope: *Scope) Operation {
+    if (scope == nil || scope.root == nil) { ret Operation.err{StateError.invalid{}}; }
+
+    var idle: i64 = GATE_IDLE;
+    for {
+        lock_family(scope);
+        if (atomic.load(?scope.state) == DESTROYED) {
+            unlock_family(scope);
+            ret Operation.err{StateError.destroyed{}};
+        }
+        if (scope.first_child != nil || scope.first_registration != nil) {
+            atomic.fetch_sub(?scope.gate, idle);
+            unlock_family(scope);
+            ret Operation.err{StateError.busy{}};
+        }
+        if (close_locked(scope, idle)) {
+            unlock_family(scope);
+            ret Operation.ok{};
+        }
+
+        # announce the sleep, so the use that ends last wakes it
+        if (idle == GATE_IDLE) {
+            atomic.fetch_add(?scope.gate, GATE_AWAITED);
+            idle = GATE_AWAITED;
+        }
+        val observed: i64 = atomic.load(?scope.gate);
+        unlock_family(scope);
+        if (observed != idle) { os.thread_wait(?scope.gate, observed); }
+    }
 }
 
 #[testing]
@@ -1062,6 +1158,109 @@ test registration_wait__returns_once_the_callback_has {
     if (!waited)             { ret 10; }
     if (finished != 1)       { ret 11; }
     if (!made(dnit(?scope))) { ret 12; }
+    ret 0;
+}
+
+#[testing]
+rec SiblingDnitContext {
+    own:           *Scope;
+    sibling:       *Scope;
+    own_busy:      bool;
+    sibling_freed: bool;
+}
+
+#[testing]
+fun dnit_from_callback(context: ptr, why: Reason) {
+    val scopes:  *SiblingDnitContext = context::*SiblingDnitContext;
+    val err_own: Operation           = dnit(scopes.own);
+    if (sel err_own.err) { scopes.own_busy = sel err_own.err.busy; }
+    scopes.sibling_freed = made(dnit(scopes.sibling));
+}
+
+test dnit__a_running_callback_holds_its_own_scope_and_no_other {
+    var root:    Scope;
+    var own:     Scope;
+    var sibling: Scope;
+    if (!made(make_root(?root, opt[time.Instant].none{})))            { ret 1; }
+    if (!made(make_child(?own, ?root, opt[time.Instant].none{})))     { ret 2; }
+    if (!made(make_child(?sibling, ?root, opt[time.Instant].none{}))) { ret 3; }
+    var scopes:       SiblingDnitContext = SiblingDnitContext{own: ?own, sibling: ?sibling, own_busy: false, sibling_freed: false};
+    var registration: Registration;
+    registration_make(?registration);
+    if (!is_active(attach(?own, ?registration, dnit_from_callback, (?scopes)::ptr))) { ret 4; }
+    if (!changed(cancel(?own)))                                                      { ret 5; }
+    if (!scopes.own_busy)                                                            { ret 6; }
+    if (!scopes.sibling_freed)                                                       { ret 7; }
+    if (!made(dnit(?own)) || !made(dnit(?root)))                                     { ret 8; }
+    ret 0;
+}
+
+test dnit_wait__refuses_what_waiting_cannot_end {
+    var root:     Scope;
+    var child:    Scope;
+    val err_none: Operation = dnit_wait(?root);
+    if (!sel err_none.err)                                          { ret 1; }
+    if (!sel err_none.err.invalid)                                  { ret 2; }
+    if (!made(make_root(?root, opt[time.Instant].none{})))          { ret 3; }
+    if (!made(make_child(?child, ?root, opt[time.Instant].none{}))) { ret 4; }
+    val err_child: Operation = dnit_wait(?root);
+    if (!sel err_child.err)      { ret 5; }
+    if (!sel err_child.err.busy) { ret 6; }
+
+    var registration: Registration;
+    registration_make(?registration);
+    if (!is_active(attach(?child, ?registration, ignore_cancel, nil))) { ret 7; }
+    val err_listed: Operation = dnit_wait(?child);
+    if (!sel err_listed.err)                 { ret 8; }
+    if (!sel err_listed.err.busy)            { ret 9; }
+    if (!changed(unregister(?registration))) { ret 10; }
+
+    if (!made(dnit_wait(?child)) || !made(dnit_wait(?root))) { ret 11; }
+    val err_again: Operation = dnit_wait(?root);
+    if (!sel err_again.err)           { ret 12; }
+    if (!sel err_again.err.destroyed) { ret 13; }
+    ret 0;
+}
+
+# a canceller on another thread, whose callback this frame outlives only
+# because dnit_wait waits for it and for the cancel call itself
+test dnit_wait__outlasts_a_cancel_of_the_scope_or_of_its_parent {
+    var round: usize = 0;
+    for (round < 256) {
+        var root:  Scope;
+        var child: Scope;
+        if (!made(make_root(?root, opt[time.Instant].none{})))          { ret 1; }
+        if (!made(make_child(?child, ?root, opt[time.Instant].none{}))) { ret 2; }
+        var started:      i64                  = 0;
+        var release:      i64                  = 0;
+        var count:        i64                  = 0;
+        var why:          i64                  = ACTIVE;
+        var block:        CallbackBlockContext = CallbackBlockContext{count: ?count, reason: ?why, started: ?started, release: ?release};
+        var registration: Registration;
+        registration_make(?registration);
+        if (!is_active(attach(?child, ?registration, blocking_callback, (?block)::ptr))) { ret 3; }
+
+        var cancel_result: i64               = 0;
+        var context:       CancelRaceContext = CancelRaceContext{scope: ?child, result: ?cancel_result};
+        if (round % 2 == 1) { context.scope = ?root; }
+        var worker: thread.Thread;
+        thread.spawn_with(cancel_race_worker, (?context)::*u8, ?worker);
+        if (worker.tid < 0) { ret 4; }
+        for (atomic.load(?started) == 0) { atomic.spin_hint(); }
+        val refused: bool = !made(dnit(?child));
+        atomic.store(?release, 1);
+        val destroyed: bool = made(dnit_wait(?child));
+        val ran:       i64  = atomic.load(?count);
+        val unlinked:  bool = root.first_child == nil;
+        thread.join(?worker);
+        if (!refused)                         { ret 5; }
+        if (!destroyed)                       { ret 6; }
+        if (ran != 1)                         { ret 7; }
+        if (!unlinked)                        { ret 8; }
+        if (atomic.load(?cancel_result) != 1) { ret 9; }
+        if (!made(dnit(?root)))               { ret 10; }
+        round = round + 1;
+    }
     ret 0;
 }
 
