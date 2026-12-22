@@ -4,23 +4,17 @@ The standard library for the Mach programming language.
 
 ## Installation
 
-Add std as a dependency in your project's `mach.toml`:
-
-```toml
-[dep.std]
-git = "https://github.com/briar-systems/mach-std"
-ref = "tag/v10.0.0"
-```
-
-Or with the dependency manager:
+A project `mach init` writes depends on std already. Any other adds it with the dependency manager:
 
 ```bash
-mach dep add . std --git https://github.com/briar-systems/mach-std --ref tag/v10.0.0
+mach dep add . std --git https://github.com/briar-systems/mach-std
 ```
+
+That writes a `[dep.std]` entry for the newest release your compiler and your other dependencies accept, as a version range and the commit it is pinned to. `mach dep update . std` moves the pin to the newest release in the range.
 
 ## Support
 
-std 10.x requires mach 7. It is tested on linux (x86_64, aarch64, riscv64), darwin (x86_64, aarch64) and windows (x86_64), and builds for linux riscv32, windows aarch64 and wasm32-wasi preview 1, where a program runs under wasmtime. Its OS-free core also builds for freestanding targets, freestanding wasm32 among them, where `std.allocator.heap.linear_source` grows the module's linear memory, and for uefi targets, and on uefi (x86_64, aarch64) `std.runtime` enters the image and `std.system.uefi` lays out the firmware's tables.
+`[project].mach` in a release's [mach.toml](./mach.toml) is the range of compilers it builds with. std is tested on linux (x86_64, aarch64, riscv64), darwin (x86_64, aarch64) and windows (x86_64), and builds for linux riscv32, windows aarch64 and wasm32-wasi preview 1, where a program runs under wasmtime. Its OS-free core also builds for freestanding targets, freestanding wasm32 among them, where `std.allocator.heap.linear_source` grows the module's linear memory, and for uefi targets, and on uefi (x86_64, aarch64) `std.runtime` enters the image and `std.system.uefi` lays out the firmware's tables.
 
 std follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See the [changelog](./CHANGELOG.md).
 
@@ -48,7 +42,7 @@ std 5.3.0 is the release that raised the question: #793 changed the backend `can
 
 ## Documentation
 
-- API documentation lives in the module doc comments under [src](./src). Run `mach doc` to render it.
+- [doc/std](./doc/std/README.md): the API reference, which `mach doc .` writes from the doc comments under [src](./src).
 - [CHANGELOG.md](./CHANGELOG.md): release changes.
 - [MIGRATION.md](./MIGRATION.md): upgrading across major versions.
 - [OS-CONTRACT.md](./OS-CONTRACT.md): the `std.system.os` primitive contract.
