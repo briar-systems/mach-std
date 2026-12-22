@@ -20,7 +20,9 @@ A record field that holds a function for callers to invoke is named `fn_<action>
 
 ## Compiler and CI
 
-CI builds the mach commit named by `MACH_REF` in `.github/workflows/ci.yml` and runs `mach fmt --check .` and `mach test . --all` on linux. A release tag runs `.github/workflows/cd.yml`, which tests every host std ships to and publishes the release. The suites under `test/` run locally, not in CI. std and compiler version numbers are independent.
+CI installs a mach release `[project].mach` in `mach.toml` accepts and runs `mach fmt --check .`, a check that `doc/` is what `mach doc .` writes, and `mach test . --all` on linux. A release tag runs `.github/workflows/cd.yml`, which tests every host std ships to and publishes the release. The suites under `test/` run locally, not in CI. std and compiler version numbers are independent.
+
+`doc/std` is the API reference `mach doc .` writes, with the version of `mach.toml` in it. Regenerate it and commit it with every change to a public declaration, to its documentation or to the version.
 
 ## Tests
 
