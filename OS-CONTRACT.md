@@ -61,7 +61,7 @@ A target that claims a group exports every member listed here. `std.system.os` f
 
 ### threads (`HAS_THREADS`)
 
-`ExitRoutine`, `THREAD_PRIORITY_BACKGROUND`, `THREAD_PRIORITY_NORMAL`, `ThreadBlock`, `cpu_count`, `set_thread_affinity`, `set_thread_priority`, `thread_affinity`, `thread_block`, `thread_block_enter`, `thread_current_id`, `thread_current_name`, `thread_detach`, `thread_exit_arm`, `thread_join`, `thread_priority`, `thread_spawn`, `thread_wait`, `thread_wait_until`, `thread_wake`
+`ExitRoutine`, `THREAD_PRIORITY_BACKGROUND`, `THREAD_PRIORITY_NORMAL`, `ThreadBlock`, `cpu_count`, `set_thread_affinity`, `set_thread_priority`, `thread_affinity`, `thread_block`, `thread_block_enter`, `thread_current_id`, `thread_current_name`, `thread_detach`, `thread_exit_arm`, `thread_join`, `thread_priority`, `thread_spawn`, `thread_wait`, `thread_wait_until`, `thread_wake`, `thread_wake_all`
 
 `thread_block() *ThreadBlock` returns the calling thread's block without a system call, or nil where none is installed. On linux a thread whose thread pointer a C runtime owns is the exception below. `thread_block_enter(block: *ThreadBlock) i64` installs a block for the calling thread and writes its `self_addr`. `thread_spawn` installs a block it owns on every thread it creates before the thread runs std code. linux reaches the block from the thread pointer (`CLONE_SETTLS` at spawn, `arch_prctl(ARCH_SET_FS)` on x86_64, `tpidr_el0` on aarch64, `tp` on riscv64 and riscv32): the block is at the thread pointer on x86_64 and just below it on aarch64, riscv64 and riscv32. A spawned thread's block sits at the top of its stack mapping.
 
@@ -230,7 +230,7 @@ No watch covers a directory's descendants.
 The linux layer makes system calls directly and links no C runtime, so the kernel is its platform: std requires Linux 5.10 or later on every architecture. The floor is std's alone, checked where std makes each call: nothing at startup, in the runtime entry or in the compiler asks for a kernel version. What every program reaches (startup, the page allocator, a panic: `mmap`, `munmap`, `mremap`, `madvise`, `mprotect`, `prlimit64`, `write`, `exit_group`, and `arch_prctl` on x86_64) is far older, so a program that uses none of the features below starts on an older kernel too. Below the floor a feature's call returns `ENOSYS`, which `error_kind` reads as `UNSUPPORTED`, the same as `ENOTSUP`, and nothing falls back. The calls newer than an architecture's own port, by the release that added them:
 
 - `close_range` (5.9): every spawn closes the descriptors the child inherited with it, and asks for the call before it makes the child, so a spawn below 5.9 refuses with `ENOSYS` and starts nothing.
-- `pidfd_open` (5.3): `std.process.exec.watch_exit`, a child's end on a wait queue.
+- `pidfd_open` (5.3): `std.process.exec.watch_exit`, a child's end on a wait queue. `wait_within` sleeps on that watch, and looks every few milliseconds instead where the watch is `UNSUPPORTED`.
 - `getrandom` (3.17): `random_fill`, the entropy every secret and `std.crypto.rand` draws on.
 - `statx` (4.11): `stat` and `stat_path` on every architecture, the only status call std makes, since it alone carries a file's birth time (`stat_birth`).
 - riscv32 only: `clock_gettime64`, `clock_nanosleep_time64` and `futex_time64` (5.1), the only clock, sleep and futex calls of its table.
