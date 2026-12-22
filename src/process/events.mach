@@ -37,7 +37,12 @@ $if (capability.HAS_IO_QUEUE && capability.HAS_PROCESS) {
         #[library("kernel32")]
         ext fun SetConsoleCtrlHandler(handler: usize, add: i32) i32;
         #[library("kernel32")]
+        ext fun Sleep(milliseconds: u32);
+        #[library("kernel32")]
         ext fun WaitForSingleObject(handle: isize, timeout_ms: u32) u32;
+
+        # the Sleep that never ends
+        val INFINITE: u32 = 0xFFFFFFFF;
     }
     $or {
         $error("std.process.events: unsupported target");
@@ -49,11 +54,17 @@ $or {
 
 # what an event reports, one of the kinds below
 pub def Kind: u8;
-pub val SERVICE_STOP:  Kind = 0;
+# the service manager asked for a stop, which the program reports through notify_service_stop
+pub val SERVICE_STOP: Kind = 0;
+# the console window closed, the user logged off or the system shuts down. windows ends the
+# process some seconds later, 5 by default, so the program cleans up and exits before that
 pub val CONSOLE_CLOSE: Kind = 1;
-pub val TERMINATE:     Kind = 2;
-pub val INTERRUPT:     Kind = 3;
-pub val RELOAD:        Kind = 4;
+# SIGTERM on posix, Ctrl-Break on windows
+pub val TERMINATE: Kind = 2;
+# SIGINT on posix, Ctrl-C on windows
+pub val INTERRUPT: Kind = 3;
+# SIGHUP, on posix alone
+pub val RELOAD: Kind = 4;
 # the terminal was resized, delivered only once watch_resize asks for it
 pub val RESIZE: Kind = 5;
 
@@ -113,10 +124,12 @@ val SIGWINCH: usize = 28;
 
 # the signal handler reads and writes these, so they are words, whose atomics
 # take no lock on any target (std.sync.atomic)
-var global_state:       usize = STATE_IDLE;
-var global_generation:  usize = 0;
-var global_pending:     usize = 0;
-var global_handlers:    usize = 0;
+var global_state:      usize = STATE_IDLE;
+var global_generation: usize = 0;
+var global_pending:    usize = 0;
+var global_handlers:   usize = 0;
+# a windows close event was taken, so its handler stays blocked until the process ends
+var global_ending:      usize = 0;
 var global_queue:       usize = 0;
 var global_owned_queue: os.IoQueue;
 var global_native:      [12]usize;
@@ -162,8 +175,15 @@ fun wake_waiters() i64 {
     ret 0;
 }
 
-# native handlers only publish bits and wake the configured wait queue. the kernel or kernel32 calls it, so it is called
-# by the platform's convention
+# publish the event a signal or console control code stands for and wake the configured wait
+# queue. the kernel or kernel32 calls it, so it is called by the platform's convention
+#
+# windows ends the process as soon as the handler returns from a close, logoff or shutdown
+# event, so for these it never returns: the program takes CONSOLE_CLOSE and exits, or the
+# system ends it at its own time limit
+# ---
+# code: the signal number, or the CTRL_*_EVENT code on windows
+# ret:  1 when the event was taken, 0 to pass a console event to the next handler
 #[convention("platform")]
 fun native_event(code: i32) i32 {
     if (atomic.load_word(?global_state) != STATE_OPEN) { ret 0; }
@@ -172,11 +192,16 @@ fun native_event(code: i32) i32 {
         atomic.fetch_sub_word(?global_handlers, 1);
         ret 0;
     }
+
     val bit: usize = event_bit(code);
-    if (bit != 0) {
-        if (publish_bit(bit)) { wake_waiters(); }
-    }
+    if (bit == BIT_CONSOLE_CLOSE)     { atomic.store_word(?global_ending, 1); }
+    if (bit != 0 && publish_bit(bit)) { wake_waiters(); }
+
+    # close waits for this count, so a handler that is about to block leaves it first
     atomic.fetch_sub_word(?global_handlers, 1);
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (bit == BIT_CONSOLE_CLOSE) { Sleep(INFINITE); }
+    }
     if (bit != 0) { ret 1; }
     ret 0;
 }
@@ -202,6 +227,17 @@ $if ($mach.build.sys == $mach.sys.linux && $mach.build.arch == $mach.arch.x86_64
     }
 }
 
+# whether the console handler can no longer be added or removed. kernel32 may hold its handler
+# list while a handler runs, so once one blocks on a close event SetConsoleCtrlHandler could
+# wait for it until the process ends. the handler then stays installed, and passes on every
+# event while no source is open
+fun handler_pinned() bool {
+    ret atomic.load_word(?global_ending) != 0;
+}
+
+# install native_event for terminate, interrupt and reload, keeping the actions it replaces
+# ---
+# ret: 0, or the native refusal with every action as it was
 fun native_install() i64 {
     $if ($mach.build.sys == $mach.sys.linux) {
         var syscall_number: usize = 134;
@@ -268,11 +304,15 @@ fun native_install() i64 {
         ret 0;
     }
     $or {
+        if (handler_pinned())                                   { ret 0; }
         if (SetConsoleCtrlHandler(native_event::usize, 1) == 0) { ret windows.last_error(); }
         ret 0;
     }
 }
 
+# put back what native_install replaced
+# ---
+# ret: 0, or the first native refusal, after every action was tried
 fun native_restore() i64 {
     $if ($mach.build.sys == $mach.sys.linux) {
         var syscall_number: usize = 134;
@@ -304,6 +344,7 @@ fun native_restore() i64 {
         ret result;
     }
     $or {
+        if (handler_pinned())                                   { ret 0; }
         if (SetConsoleCtrlHandler(native_event::usize, 0) == 0) { ret windows.last_error(); }
         ret 0;
     }
@@ -325,10 +366,21 @@ fun native_raise(code: i32) i64 {
     }
 }
 
-# source and queue are non-nil: every caller has checked them
+# wait for every handler that saw the source open to be done with it. the state is no longer
+# STATE_OPEN, so one that starts from here on touches nothing
+fun drain_handlers() {
+    for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
+}
+
+# open the claimed source on its queue and install the native handlers. source and queue are
+# non-nil: every caller has checked them
+# ---
+# source: the source to open
+# queue:  the wait queue an event wakes
+# owned:  the source owns queue
+# ret:    0, or the native refusal with the process unclaimed again
 fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
     atomic.store_word(?global_pending, 0);
-    atomic.store_word(?global_handlers, 0);
     atomic.store_word(?global_queue, queue::usize);
     val generation: usize = atomic.fetch_add_word(?global_generation, 1) + 1;
     source.generation = generation;
@@ -338,7 +390,7 @@ fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
     val installed: i64 = native_install();
     if (installed < 0) {
         atomic.store_word(?global_state, STATE_CLOSING);
-        for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
+        drain_handlers();
         atomic.store_word(?global_queue, 0);
         atomic.store_word(?global_state, STATE_IDLE);
         ret installed;
@@ -617,17 +669,28 @@ pub fun queue(source: *Source) *os.IoQueue {
 # release the process's event source: the native handlers are restored, the
 # owned queue closed and the runtime registration released. the first
 # refusal is reported after every step has run
+#
+# after CONSOLE_CLOSE the process is still ended by the system's time limit, so a
+# close leaves the program running to finish its cleanup
+# ---
+# source: the open source
+# ret:    CLOSED for a source that is not the open owner, BUSY while another
+#         close runs, or the first refusal
 pub fun close(source: *Source) err[io_error.Error] {
     if (!source_open(source)) { ret refusal(io_error.CLOSED, io_error.OP_CLOSE); }
     var expected: usize = STATE_OPEN;
     if (!atomic.cas_word(?global_state, ?expected, STATE_CLOSING)) { ret refusal(io_error.BUSY, io_error.OP_CLOSE); }
+
+    # a handler that takes a close event says so before it leaves the count, so the restore
+    # that follows the drain knows whether one is blocked
+    drain_handlers();
     var restored: i64 = native_restore();
     if (atomic.load_word(?global_resize) != 0) {
         val unwatched: i64 = resize_restore();
         if (unwatched < 0 && restored == 0) { restored = unwatched; }
         atomic.store_word(?global_resize, 0);
     }
-    for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
+
     atomic.store_word(?global_queue, 0);
     atomic.store_word(?global_pending, 0);
     var queue_result: i64 = 0;
@@ -801,6 +864,38 @@ fun passed(start: os.Timespec, nsec: i64) bool {
     var now: os.Timespec;
     if (os.monotonic(?now) < 0) { ret false; }
     ret (now.sec - start.sec) * 1000000000 + (now.nsec - start.nsec) >= nsec;
+}
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    #[testing]
+    var close_handler_returned: usize = 0;
+
+    # stands in for the thread the system runs the handler on when the console closes
+    #[testing]
+    fun close_console() {
+        native_event(2);
+        atomic.store_word(?close_handler_returned, 1);
+    }
+
+    # the system ends the process once the handler returns from a close event, so it does not
+    # return, neither while the event is taken nor after the source closed, and a blocked
+    # handler holds up neither a close nor a later make
+    test process_events__a_console_close_leaves_time_to_clean_up {
+        var source: Source;
+        if (!ok_err(make(?source))) { ret 1; }
+        var closing:     thread.Thread;
+        val err_started: thread.Operation = thread.spawn(close_console, ?closing);
+        if (sel err_started.err)              { ret 2; }
+        if (!waited_pending(?source, -1))     { ret 3; }
+        if (!next_is(?source, CONSOLE_CLOSE)) { ret 4; }
+        if (!closed(?source))                 { ret 5; }
+
+        os.sleep(50000000);
+        if (atomic.load_word(?close_handler_returned) != 0) { ret 6; }
+        if (!ok_err(make(?source)))                         { ret 7; }
+        if (!closed(?source))                               { ret 8; }
+        ret 0;
+    }
 }
 
 test process_events__an_event_during_the_wait_ends_it {
