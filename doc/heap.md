@@ -95,7 +95,12 @@ the span header, not the caller's arguments, decides a block's class. a size
 larger than the block's class is refused. releasing a pointer this heap never
 handed out is refused as allocator.Error.release(-22): the heap checks that
 the address starts a block in a span it owns, so another heap's pointer, an
-interior address or a span header is rejected without disturbing the heap.
-this is detection, not a guarantee: a pointer into an unrelated mapping can
-fault when the heap probes for a span header, as with any allocator. check
+interior address or a span header is rejected without disturbing the heap. a
+second release of a block, or a resize of a released one, is refused the same
+way: a free small block carries a mark in its second eight bytes, and the span
+of a large one counts no live block. this is detection, not a guarantee. a
+pointer into an unrelated mapping, or into a span the source took back, can
+fault when the heap probes for a span header, as with any allocator. a program
+that writes to a released block can write over the mark, and a block released
+twice after its storage was handed out again releases the newer block. check
 walks every span and verifies the heap's own invariants.
