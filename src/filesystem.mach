@@ -1154,6 +1154,88 @@ pub fun symlink_native(target: *Unit, linkpath: *Unit) err[io_error.Error] {
     ret effect(os.symlink_native(target, linkpath), io_error.OP_CREATE);
 }
 
+# the most links resolve_link follows, what linux allows a path to pass through
+val LINK_MAX_DEPTH: usize = 40;
+
+# follow a symbolic link to the name its chain ends at
+#
+# only p itself is followed. a link among the directories it is reached through stays
+# in the result, which names the same entry either way. the chain ends at the first name
+# that is no link, whether or not anything exists there, so a dangling link gives the
+# name a write through it would create. a caller that replaces a file by renaming over it
+# resolves the name first, so the file changes and the link stays
+# ---
+# a:   allocator that owns the result
+# p:   the path, a link or not
+# ret: the final name, a copy of p when p is no link, released with str_free, or why it
+#      could not be found, LOOP for a chain past 40 links
+pub fun resolve_link(a: *A.Allocator, p: Path) res[str, FsError] {
+    if (a == nil || p == nil) { ret res[str, FsError].err{refusal(io_error.INVALID, io_error.OP_OPTION)}; }
+    val res_start: res[Path, A.Error] = path.clone(a, p);
+    if (sel res_start.err) { ret res[str, FsError].err{FsError.alloc{res_start.err}}; }
+
+    var name:     str   = res_start.ok;
+    var followed: usize = 0;
+    for {
+        val res_target: res[opt[str], FsError] = link_target(a, name);
+        if (sel res_target.err) {
+            str_free(a, name);
+            ret res[str, FsError].err{res_target.err};
+        }
+        if (sel res_target.ok.none) { ret res[str, FsError].ok{name}; }
+
+        val res_next: res[str, FsError] = link_follow(a, name, res_target.ok.some);
+        str_free(a, res_target.ok.some);
+        str_free(a, name);
+        if (sel res_next.err) { ret res_next; }
+        name     = res_next.ok;
+        followed = followed + 1;
+        if (followed > LINK_MAX_DEPTH) {
+            str_free(a, name);
+            ret res[str, FsError].err{refusal(io_error.LOOP, io_error.OP_OPTION)};
+        }
+    }
+}
+
+# the target a link holds
+# ---
+# a:    allocator that owns the result
+# name: the path that may be a link
+# ret:  the target as stored, none when name is no link or nothing is there, or the refusal
+fun link_target(a: *A.Allocator, name: Path) res[opt[str], FsError] {
+    var capacity: usize = 256;
+    for {
+        val res_buffer: res[*u8, A.Error] = A.allocate[u8](a, capacity);
+        if (sel res_buffer.err) { ret res[opt[str], FsError].err{FsError.alloc{res_buffer.err}}; }
+        val buffer: *u8 = res_buffer.ok;
+
+        val length: i64 = os.read_link(name, buffer, capacity);
+        if (length >= 0) {
+            # the copy is exactly the target and its terminator, which is what str_free releases
+            val res_copy: res[Path, A.Error] = path.clone(a, buffer);
+            A.deallocate[u8](a, buffer, capacity);
+            if (sel res_copy.err) { ret res[opt[str], FsError].err{FsError.alloc{res_copy.err}}; }
+            ret res[opt[str], FsError].ok{opt[str].some{res_copy.ok}};
+        }
+        A.deallocate[u8](a, buffer, capacity);
+
+        val kind: io_error.Kind = os.error_kind(length);
+        if (kind == io_error.INVALID || kind == io_error.NOT_FOUND) { ret res[opt[str], FsError].ok{opt[str].none{}}; }
+        if (kind != io_error.RANGE)                                 { ret res[opt[str], FsError].err{native(length, io_error.OP_OPTION)}; }
+        capacity = capacity * 2;
+    }
+}
+
+# the path a link's target names, a relative one read from the directory that holds the link
+fun link_follow(a: *A.Allocator, link: Path, target: str) res[str, FsError] {
+    val res_parent: res[Path, A.Error] = path.parent(a, link);
+    if (sel res_parent.err) { ret res[str, FsError].err{FsError.alloc{res_parent.err}}; }
+    val res_joined: res[Path, A.Error] = path.resolve(a, res_parent.ok, target);
+    str_free(a, res_parent.ok);
+    if (sel res_joined.err) { ret res[str, FsError].err{FsError.alloc{res_joined.err}}; }
+    ret res[str, FsError].ok{res_joined.ok};
+}
+
 val REMOVE_MAX_DEPTH:  usize = 1024;
 val TEMP_MAX_ATTEMPTS: usize = 100;
 
@@ -2712,6 +2794,61 @@ $if ($mach.build.sys != $mach.sys.windows) {
         if (sel res_is_dir.ok) { ret 8; }
         ret 0;
     }
+}
+
+# whether resolve_link of p gives the name expected, whichever separators spell it, since a
+# windows link stores its target with its own
+#[testing]
+fun resolves_to(a: *A.Allocator, p: Path, expected: Path) bool {
+    val res_resolved: res[str, FsError] = resolve_link(a, p);
+    if (sel res_resolved.err) { ret false; }
+    fin { str_free(a, res_resolved.ok); }
+    val found: str = res_resolved.ok;
+    if (str_len(found) != str_len(expected)) { ret false; }
+    var i: usize = 0;
+    for (found[i] != 0) {
+        if (found[i] != expected[i] && !(path.is_separator(found[i]) && path.is_separator(expected[i]))) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a chain is followed to the name it ends at, there or not, a relative target from its own
+# link's directory, and a name that is no link comes back as it is
+test resolve_link__follows_a_chain_to_its_last_name {
+    var pa: A.Allocator;
+    page.make(?pa);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 1; }
+    fin { scratch_remove(?scratch); }
+    var file_path:  os.ScratchPath;
+    var dir_path:   os.ScratchPath;
+    var near_path:  os.ScratchPath;
+    var far_path:   os.ScratchPath;
+    var loop_path:  os.ScratchPath;
+    var gone_path:  os.ScratchPath;
+    var ended_path: os.ScratchPath;
+    val file:       Path = os.scratch_path(?scratch, "file", ?file_path);
+    val dir:        Path = os.scratch_path(?scratch, "dir", ?dir_path);
+    val near:       Path = os.scratch_path(?scratch, "dir/near", ?near_path);
+    val far:        Path = os.scratch_path(?scratch, "far", ?far_path);
+    val around:     Path = os.scratch_path(?scratch, "loop", ?loop_path);
+    val gone:       Path = os.scratch_path(?scratch, "gone", ?gone_path);
+    val ended:      Path = os.scratch_path(?scratch, "ended", ?ended_path);
+
+    if (refused_fs(write_bytes(file, "x", 1, 0o600)) || refused(create_dir(dir, 0o755))) { ret 2; }
+    if (refused(symlink(file, near)) || refused(symlink("dir/near", far)))               { ret 3; }
+    if (!resolves_to(?pa, file, file) || !resolves_to(?pa, near, file))                  { ret 4; }
+    if (!resolves_to(?pa, far, file) || !resolves_to(?pa, ended, ended))                 { ret 5; }
+
+    # a dangling link names what a write through it would make
+    if (refused(symlink(ended, gone)) || !resolves_to(?pa, gone, ended)) { ret 6; }
+    if (refused(symlink("loop", around)))                                { ret 7; }
+    val res_loop: res[str, FsError] = resolve_link(?pa, around);
+    if (sel res_loop.ok)                       { ret 8; }
+    if (!sel res_loop.err.io)                  { ret 9; }
+    if (res_loop.err.io.kind != io_error.LOOP) { ret 10; }
+    ret 0;
 }
 
 #[testing]
