@@ -749,10 +749,11 @@ fun plain_allocate(pool: *Pool, bytes: usize, align: usize) usize {
     ret res_allocate_raw.ok::usize;
 }
 
-# the backing keeps the memory it refused, which the pool can only report
-fun plain_release(pool: *Pool, address: usize, bytes: usize, align: usize) {
-    val err_released: err[A.Error] = A.deallocate_raw(?pool.plain, address::ptr, bytes, align);
-    if (sel err_released.err) { pool.release_failures = pool.release_failures + 1; }
+# the backing keeps the memory it refused, which the pool counts
+fun plain_release(pool: *Pool, address: usize, bytes: usize, align: usize) err[A.Error] {
+    val released: err[A.Error] = A.deallocate_raw(?pool.plain, address::ptr, bytes, align);
+    if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
+    ret released;
 }
 
 fun secret_slab_mask(slots: u8) u64 {
@@ -800,20 +801,21 @@ fun header_take(pool: *Pool, cls: *ClassState) *SecretSlab {
 }
 
 # return a slab header to the backing, counting a refusal
-fun header_free(pool: *Pool, slab: *SecretSlab) {
-    val err_freed: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
-    if (sel err_freed.err) { pool.release_failures = pool.release_failures + 1; }
+fun header_free(pool: *Pool, slab: *SecretSlab) err[A.Error] {
+    val released: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
+    if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
+    ret released;
 }
 
 # a header goes back to the backing, or stays with its class when the backing
 # would never hand the bytes out again
-fun header_put(pool: *Pool, cls: *ClassState, slab: *SecretSlab) {
+fun header_put(pool: *Pool, cls: *ClassState, slab: *SecretSlab) err[A.Error] {
     if (!A.reclaims(?pool.plain)) {
         slab.next       = cls.spare_slabs;
         cls.spare_slabs = slab;
-        ret;
+        ret err[A.Error].ok{};
     }
-    header_free(pool, slab);
+    ret header_free(pool, slab);
 }
 
 fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot: *u8) bool {
@@ -844,43 +846,48 @@ fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot
     ret true;
 }
 
-fun slab_release(pool: *Pool, cls: *ClassState, slab: *SecretSlab, slot_bit: u8) {
+fun slab_release(pool: *Pool, cls: *ClassState, slab: *SecretSlab, slot_bit: u8) err[A.Error] {
     slab.free_mask = slab.free_mask | (1u64 << slot_bit::u64);
     slab.live      = slab.live - 1;
     if (slab.live == 0) {
         slab_unlink(cls, slab);
         cls.slab_count = cls.slab_count - 1;
-        secret_release(pool, slab.welded, slab.welded_gen, cls.slab_bytes);
-        header_put(pool, cls, slab);
-        ret;
+        val welded: err[A.Error] = secret_release(pool, slab.welded, slab.welded_gen, cls.slab_bytes);
+        val header: err[A.Error] = header_put(pool, cls, slab);
+        ret A.first_refusal(welded, header);
     }
     if (slab != cls.slabs) {
         slab_unlink(cls, slab);
         slab_link_head(cls, slab);
     }
+    ret err[A.Error].ok{};
 }
 
-fun secret_release(pool: *Pool, index: u32, generation: u32, bytes: usize) {
-    if (!welded_release(index, generation, bytes)) { pool.release_failures = pool.release_failures + 1; }
+fun secret_release(pool: *Pool, index: u32, generation: u32, bytes: usize) err[A.Error] {
+    val released: err[A.Error] = welded_release(index, generation, bytes);
+    if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
+    ret released;
 }
 
-fun slot_release(pool: *Pool, slot: *Slot, bytes: usize, align: usize) {
+fun slot_release(pool: *Pool, slot: *Slot, bytes: usize, align: usize) err[A.Error] {
     if (slot.secret) {
+        var released: err[A.Error] = err[A.Error].ok{};
         if (slot.slab != nil) {
-            slab_release(pool, ?pool.classes[slot.class::usize], slot.slab, slot.slab_slot);
+            released         = slab_release(pool, ?pool.classes[slot.class::usize], slot.slab, slot.slab_slot);
             slot.slab        = nil;
             slot.slab_offset = 0;
             slot.slab_slot   = 0;
         }
         or {
-            secret_release(pool, slot.welded, slot.welded_gen, bytes);
+            released = secret_release(pool, slot.welded, slot.welded_gen, bytes);
         }
         slot.welded     = 0;
         slot.welded_gen = 0;
-        ret;
+        ret released;
     }
-    plain_release(pool, slot.address, bytes, align);
+    val released: err[A.Error] = plain_release(pool, slot.address, bytes, align);
     slot.address = 0;
+    ret released;
 }
 
 # the smallest class serving the request, OVERSIZE when none does
@@ -1270,8 +1277,9 @@ pub fun init(pool: *Pool, config: Config, plain: *A.Allocator) bool {
         i = i + 1;
     }
     var initial: usize = config.initial_slots;
-    if (initial == 0)                                             { initial = DEFAULT_SLOTS; }
-    if (!table.init(?pool.slots, plain, $size_of(Slot), initial)) { ret false; }
+    if (initial == 0) { initial = DEFAULT_SLOTS; }
+    val made: err[A.Error] = table.init(?pool.slots, plain, $size_of(Slot), initial);
+    if (sel made.err) { ret false; }
     table.pool_make(?pool.slot_pool, $offset_of(Slot, link));
     table.pool_adopt(?pool.slot_pool, ?pool.slots);
     pool.class_count    = config.class_count;
@@ -1288,25 +1296,28 @@ pub fun init(pool: *Pool, config: Config, plain: *A.Allocator) bool {
 # release every retained chunk and the slot metadata
 #
 # refused while any account is open, so no held chunk is ever leaked or freed
-# under its owner
+# under its owner. a release the backing refuses does not stop the teardown
 # ---
-# pool: the pool
-# ret:  whether the pool was torn down, false for one not made or with an account open
-pub fun dnit(pool: *Pool) bool {
-    if (pool == nil || !pool.made || !enter(pool)) { ret false; }
+# pool: the pool, nil or one never made is ok
+# ret:  ok, invalid with the pool untouched while an account is open or another
+#       entry is inside, or the first refused release with the pool torn down
+pub fun dnit(pool: *Pool) err[A.Error] {
+    if (pool == nil || !pool.made) { ret err[A.Error].ok{}; }
+    if (!enter(pool))              { ret err[A.Error].err{A.Error.invalid{}}; }
     if (pool.accounts != 0) {
         misused(pool);
         leave(pool);
-        ret false;
+        ret err[A.Error].err{A.Error.invalid{}};
     }
-    var c: usize = 0;
+    var released: err[A.Error] = err[A.Error].ok{};
+    var c:        usize        = 0;
     for (c < pool.class_count) {
         val cls:   *ClassState = ?pool.classes[c];
         var index: u32         = cls.retained_head;
         for (index != NONE) {
             val slot: *Slot = slot_at(pool, index);
-            slot_release(pool, slot, cls.size, cls.align);
-            index = slot.next;
+            released = A.first_refusal(released, slot_release(pool, slot, cls.size, cls.align));
+            index    = slot.next;
         }
         pool.slots_retained = pool.slots_retained - cls.retained;
         cls.retained_head   = NONE;
@@ -1316,14 +1327,14 @@ pub fun dnit(pool: *Pool) bool {
         for (cls.spare_slabs != nil) {
             val spare: *SecretSlab = cls.spare_slabs;
             cls.spare_slabs = spare.next;
-            header_free(pool, spare);
+            released        = A.first_refusal(released, header_free(pool, spare));
         }
         c = c + 1;
     }
-    table.dnit(?pool.slots);
+    released  = A.first_refusal(released, table.dnit(?pool.slots));
     pool.made = false;
     leave(pool);
-    ret true;
+    ret released;
 }
 
 # open an account
@@ -2217,17 +2228,17 @@ $if (capability.HAS_PAGES) {
         ret out;
     }
 
-    # whether the borrow closed and the storage went back
-    fun welded_release(index: u32, generation: u32, size: usize) bool {
+    # close the borrow and give the storage back, invalid for a stale borrow
+    fun welded_release(index: u32, generation: u32, size: usize) err[A.Error] {
         val borrow:     secret_memory.Borrow = secret_memory.Borrow{index: index, generation: generation};
         val data:       *^u8                 = secret_memory.borrow_data(borrow);
         val err_closed: err[io_error.Error]  = secret_memory.borrow_release(borrow);
-        var clean:      bool                 = !sel err_closed.err && data != nil;
-        if (data != nil) {
-            val err_freed: err[io_error.Error] = secret_memory.deallocate(data, size);
-            if (sel err_freed.err) { clean = false; }
-        }
-        ret clean;
+        if (data == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+        val err_freed: err[io_error.Error] = secret_memory.deallocate(data, size);
+        if (sel err_freed.err)  { ret err[A.Error].err{A.Error.release{err_freed.err.code}}; }
+        if (sel err_closed.err) { ret err[A.Error].err{A.Error.invalid{}}; }
+        ret err[A.Error].ok{};
     }
 }
 $or {
@@ -2255,8 +2266,8 @@ $or {
         ret nil;
     }
 
-    fun welded_release(index: u32, generation: u32, size: usize) bool {
-        ret false;
+    fun welded_release(index: u32, generation: u32, size: usize) err[A.Error] {
+        ret err[A.Error].err{A.Error.invalid{}};
     }
 }
 
@@ -3251,7 +3262,39 @@ $if (capability.HOSTED) {
         if (!is_none(account_dnit(?pool, ?account))) { ret 7; }
 
         # teardown hands the kept header back too
-        if (!dnit(?pool) || arena.count.live != 0) { ret 8; }
+        val torn: err[A.Error] = dnit(?pool);
+        if (sel torn.err || arena.count.live != 0) { ret 8; }
+        ret 0;
+    }
+
+    test buffers__dnit_reports_a_refused_release_and_still_tears_down {
+        var arena: Arena;
+        if (!arena_init(?arena, 1 << 16)) { ret 1; }
+        fin { arena_dnit(?arena); }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 64, align: 0, secret: false, high_water: 1},
+        };
+        var pool:       Pool;
+        val blank_torn: err[A.Error] = dnit(?pool);
+        if (!sel blank_torn.ok)                                         { ret 2; }
+        if (!init(?pool, config(?classes[0], 1, 4096), ?arena.counted)) { ret 3; }
+        var account: Account;
+        if (!is_none(account_init(?pool, ?account, 1, budgets_of(4096), 0))) { ret 4; }
+        val got: Acquired = acquire(?pool, ?account, ask(64), false);
+        if (!sel got.status.ok)                            { ret 5; }
+        if (!is_none(release(?pool, ?account, got.chunk))) { ret 6; }
+        val open: err[A.Error] = dnit(?pool);
+        if (!sel open.err)                           { ret 7; }
+        if (!is_none(account_dnit(?pool, ?account))) { ret 8; }
+
+        arena.count.refuse_free = true;
+        val refused: err[A.Error] = dnit(?pool);
+        if (!sel refused.err) { ret 9; }
+        val cause: A.Error = refused.err;
+        if (!sel cause.release)  { ret 10; }
+        if (cause.release != -5) { ret 12; }
+        val again: err[A.Error] = dnit(?pool);
+        if (!sel again.ok || pool.made) { ret 11; }
         ret 0;
     }
 
