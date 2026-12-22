@@ -669,6 +669,35 @@ pub fun write_bytes_native(name: *Unit, data: *u8, len: usize, mode: i32) err[Fs
     ret write_bytes_to(create_native(name, mode), data, len);
 }
 
+# write_bytes, leaving each long run of zeros as a hole
+#
+# the file reads the same either way. where std.system.capability.HAS_FILE_HOLES
+# reads true and the filesystem keeps holes, a hole takes no storage, so storage
+# that runs out later refuses a write into it. a path that is no regular file is
+# written whole.
+# ---
+# p:    file path
+# data: bytes to write
+# len:  number of bytes
+# mode: permission bits for a newly created file
+# ret:  ok, or why the bytes are not all in the file
+pub fun write_bytes_sparse(p: Path, data: *u8, len: usize, mode: i32) err[FsError] {
+    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    ret write_sparse_to(create(p, mode), data, len);
+}
+
+# write_bytes_sparse for a name in native units
+# ---
+# name: the name in native units
+# data: the bytes to write
+# len:  the number of bytes
+# mode: permission bits for a created file
+# ret:  nothing, or why the write failed
+pub fun write_bytes_sparse_native(name: *Unit, data: *u8, len: usize, mode: i32) err[FsError] {
+    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    ret write_sparse_to(create_native(name, mode), data, len);
+}
+
 # append bytes to the end of a file, creating it when missing
 #
 # composes io.write_all over the file's Writer, as write_bytes does. a write
@@ -702,13 +731,76 @@ fun write_bytes_to(co: res[File, io_error.Error], data: *u8, len: usize) err[FsE
     if (sel co.err) { ret err[FsError].err{FsError.io{co.err}}; }
     var f: File = co.ok;
 
-    var w:             m_writer.Writer     = stream.writer(f);
-    val err_write_all: err[WriteError]     = m_writer.write_all(?w, data, len);
-    val err_closed:    err[io_error.Error] = stream.close(?f);
+    val err_written: err[FsError]        = write_whole(f, data, len);
+    val err_closed:  err[io_error.Error] = stream.close(?f);
 
-    if (sel err_write_all.err) { ret err[FsError].err{cleaned(write_error(err_write_all.err), cleanup_code(err_closed))}; }
-    if (sel err_closed.err)    { ret err[FsError].err{FsError.io{err_closed.err}}; }
+    if (sel err_written.err) { ret err[FsError].err{cleaned(err_written.err, cleanup_code(err_closed))}; }
+    if (sel err_closed.err)  { ret err[FsError].err{FsError.io{err_closed.err}}; }
     ret err[FsError].ok{};
+}
+
+# write_bytes_to with holes, when the file an open produced is a regular one
+fun write_sparse_to(co: res[File, io_error.Error], data: *u8, len: usize) err[FsError] {
+    if (sel co.err) { ret err[FsError].err{FsError.io{co.err}}; }
+    var f: File = co.ok;
+
+    var err_written: err[FsError]                  = err[FsError].ok{};
+    val res_stat:    res[Metadata, io_error.Error] = stat_of(f);
+    if (sel res_stat.err)                                 { err_written = err[FsError].err{FsError.io{res_stat.err}}; }
+    or (sel res_stat.ok && res_stat.ok.kind == KIND_FILE) { err_written = write_holed(f, data, len); }
+    or                                                    { err_written = write_whole(f, data, len); }
+
+    val err_closed: err[io_error.Error] = stream.close(?f);
+    if (sel err_written.err) { ret err[FsError].err{cleaned(err_written.err, cleanup_code(err_closed))}; }
+    if (sel err_closed.err)  { ret err[FsError].err{FsError.io{err_closed.err}}; }
+    ret err[FsError].ok{};
+}
+
+# write every byte at the file's position
+fun write_whole(f: File, data: *u8, len: usize) err[FsError] {
+    var w:             m_writer.Writer = stream.writer(f);
+    val err_write_all: err[WriteError] = m_writer.write_all(?w, data, len);
+    if (sel err_write_all.err) { ret err[FsError].err{write_error(err_write_all.err)}; }
+    ret err[FsError].ok{};
+}
+
+# the block a hole is made of, each at a multiple of it in the file. at least the
+# allocation unit of the filesystems std's hosts use, and long enough that a
+# hole saves more than the seek it costs
+val HOLE_BLOCK: usize = 65536;
+
+# write the bytes into an empty regular file, seeking past every block of zeros
+# but the last, whose bytes give the file its length
+fun write_holed(f: File, data: *u8, len: usize) err[FsError] {
+    if (!capability.HAS_FILE_HOLES) { ret write_whole(f, data, len); }
+
+    var at: usize = 0;
+    for (at < len) {
+        # the blocks that hold a byte, or the last one
+        val from: usize = at;
+        for (at < len && !hole_at(data, len, at)) {
+            if (len - at < HOLE_BLOCK) { at = len; }
+            or                         { at = at + HOLE_BLOCK; }
+        }
+        if (at != from) {
+            val err_written: err[FsError] = write_whole(f, ?data[from], at - from);
+            if (sel err_written.err) { ret err_written; }
+        }
+
+        # the run of zeros after them
+        val hole: usize = at;
+        for (at < len && hole_at(data, len, at)) { at = at + HOLE_BLOCK; }
+        if (at != hole) {
+            val res_sought: res[i64, io_error.Error] = stream.seek(f, (at - hole)::i64, stream.SEEK_CUR);
+            if (sel res_sought.err) { ret err[FsError].err{FsError.io{res_sought.err}}; }
+        }
+    }
+    ret err[FsError].ok{};
+}
+
+# whether the block at `at` is all zeros with bytes of the file after it
+fun hole_at(data: *u8, len: usize, at: usize) bool {
+    ret len - at > HOLE_BLOCK && memory.raw_is_zero(?data[at], HOLE_BLOCK);
 }
 
 # replace a file with complete bytes through a durable sibling temporary
@@ -730,15 +822,21 @@ fun write_bytes_to(co: res[File, io_error.Error], data: *u8, len: usize) err[FsE
 # dir_mode:  permission bits for newly created parent directories
 # ret:       ok, or why the replacement is not complete and durable
 pub fun replace_bytes_atomic(a: *A.Allocator, p: Path, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
-    if (a == nil)               { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
-    if (path.is_empty(p))       { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
-    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
-    var name:      os.NativePath;
-    val converted: i64 = os.native_path(p, ?name);
-    if (converted < 0) { ret err[FsError].err{native(converted, io_error.OP_CREATE)}; }
-    val err_replace_native: err[FsError] = replace_native(a, name.units, data, len, file_mode, dir_mode);
-    os.native_path_dnit(?name);
-    ret err_replace_native;
+    ret replace_path(a, p, data, len, file_mode, dir_mode, write_whole);
+}
+
+# replace_bytes_atomic, leaving each long run of zeros as a hole, as
+# write_bytes_sparse does
+# ---
+# a:         allocator for temporary paths
+# p:         destination path
+# data:      bytes to write
+# len:       number of bytes
+# file_mode: permission bits for the replacement file
+# dir_mode:  permission bits for newly created parent directories
+# ret:       ok, or why the replacement is not complete and durable
+pub fun replace_bytes_atomic_sparse(a: *A.Allocator, p: Path, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
+    ret replace_path(a, p, data, len, file_mode, dir_mode, write_holed);
 }
 
 # replace_bytes_atomic for a name in native units. the parent walk and the
@@ -756,10 +854,43 @@ pub fun replace_bytes_atomic_native(a: *A.Allocator, name: *Unit, data: *u8, len
     if (a == nil)                   { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
     if (path.native_is_empty(name)) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
     if (data == nil && len > 0)     { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
-    ret replace_native(a, name, data, len, file_mode, dir_mode);
+    ret replace_native(a, name, data, len, file_mode, dir_mode, write_whole);
 }
 
-fun replace_native(a: *A.Allocator, p: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
+# replace_bytes_atomic_sparse for a name in native units
+# ---
+# a:         allocator for the working names, released before returning
+# name:      nul-terminated destination name in native units
+# data:      the bytes to write
+# len:       the number of bytes
+# file_mode: permission bits for the new file
+# dir_mode:  permission bits for created parent directories
+# ret:       nothing, or why the replacement failed
+pub fun replace_bytes_atomic_sparse_native(a: *A.Allocator, name: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
+    if (a == nil)                   { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (path.native_is_empty(name)) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (data == nil && len > 0)     { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    ret replace_native(a, name, data, len, file_mode, dir_mode, write_holed);
+}
+
+# how a replacement's bytes are written into its empty temporary
+def Fill: fun(File, *u8, usize) err[FsError];
+
+# replace the file at a path, its bytes written by `fill`
+fun replace_path(a: *A.Allocator, p: Path, data: *u8, len: usize, file_mode: i32, dir_mode: i32, fill: Fill) err[FsError] {
+    if (a == nil)               { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (path.is_empty(p))       { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    var name:      os.NativePath;
+    val converted: i64 = os.native_path(p, ?name);
+    if (converted < 0) { ret err[FsError].err{native(converted, io_error.OP_CREATE)}; }
+    val err_replace_native: err[FsError] = replace_native(a, name.units, data, len, file_mode, dir_mode, fill);
+    os.native_path_dnit(?name);
+    ret err_replace_native;
+}
+
+# replace the file `p` through a durable sibling temporary `fill` writes
+fun replace_native(a: *A.Allocator, p: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32, fill: Fill) err[FsError] {
     val res_native_parent: res[*Unit, A.Error] = path.native_parent(a, p);
     if (sel res_native_parent.err) { ret err[FsError].err{alloc_error(res_native_parent.err)}; }
     val parent: *Unit = res_native_parent.ok;
@@ -777,13 +908,12 @@ fun replace_native(a: *A.Allocator, p: *Unit, data: *u8, len: usize, file_mode: 
     }
     var temp: SiblingTemp = res_sibling_temp_create.ok;
 
-    var w:             m_writer.Writer = stream.writer(temp.file);
-    val err_write_all: err[WriteError] = m_writer.write_all(?w, data, len);
-    if (sel err_write_all.err) {
+    val err_filled: err[FsError] = fill(temp.file, data, len);
+    if (sel err_filled.err) {
         val err_closed:  err[io_error.Error] = stream.close(?temp.file);
         val err_removed: err[io_error.Error] = remove_file_native(temp.name);
         atomic_paths_free(a, parent, temp.name);
-        ret err[FsError].err{cleaned(cleaned(write_error(err_write_all.err), cleanup_code(err_closed)), cleanup_code(err_removed))};
+        ret err[FsError].err{cleaned(cleaned(err_filled.err, cleanup_code(err_closed)), cleanup_code(err_removed))};
     }
 
     val err_sync: err[io_error.Error] = stream.sync(temp.file);
@@ -2137,6 +2267,50 @@ test replace_bytes_atomic__create_replace_and_cleanup {
 
     remove_all(?a, d);
     ret bad;
+}
+
+# a file written with holes reads back byte for byte, with zeros at its start, in
+# its middle and at its end, and one of zeros alone keeps its length
+test replace_bytes_atomic_sparse__reads_back_what_it_was_given {
+    var a: A.Allocator;
+    page.make(?a);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 10; }
+    fin { scratch_remove(?scratch); }
+    var p_path: os.ScratchPath;
+    val p:      Path = os.scratch_path(?scratch, "holes", ?p_path);
+
+    val len:        usize             = HOLE_BLOCK * 9 + 5;
+    val res_zeroed: res[*u8, A.Error] = A.zallocate[u8](?a, len);
+    if (sel res_zeroed.err) { ret 1; }
+    val data: *u8 = res_zeroed.ok;
+    fin { A.deallocate[u8](?a, data, len); }
+
+    var round: usize = 0;
+    for (round < 4) {
+        # zeros alone, then a byte in a middle block, the last byte, and the first
+        if (round == 1) { data[HOLE_BLOCK * 4 + 17] = 1; }
+        if (round == 2) { data[len - 1] = 2; }
+        if (round == 3) { data[0] = 3; }
+
+        val err_replaced: err[FsError] = replace_bytes_atomic_sparse(?a, p, data, len, 0o600, 0o700);
+        if (unflushed(err_replaced))                             { ret 77; }
+        if (refused_fs(err_replaced))                            { ret 2; }
+        if (!sparse_test_holds(?a, p, data, len))                { ret 3; }
+        if (refused_fs(write_bytes_sparse(p, data, len, 0o600))) { ret 4; }
+        if (!sparse_test_holds(?a, p, data, len))                { ret 5; }
+        round = round + 1;
+    }
+}
+
+#[testing]
+fun sparse_test_holds(a: *A.Allocator, p: Path, data: *u8, len: usize) bool {
+    val res_read: res[Vector[u8], FsError] = read_bytes(a, p);
+    if (sel res_read.err) { ret false; }
+    var held: Vector[u8] = res_read.ok;
+    val same: bool       = held.len == len && memory.raw_equal(held.data, data, len);
+    vector.dnit[u8](?held);
+    ret same;
 }
 
 # the temporary is named apart from the destination, so the longest name the
