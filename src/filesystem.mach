@@ -19,6 +19,7 @@
 # call's path to the kernel.
 
 use std.chrono.time.Time;
+use std.collections.slice.Slice;
 use std.collections.vector.Vector;
 use identities: std.system.file_identity;
 use std.text.string.str_free;
@@ -364,13 +365,13 @@ pub fun writer(f: File) m_writer.Writer {
 
 # read an entire file into an allocated byte buffer
 #
-# a regular file with a nonzero size is stat'ed and read through io.read_exact
-# into one buffer of exactly that size, keeping embedded NUL bytes and the
-# length. a file that shrinks between the stat and the read is reported as
-# read{eof} with the bytes that were delivered, and nothing stays allocated.
-# anything else (pipes, special files, files that report no size) composes
-# io.read_all, which grows as it reads. a refused allocation is read{alloc}
-# on either path. the caller owns the returned vector; on failure nothing is
+# the content is everything read up to the end of the file, embedded NUL bytes
+# included. a regular file's stat'ed size only sizes the first buffer, so a
+# file of that size takes one allocation, one that holds fewer bytes (sysfs
+# reports a page, or a file shrinks under the read) yields what it holds, and
+# one that holds more grows the buffer. anything else (pipes, special files,
+# files that report no size) grows as it reads. a refused allocation is
+# read{alloc}. the caller owns the returned vector; on failure nothing is
 # owned.
 # ---
 # a:   allocator for the result
@@ -401,10 +402,6 @@ fun read_bytes_of(a: *A.Allocator, ro: res[File, io_error.Error]) res[Vector[u8]
 }
 
 # read an open file to its end into one vector with spare capacity after the content
-#
-# a regular file with a nonzero size is read exactly into a buffer of its size
-# plus extra. anything else (pipes, special files, files that report no size)
-# composes io.read_all, then reserves extra.
 # ---
 # a:     allocator for the result
 # ro:    the open's outcome, closed on every outcome
@@ -420,29 +417,21 @@ fun read_whole_of(a: *A.Allocator, ro: res[File, io_error.Error], extra: usize) 
     val err_sized: err[FsError] = stat_size_of(?f, ?size, ?regular);
     if (sel err_sized.err) { ret res[Vector[u8], FsError].err{err_sized.err}; }
 
-    if (regular && size != 0) {
-        val res_exact: res[*u8, FsError] = read_exact_of(a, ?f, size, extra);
-        if (sel res_exact.err) { ret res[Vector[u8], FsError].err{res_exact.err}; }
-        var v: Vector[u8] = vector.init[u8](a);
-        v.data = res_exact.ok;
-        v.len  = size;
-        v.cap  = size + extra;
-        ret res[Vector[u8], FsError].ok{v};
-    }
+    var hint: usize = 0;
+    if (regular) { hint = size; }
 
-    var rd:          m_reader.Reader            = reader(f);
-    val res_content: res[Vector[u8], ReadError] = m_reader.read_all(a, ?rd);
-    val err_closed:  err[io_error.Error]        = close(?f);
-
-    if (sel res_content.err) {
-        if (sel res_content.err.alloc) { ret res[Vector[u8], FsError].err{FsError.alloc{res_content.err.alloc}}; }
-        ret res[Vector[u8], FsError].err{FsError.read{res_content.err}};
-    }
-    var owned: Vector[u8] = res_content.ok;
-    if (sel err_closed.err) {
+    var owned:    Vector[u8]          = vector.init[u8](a);
+    val err_read: err[FsError]        = read_to_end(?f, ?owned, hint, extra);
+    val err_shut: err[io_error.Error] = close(?f);
+    if (sel err_read.err) {
         vector.dnit[u8](?owned);
-        ret res[Vector[u8], FsError].err{FsError.io{err_closed.err}};
+        ret res[Vector[u8], FsError].err{err_read.err};
     }
+    if (sel err_shut.err) {
+        vector.dnit[u8](?owned);
+        ret res[Vector[u8], FsError].err{FsError.io{err_shut.err}};
+    }
+
     val res_room: res[usize, A.Error] = vector.reserve[u8](?owned, extra);
     if (sel res_room.err) {
         vector.dnit[u8](?owned);
@@ -451,16 +440,69 @@ fun read_whole_of(a: *A.Allocator, ro: res[File, io_error.Error], extra: usize) 
     ret res[Vector[u8], FsError].ok{owned};
 }
 
+# fill an empty vector with everything an open file holds from its position
+#
+# a nonzero hint allocates hint + extra bytes up front and reads straight into
+# them. what lies past the hint is found by reading into a local chunk, so a
+# file of exactly the hinted size allocates once. with no hint io.read_all
+# grows the vector.
+# ---
+# f:     open file, left open
+# out:   empty vector receiving the content, the caller's to release on failure
+# hint:  expected byte count, or zero for unknown
+# extra: spare capacity to allocate along with the hinted size
+# ret:   ok, alloc for a refused allocation, or read with the bytes delivered
+fun read_to_end(f: *File, out: *Vector[u8], hint: usize, extra: usize) err[FsError] {
+    var rd: m_reader.Reader = reader(@f);
+    if (hint == 0) {
+        val res_all: res[Vector[u8], ReadError] = m_reader.read_all(out.a, ?rd);
+        if (sel res_all.err) {
+            if (sel res_all.err.alloc) { ret err[FsError].err{FsError.alloc{res_all.err.alloc}}; }
+            ret err[FsError].err{FsError.read{res_all.err}};
+        }
+        @out = res_all.ok;
+        ret err[FsError].ok{};
+    }
+
+    val res_first: res[*u8, A.Error] = A.allocate[u8](out.a, hint + extra);
+    if (sel res_first.err) { ret err[FsError].err{FsError.alloc{res_first.err}}; }
+    out.data = res_first.ok;
+    out.cap  = hint + extra;
+
+    var chunk: [4096]u8;
+    for {
+        # read into the hinted space while any is left, else into the chunk
+        val direct: bool  = out.len < hint;
+        var into:   *u8   = ?chunk[0];
+        var room:   usize = 4096;
+        if (direct) {
+            into = ?out.data[out.len];
+            room = hint - out.len;
+        }
+
+        val res_read: res[usize, ReadError] = m_reader.read(?rd, into, room);
+        if (sel res_read.err) {
+            if (sel res_read.err.eof) { brk; }
+            ret err[FsError].err{FsError.read{m_reader.advance(res_read.err, out.len)}};
+        }
+
+        if (direct) {
+            out.len = out.len + res_read.ok;
+            cnt;
+        }
+        val res_grown: res[usize, A.Error] = vector.extend[u8](out, Slice[u8]{data: into, size: res_read.ok});
+        if (sel res_grown.err) { ret err[FsError].err{FsError.alloc{res_grown.err}}; }
+    }
+    ret err[FsError].ok{};
+}
+
 # read an entire file into an allocated, null-terminated string
 #
-# a regular file with a nonzero size is stat'ed and read through io.read_exact
-# into an exact buffer, allocating once with no growth. anything else (pipes,
-# special files, files that report no size) composes io.read_all and is cut
-# to the content and its terminator. for text; binary content with embedded
+# the content is everything read up to the end of the file, as read_bytes reads
+# it, in a buffer of exactly the content and its terminator. a regular file of
+# its stat'ed size is allocated once. for text; binary content with embedded
 # NUL bytes loses its length to the first NUL when read through str_len. a
-# file that shrinks between the stat and the read is reported as read{eof}
-# with the bytes that were delivered, and nothing stays allocated. a refused
-# allocation is alloc on either path.
+# refused allocation is alloc.
 # ---
 # a:   allocator for the result
 # p:   file path
@@ -522,36 +564,6 @@ fun stat_size_of(f: *File, size: *usize, regular: *bool) err[FsError] {
     @size    = st.st_size::usize;
     @regular = (fsnative.stat_mode(?st) & os.S_IFMT) == os.S_IFREG;
     ret err[FsError].ok{};
-}
-
-# read exactly size bytes of an open file into one buffer of size + extra
-# bytes, and close the file
-# ---
-# f:     the open file, closed on every outcome
-# size:  bytes to read
-# extra: spare bytes after the content, left for the caller to fill
-# ret:   the buffer of size + extra bytes, or why it could not be filled, with
-#        nothing allocated
-fun read_exact_of(a: *A.Allocator, f: *File, size: usize, extra: usize) res[*u8, FsError] {
-    val res_allocate: res[*u8, A.Error] = A.allocate[u8](a, size + extra);
-    if (sel res_allocate.err) {
-        close(f);
-        ret res[*u8, FsError].err{FsError.alloc{res_allocate.err}};
-    }
-    val buf: *u8 = res_allocate.ok;
-
-    var rd:             m_reader.Reader     = reader(@f);
-    val err_read_exact: err[ReadError]      = m_reader.read_exact(?rd, buf, size);
-    val err_closed:     err[io_error.Error] = close(f);
-    if (sel err_read_exact.err) {
-        A.deallocate[u8](a, buf, size + extra);
-        ret res[*u8, FsError].err{FsError.read{err_read_exact.err}};
-    }
-    if (sel err_closed.err) {
-        A.deallocate[u8](a, buf, size + extra);
-        ret res[*u8, FsError].err{FsError.io{err_closed.err}};
-    }
-    ret res[*u8, FsError].ok{buf};
 }
 
 # welded storage from std.memory.secret needs pages beside files
@@ -3226,10 +3238,9 @@ fun read_string_probe_deallocate(ctx: ptr, data: ptr, size: usize, align: usize)
     ret probe.backing.a.fn_deallocate(probe.backing.a.ctx, data, size, align);
 }
 
-# a file that shrinks between the stat and the read is read{eof} with the
-# delivered count, the exact allocation is released, an empty file is an
-# empty string, and the allocator's refusal is alloc with nothing retained
-test read_string__truncation_releases_the_exact_allocation_before_returning {
+# a file that holds less than its stat'ed size yields what it holds in an exact
+# buffer, and the allocator's refusal is alloc with nothing retained
+test read_string__a_file_shorter_than_its_size_yields_what_it_holds {
     var scratch: os.Scratch;
     if (os.scratch_make(?scratch) < 0) { ret 13; }
     fin { scratch_remove(?scratch); }
@@ -3243,21 +3254,15 @@ test read_string__truncation_releases_the_exact_allocation_before_returning {
     var probe: ReadStringProbe = ReadStringProbe{backing: ?tracking, path: name, truncate: true};
     var alloc: A.Allocator     = A.Allocator{ctx: (?probe)::ptr,
         fn_allocate: read_string_probe_allocate, fn_deallocate: read_string_probe_deallocate};
-    val res_failed: res[str, FsError] = read_string(?alloc, name);
-    if (probe.failed)                                                                                      { ret 3; }
-    if (sel res_failed.ok)                                                                                 { ret 3; }
-    if (!sel res_failed.err.read)                                                                          { ret 4; }
-    if (!sel res_failed.err.read.eof)                                                                      { ret 4; }
-    if (res_failed.err.read.eof != 0)                                                                      { ret 4; }
-    if (tracking.attempts != 1 || tracking.total != 1 || tracking.live != 0 || tracking.double_frees != 0) { ret 5; }
-    probe.truncate = false;
     val res_empty: res[str, FsError] = read_string(?alloc, name);
+    if (probe.failed)      { ret 3; }
     if (sel res_empty.err) { ret 6; }
     val data: str = res_empty.ok;
     if (data == nil || data[0] != 0 || tracking.live != 1) { ret 7; }
     val err_released: err[A.Error] = A.deallocate[u8](?alloc, data, 1);
     if (sel err_released.err)                             { ret 8; }
     if (tracking.live != 0 || tracking.double_frees != 0) { ret 9; }
+    probe.truncate   = false;
     tracking.fail_at = tracking.attempts + 1;
     val res_refused_alloc: res[str, FsError] = read_string(?alloc, name);
     if (sel res_refused_alloc.ok)         { ret 10; }
@@ -3605,6 +3610,31 @@ $if (capability.HAS_ENTROPY && capability.HAS_PAGES) {
         val res_empty: res[SecretBytes, FsError] = read_secret(p);
         if (sel res_empty.err)                                  { ret 7; }
         if (res_empty.ok.data != nil || res_empty.ok.size != 0) { ret 8; }
+        ret 0;
+    }
+}
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    # sysfs reports a page for an attribute that holds a few bytes
+    test read_bytes__a_sysfs_attribute_reads_to_its_end {
+        var tracking:     alloc_testing.Testing;
+        val err_tracking: err[A.Error] = alloc_testing.init(?tracking);
+        if (sel err_tracking.err) { ret 1; }
+        fin { alloc_testing.dnit(?tracking); }
+
+        val res_text: res[str, FsError] = read_string(?tracking.a, "/sys/kernel/uevent_seqnum");
+        if (sel res_text.err) { ret 2; }
+        val text: str   = res_text.ok;
+        val size: usize = str_len(text);
+        if (size == 0 || size >= 4096) { ret 3; }
+        A.deallocate[u8](?tracking.a, text, size + 1);
+
+        val res_data: res[Vector[u8], FsError] = read_bytes(?tracking.a, "/sys/kernel/uevent_seqnum");
+        if (sel res_data.err) { ret 4; }
+        var data: Vector[u8] = res_data.ok;
+        if (data.len == 0 || data.len >= 4096) { ret 5; }
+        vector.dnit[u8](?data);
+        if (tracking.live != 0) { ret 6; }
         ret 0;
     }
 }
