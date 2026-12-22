@@ -172,6 +172,11 @@ val WAIT_OBJECT_0: u32 = 0;
 val WAIT_TIMEOUT:  u32 = 258;
 val WAIT_FAILED:   u32 = 0xFFFFFFFF;
 val INFINITE:      u32 = 0xFFFFFFFF;
+
+# RegisterWaitForSingleObject flags: run the callback on the thread that waits, once
+val WT_EXECUTEINWAITTHREAD: u32 = 0x4;
+val WT_EXECUTEONLYONCE:     u32 = 0x8;
+
 val ERROR_TIMEOUT: u32 = 1460;
 
 val STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x00010000;
@@ -617,9 +622,17 @@ ext fun GetExitCodeProcess(p0: isize, p1: *u32) i32;
 #[library("kernel32")]
 ext fun ResumeThread(p0: isize) u32;
 
+# RegisterWaitForSingleObject's callback, given its context and whether the wait timed out
+#[convention("platform")]
+def WaitEndedFun: fun(ptr, u8);
+#[library("kernel32")]
+ext fun RegisterWaitForSingleObject(p0: *isize, p1: isize, p2: WaitEndedFun, p3: ptr, p4: u32, p5: u32) i32;
+#[library("kernel32")]
+ext fun UnregisterWaitEx(p0: isize, p1: isize) i32;
+
 # job objects (process groups): a job is a separate kernel object from the
 # process it groups, with its own handle and its own close discipline (see
-# register_child_grouped / close_proc).
+# register_child_grouped / child_close).
 #[library("kernel32")]
 ext fun CreateJobObjectW(p0: ptr, p1: *u16) isize;
 #[library("kernel32")]
@@ -1199,167 +1212,153 @@ fun free_fd(fd: i32) {
     fd_spin_unlock();
 }
 
-# child process tracking table
-#
-# the fixed bound is pinned by
-# WaitForMultipleObjects' MAXIMUM_WAIT_OBJECTS (64): the wait-any path
-# passes every live handle in a single call, so MAX_PROCS must never
-# exceed it. an exhausted table fails spawn with EAGAIN, mirroring POSIX
-# fork() under RLIMIT_NPROC rather than silently dropping a child.
-val MAX_PROCS:     usize = 64;
-var _proc_handles: [MAX_PROCS]isize;
-var _proc_pids:    [MAX_PROCS]u32;
-# job object handle for a grouped child's slot, or 0 for an ungrouped one
-# (or a slot that hasn't reached register_child_grouped yet). closed
-# alongside the process handle in close_proc - see register_child_grouped.
-var _job_handles:    [MAX_PROCS]isize;
-var _proc_grouped:   [MAX_PROCS]bool;
-var _proc_completed: [MAX_PROCS]bool;
-var _proc_codes:     [MAX_PROCS]u32;
-var _procs_init:     u8  = 0;
-var _proc_lock:      i64 = 0;
-
-# a slot claimed by reserve_proc but not yet bound to a child: reserved
-# ahead of CreateProcess, committed once the child exists. distinct from
-# INVALID_HANDLE_VALUE (free) so a concurrent reserve skips it and every
-# lookup/scan ignores it until it holds a real handle.
-val PROC_RESERVED: isize = -2;
-
-# whether a slot holds a real child handle (neither free nor reserved)
-fun proc_slot_live(h: isize) bool {
-    ret h != INVALID_HANDLE_VALUE && h != PROC_RESERVED;
+# a child this process spawned and has yet to reap, in a node of its own so any
+# number can be held
+# ---
+# next:      the child spawned after this one
+# prev:      the child spawned before it
+# handle:    the process handle, which pins the pid until it closes
+# job:       the job object of a grouped child's group, or 0
+# ended:     the thread pool's wait on handle that wait_any started, or 0
+# pid:       the process id
+# code:      the exit code, once completed
+# grouped:   it was spawned into a group of its own
+# completed: a wait read its exit code, and only closing its handles is left
+rec Child {
+    next:      *Child;
+    prev:      *Child;
+    handle:    isize;
+    job:       isize;
+    ended:     isize;
+    pid:       u32;
+    code:      u32;
+    grouped:   bool;
+    completed: bool;
 }
 
-fun proc_spin_lock() {
+# every child committed and not yet reaped, oldest first, under _child_lock
+var _child_first: *Child = nil;
+var _child_last:  *Child = nil;
+var _child_lock:  i64    = 0;
+
+# moves each time the thread pool sees a child end, for wait_any to block on
+var _child_ends: i64 = 0;
+
+fun child_spin_lock() {
     var expected: i64 = 0;
-    for (!atomic.cas(?_proc_lock, ?expected, 1)) {
+    for (!atomic.cas(?_child_lock, ?expected, 1)) {
         expected = 0;
     }
 }
 
-fun proc_spin_unlock() {
-    atomic.store(?_proc_lock, 0);
+fun child_spin_unlock() {
+    atomic.store(?_child_lock, 0);
 }
 
-fun ensure_procs() {
-    if (_procs_init != 0) { ret; }
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        _proc_handles[i]   = INVALID_HANDLE_VALUE;
-        _proc_pids[i]      = 0;
-        _job_handles[i]    = 0;
-        _proc_grouped[i]   = false;
-        _proc_completed[i] = false;
-        _proc_codes[i]     = 0;
-        i                  = i + 1;
-    }
-    _procs_init = 1;
-}
-
-# reserve a free slot ahead of CreateProcess so an exhausted table fails
-# the spawn before a child is ever launched, never leaving a live child
-# unwaitable. the slot holds PROC_RESERVED until commit_proc binds it.
+# make the node a spawn commits its child in
+#
+# made before the process, so a refusal comes while there is no child to lose
 # ---
-# ret: slot index, or -1 when the table is full
-fun reserve_proc() i32 {
-    proc_spin_lock();
-    ensure_procs();
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        # free slots already hold pid 0 (ensure_procs/close_proc invariant)
-        if (_proc_handles[i] == INVALID_HANDLE_VALUE) {
-            _proc_handles[i] = PROC_RESERVED;
-            proc_spin_unlock();
-            ret i::i32;
-        }
-        i = i + 1;
-    }
-    proc_spin_unlock();
-    ret -1;
+# ret: the node, or nil when there is no memory
+fun child_make() *Child {
+    ret HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, $size_of(Child))::*Child;
 }
 
-# bind a reserved slot to a spawned child's pid and process handle
-# the pid is published before the handle so a torn observation can never
-# pair a live handle with a stale pid.
-fun commit_proc(slot: i32, pid: u32, handle: isize) {
-    proc_spin_lock();
-    _proc_pids[slot::usize]    = pid;
-    _proc_handles[slot::usize] = handle;
-    proc_spin_unlock();
+# free a node no child is committed in
+fun child_free(child: *Child) {
+    HeapFree(GetProcessHeap(), 0, child::ptr);
 }
 
-# return a reserved slot to the free pool when the spawn fails. only a
-# PROC_RESERVED slot is cleared: calling this on a committed slot would
-# leak a live handle, so anything else is left untouched.
-fun release_proc(slot: i32) {
-    proc_spin_lock();
-    if (_proc_handles[slot::usize] == PROC_RESERVED) {
-        _proc_handles[slot::usize] = INVALID_HANDLE_VALUE;
-    }
-    proc_spin_unlock();
+# bind a node to a spawned process and make it waitable
+# ---
+# child:  the node, its group already set for a grouped child
+# pid:    the process id
+# handle: the process handle, which the node owns from here
+fun child_commit(child: *Child, pid: u32, handle: isize) {
+    child.pid    = pid;
+    child.handle = handle;
+    child_spin_lock();
+    child.prev = _child_last;
+    if (_child_last == nil) { _child_first = child; }
+    or                      { _child_last.next = child; }
+    _child_last = child;
+    child_spin_unlock();
 }
 
-fun get_proc_handle(pid: u32) isize {
-    proc_spin_lock();
-    ensure_procs();
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (_proc_pids[i] == pid && proc_slot_live(_proc_handles[i])) {
-            val h: isize = _proc_handles[i];
-            proc_spin_unlock();
-            ret h;
-        }
-        i = i + 1;
-    }
-    proc_spin_unlock();
-    ret INVALID_HANDLE_VALUE;
+# the committed child with a pid, or nil. the caller holds the lock
+fun child_locked(pid: u32) *Child {
+    var child: *Child = _child_first;
+    for (child != nil && child.pid != pid) { child = child.next; }
+    ret child;
 }
 
-# failed closure leaves each remaining native handle in its owned slot
-fun close_proc(pid: u32, handle: isize, code: u32) os_shared.ProcessWaitError {
-    proc_spin_lock();
-    fin { proc_spin_unlock(); }
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (_proc_pids[i] == pid && _proc_handles[i] == handle && proc_slot_live(handle)) {
-            _proc_completed[i] = true;
-            _proc_codes[i]     = code;
-            if (_job_handles[i] != 0) {
-                if (CloseHandle(_job_handles[i]) == 0) {
-                    val native: u32 = GetLastError();
-                    ret os_shared.ProcessWaitError{code: win32_error(native), native_code: native, operation: os_shared.PROCESS_OP_CLOSE};
-                }
-                _job_handles[i] = 0;
-            }
-            if (CloseHandle(handle) == 0) {
-                val native: u32 = GetLastError();
-                ret os_shared.ProcessWaitError{code: win32_error(native), native_code: native, operation: os_shared.PROCESS_OP_CLOSE};
-            }
-            _proc_handles[i]   = INVALID_HANDLE_VALUE;
-            _proc_pids[i]      = 0;
-            _proc_grouped[i]   = false;
-            _proc_completed[i] = false;
-            _proc_codes[i]     = 0;
-            ret os_shared.ProcessWaitError{};
-        }
-        i = i + 1;
+# the committed child a group token names, or nil. the caller holds the lock
+fun child_grouped_locked(group: i64) *Child {
+    val child: *Child = child_locked(group::u32);
+    if (child == nil || !child.grouped) { ret nil; }
+    ret child;
+}
+
+# the process handle of the child with a pid, or INVALID_HANDLE_VALUE
+fun child_handle(pid: u32) isize {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_locked(pid);
+    if (child == nil) { ret INVALID_HANDLE_VALUE; }
+    ret child.handle;
+}
+
+# close a child that ended and forget it
+#
+# a refused close keeps the child, with the handles still open and its exit
+# code, so the wait can be made again
+# ---
+# pid:  the child
+# code: its exit code
+# ret:  no error, or the refused close
+fun child_close(pid: u32, code: u32) os_shared.ProcessWaitError {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_locked(pid);
+    if (child == nil) { ret os_shared.ProcessWaitError{code: ECHILD, operation: os_shared.PROCESS_OP_CLOSE}; }
+    child.completed = true;
+    child.code      = code;
+
+    # the pool lets go of the handle before it closes. child_ended takes no lock, so waiting for it here is safe
+    if (child.ended != 0) {
+        if (UnregisterWaitEx(child.ended, INVALID_HANDLE_VALUE) == 0) { ret close_refused(); }
+        child.ended = 0;
     }
-    ret os_shared.ProcessWaitError{code: ECHILD, operation: os_shared.PROCESS_OP_CLOSE};
+    if (child.job != 0) {
+        if (CloseHandle(child.job) == 0) { ret close_refused(); }
+        child.job = 0;
+    }
+    if (CloseHandle(child.handle) == 0) { ret close_refused(); }
+
+    if (child.prev == nil) { _child_first = child.next; }
+    or                     { child.prev.next = child.next; }
+    if (child.next == nil) { _child_last = child.prev; }
+    or                     { child.next.prev = child.prev; }
+    child_free(child);
+    ret os_shared.ProcessWaitError{};
+}
+
+# the last Win32 error as a child's refused close
+fun close_refused() os_shared.ProcessWaitError {
+    val native: u32 = GetLastError();
+    ret os_shared.ProcessWaitError{code: win32_error(native), native_code: native, operation: os_shared.PROCESS_OP_CLOSE};
 }
 
 #[testing]
-fun count_procs() usize {
-    proc_spin_lock();
-    ensure_procs();
-    var n: usize = 0;
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (proc_slot_live(_proc_handles[i])) {
-            n = n + 1;
-        }
-        i = i + 1;
+fun count_children() usize {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    var n:     usize  = 0;
+    var child: *Child = _child_first;
+    for (child != nil) {
+        n     = n + 1;
+        child = child.next;
     }
-    proc_spin_unlock();
     ret n;
 }
 
@@ -5065,14 +5064,14 @@ fun spawn_spin_unlock() {
     atomic.store(?_spawn_lock, 0);
 }
 
-# bind a freshly created child to its pre-reserved table slot for
-# wait/wait_pid. the slot was reserved before CreateProcess, so this
-# cannot fail or close the live handle.
+# commit a freshly created process in its node, which cannot fail
 # ---
-# ret: the child pid
-fun register_child(pi: PROCESS_INFORMATION, slot: i32) i64 {
+# pi:    the created process
+# child: the node made for it
+# ret:   the child pid
+fun register_child(pi: PROCESS_INFORMATION, child: *Child) i64 {
     CloseHandle(pi.hThread);
-    commit_proc(slot, pi.dwProcessId, pi.hProcess);
+    child_commit(child, pi.dwProcessId, pi.hProcess);
     ret pi.dwProcessId::i64;
 }
 
@@ -5081,9 +5080,8 @@ fun register_child(pi: PROCESS_INFORMATION, slot: i32) i64 {
 # the process already exists but was never resumed, so leaving it alone
 # would strand it frozen forever rather than merely leaking a handle.
 # TerminateProcess (matching terminate_child's own exit code) plus closing
-# both its handles returns the slot to the same state a failed CreateProcess
-# would have left it in. `job` is 0 when the failure happened before the job
-# was created (nothing to close there).
+# both its handles leaves what a failed CreateProcess would have. `job` is 0
+# when the failure happened before the job was created (nothing to close there).
 #
 # last_error() is read first, before any cleanup call can overwrite it.
 # ---
@@ -5098,22 +5096,22 @@ fun abort_grouped_spawn(pi: PROCESS_INFORMATION, job: isize) i64 {
 }
 
 # bind a freshly created, CREATE_SUSPENDED child to its own new job object
-# (process group) and to its pre-reserved process-table slot, then resume it
+# (process group), then resume it and commit it in its node
 #
 # unlike register_child this can fail after the process already exists -
 # CreateJobObjectW, the KILL_ON_JOB_CLOSE limit, AssignProcessToJobObject, or
 # ResumeThread can each fail independently - so every step is checked and any
 # failure tears the suspended child down via abort_grouped_spawn rather than
 # leaving it parked. KILL_ON_JOB_CLOSE means the job itself needs no explicit
-# per-member cleanup later: closing its last handle (in close_proc, on reap)
+# per-member cleanup later: closing its last handle (in child_close, on reap)
 # terminates whatever is still in the group even if the caller never called
 # terminate_group.
 # ---
-# pi:   the freshly created (CREATE_SUSPENDED) process
-# slot: pre-reserved process-table slot
-# ret:  the child pid on success (slot committed, job registered), or
-#       negative errno (slot left reserved for the caller to release_proc)
-fun register_child_grouped(pi: PROCESS_INFORMATION, slot: i32) i64 {
+# pi:    the freshly created (CREATE_SUSPENDED) process
+# child: the node made for it
+# ret:   the child pid on success, or negative errno, which leaves the node
+#        uncommitted
+fun register_child_grouped(pi: PROCESS_INFORMATION, child: *Child) i64 {
     val job: isize = CreateJobObjectW(nil, nil);
     if (job == 0) { ret abort_grouped_spawn(pi, 0); }
 
@@ -5131,15 +5129,9 @@ fun register_child_grouped(pi: PROCESS_INFORMATION, slot: i32) i64 {
     }
 
     CloseHandle(pi.hThread);
-    # the job handle is recorded before commit_proc publishes the pid/handle
-    # pair that makes this slot reapable: close_proc only ever inspects
-    # _job_handles[slot] once _proc_pids[slot] matches a live pid, so this
-    # order rules out a reap racing in and finding a still-zero job handle.
-    proc_spin_lock();
-    _job_handles[slot::usize]  = job;
-    _proc_grouped[slot::usize] = true;
-    proc_spin_unlock();
-    commit_proc(slot, pi.dwProcessId, pi.hProcess);
+    child.job     = job;
+    child.grouped = true;
+    child_commit(child, pi.dwProcessId, pi.hProcess);
     ret pi.dwProcessId::i64;
 }
 
@@ -5152,6 +5144,14 @@ fun restore_inherit(list: *isize, prev: *u32, n: usize) {
     }
 }
 
+# the creation flags a spawn mode adds: a grouped or detached child starts
+# suspended until its job object holds it, and a detached one with no console
+fun spawn_mode_flags(mode: i32) u32 {
+    if (mode == SPAWN_GROUPED)  { ret CREATE_SUSPENDED; }
+    if (mode == SPAWN_DETACHED) { ret CREATE_SUSPENDED | DETACHED_PROCESS; }
+    ret 0;
+}
+
 # create a child with its standard streams redirected
 #
 # inheritance is scoped with PROC_THREAD_ATTRIBUTE_HANDLE_LIST so the child
@@ -5162,18 +5162,9 @@ fun restore_inherit(list: *isize, prev: *u32, n: usize) {
 # invalid from GetStdHandle on a detached parent) passes through in hStd*
 # but is excluded from the inherit list.
 #
-# slot is a reserved process-table entry owned by the caller: success
-# commits it via register_child (or register_child_grouped when mode is not
-# plain). on any failure return the caller must release_proc it.
-# the creation flags a spawn mode adds: a grouped or detached child starts
-# suspended until its job object holds it, and a detached one with no console
-fun spawn_mode_flags(mode: i32) u32 {
-    if (mode == SPAWN_GROUPED)  { ret CREATE_SUSPENDED; }
-    if (mode == SPAWN_DETACHED) { ret CREATE_SUSPENDED | DETACHED_PROCESS; }
-    ret 0;
-}
-
-fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, slot: i32, mode: i32) i64 {
+# success commits the child in its node, through register_child_grouped when
+# mode is not plain. a refusal leaves the node to the caller.
+fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, child: *Child, mode: i32) i64 {
     var fds: [3]i32;
     fds[0] = stdin_fd;
     fds[1] = stdout_fd;
@@ -5285,8 +5276,8 @@ fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, 
     restore_inherit(?list[0], ?prev[0], n);
     spawn_spin_unlock();
     if (spawn_result < 0)    { ret spawn_result; }
-    if (mode != SPAWN_PLAIN) { ret register_child_grouped(pi, slot); }
-    ret register_child(pi, slot);
+    if (mode != SPAWN_PLAIN) { ret register_child_grouped(pi, child); }
+    ret register_child(pi, child);
 }
 
 # create a child that inherits all three parent standard streams natively
@@ -5296,10 +5287,9 @@ fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, 
 # bInheritHandles is set with no attribute list, so the spawn lock keeps
 # this create out of a concurrent redirected spawn's window from mark to restore.
 #
-# slot is a reserved process-table entry owned by the caller: success
-# commits it via register_child (or register_child_grouped when mode is not
-# plain). on any failure return the caller must release_proc it.
-fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, slot: i32, mode: i32) i64 {
+# success commits the child in its node, through register_child_grouped when
+# mode is not plain. a refusal leaves the node to the caller.
+fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, child: *Child, mode: i32) i64 {
     var si: STARTUPINFOW;
     zero_bytes((?si)::*u8, STARTUPINFOW_SIZE);
     si.cb = STARTUPINFOW_SIZE::u32;
@@ -5315,8 +5305,8 @@ fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, slo
         (?si)::*u8, (?pi)::*u8);
     spawn_spin_unlock();
     if (spawn_result < 0)    { ret spawn_result; }
-    if (mode != SPAWN_PLAIN) { ret register_child_grouped(pi, slot); }
-    ret register_child(pi, slot);
+    if (mode != SPAWN_PLAIN) { ret register_child_grouped(pi, child); }
+    ret register_child(pi, child);
 }
 
 # create a child process running the given program
@@ -5579,31 +5569,27 @@ fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *
         if (env_block == nil) { ret env_error; }
     }
 
-    # claim a process-table slot before CreateProcess: a full table fails
-    # here, so a child is never launched only to be left unwaitable. the
-    # create paths commit the slot on success. any failure releases it.
-    # reserve takes the proc lock and the create paths take the spawn lock
-    # disjointly, so the two never nest and cannot invert.
-    val slot: i32 = reserve_proc();
-    if (slot < 0) {
+    # made before the process, so a child is never started and then left with nowhere to be waited for
+    val child: *Child = child_make();
+    if (child == nil) {
         if (env_block != nil) {
             deallocate(env_block, env_size);
         }
-        ret EAGAIN;
+        ret ENOMEM;
     }
 
     var r: i64 = 0;
     if (stdin_fd == -1 && stdout_fd == -1 && stderr_fd == -1) {
-        r = create_inherit(pathname, cmdline, env_block, cwd, slot, mode);
+        r = create_inherit(pathname, cmdline, env_block, cwd, child, mode);
     }
     or {
-        r = create_redirected(pathname, cmdline, env_block, cwd, stdin_fd, stdout_fd, stderr_fd, slot, mode);
+        r = create_redirected(pathname, cmdline, env_block, cwd, stdin_fd, stdout_fd, stderr_fd, child, mode);
     }
     if (env_block != nil) {
         deallocate(env_block, env_size);
     }
     if (r < 0) {
-        release_proc(slot);
+        child_free(child);
         ret r;
     }
     ret r;
@@ -5661,28 +5647,13 @@ pub fun spawn_command_line(application: *u8, command_line: *u8, envp: Environmen
 pub fun terminate_child(pid: i64) i64 {
     if (pid <= 0 || pid > 4294967295) { ret EINVAL; }
 
-    val child_pid: u32 = pid::u32;
-    proc_spin_lock();
-    ensure_procs();
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (_proc_pids[i] == child_pid && proc_slot_live(_proc_handles[i])) {
-            if (_proc_completed[i]) {
-                proc_spin_unlock();
-                ret 0;
-            }
-            if (TerminateProcess(_proc_handles[i], TERMINATE_CHILD_EXIT_CODE) == 0) {
-                val e: i64 = last_error();
-                proc_spin_unlock();
-                ret e;
-            }
-            proc_spin_unlock();
-            ret 0;
-        }
-        i = i + 1;
-    }
-    proc_spin_unlock();
-    ret ECHILD;
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_locked(pid::u32);
+    if (child == nil)                                                   { ret ECHILD; }
+    if (child.completed)                                                { ret 0; }
+    if (TerminateProcess(child.handle, TERMINATE_CHILD_EXIT_CODE) == 0) { ret last_error(); }
+    ret 0;
 }
 
 # terminate every process in a group's job without reaping its child
@@ -5696,18 +5667,13 @@ pub fun terminate_child(pid: i64) i64 {
 # ret:   0 on success, ESRCH once no process is left, or another negative errno
 pub fun terminate_group(group: i64) i64 {
     if (group <= 0 || group > 0xFFFFFFFF) { ret EINVAL; }
-    proc_spin_lock();
-    fin { proc_spin_unlock(); }
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (_proc_pids[i] == group::u32 && proc_slot_live(_proc_handles[i]) && _proc_grouped[i]) {
-            if (_job_handles[i] == 0 && _proc_completed[i])                          { ret 0; }
-            if (TerminateJobObject(_job_handles[i], TERMINATE_CHILD_EXIT_CODE) == 0) { ret last_error(); }
-            ret 0;
-        }
-        i = i + 1;
-    }
-    ret ESRCH;
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_grouped_locked(group);
+    if (child == nil)                                                  { ret ESRCH; }
+    if (child.job == 0 && child.completed)                             { ret 0; }
+    if (TerminateJobObject(child.job, TERMINATE_CHILD_EXIT_CODE) == 0) { ret last_error(); }
+    ret 0;
 }
 
 # whether any process is left in a group's job
@@ -5719,22 +5685,17 @@ pub fun terminate_group(group: i64) i64 {
 # ret:   0 while a process is left, ESRCH once none is, or another negative errno
 pub fun probe_group(group: i64) i64 {
     if (group <= 0 || group > 0xFFFFFFFF) { ret EINVAL; }
-    proc_spin_lock();
-    fin { proc_spin_unlock(); }
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (_proc_pids[i] == group::u32 && proc_slot_live(_proc_handles[i]) && _proc_grouped[i]) {
-            if (_job_handles[i] == 0) { ret ESRCH; }
-            # four 64-bit times, then the page fault, total, active and terminated counts
-            var info:    [6]u64;
-            var written: u32;
-            if (QueryInformationJobObject(_job_handles[i], JobObjectBasicAccountingInformation, (?info)::ptr, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION_SIZE::u32, ?written) == 0) { ret last_error(); }
-            if (((?info[5])::*u32)[0] == 0)                                                                                                                                     { ret ESRCH; }
-            ret 0;
-        }
-        i = i + 1;
-    }
-    ret ESRCH;
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_grouped_locked(group);
+    if (child == nil || child.job == 0) { ret ESRCH; }
+
+    # four 64-bit times, then the page fault, total, active and terminated counts
+    var info:    [6]u64;
+    var written: u32;
+    if (QueryInformationJobObject(child.job, JobObjectBasicAccountingInformation, (?info)::ptr, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION_SIZE::u32, ?written) == 0) { ret last_error(); }
+    if (((?info[5])::*u32)[0] == 0)                                                                                                                               { ret ESRCH; }
+    ret 0;
 }
 
 # make the end of the tracked child `pid` a completion on `queue`, so the
@@ -5749,7 +5710,7 @@ pub fun probe_group(group: i64) i64 {
 #          negative errno (ECHILD for a pid this process does not track)
 pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 {
     if (queue == nil || queue.handle == 0 || pid <= 0 || pid > 0xFFFFFFFF || context == 0) { ret EINVAL; }
-    val child: isize = get_proc_handle(pid::u32);
+    val child: isize = child_handle(pid::u32);
     if (child == INVALID_HANDLE_VALUE) { ret ECHILD; }
     val create_procedure:    ptr = ntdll_procedure("NtCreateWaitCompletionPacket");
     val associate_procedure: ptr = ntdll_procedure("NtAssociateWaitCompletionPacket");
@@ -6493,34 +6454,141 @@ pub fun environ_native() **u16 {
     ret vec;
 }
 
-# callers serialize wait-any with other waits and termination of tracked children
-# failures retain unclosed handles and the child for retry
+# a wait that reaped nothing. it keeps the child and every handle it did not
+# close, so the wait can be made again
 fun wait_failure(code: i64, native: u32, operation: u8) os_shared.WaitResult {
     ret os_shared.WaitResult{error: os_shared.ProcessWaitError{code: code, native_code: native, operation: operation}};
 }
 
-fun reap_process(pid: u32, handle: isize, status: *os_shared.ProcessStatus) os_shared.WaitResult {
-    var code:      u32  = 0;
-    var completed: bool = false;
-    proc_spin_lock();
-    var i: usize = 0;
-    for (i < MAX_PROCS) {
-        if (_proc_pids[i] == pid && _proc_handles[i] == handle) {
-            completed = _proc_completed[i];
-            code      = _proc_codes[i];
-            brk;
-        }
-        i = i + 1;
+# the last Win32 error as a wait that failed
+fun wait_refused() os_shared.WaitResult {
+    val native: u32 = GetLastError();
+    ret wait_failure(win32_error(native), native, os_shared.PROCESS_OP_WAIT);
+}
+
+# read how an ended child ended, close it and forget it
+fun reap_process(pid: u32, status: *os_shared.ProcessStatus) os_shared.WaitResult {
+    child_spin_lock();
+    val child: *Child = child_locked(pid);
+    if (child == nil) {
+        child_spin_unlock();
+        ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_STATUS);
     }
-    proc_spin_unlock();
+    val handle:    isize = child.handle;
+    val completed: bool  = child.completed;
+    var code:      u32   = child.code;
+    child_spin_unlock();
+
     if (!completed && GetExitCodeProcess(handle, ?code) == 0) {
         val native: u32 = GetLastError();
         ret wait_failure(win32_error(native), native, os_shared.PROCESS_OP_STATUS);
     }
-    val closed: os_shared.ProcessWaitError = close_proc(pid, handle, code);
+    val closed: os_shared.ProcessWaitError = child_close(pid, code);
     if (closed.code < 0) { ret os_shared.WaitResult{error: closed}; }
     if (status != nil)   { @status = os_shared.ProcessStatus{kind: os_shared.PROCESS_EXITED, code: code}; }
     ret os_shared.WaitResult{pid: pid::i64};
+}
+
+# how many handles one WaitForMultipleObjects takes
+val MAXIMUM_WAIT_OBJECTS: usize = 64;
+
+# a run of children in spawn order, as many as one wait call takes
+# ---
+# handles: their process handles
+# pids:    their pids, in the same order
+# count:   how many there are
+# more:    whether children come after them
+rec ChildRun {
+    handles: [MAXIMUM_WAIT_OBJECTS]isize;
+    pids:    [MAXIMUM_WAIT_OBJECTS]u32;
+    count:   usize;
+    more:    bool;
+}
+
+# read the run of children after the first `skip`
+fun child_run(skip: usize, run: *ChildRun) {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    var child: *Child = _child_first;
+    var i:     usize  = 0;
+    for (i < skip && child != nil) {
+        child = child.next;
+        i     = i + 1;
+    }
+
+    run.count = 0;
+    for (child != nil && run.count < MAXIMUM_WAIT_OBJECTS) {
+        run.handles[run.count] = child.handle;
+        run.pids[run.count]    = child.pid;
+        run.count              = run.count + 1;
+        child                  = child.next;
+    }
+    run.more = child != nil;
+}
+
+# on a pool thread, once a child child_watch_ends covers ended
+#[convention("platform")]
+fun child_ended(context: ptr, timed_out: u8) {
+    atomic.fetch_add(?_child_ends, 1);
+    WakeByAddressSingle((?_child_ends)::ptr);
+}
+
+# have the thread pool move _child_ends as each child ends, also one that ended
+# already. a child it watches keeps its watch until it is closed
+# ---
+# ret: true, or false with the last Win32 error set when the pool refused one
+fun child_watch_ends() bool {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    var child: *Child = _child_first;
+    for (child != nil) {
+        if (child.ended == 0 && RegisterWaitForSingleObject(
+            ?child.ended, child.handle, child_ended, nil, INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
+        ) == 0) {
+            child.ended = 0;
+            ret false;
+        }
+        child = child.next;
+    }
+    ret true;
+}
+
+# wait for any tracked child to end and reap the oldest that has
+#
+# children that fit one WaitForMultipleObjects are waited for in it. no call
+# waits for more, so past that each run is only asked, and between rounds the
+# caller blocks on the count the thread pool moves as children end.
+#
+# callers serialize it with other waits and with termination of tracked children
+# ---
+# status:  receives how the child ended, or nil
+# timeout: INFINITE, or 0 to only ask
+# ret:     the reaped pid, a zero pid when only asked and none ended, or the
+#          error, ECHILD when no child is tracked
+fun wait_any(status: *os_shared.ProcessStatus, timeout: u32) os_shared.WaitResult {
+    for {
+        # read before the children are asked, so one that ends once it was asked has moved it
+        val ends: i64 = atomic.load(?_child_ends);
+
+        var run:  ChildRun;
+        var skip: usize = 0;
+        child_run(0, ?run);
+        if (run.count == 0) { ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_WAIT); }
+        for (run.count != 0) {
+            var limit: u32 = 0;
+            if (skip == 0 && !run.more) { limit = timeout; }
+            val result: u32 = WaitForMultipleObjects(run.count::u32, (?run.handles[0])::ptr, 0, limit);
+            if (result < run.count::u32) { ret reap_process(run.pids[result::usize], status); }
+            if (result == WAIT_FAILED)   { ret wait_refused(); }
+            if (result != WAIT_TIMEOUT)  { ret wait_failure(EIO, 0, os_shared.PROCESS_OP_WAIT); }
+            skip = skip + run.count;
+            child_run(skip, ?run);
+        }
+        if (timeout == 0) { ret os_shared.WaitResult{}; }
+
+        if (!child_watch_ends())                 { ret wait_refused(); }
+        if (thread_wait(?_child_ends, ends) < 0) { ret wait_refused(); }
+    }
 }
 
 # wait for a tracked child to end and reap it
@@ -6536,44 +6604,15 @@ pub fun wait(pid: i64, status: *os_shared.ProcessStatus, options: i32, rusage: *
     var timeout: u32 = INFINITE;
     if ((options & WNOHANG) != 0) { timeout = 0; }
     if (pid > 0 && pid <= 0xFFFFFFFF) {
-        val handle: isize = get_proc_handle(pid::u32);
+        val handle: isize = child_handle(pid::u32);
         if (handle == INVALID_HANDLE_VALUE) { ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_WAIT); }
         val result: u32 = WaitForSingleObject(handle, timeout);
-        if (result == WAIT_TIMEOUT) { ret os_shared.WaitResult{}; }
-        if (result == WAIT_FAILED) {
-            val native: u32 = GetLastError();
-            ret wait_failure(win32_error(native), native, os_shared.PROCESS_OP_WAIT);
-        }
+        if (result == WAIT_TIMEOUT)  { ret os_shared.WaitResult{}; }
+        if (result == WAIT_FAILED)   { ret wait_refused(); }
         if (result != WAIT_OBJECT_0) { ret wait_failure(EIO, 0, os_shared.PROCESS_OP_WAIT); }
-        ret reap_process(pid::u32, handle, status);
+        ret reap_process(pid::u32, status);
     }
-    if (pid == -1) {
-        var handles: [MAX_PROCS]isize;
-        var pids:    [MAX_PROCS]u32;
-        var count:   usize = 0;
-        var i:       usize = 0;
-        proc_spin_lock();
-        ensure_procs();
-        for (i < MAX_PROCS) {
-            if (proc_slot_live(_proc_handles[i])) {
-                handles[count] = _proc_handles[i];
-                pids[count]    = _proc_pids[i];
-                count          = count + 1;
-            }
-            i = i + 1;
-        }
-        proc_spin_unlock();
-        if (count == 0) { ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_WAIT); }
-        val result: u32 = WaitForMultipleObjects(count::u32, (?handles[0])::ptr, 0, timeout);
-        if (result == WAIT_TIMEOUT) { ret os_shared.WaitResult{}; }
-        if (result == WAIT_FAILED) {
-            val native: u32 = GetLastError();
-            ret wait_failure(win32_error(native), native, os_shared.PROCESS_OP_WAIT);
-        }
-        if (result >= count::u32) { ret wait_failure(EIO, 0, os_shared.PROCESS_OP_WAIT); }
-        val index: usize = result::usize;
-        ret reap_process(pids[index], handles[index], status);
-    }
+    if (pid == -1) { ret wait_any(status, timeout); }
     ret wait_failure(EINVAL, 0, os_shared.PROCESS_OP_WAIT);
 }
 
@@ -9526,38 +9565,37 @@ ext fun DuplicateHandle(source_process: isize, source: isize, target_process: is
     target: *isize, access: u32, inherit: i32, options: u32) i32;
 
 test wait_pid__failed_status_query_retains_the_child_for_retry {
-    val before: usize = count_procs();
+    val before: usize = count_children();
     var shell:  [512]u8;
     if (!shell_path[u8](?shell[0], 512)) { ret 9; }
     val pid: i64 = spawn_command_line(?shell[0], "cmd.exe /c exit 0", Environment.inherit{}, nil);
     if (pid <= 0) { ret 1; }
-    val original: isize = get_proc_handle(pid::u32);
+    val original: isize = child_handle(pid::u32);
     var limited:  isize = 0;
     if (DuplicateHandle(-1, original, -1, ?limited, SYNCHRONIZE_ACCESS, 0, 0) == 0) { ret 2; }
     if (WaitForSingleObject(original, INFINITE) != WAIT_OBJECT_0)                   { ret 3; }
-    var index: usize = 0;
-    proc_spin_lock();
-    for (index < MAX_PROCS && _proc_pids[index] != pid::u32) { index = index + 1; }
-    if (index < MAX_PROCS) { _proc_handles[index] = limited; }
-    proc_spin_unlock();
-    if (index == MAX_PROCS) { ret 4; }
+    child_spin_lock();
+    val child: *Child = child_locked(pid::u32);
+    if (child != nil) { child.handle = limited; }
+    child_spin_unlock();
+    if (child == nil) { ret 4; }
     var status: os_shared.ProcessStatus = os_shared.ProcessStatus{kind: 99, code: 0x12345678, signal: 77};
     val failed: os_shared.WaitResult    = wait_pid(pid, ?status, 0);
-    val held:   isize                   = get_proc_handle(pid::u32);
-    proc_spin_lock();
-    _proc_handles[index] = original;
-    proc_spin_unlock();
+    val held:   isize                   = child_handle(pid::u32);
+    child_spin_lock();
+    child.handle = original;
+    child_spin_unlock();
     if (CloseHandle(limited) == 0) { ret 5; }
     val reaped: os_shared.WaitResult = wait_pid(pid, nil, 0);
     if (failed.pid != 0 || failed.error.code != EACCES || failed.error.native_code != ERROR_ACCESS_DENIED
         || failed.error.operation != os_shared.PROCESS_OP_STATUS) { ret 6; }
     if (status.kind != 99 || status.code != 0x12345678 || status.signal != 77 || held != limited) { ret 7; }
-    if (reaped.pid != pid || reaped.error.code != 0 || count_procs() != before)                   { ret 8; }
+    if (reaped.pid != pid || reaped.error.code != 0 || count_children() != before)                { ret 8; }
     ret 0;
 }
 
 test wait_pid__partial_group_cleanup_keeps_the_process_and_group_safe {
-    val before: usize = count_procs();
+    val before: usize = count_children();
     var shell:  [512]u8;
     if (!shell_path[u8](?shell[0], 512)) { ret 1; }
     var argv: [5]*u8;
@@ -9568,11 +9606,11 @@ test wait_pid__partial_group_cleanup_keeps_the_process_and_group_safe {
     argv[4] = nil;
     val pid: i64 = spawn_grouped(?shell[0], ?argv[0], Environment.inherit{});
     if (pid <= 0) { ret 2; }
-    val handle: isize = get_proc_handle(pid::u32);
+    val handle: isize = child_handle(pid::u32);
     if (SetHandleInformation(handle, 2, 2) == 0) { ret 3; }
     var status:    os_shared.ProcessStatus = os_shared.ProcessStatus{kind: 99, code: 77};
     val failed:    os_shared.WaitResult    = wait_pid(pid, ?status, 0);
-    val held:      isize                   = get_proc_handle(pid::u32);
+    val held:      isize                   = child_handle(pid::u32);
     val grouped:   i64                     = terminate_group(pid);
     val unchanged: bool                    = status.kind == 99 && status.code == 77;
     if (SetHandleInformation(handle, 2, 0) == 0) { ret 4; }
@@ -9581,7 +9619,7 @@ test wait_pid__partial_group_cleanup_keeps_the_process_and_group_safe {
         || failed.error.operation != os_shared.PROCESS_OP_CLOSE || held != handle || !unchanged) { ret 5; }
     if (grouped != 0)                                                                                                { ret 6; }
     if (reaped.pid != pid || reaped.error.code != 0 || status.kind != os_shared.PROCESS_EXITED || status.code != 37) { ret 7; }
-    if (count_procs() != before || terminate_group(pid) != ESRCH)                                                    { ret 8; }
+    if (count_children() != before || terminate_group(pid) != ESRCH)                                                 { ret 8; }
     ret 0;
 }
 
