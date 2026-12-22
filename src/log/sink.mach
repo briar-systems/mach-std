@@ -24,6 +24,7 @@ use std.types.view.view_eq_str;
 $if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_THREADS) {
     use std.io.stream;
     use std.log.record;
+    use std.memory;
     use std.sync.channel;
     use std.sync.condition;
     use std.sync.mutex;
@@ -644,8 +645,8 @@ pub fun pipe(direct: *Direct, output: stream.File, max_record: usize, oversize: 
     ret direct_sink(direct, res_direct_contract.ok);
 }
 
-fun queued_result(status: channel.Status[QueuedRecord], len: usize, overload: OverloadPolicy) WriteReport {
-    if (sel status.sent) { ret enqueued(len); }
+fun queued_result(status: channel.Handoff, len: usize, overload: OverloadPolicy) WriteReport {
+    if (sel status.done) { ret enqueued(len); }
     if (sel status.full) {
         if (overload == OVERLOAD_DROP_NEW) { ret dropped(len); }
         ret rejected(len, SinkError.queue_full{});
@@ -654,23 +655,34 @@ fun queued_result(status: channel.Status[QueuedRecord], len: usize, overload: Ov
     ret rejected(len, SinkError.invalid{});
 }
 
+# the caller's bytes on their way into a queue slot
+rec Offered {
+    data: *u8;
+    len:  usize;
+}
+
+# fill a queue slot with a record's bytes, and no more of the slot than that
+fun offer_record(offered: *Offered, slot: *QueuedRecord) {
+    slot.len = offered.len;
+    memory.raw_copy((?slot.data[0])::ptr, offered.data::ptr, offered.len);
+}
+
+# copy a queued record's used bytes out of its slot
+fun take_record(out: *QueuedRecord, slot: *QueuedRecord) {
+    out.len = slot.len;
+    memory.raw_copy((?out.data[0])::ptr, (?slot.data[0])::ptr, slot.len);
+}
+
 fun queued_publish(ctx: ptr, data: *u8, len: usize) WriteReport {
     val queued: *Queued = ctx::*Queued;
     if (!queued.initialized || atomic.load(?queued.join_state) != QUEUE_JOIN_OPEN) { ret rejected(len, SinkError.queue_closed{}); }
-    var entry: QueuedRecord;
-    entry.len = len;
-    var i: usize = 0;
-    for (i < len) {
-        entry.data[i] = data[i];
-        i             = i + 1;
-    }
-
-    var status: channel.Status[QueuedRecord] = channel.Status[QueuedRecord].full{};
+    var offered: Offered         = Offered{data: data, len: len};
+    var status:  channel.Handoff = channel.Handoff.full{};
     if (queued.overload == OVERLOAD_BLOCK) {
-        status = channel.send[QueuedRecord](?queued.queue, entry);
+        status = channel.send_with[QueuedRecord, Offered](?queued.queue, ?offered, offer_record);
     }
     or {
-        status = channel.try_send[QueuedRecord](?queued.queue, entry);
+        status = channel.try_send_with[QueuedRecord, Offered](?queued.queue, ?offered, offer_record);
     }
     val result: WriteReport = queued_result(status, len, queued.overload);
     if (sel result.status.enqueued) { atomic.fetch_add(?queued.enqueued, 1); }
@@ -681,12 +693,12 @@ fun queued_publish(ctx: ptr, data: *u8, len: usize) WriteReport {
 
 fun queued_worker(arg: *u8) {
     val queued:  *Queued = arg::*Queued;
+    var entry:   QueuedRecord;
     var running: bool    = true;
     for (running) {
-        val status: channel.Status[QueuedRecord] = channel.receive[QueuedRecord](?queued.queue);
-        if (sel status.received) {
-            val entry:  QueuedRecord = status.received;
-            val result: WriteReport  = publish(queued.downstream, (?entry.data)::*u8, entry.len);
+        val status: channel.Handoff = channel.receive_with[QueuedRecord, QueuedRecord](?queued.queue, ?entry, take_record);
+        if (sel status.done) {
+            val result: WriteReport = publish(queued.downstream, (?entry.data)::*u8, entry.len);
             if (sel result.status.persisted) { atomic.fetch_add(?queued.persisted, 1); }
             or (sel result.status.partial)   { atomic.fetch_add(?queued.partial, 1); }
             or                               { atomic.fetch_add(?queued.failed, 1); }
