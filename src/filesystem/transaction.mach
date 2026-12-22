@@ -83,8 +83,10 @@ fwd identities.Identity;
 fwd identities.METADATA_ONLY;
 fwd identities.READ_AUTHORIZED;
 
+use path_set: std.collections.set;
 #[testing]
 use std.collections.slice.Slice;
+use std.collections.sort;
 use std.collections.vector;
 use std.collections.vector.Vector;
 use std_io_error: std.io.error;
@@ -2257,8 +2259,26 @@ pub fun entry_dir_native(rel: *Unit, mode: i32) Entry {
 # step rather than appearing a file at a time.
 # ---
 # entries: the items, in the order they were added
+# paths:   their native paths, borrowed from the items, to refuse a repeat
 pub rec Inventory {
     entries: Vector[Entry];
+    paths:   path_set.SetBy[*Unit];
+}
+
+# hash of a native path's units, FNV-1a
+fun path_hash(key: **Unit) u64 {
+    val units: *Unit = @key;
+    var h:     u64   = 0xcbf29ce484222325;
+    var i:     usize = 0;
+    for (units[i] != 0) {
+        h = (h ^ units[i]::u64) * 0x100000001b3;
+        i = i + 1;
+    }
+    ret h;
+}
+
+fun path_same(a: **Unit, b: **Unit) bool {
+    ret units_equal[Unit](@a, @b);
 }
 
 # an empty inventory
@@ -2268,20 +2288,24 @@ pub rec Inventory {
 pub fun inventory_init(alloc: *A.Allocator) Inventory {
     var inv: Inventory;
     inv.entries = vector.init[Entry](alloc);
+    inv.paths   = path_set.init_by[*Unit](alloc, path_hash, path_same);
     ret inv;
 }
 
 # release an inventory and the native paths it converted
 # ---
 # inv: the inventory
-# ret: ok, or the allocator's failure releasing the entries
+# ret: ok, or the allocator's first failure releasing the storage
 pub fun inventory_dnit(inv: *Inventory) err[A.Error] {
-    var i: usize = 0;
+    val err_paths: err[A.Error] = path_set.dnit_by[*Unit](?inv.paths);
+    var i:         usize        = 0;
     for (i < inv.entries.len) {
         os.native_path_dnit(?inv.entries.data[i].native);
         i = i + 1;
     }
-    ret vector.dnit[Entry](?inv.entries);
+    val err_entries: err[A.Error] = vector.dnit[Entry](?inv.entries);
+    if (sel err_paths.err) { ret err_paths; }
+    ret err_entries;
 }
 
 # add an item, refusing a path that is not canonical or that repeats one
@@ -2304,17 +2328,18 @@ pub fun inventory_push(inv: *Inventory, e: Entry) err[Error] {
     ret err_pushed;
 }
 
+# append an item whose native path is canonical and new
 fun inventory_admit(inv: *Inventory, e: Entry) err[Error] {
     if (!rel_is_canonical[Unit](e.native.units)) { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
-    var i: usize = 0;
-    for (i < inv.entries.len) {
-        if (units_equal[Unit](inv.entries.data[i].native.units, e.native.units)) {
-            ret err[Error].err{error(INVALID, OP_PREPARE)};
-        }
-        i = i + 1;
-    }
+    var units: *Unit = e.native.units;
+    if (path_set.contains_by[*Unit](?inv.paths, ?units)) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
     val res_entries_pushed: res[usize, A.Error] = vector.push[Entry](?inv.entries, e);
     if (sel res_entries_pushed.err) { ret err[Error].err{error(MEMORY, OP_PREPARE)}; }
+    val res_recorded: res[bool, A.Error] = path_set.insert_by[*Unit](?inv.paths, units);
+    if (sel res_recorded.err) {
+        vector.pop[Entry](?inv.entries);
+        ret err[Error].err{error(MEMORY, OP_PREPARE)};
+    }
     ret err[Error].ok{};
 }
 
@@ -2347,16 +2372,6 @@ fun join_units(alloc: *A.Allocator, a: *Unit, b: *Unit) res[*Unit, Error] {
     }
     out[at] = 0;
     ret res[*Unit, Error].ok{out};
-}
-
-# true when rel continues prefix, which holds prefix_len units, with a separator
-fun below_units(rel: *Unit, prefix: *Unit, prefix_len: usize) bool {
-    var i: usize = 0;
-    for (i < prefix_len) {
-        if (rel[i] != prefix[i]) { ret false; }
-        i = i + 1;
-    }
-    ret rel[prefix_len] == '/'::Unit;
 }
 
 fun unit_names_dnit(alloc: *A.Allocator, v: *Vector[*Unit]) {
@@ -2421,67 +2436,68 @@ fun write_subtree_file(t: *Transaction, dirfd: usize, name: *Unit, e: *Entry) er
     ret err[Error].ok{};
 }
 
-# explicit modes are selected before implicit parents are created
-fun build_subtree_directory(t: *Transaction, dirfd: usize, prefix: *Unit,
-    inv: *Inventory, depth: usize) err[Error] {
-    if (depth > MAX_REMOVE_DEPTH) { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
-    var seen: Vector[*Unit] = vector.init[*Unit](t.alloc);
-    fin { unit_names_dnit(t.alloc, ?seen); }
-    var prefix_len: usize = 0;
-    if (prefix != nil) { prefix_len = path.native_len(prefix); }
-    var start: usize = 0;
-    if (prefix_len != 0) { start = prefix_len + 1; }
-    var i: usize = 0;
-    for (i < inv.entries.len) {
-        val e: *Entry = ?inv.entries.data[i];
+# a unit's rank in tree order: the end of a path, then the separator, then the rest
+fun tree_rank(c: Unit) u32 {
+    if (c == 0)         { ret 0; }
+    if (c == '/'::Unit) { ret 1; }
+    ret c::u32 + 1;
+}
+
+# order entries so each comes just before everything below it, and a
+# directory's descendants stay together
+fun tree_order(a: **Entry, b: **Entry) i64 {
+    val left:  *Unit = (@a).native.units;
+    val right: *Unit = (@b).native.units;
+    var i:     usize = 0;
+    for (left[i] == right[i]) {
+        if (left[i] == 0) { ret 0; }
         i = i + 1;
-        val rel:    *Unit = e.native.units;
-        val length: usize = path.native_len(rel);
-        if (length <= start)                                          { cnt; }
-        if (prefix_len != 0 && !below_units(rel, prefix, prefix_len)) { cnt; }
-        if (depth >= MAX_REMOVE_DEPTH)                                { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
-        var end: usize = start;
-        for (end < length && rel[end] != '/'::Unit) { end = end + 1; }
+    }
+    if (tree_rank(left[i]) < tree_rank(right[i])) { ret -1; }
+    ret 1;
+}
+
+# whether rel holds, at `start`, the component that spans start to end in first
+fun same_component(rel: *Unit, first: *Unit, start: usize, end: usize) bool {
+    var i: usize = start;
+    for (i < end) {
+        if (rel[i] != first[i]) { ret false; }
+        i = i + 1;
+    }
+    ret rel[end] == 0 || rel[end] == '/'::Unit;
+}
+
+# build the directory holding entries order[low, high), whose paths share their
+# first `start` units. explicit modes are selected before implicit parents are
+# created
+fun build_subtree_directory(t: *Transaction, dirfd: usize, order: **Entry,
+    low: usize, high: usize, start: usize, depth: usize) err[Error] {
+    if (depth > MAX_REMOVE_DEPTH)                { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
+    if (low < high && depth >= MAX_REMOVE_DEPTH) { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
+    var next: usize = low;
+    for (next < high) {
+        val first: *Entry = order[next];
+        val rel:   *Unit  = first.native.units;
+        var end:   usize  = start;
+        for (rel[end] != 0 && rel[end] != '/'::Unit) { end = end + 1; }
+        var below: usize = next;
+        next = next + 1;
+        for (next < high && same_component(order[next].native.units, rel, start, end)) { next = next + 1; }
+
+        # the component's own entry sorts first, and the rest of its run is below it
+        var declared: *Entry = nil;
+        if (rel[end] == 0) {
+            declared = first;
+            below    = below + 1;
+        }
+
         val res_copied: res[*Unit, A.Error] = units_slice[Unit](t.alloc, rel, start, end - start);
         if (sel res_copied.err) { ret err[Error].err{error(MEMORY, OP_PREPARE)}; }
-        val name:  *Unit = res_copied.ok;
-        var known: bool  = false;
-        var j:     usize = 0;
-        for (j < seen.len) {
-            if (units_equal[Unit](seen.data[j], name)) {
-                known = true;
-                brk;
-            }
-            j = j + 1;
-        }
-        if (known) {
-            path.native_free(t.alloc, name);
-            cnt;
-        }
-        val res_recorded: res[usize, A.Error] = vector.push[*Unit](?seen, name);
-        if (sel res_recorded.err) {
-            path.native_free(t.alloc, name);
-            ret err[Error].err{error(MEMORY, OP_PREPARE)};
-        }
-        val res_joined: res[*Unit, Error] = join_units(t.alloc, prefix, name);
-        if (sel res_joined.err) { ret err[Error].err{res_joined.err}; }
-        val child_rel: *Unit = res_joined.ok;
-        fin { path.native_free(t.alloc, child_rel); }
-        val child_len:   usize  = path.native_len(child_rel);
-        var declared:    *Entry = nil;
-        var descendants: bool   = false;
-        j = 0;
-        for (j < inv.entries.len) {
-            val candidate: *Entry = ?inv.entries.data[j];
-            j = j + 1;
-            if (units_equal[Unit](candidate.native.units, child_rel)) {
-                if (declared != nil) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
-                declared = candidate;
-            }
-            or (below_units(candidate.native.units, child_rel, child_len)) { descendants = true; }
-        }
+        val name: *Unit = res_copied.ok;
+        fin { path.native_free(t.alloc, name); }
+
         if (declared != nil && declared.kind == ENTRY_FILE) {
-            if (descendants) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
+            if (below < next) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
             val err_written: err[Error] = write_subtree_file(t, dirfd, name, declared);
             if (sel err_written.err) { ret err_written; }
             cnt;
@@ -2494,12 +2510,12 @@ fun build_subtree_directory(t: *Transaction, dirfd: usize, prefix: *Unit,
         var private:    PrivateDirectory;
         val res_opened: res[usize, Error] = open_private_directory(dirfd, name, ?private);
         if (sel res_opened.err) { ret err[Error].err{res_opened.err}; }
-        val child:                       usize      = res_opened.ok;
-        var err_build_subtree_directory: err[Error] = build_subtree_directory(t, child, child_rel, inv, depth + 1);
-        if (!sel err_build_subtree_directory.err) { err_build_subtree_directory = finish_private_directory(t, child, ?private); }
+        val child:     usize      = res_opened.ok;
+        var err_child: err[Error] = build_subtree_directory(t, child, order, below, next, end + 1, depth + 1);
+        if (!sel err_child.err) { err_child = finish_private_directory(t, child, ?private); }
         val closed: i64 = os.close(child);
-        if (sel err_build_subtree_directory.err) { ret err_build_subtree_directory; }
-        if (closed < 0)                          { ret err[Error].err{io_error(OP_PREPARE, closed)}; }
+        if (sel err_child.err) { ret err_child; }
+        if (closed < 0)        { ret err[Error].err{io_error(OP_PREPARE, closed)}; }
     }
     ret err[Error].ok{};
 }
@@ -2514,7 +2530,22 @@ fun build_subtree(t: *Transaction, inv: *Inventory) err[Error] {
         if (e.kind == ENTRY_FILE && e.data == nil && e.len != 0) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
         i = i + 1;
     }
-    ret build_subtree_directory(t, t.staging_fd, nil, inv, 0);
+    val count: usize = inv.entries.len;
+    if (count == 0) { ret err[Error].ok{}; }
+
+    # the walk reads a sorted view, so the inventory keeps its own order
+    val res_order: res[**Entry, A.Error] = A.allocate[*Entry](t.alloc, count);
+    if (sel res_order.err) { ret err[Error].err{error(MEMORY, OP_PREPARE)}; }
+    val order: **Entry = res_order.ok;
+    fin { A.deallocate[*Entry](t.alloc, order, count); }
+    i = 0;
+    for (i < count) {
+        order[i] = ?inv.entries.data[i];
+        i        = i + 1;
+    }
+    sort.sort_by[*Entry](order, count, tree_order);
+
+    ret build_subtree_directory(t, t.staging_fd, order, 0, count, 0, 0);
 }
 
 # prepare a subtree publication
@@ -5689,6 +5720,44 @@ test root_remove_tree__removes_only_the_named_descendant {
     if (bad == 0 && absent(read_back(?alloc, root, "tree/a"))) { bad = 11; }
 
     ret bad;
+}
+
+# a directory's entries are published together whatever order they were pushed
+# in, past names that sort between it and its children
+test prepare_subtree__an_unordered_inventory_is_one_tree {
+    var alloc:    A.Allocator;
+    val err_page: err[A.Error] = page.make(?alloc);
+    if (sel err_page.err) { ret 1; }
+    val res_base: res[str, fs.FsError] = scratch_root(?alloc);
+    if (sel res_base.err) { ret 2; }
+    val base: str = res_base.ok;
+    fin {
+        fs.remove_all(?alloc, base);
+        str_free(?alloc, base);
+    }
+    var opened_root: Root;
+    val err_opened:  err[Error] = root_open(?opened_root, base, "");
+    if (sel err_opened.err) { ret 3; }
+    fin { root_dnit(?opened_root); }
+    var session: Session;
+    if (failed(session_init(?session, ?alloc, ?opened_root))) { ret 4; }
+    fin { session_dnit(?session); }
+
+    var inv: Inventory = inventory_init(?alloc);
+    fin { inventory_dnit(?inv); }
+    if (failed(inventory_push(?inv, entry_file("a/b", "1", 1, 0o644))))   { ret 5; }
+    if (failed(inventory_push(?inv, entry_file("a-x", "2", 1, 0o644))))   { ret 6; }
+    if (failed(inventory_push(?inv, entry_dir("a", 0o755))))              { ret 7; }
+    if (failed(inventory_push(?inv, entry_file("a/c/d", "3", 1, 0o644)))) { ret 8; }
+    var prepared_storage: Transaction;
+    val err_prepared:     err[Error] = prepare_subtree(?prepared_storage, ?alloc, reserve(?session, "tree"), ?inv, 0o755, PrepareOptions{precondition: PRE_ABSENT, durability: durability_none()});
+    if (sel err_prepared.err) { ret 9; }
+    val res_committed: res[Outcome, Error] = commit(?prepared_storage);
+    if (sel res_committed.err)                         { ret 10; }
+    if (absent(read_back(?alloc, base, "tree/a/b")))   { ret 11; }
+    if (absent(read_back(?alloc, base, "tree/a-x")))   { ret 12; }
+    if (absent(read_back(?alloc, base, "tree/a/c/d"))) { ret 13; }
+    ret 0;
 }
 
 test prepare_subtree__a_renamed_root_keeps_every_staged_descendant {
