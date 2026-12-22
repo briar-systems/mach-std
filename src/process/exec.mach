@@ -16,6 +16,7 @@ use std.types.size.usize;
 use std.types.string.OwnedString;
 use std.types.string.StrError;
 use std.types.string.owned_dnit;
+use std.types.string.owned_dup;
 use std.types.string.str;
 use std.types.string.str_contains_char;
 use std.types.string.str_copy;
@@ -1175,9 +1176,12 @@ pub fun exit(code: i64) {
     os.exit(code::u32);
 }
 
-# the most candidate spellings one PATH directory is probed for. posix uses
-# one; windows uses one per PATHEXT entry, and the cmd default has four.
-val CAND_MAX: usize = 16;
+# the most spellings one PATH directory is probed for. posix uses one, and windows
+# one per PATHEXT entry, of which the cmd default has four.
+val SPELLINGS_MAX: usize = 16;
+
+# the PATHEXT cmd.exe assumes when it is unset
+val DEFAULT_EXTENSIONS: str = ".COM;.EXE;.BAT;.CMD";
 
 # a refused string copy; a slice this module computes is always inside its
 # string, so a bounds refusal is invalid use rather than a reachable outcome
@@ -1213,16 +1217,90 @@ pub fun resolve(a: *A.Allocator, name: str) res[str, Error] {
     ret res_out;
 }
 
-# the candidate spellings are owned only when PATHEXT built them; the
-# single-spelling case aliases `name`, which belongs to the caller
-fun candidates_dnit(a: *A.Allocator, cand: *str, ncand: usize, exts: str, exts_extent: usize) {
-    if (str_is_empty(exts)) { ret; }
-    var k: usize = 0;
-    for (k < ncand) {
-        A.deallocate[u8](a, cand[k], str_len(cand[k]) + 1);
-        k = k + 1;
+# the spellings a program name is looked for under, in each directory of a search list
+# ---
+# names:      the spellings in the order they are tried, the first count of them
+# count:      how many there are
+# extensions: the PATHEXT text the spellings were built from. they are owned while it is,
+#             and the one spelling borrows the caller's name when it owns nothing
+rec Spellings {
+    names:      [SPELLINGS_MAX]str;
+    count:      usize;
+    extensions: OwnedString;
+}
+
+# the spellings of a bare name on this host
+#
+# windows spells an executable with an extension: `git` is not a file, `git.exe` is, so a
+# name without one is tried with each PATHEXT suffix in order. a name that carries an
+# extension is tried as written, and posix always has exactly one spelling
+# ---
+# a:    allocator for the spellings
+# name: the bare name, borrowed for as long as the spellings are
+# out:  filled on success, released with spellings_dnit
+# ret:  the PATHEXT read's failure or a refused copy, with nothing left to release
+fun spellings_make(a: *A.Allocator, name: str, out: *Spellings) err[Error] {
+    out.names[0]   = name;
+    out.count      = 1;
+    out.extensions = OwnedString{};
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (str_contains_char(name, '.')) { ret err[Error].ok{}; }
+
+        val res_read: res[opt[OwnedString], env.EnvError] = env.value(a, "PATHEXT");
+        if (sel res_read.err) { ret err[Error].err{Error.env{res_read.err}}; }
+        if (sel res_read.ok.some) {
+            var extensions: OwnedString = res_read.ok.some;
+            if (extensions.len != 0) { ret spellings_extend(a, name, extensions, out); }
+            owned_dnit(?extensions);
+        }
+
+        val res_default: res[OwnedString, A.Error] = owned_dup(a, DEFAULT_EXTENSIONS);
+        if (sel res_default.err) { ret err[Error].err{Error.alloc{res_default.err}}; }
+        ret spellings_extend(a, name, res_default.ok, out);
     }
-    A.deallocate[u8](a, exts, exts_extent);
+    ret err[Error].ok{};
+}
+
+# spell name with each entry of a `;` separated extension list, passing over empty entries
+# ---
+# a:          allocator for the spellings
+# name:       the bare name
+# extensions: the list, taken over whatever the outcome and split in place
+# out:        filled on success, released with spellings_dnit
+# ret:        a refused copy, with nothing left to release
+fun spellings_extend(a: *A.Allocator, name: str, extensions: OwnedString, out: *Spellings) err[Error] {
+    out.count      = 0;
+    out.extensions = extensions;
+
+    var at: usize = 0;
+    for (at < extensions.len && out.count < SPELLINGS_MAX) {
+        val start: usize = at;
+        for (at < extensions.len && extensions.data[at] != ';') { at = at + 1; }
+        val length: usize = at - start;
+        extensions.data[at] = 0;
+        at                  = at + 1;
+        if (length == 0) { cnt; }
+
+        val res_spelled: res[str, StrError] = str_join(a, name, (?extensions.data[start])::str);
+        if (sel res_spelled.err) {
+            spellings_dnit(a, out);
+            ret err[Error].err{copy_refused(res_spelled.err)};
+        }
+        out.names[out.count] = res_spelled.ok;
+        out.count            = out.count + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# release what spellings_make allocated
+fun spellings_dnit(a: *A.Allocator, spellings: *Spellings) {
+    if (spellings.extensions.data == nil) { ret; }
+    var i: usize = 0;
+    for (i < spellings.count) {
+        A.deallocate[u8](a, spellings.names[i], str_len(spellings.names[i]) + 1);
+        i = i + 1;
+    }
+    owned_dnit(?spellings.extensions);
 }
 
 # resolve a program name against a caller-supplied search list
@@ -1261,62 +1339,16 @@ pub fun resolve_in(a: *A.Allocator, name: str, search: str) res[str, Error] {
         list_sep = ';';
     }
 
-    # windows spells an executable with an extension: `git` is not a file,
-    # `git.exe` is. joining the bare name alone would resolve nothing there, so
-    # a bare name is tried against each PATHEXT suffix, in order, within a
-    # directory before moving to the next. a name that already carries an
-    # extension is tried as written, and posix always has exactly one spelling.
-    var cand:  [CAND_MAX]str;
-    var ncand: usize = 1;
-    cand[0] = name;
-
-    var exts:        str   = 0::usize::str;
-    var exts_extent: usize = 0;
-    $if ($mach.build.sys == $mach.sys.windows) {
-        if (!str_contains_char(name, '.')) {
-            val res_exts: res[opt[OwnedString], env.EnvError] = env.value(a, "PATHEXT");
-            if (sel res_exts.err) { ret res[str, Error].err{Error.env{res_exts.err}}; }
-            if (sel res_exts.ok.some) {
-                exts        = res_exts.ok.some.data;
-                exts_extent = res_exts.ok.some.extent;
-            }
-
-            # the set cmd.exe assumes when PATHEXT is unset
-            if (str_is_empty(exts)) {
-                if (exts != 0::usize::str) { A.deallocate[u8](a, exts, exts_extent); }
-                val res_str_copy: res[str, StrError] = str_copy(a, ".COM;.EXE;.BAT;.CMD");
-                if (sel res_str_copy.err) { ret res[str, Error].err{copy_refused(res_str_copy.err)}; }
-                exts        = res_str_copy.ok;
-                exts_extent = str_len(exts) + 1;
-            }
-
-            val elen: usize = str_len(exts);
-            ncand = 0;
-            var e: usize = 0;
-            for (e < elen && ncand < CAND_MAX) {
-                val estart: usize = e;
-                for (e < elen && exts[e] != ';') { e = e + 1; }
-                val eseg: usize = e - estart;
-                exts[e] = 0;
-                e       = e + 1;
-                if (eseg == 0) { cnt; }
-
-                val res_str_join: res[str, StrError] = str_join(a, name, (?exts[estart])::str);
-                if (sel res_str_join.err) {
-                    candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-                    ret res[str, Error].err{copy_refused(res_str_join.err)};
-                }
-                cand[ncand] = res_str_join.ok;
-                ncand       = ncand + 1;
-            }
-        }
-    }
+    # a directory is probed under every spelling before the next one is
+    var spellings:   Spellings;
+    val err_spelled: err[Error] = spellings_make(a, name, ?spellings);
+    if (sel err_spelled.err) { ret res[str, Error].err{err_spelled.err}; }
+    fin { spellings_dnit(a, ?spellings); }
 
     val slen:              usize = str_len(search);
-    var found:             str   = 0::usize::str;
     var opt_refused_query: opt[io_error.Error];
     var i:                 usize = 0;
-    for (i < slen && str_is_empty(found)) {
+    for (i < slen) {
         val start: usize = i;
         for (i < slen && search[i] != list_sep) { i = i + 1; }
         val seg_len: usize = i - start;
@@ -1329,40 +1361,25 @@ pub fun resolve_in(a: *A.Allocator, name: str, search: str) res[str, Error] {
         # `search` belongs to the caller and may be a literal in read-only
         # memory, so the entry is copied out rather than terminated in place
         val res_dir: res[str, StrError] = str_copy_slice(a, search, start, seg_len);
-        if (sel res_dir.err) {
-            candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-            ret res[str, Error].err{copy_refused(res_dir.err)};
-        }
+        if (sel res_dir.err) { ret res[str, Error].err{copy_refused(res_dir.err)}; }
         val dir: str = res_dir.ok;
+        fin { A.deallocate[u8](a, dir, seg_len + 1); }
 
-        var c: usize = 0;
-        for (c < ncand) {
-            val res_cand: res[path.Path, A.Error] = path.join(a, dir, cand[c]);
-            if (sel res_cand.err) {
-                A.deallocate[u8](a, dir, seg_len + 1);
-                candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-                ret res[str, Error].err{Error.alloc{res_cand.err}};
-            }
-            val full:        str                       = res_cand.ok;
-            val res_present: res[bool, io_error.Error] = filesystem.is_file(full);
-            if (sel res_present.ok && res_present.ok) {
-                found = full;
-                brk;
-            }
-            if (sel res_present.err) { opt_refused_query = opt[io_error.Error].some{res_present.err}; }
-            A.deallocate[u8](a, full, str_len(full) + 1);
-            c = c + 1;
+        var s: usize = 0;
+        for (s < spellings.count) {
+            val res_joined: res[path.Path, A.Error] = path.join(a, dir, spellings.names[s]);
+            if (sel res_joined.err) { ret res[str, Error].err{Error.alloc{res_joined.err}}; }
+            val candidate:   str                       = res_joined.ok;
+            val res_present: res[bool, io_error.Error] = filesystem.is_file(candidate);
+            if (sel res_present.ok && res_present.ok) { ret res[str, Error].ok{candidate}; }
+            if (sel res_present.err)                  { opt_refused_query = opt[io_error.Error].some{res_present.err}; }
+            A.deallocate[u8](a, candidate, str_len(candidate) + 1);
+            s = s + 1;
         }
-        A.deallocate[u8](a, dir, seg_len + 1);
     }
 
-    candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-
-    if (str_is_empty(found)) {
-        if (sel opt_refused_query.some) { ret res[str, Error].err{Error.query{opt_refused_query.some}}; }
-        ret res[str, Error].err{Error.not_found{}};
-    }
-    ret res[str, Error].ok{found};
+    if (sel opt_refused_query.some) { ret res[str, Error].err{Error.query{opt_refused_query.some}}; }
+    ret res[str, Error].err{Error.not_found{}};
 }
 
 # an owned copy of a pathed name
@@ -2151,6 +2168,36 @@ test resolve_in__refused_copies_leak_nothing {
     val res_searched: res[str, Error] = resolve_in(?tracking.a, "std_exec_no_such_program", os.scratch_dir(?scratch));
     if (!not_found(res_searched)) { ret 8; }
     if (tracking.live != 0)       { ret 9; }
+    ret 0;
+}
+
+# a PATHEXT list owns what was built from it whatever it holds: a list that starts with its
+# separator is split at its first byte, and is released like any other
+test spellings_extend__owns_a_list_with_empty_entries {
+    var tracking:    process_testing.Testing;
+    val err_tracked: err[A.Error] = process_testing.init(?tracking);
+    if (sel err_tracked.err) { ret 1; }
+    fin { process_testing.dnit(?tracking); }
+
+    val res_list: res[OwnedString, A.Error] = owned_dup(?tracking.a, ";.EXE;;.BAT;");
+    if (sel res_list.err) { ret 2; }
+    var spellings:   Spellings;
+    val err_spelled: err[Error] = spellings_extend(?tracking.a, "git", res_list.ok, ?spellings);
+    if (sel err_spelled.err)                        { ret 3; }
+    if (spellings.count != 2)                       { ret 4; }
+    if (!str_equals(spellings.names[0], "git.EXE")) { ret 5; }
+    if (!str_equals(spellings.names[1], "git.BAT")) { ret 6; }
+    spellings_dnit(?tracking.a, ?spellings);
+    if (tracking.live != 0) { ret 7; }
+
+    # the second spelling's copy is refused, and the first and the list go with it
+    val res_again: res[OwnedString, A.Error] = owned_dup(?tracking.a, ";.EXE;.BAT");
+    if (sel res_again.err) { ret 8; }
+    process_testing.fail_at_ordinal(?tracking, process_testing.attempt_count(?tracking) + 2);
+    val err_refused: err[Error] = spellings_extend(?tracking.a, "git", res_again.ok, ?spellings);
+    if (!sel err_refused.err)       { ret 9; }
+    if (!sel err_refused.err.alloc) { ret 10; }
+    if (tracking.live != 0)         { ret 11; }
     ret 0;
 }
 
