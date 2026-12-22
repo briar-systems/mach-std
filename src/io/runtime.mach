@@ -196,16 +196,19 @@ rec Source {
 }
 
 rec Slot {
-    state:                  u8;
-    generation:             u32;
-    index:                  u32;
-    runtime:                *Runtime;
-    next:                   usize;
-    completion:             Completion;
-    operation_timer_index:  usize;
-    deadline_record:        usize;
-    cancellation_active:    bool;
-    cancellation_pending:   bool;
+    state:                 u8;
+    generation:            u32;
+    index:                 u32;
+    runtime:               *Runtime;
+    next:                  usize;
+    completion:            Completion;
+    operation_timer_index: usize;
+    deadline_record:       usize;
+    cancellation_active:   bool;
+    cancellation_pending:  bool;
+    # a thread is inside the source's canceller with the lock dropped, and only
+    # it may publish the slot
+    canceller_running:      bool;
     lifecycle_cancellation: bool;
     cancellation:           cancel.Registration;
     terminal_error:         io_error.Error;
@@ -421,6 +424,7 @@ fun init_slot(runtime: *Runtime, index: usize) {
     slot.deadline_record        = NO_RECORD;
     slot.cancellation_active    = false;
     slot.cancellation_pending   = false;
+    slot.canceller_running      = false;
     slot.lifecycle_cancellation = false;
     slot.terminal_error         = io_error.make(io_error.OTHER, io_error.OP_UNKNOWN);
     settle_clear(slot);
@@ -1268,6 +1272,39 @@ fun remove_slot_timers(runtime: *Runtime, token: Token) {
     if (slot != nil) { deadline_release(runtime, slot); }
 }
 
+# claim an active slot for cancellation and tell its source, dropping the lock
+# for that call. the caller holds the lock on entry and on return, has made sure
+# the scope registration cannot fire for another thread, and publishes the slot
+# once cancellation_pending is false: nothing else publishes it meanwhile, so no
+# drain can free it under the call
+# ---
+# runtime:  the locked runtime
+# token:    the slot's token
+# slot:     an active slot
+# failure:  the error the cancellation reports
+# by_close: whether a lifecycle close claims it, which an escalation may revise
+# ret:      false when the source refused to give the operation up
+fun cancel_claimed_locked(runtime: *Runtime, token: Token, slot: *Slot, failure: io_error.Error, by_close: bool) bool {
+    remove_slot_timers(runtime, token);
+    slot.state                  = SLOT_CANCELLING;
+    slot.lifecycle_cancellation = by_close;
+    slot.terminal_error         = failure;
+    slot.cancellation_pending   = slot.source_index != NO_SOURCE;
+    if (slot.source_index == NO_SOURCE) { ret true; }
+
+    val source: *Source = source_at(runtime, slot.source_index::usize);
+    slot.canceller_running = true;
+    mutex.unlock(?runtime.lock);
+    val code: i64 = source.fn_cancel(source.context, token, failure);
+    mutex.lock(?runtime.lock);
+    slot.canceller_running = false;
+
+    if (code < 0)                     { ret false; }
+    if (code != CANCELLATION_PENDING) { slot.cancellation_pending = false; }
+    ret true;
+}
+
+# the scope registration's callback, its completion hook publishes the slot
 fun scope_cancel_callback(context: ptr, reason: cancel.Reason) {
     val slot:    *Slot    = context::*Slot;
     val runtime: *Runtime = slot.runtime;
@@ -1276,31 +1313,9 @@ fun scope_cancel_callback(context: ptr, reason: cancel.Reason) {
         panic.panic("std.io.runtime: cancellation lost operation ownership\n");
     }
     val token: Token = Token{index: slot.index, generation: slot.generation};
-    remove_slot_timers(runtime, token);
-    slot.state                  = SLOT_CANCELLING;
-    slot.lifecycle_cancellation = false;
-    slot.terminal_error         = cancellation_error(reason);
-    val source_index:   u32            = slot.source_index;
-    val terminal_error: io_error.Error = slot.terminal_error;
-    slot.cancellation_pending = source_index != NO_SOURCE;
-    var source: *Source = nil;
-    if (source_index != NO_SOURCE) { source = source_at(runtime, source_index::usize); }
-    mutex.unlock(?runtime.lock);
-    var code: i64 = 0;
-    if (source != nil) {
-        code = source.fn_cancel(source.context, token, terminal_error);
-    }
-    mutex.lock(?runtime.lock);
-    if (code < 0) {
+    if (!cancel_claimed_locked(runtime, token, slot, cancellation_error(reason), false)) {
         mutex.unlock(?runtime.lock);
         panic.panic("std.io.runtime: source cancellation lost operation ownership\n");
-    }
-    if (slot.state == SLOT_CANCELLING && code != CANCELLATION_PENDING) {
-        slot.cancellation_pending = false;
-    }
-    or (slot.state != SLOT_CANCELLING && slot.state != SLOT_QUEUED) {
-        mutex.unlock(?runtime.lock);
-        panic.panic("std.io.runtime: asynchronous cancellation lost operation ownership\n");
     }
     mutex.unlock(?runtime.lock);
 }
@@ -1578,8 +1593,8 @@ pub fun complete_cancellation_transfer(runtime: *Runtime, token: Token, bytes: u
     }
     slot.cancellation_pending = false;
     settle_merge(slot, bytes, items, end_of_stream);
-    # the scope's completion hook has yet to run and publishes the transfer
-    if (slot.cancellation_active) {
+    # a running canceller or the scope's completion hook publishes the transfer
+    if (slot.canceller_running || slot.cancellation_active) {
         mutex.unlock(?runtime.lock);
         ret err[io_error.Error].ok{};
     }
@@ -2155,33 +2170,11 @@ pub fun begin_close(runtime: *Runtime, mode: lifecycle.Mode, cause: lifecycle.Ca
                 val token: Token = Token{index: i::u32, generation: slot.generation};
                 if (!slot.cancellation_active || transitioned(cancel.unregister(?slot.cancellation))) {
                     slot.cancellation_active = false;
-                    remove_slot_timers(runtime, token);
-                    slot.state                  = SLOT_CANCELLING;
-                    slot.lifecycle_cancellation = true;
-                    slot.terminal_error         = closed_error;
-                    val source_index:   u32            = slot.source_index;
-                    val terminal_error: io_error.Error = slot.terminal_error;
-                    slot.cancellation_pending = source_index != NO_SOURCE;
-                    var source: *Source = nil;
-                    if (source_index != NO_SOURCE) { source = source_at(runtime, source_index::usize); }
-                    mutex.unlock(?runtime.lock);
-                    var cancel_code: i64 = 0;
-                    if (source != nil) {
-                        cancel_code = source.fn_cancel(source.context, token, terminal_error);
-                    }
-                    mutex.lock(?runtime.lock);
-                    if (cancel_code < 0) {
+                    if (!cancel_claimed_locked(runtime, token, slot, closed_error, true)) {
                         mutex.unlock(?runtime.lock);
                         panic.panic("std.io.runtime: close lost source operation ownership\n");
                     }
-                    if (slot.state == SLOT_CANCELLING && cancel_code != CANCELLATION_PENDING) {
-                        slot.cancellation_pending = false;
-                        enqueue_cancellation(runtime, token, slot, closed_error);
-                    }
-                    or (slot.state != SLOT_CANCELLING && slot.state != SLOT_QUEUED) {
-                        mutex.unlock(?runtime.lock);
-                        panic.panic("std.io.runtime: asynchronous close lost operation ownership\n");
-                    }
+                    if (!slot.cancellation_pending) { enqueue_cancellation(runtime, token, slot, slot.terminal_error); }
                 }
             }
             i = table.pool_touched_from(?runtime.slot_pool, ?runtime.slots, i + 1);
@@ -4148,6 +4141,11 @@ val RACE_FAIL:     u8 = 4;
 # a source whose cancel hook resolves the operation the way a poll thread does
 # when its native request finishes while the cancellation is underway (#793)
 #[testing]
+rec DrainingSource {
+    runtime: *Runtime;
+    drained: usize;
+}
+
 rec RacingSource {
     runtime:  *Runtime;
     mode:     u8;
@@ -4225,6 +4223,47 @@ fun racing_source(mode: u8, bytes: usize, items: usize, eof: bool, data: *u8) Ra
 # every way a source can resolve an operation while its cancellation is
 # underway: what finished rides on the cancellation, an accepted socket is
 # handed over (#927), and a connect's socket or a failure is refused
+# a canceller whose backend publishes and drains the cancellation before the
+# call returns, context counts what that drain took
+#[testing]
+fun draining_cancel(context: ptr, token: Token, reason: io_error.Error) i64 {
+    val source: *DrainingSource = context::*DrainingSource;
+    var output: Completion;
+    if (!ok_err(complete_cancellation(source.runtime, token))) { source.drained = 100; }
+    source.drained = source.drained + polled_count(poll(source.runtime, ?output, 1));
+    ret CANCELLATION_PENDING;
+}
+
+test runtime__a_cancellation_stays_unpublished_while_its_canceller_runs {
+    var pa: allocator.Allocator;
+    page.make(?pa);
+    var runtime: Runtime;
+    if (!ok_err(init(?runtime, ?pa, 1))) { ret 1; }
+    var source:         DrainingSource                   = DrainingSource{runtime: ?runtime, drained: 0};
+    val res_registered: res[SourceToken, io_error.Error] = register_source(?runtime, (?source)::ptr, source_dispatch, draining_cancel, racing_release);
+    if (sel res_registered.err) { ret 2; }
+
+    var scope: cancel.Scope;
+    if (!succeeded(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 3; }
+    var output: Completion;
+
+    # once through the scope's callback, once through a close
+    if (!ok_token(submit_scoped_owned(?runtime, res_registered.ok, ?scope, scripted_operation(READ, 1)))) { ret 4; }
+    if (!transitioned(cancel.cancel(?scope)))                                                             { ret 5; }
+    if (source.drained != 0 || polled_count(poll(?runtime, ?output, 1)) != 1)                             { ret 6; }
+
+    if (!ok_token(submit_owned(?runtime, res_registered.ok, scripted_operation(READ, 2)))) { ret 7; }
+    if (!ok_bool(close(?runtime)))                                                         { ret 8; }
+    if (source.drained != 0 || polled_count(poll(?runtime, ?output, 1)) != 1)              { ret 9; }
+
+    if (!succeeded(cancel.dnit(?scope))
+        || !ok_err(unregister_source(?runtime, res_registered.ok))
+        || !ok_err(dnit(?runtime))) {
+        ret 10;
+    }
+    ret 0;
+}
+
 test runtime__a_resolution_racing_a_cancellation {
     var output: Completion;
 
