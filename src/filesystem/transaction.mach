@@ -1767,11 +1767,17 @@ fun list_entries(alloc: *A.Allocator, dirfd: usize, out: *Vector[*Unit]) err[Err
     ret err_listed;
 }
 
-# removal borrows names in place, but native cursor acquisition can fail
-# private residue stays owned and reported when cleanup cannot complete
-fun remove_recursive(dirfd: usize, name: *Unit) err[Error] {
-    var ignored: usize = 0;
-    ret remove_counted(dirfd, name, ?ignored);
+# remove a backup this transaction module owns. a replaced tree may hold
+# directories that deny their owner writing, which are widened on the way down
+# ---
+# backupfd: the backup container
+# leaf:     the backup
+# ret:      none on success, or the failure
+fun remove_backup(backupfd: usize, leaf: *Unit) err[Error] {
+    var ignored: usize              = 0;
+    val removed: err[removal.Error] = removal.private_tree_native(backupfd, leaf, ?ignored, MAX_REMOVE_DEPTH);
+    if (sel removed.err) { ret err[Error].err{removal_error(OP_REMOVE, removed.err)}; }
+    ret err[Error].ok{};
 }
 
 # how deep a removal will descend before refusing
@@ -2724,7 +2730,7 @@ fun resolve_backup(dirfd: usize, leaf: *Unit, backupfd: usize) res[bool, Error] 
         if ((fsnative.stat_mode(?destination) & os.S_IFMT) != os.S_IFDIR) {
             ret res[bool, Error].err{error(CONFLICT, OP_RECOVER)};
         }
-        val err_removed: err[Error] = remove_recursive(backupfd, leaf);
+        val err_removed: err[Error] = remove_backup(backupfd, leaf);
         if (sel err_removed.err) { ret res[bool, Error].err{err_removed.err}; }
     }
     ret res[bool, Error].ok{true};
@@ -2813,6 +2819,31 @@ fun owns_spelled[T](c: *OwnsSpelled[T], rel: *Unit, is_dir: bool) res[bool, Erro
     }
 }
 
+# a directory moves to another parent only while its owner may write it, so one
+# that denies that is widened before it is vacated. an interrupted replacement
+# is recovered with the widened mode
+# ---
+# dirfd: the directory holding name
+# name:  the directory about to move
+# ret:   the mode to restore if it does not move, none when nothing changed
+fun widen_moved_directory(dirfd: usize, name: *Unit) res[opt[i32], Error] {
+    if (!capability.HAS_FILE_MODES) { ret res[opt[i32], Error].ok{opt[i32].none{}}; }
+    var st:     os.stat_t;
+    val probed: i64 = os.stat_path_native(dirfd, name, ?st, os.AT_SYMLINK_NOFOLLOW);
+    if (probed < 0) { ret res[opt[i32], Error].err{io_error(OP_COMMIT, probed)}; }
+    val mode: i32 = (fsnative.stat_mode(?st) & 0o7777)::i32;
+    if ((mode & 0o200) != 0) { ret res[opt[i32], Error].ok{opt[i32].none{}}; }
+    val widened: i64 = os.set_mode_at_native(dirfd, name, mode | 0o200);
+    if (widened < 0) { ret res[opt[i32], Error].err{io_error(OP_COMMIT, widened)}; }
+    ret res[opt[i32], Error].ok{opt[i32].some{mode}};
+}
+
+# put back the mode widen_moved_directory replaced, returning the native code
+fun restore_mode(dirfd: usize, name: *Unit, mode: opt[i32]) i64 {
+    if (sel mode.none) { ret 0; }
+    ret os.set_mode_at_native(dirfd, name, mode.some);
+}
+
 # the owned replacement both callback forms run. callable is false when the
 # caller's callback or its context is nil
 fun replace_owned[C](t: *Transaction, callable: bool, ctx: *C,
@@ -2852,15 +2883,21 @@ fun replace_owned[C](t: *Transaction, callable: bool, ctx: *C,
         if (sel res_created.err) { ret commit_failed(t, true, res_created.err); }
         backupfd = res_created.ok;
     }
+    val res_mode: res[opt[i32], Error] = widen_moved_directory(t.dirfd, t.leaf);
+    if (sel res_mode.err) { ret owned_replace_failed(t, backupfd, true, res_mode.err); }
     val vacated: i64 = os.rename_native(t.dirfd, t.leaf, backupfd, t.leaf);
-    if (vacated < 0) { ret owned_replace_failed(t, backupfd, true, io_error(OP_COMMIT, vacated)); }
+    if (vacated < 0) {
+        val failure: Error = io_error(OP_COMMIT, vacated);
+        ret owned_replace_failed(t, backupfd, true, with_cleanup_error(failure, restore_mode(t.dirfd, t.leaf, res_mode.ok)));
+    }
     val placed: i64 = os.rename_native(t.dirfd, t.staging.units, t.dirfd, t.leaf);
     if (placed < 0) {
         val restored: i64 = os.rename_native(backupfd, t.leaf, t.dirfd, t.leaf);
         if (restored < 0) { ret owned_replace_failed(t, backupfd, true, io_error(OP_COMMIT, restored)); }
-        ret owned_replace_failed(t, backupfd, true, io_error(OP_COMMIT, placed));
+        val failure: Error = io_error(OP_COMMIT, placed);
+        ret owned_replace_failed(t, backupfd, true, with_cleanup_error(failure, restore_mode(t.dirfd, t.leaf, res_mode.ok)));
     }
-    val err_removed: err[Error] = remove_recursive(backupfd, t.leaf);
+    val err_removed: err[Error] = remove_backup(backupfd, t.leaf);
     if (sel err_removed.err) { ret owned_replace_failed(t, backupfd, false, err_removed.err); }
     val closed: i64 = os.close(backupfd);
     if (closed < 0) { ret commit_failed(t, false, io_error(OP_COMMIT, closed)); }
@@ -4778,6 +4815,68 @@ test commit_replacing_owned__replaces_recognized_content_and_stale_entries_disap
     str_free(?alloc, d);
     str_free(?alloc, manifest_path);
     str_free(?alloc, stale_path);
+    ret bad;
+}
+
+test commit_replacing_owned__replaces_a_tree_that_denies_its_owner_writing {
+    if (!capability.HAS_FILE_MODES) { ret 77; }
+    var alloc:    A.Allocator;
+    val err_page: err[A.Error] = page.make(?alloc);
+    if (sel err_page.err) { ret 1; }
+    val res_root: res[str, fs.FsError] = scratch_root(?alloc);
+    if (sel res_root.err) { ret 1; }
+    val root: str = res_root.ok;
+    fin {
+        fs.remove_all(?alloc, root);
+        str_free(?alloc, root);
+    }
+
+    var bad: i32 = 0;
+    val d:   str = abs_of(?alloc, root, "site");
+    val ro:  str = abs_of(?alloc, root, "site/ro");
+    val f:   str = abs_of(?alloc, root, "site/ro/page");
+    fs.create_dir(d, 0o755);
+    fs.create_dir(ro, 0o755);
+    fs.write_bytes(f, "old", 3, 0o644);
+    # both the root and a directory below it are read-only
+    if (os.set_mode_at(os.working_dir(), ro, 0o555) < 0 || os.set_mode_at(os.working_dir(), d, 0o555) < 0) { ret 2; }
+
+    var names: [2]str;
+    names[0] = "ro";
+    names[1] = "ro/page";
+    var owns: OwnsNames;
+    owns.names = ?names[0];
+    owns.count = 2;
+
+    var opened_root: Root;
+    val err_opened:  err[Error] = root_open(?opened_root, root, "");
+    if (sel err_opened.err) { bad = 3; }
+    or {
+        val g: *Root = ?opened_root;
+        fin { root_dnit(g); }
+        var g_session: Session;
+        if (failed(session_init(?g_session, ?alloc, g))) { ret 90; }
+        fin { session_dnit(?g_session); }
+        var inv:          Inventory  = sample_inventory(?alloc);
+        var t_storage:    Transaction;
+        val err_prepared: err[Error] = prepare_subtree(?t_storage, ?alloc, reserve(?g_session, "site"), ?inv, 0o755, PrepareOptions{precondition: PRE_REPLACE, durability: durability_none()});
+        fin {
+            if (t_storage.state == STATE_PREPARED) { abort(?t_storage); }
+        }
+        if (sel err_prepared.err) { bad = 4; }
+        or {
+            val res_committed: res[Outcome, Error] = commit_replacing_owned[OwnsNames](?t_storage, ?owns, owns_listed);
+            if (sel res_committed.err) { bad = 5; }
+        }
+        if (bad == 0 && absent(read_back(?alloc, root, "site/mach.toml"))) { bad = 6; }
+        # no backup is left behind
+        if (bad == 0 && payload_entry_count(?alloc, root) != 2) { bad = 7; }
+        inventory_dnit(?inv);
+    }
+
+    str_free(?alloc, d);
+    str_free(?alloc, ro);
+    str_free(?alloc, f);
     ret bad;
 }
 
