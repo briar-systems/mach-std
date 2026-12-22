@@ -1,0 +1,580 @@
+# the driver core under std.net.async and std.net.async.local
+#
+# a driver is one source of an io runtime over one native backend. the core
+# holds what every driver needs whatever it moves: the runtime source, one slot
+# for each runtime operation the driver has in flight, and the paths an
+# operation takes through them (claim, publish, cancel, resolve, release). the
+# driver keeps the resources its operations act on and supplies Hooks where its
+# protocol decides
+#
+# a driver's record starts with its Core, and its slot record with a Slot. the
+# lock guards both, the backend and the driver's own tables, and a function
+# named _locked is called with it held
+
+$if ($mach.build.sys != $mach.sys.linux && $mach.build.sys != $mach.sys.darwin && $mach.build.sys != $mach.sys.windows) {
+    $error("std.net.async.core: requires linux, darwin or windows target");
+}
+
+use std.allocator;
+use io_error:   std.io.error;
+use io_handle:  std.io.handle;
+use io_runtime: std.io.runtime;
+use std.memory;
+use std.memory.table;
+use std.net.async.types;
+use std.sync.cancel;
+use std.sync.mutex;
+use std.system.os;
+use std.system.panic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    use native: std.net.async.iocp.port;
+}
+$or {
+    use native: std.net.async.readiness;
+}
+
+# whether cancel needs every thread out of the native wait, which is the backend's to say
+fwd native.CANCEL_NEEDS_NATIVE_CONTROL;
+
+val SLOT_FREE:   u8  = 0;
+val SLOT_ACTIVE: u8  = 1;
+val NONE:        u32 = 0xffffffff;
+
+# the core's part of one operation's slot, at the index of its runtime token
+# ---
+# state:         free or active
+# generation:    the runtime token's generation
+# next:          the next active slot's index
+# previous:      the previous active slot's index
+# native_active: the backend still holds the operation
+# native:        the backend's token for it
+# kind:          the operation kind
+# resource:      the native handle it acts on
+pub rec Slot {
+    state:         u8;
+    generation:    u32;
+    next:          u32;
+    previous:      u32;
+    native_active: bool;
+    native:        types.Token;
+    kind:          io_runtime.Kind;
+    resource:      usize;
+}
+
+# what a driver's protocol decides. every hook takes the driver, and all but
+# start run under the core's lock
+# ---
+# start:   set the backend up for the protocol, from the queue, the allocator,
+#          the records each table starts with and the runtime's source id. 0, or
+#          a negative native code
+# finish:  complete an operation that succeeded and is not an accept
+# release: settle what the operation held for the completion the caller takes,
+#          which it may rewrite. the slot is freed after it
+# close:   close what the driver still holds, before the backend goes, and
+#          return the first native refusal or 0. it runs again when a refused
+#          teardown is retried. nil for a driver that holds nothing
+# free:    give the driver's own tables back. nil for a driver without any
+pub rec Hooks {
+    start:   fun(*native.Backend, *os.IoQueue, *allocator.Allocator, usize, u16) i64;
+    finish:  fun(ptr, io_runtime.Token, *Slot, *types.NativeCompletion);
+    release: fun(ptr, *Slot, *io_runtime.Completion);
+    close:   fun(ptr) i64;
+    free:    fun(ptr) err[allocator.Error];
+}
+
+# ---
+# runtime:           the runtime it is registered with, borrowed. nil before
+#                    init and after dnit
+# source:            its registration there
+# backend:           the native backend
+# slots:             the operations' slots. the runtime's generations tell
+#                    every token apart, so a slot needs no floor of its own
+# slot_live:         active slots per chunk of the slot table
+# active:            the first active slot's index
+# backend_destroyed: dnit has already released the backend
+# teardown:          the first native refusal dnit met
+# lock:              guards the core, the backend and the driver's tables
+# driver:            the driver, as its hooks take it
+# hooks:             the driver's protocol
+pub rec Core {
+    runtime:           *io_runtime.Runtime;
+    source:            io_runtime.SourceToken;
+    backend:           native.Backend;
+    slots:             table.Table;
+    slot_live:         [table.DIRECTORY]usize;
+    active:            u32;
+    backend_destroyed: bool;
+    teardown:          i64;
+    lock:              mutex.Mutex;
+    driver:            ptr;
+    hooks:             Hooks;
+}
+
+# an operation the runtime took
+# ---
+# token: the operation's token
+# slot:  its slot, or nil when none could be made and the operation has already
+#        been failed
+pub rec Claim {
+    token: io_runtime.Token;
+    slot:  *Slot;
+}
+
+# whether a byte range overlaps the core, its backend or its runtime. the
+# contract is std.io.runtime.aliases's
+# ---
+# core: the core
+# data: start of the range
+# len:  bytes in the range
+# ret:  true on overlap
+pub fun aliases(core: *Core, data: *u8, len: usize) bool {
+    if (!memory.range_valid(data, len))                 { ret true; }
+    if (len == 0)                                       { ret false; }
+    if (!memory.range_valid(core::*u8, $size_of(Core))) { ret true; }
+    # the locks are taken one at a time, so this nests under none of them
+    mutex.lock(?core.lock);
+    val mine: bool = core.runtime == nil || core.slots.capacity == 0 ||
+        core.backend_destroyed ||
+        memory.ranges_overlap(core::*u8, $size_of(Core), data, len) ||
+        table.aliases(?core.slots, data, len);
+    mutex.unlock(?core.lock);
+    if (mine) { ret true; }
+    ret io_runtime.aliases(core.runtime, data, len) ||
+        native.aliases(?core.backend, data, len);
+}
+
+# an INVALID refusal
+# ---
+# operation: the operation refused
+# ret:       the error
+pub fun invalid(operation: io_error.Operation) io_error.Error {
+    ret io_error.make(io_error.INVALID, operation);
+}
+
+# a RESOURCE_EXHAUSTED refusal
+# ---
+# operation: the operation refused
+# ret:       the error
+pub fun exhausted(operation: io_error.Operation) io_error.Error {
+    ret io_error.make(io_error.RESOURCE_EXHAUSTED, operation);
+}
+
+# the operation an error names for a kind
+# ---
+# kind: the operation kind
+# ret:  its io_error operation, OP_UNKNOWN for a kind no driver submits
+pub fun operation_for_kind(kind: io_runtime.Kind) io_error.Operation {
+    if (kind == io_runtime.ACCEPT)       { ret io_error.OP_ACCEPT; }
+    if (kind == io_runtime.BIND)         { ret io_error.OP_BIND; }
+    if (kind == io_runtime.LISTEN)       { ret io_error.OP_LISTEN; }
+    if (kind == io_runtime.CONNECT)      { ret io_error.OP_CONNECT; }
+    if (kind == io_runtime.READ)         { ret io_error.OP_READ; }
+    if (kind == io_runtime.READABLE)     { ret io_error.OP_READ; }
+    if (kind == io_runtime.WRITE)        { ret io_error.OP_WRITE; }
+    if (kind == io_runtime.RECEIVE_FROM) { ret io_error.OP_RECEIVE; }
+    if (kind == io_runtime.SEND_TO)      { ret io_error.OP_SEND; }
+    if (kind == io_runtime.SHUTDOWN)     { ret io_error.OP_SHUTDOWN; }
+    if (kind == io_runtime.CLOSE)        { ret io_error.OP_CLOSE; }
+    ret io_error.OP_UNKNOWN;
+}
+
+# a negative backend status as the error of an operation of this kind
+fun refusal(status: i64, kind: io_runtime.Kind) io_error.Error {
+    if (status == types.STATUS_STALE) { ret io_error.make(io_error.CLOSED, operation_for_kind(kind)); }
+    ret os.error(status, operation_for_kind(kind));
+}
+
+# the context the backend carries for an operation: the generation above the
+# index plus one, so never 0
+# ---
+# token: the operation's token
+# ret:   its context
+pub fun token_context(token: io_runtime.Token) u64 {
+    ret (token.generation::u64 << 32) | (token.index::u64 + 1);
+}
+
+fun context_token(context: u64, token: *io_runtime.Token) bool {
+    val low: u64 = context & 0xffffffff;
+    if (low == 0) { ret false; }
+    token.index      = (low - 1)::u32;
+    token.generation = (context >> 32)::u32;
+    ret token.generation != 0;
+}
+
+fun slot_at(core: *Core, index: usize) *Slot {
+    ret table.at(?core.slots, index)::*Slot;
+}
+
+# the slot of a token the runtime just routed to this driver, now active, or
+# nil when the table cannot grow to it
+#
+# the runtime owns the index space and hands out an index only once the
+# operation it last held, on any source, is released, so the slot is free
+# whatever its bytes hold. growth writes no slot, and none is read before this
+# wrote it. a driver's own slot fields are its to write after this
+# ---
+# core:     the locked core
+# token:    the runtime's token
+# kind:     the operation kind
+# resource: the native handle it acts on
+# ret:      the slot, or nil
+pub fun slot_take(core: *Core, token: io_runtime.Token, kind: io_runtime.Kind, resource: usize) *Slot {
+    val index: usize = token.index::usize;
+    for (core.slots.capacity <= index) {
+        if (!table.grow(?core.slots)) { ret nil; }
+        core.slot_live[core.slots.chunk_count - 1] = 0;
+    }
+    val chunk: usize = table.chunk_of(?core.slots, index);
+    core.slot_live[chunk] = core.slot_live[chunk] + 1;
+
+    val slot: *Slot = slot_at(core, index);
+    slot.state         = SLOT_ACTIVE;
+    slot.generation    = token.generation;
+    slot.native_active = false;
+    slot.kind          = kind;
+    slot.resource      = resource;
+    slot.previous      = NONE;
+    slot.next          = core.active;
+    if (core.active != NONE) { slot_at(core, core.active::usize).previous = token.index; }
+    core.active = token.index;
+    ret slot;
+}
+
+# free a released token's slot, and what a peak grew once the slots in it are
+# free. a live slot pins its chunk and the chunk below it, so none moves
+# ---
+# core:  the locked core
+# slot:  the token's slot
+# token: the released token
+pub fun slot_release(core: *Core, slot: *Slot, token: io_runtime.Token) {
+    if (slot.previous == NONE) { core.active = slot.next; }
+    or                         { slot_at(core, slot.previous::usize).next = slot.next; }
+    if (slot.next != NONE)     { slot_at(core, slot.next::usize).previous = slot.previous; }
+    slot.state = SLOT_FREE;
+
+    val chunk: usize = table.chunk_of(?core.slots, token.index::usize);
+    core.slot_live[chunk] = core.slot_live[chunk] - 1;
+    table.trim(?core.slots, ?core.slot_live[0], table.NO_INDEX, nil);
+}
+
+# the active slot of a token the runtime routed here
+# ---
+# core:  the locked core
+# token: the operation's token
+# ret:   the slot, or nil when the operation has been released
+pub fun slot_for(core: *Core, token: io_runtime.Token) *Slot {
+    if (token.index::usize >= core.slots.capacity) { ret nil; }
+    val slot: *Slot = slot_at(core, token.index::usize);
+    if (slot.state != SLOT_ACTIVE || slot.generation != token.generation) { ret nil; }
+    ret slot;
+}
+
+# walk the active slots, the operations whose completions wait has not returned
+# ---
+# core: the locked core
+# slot: the slot to go on from, nil for the first
+# ret:  the next active slot, or nil at the end
+pub fun slot_next(core: *Core, slot: *Slot) *Slot {
+    var index: u32 = core.active;
+    if (slot != nil)   { index = slot.next; }
+    if (index == NONE) { ret nil; }
+    ret slot_at(core, index::usize);
+}
+
+# submit an operation to the runtime and take its slot
+# ---
+# core:      the locked core
+# scope:     the cancel scope the operation joins
+# operation: the operation
+# ret:       the claim, or the runtime's refusal
+pub fun claim_locked(core: *Core, scope: *cancel.Scope, operation: io_runtime.Operation) res[Claim, io_error.Error] {
+    val res_submitted: res[io_runtime.Token, io_error.Error] = io_runtime.submit_scoped_owned(core.runtime, core.source, scope, operation);
+    if (sel res_submitted.err) { ret res[Claim, io_error.Error].err{res_submitted.err}; }
+
+    val token: io_runtime.Token = res_submitted.ok;
+    val slot:  *Slot            = slot_take(core, token, operation.kind, operation.resource);
+    if (slot == nil) { io_runtime.fail(core.runtime, token, exhausted(io_error.OP_SUBMIT)); }
+    ret res[Claim, io_error.Error].ok{Claim{token: token, slot: slot}};
+}
+
+# record what the backend made of a submission, or fail the operation with its refusal
+# ---
+# core:      the locked core
+# claim:     the operation, with a slot
+# submitted: the backend's token for it
+# code:      what the backend's submit returned
+pub fun publish_submission_locked(core: *Core, claim: Claim, submitted: types.Token, code: i64) {
+    if (code < 0) {
+        io_runtime.fail(core.runtime, claim.token, refusal(code, claim.slot.kind));
+        ret;
+    }
+    claim.slot.native        = submitted;
+    claim.slot.native_active = true;
+}
+
+# resolve the count completions the backend just published
+fun publish_backend_locked(core: *Core, count: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        var finished: types.NativeCompletion;
+        if (native.completion(?core.backend, i, ?finished) < 0) {
+            panic.panic("std.net.async.core: target completion ownership failed\n");
+        }
+        resolve_locked(core, ?finished);
+        i = i + 1;
+    }
+}
+
+# the runtime's dispatch hook: hand a native event to the backend, or flush it when the context is 0
+# ---
+# ret: whether the event belonged to this driver
+fun source_dispatch(context: ptr, native_context: u64, events: u32, status: i64, flags: u64) bool {
+    val core: *Core = context::*Core;
+    mutex.lock(?core.lock);
+    var claimed: bool = false;
+    var count:   i64  = 0;
+    if (native_context == 0) { count = native.flush(?core.backend); }
+    or                       { count = native.dispatch(?core.backend, native_context, events, status, flags, ?claimed); }
+    if (count < 0) {
+        mutex.unlock(?core.lock);
+        panic.panic("std.net.async.core: native dispatch failed\n");
+    }
+    publish_backend_locked(core, count::usize);
+    mutex.unlock(?core.lock);
+    ret claimed;
+}
+
+# the runtime's cancel hook: cancel the backend's operation for a token
+# ---
+# ret: 0, CANCELLATION_PENDING while the backend finishes it, or a negative native error
+fun source_cancel(context: ptr, token: io_runtime.Token, reason: io_error.Error) i64 {
+    val core:       *Core = context::*Core;
+    val controlled: bool  = native.CANCEL_NEEDS_NATIVE_CONTROL;
+    if (controlled) {
+        val err_entered: err[io_error.Error] = io_runtime.begin_native_control(core.runtime);
+        if (sel err_entered.err) { ret err_entered.err.code; }
+    }
+    mutex.lock(?core.lock);
+    val slot: *Slot = slot_for(core, token);
+    var code: i64   = 0;
+    if (slot != nil && slot.native_active) {
+        var opt_finished: opt[types.NativeCompletion] = opt[types.NativeCompletion].none{};
+        code = native.cancel(?core.backend, slot.native, ?opt_finished);
+        # a pending cancellation keeps the kernel's hold until its packet is published
+        if (code >= 0 && code != io_runtime.CANCELLATION_PENDING) { slot.native_active = false; }
+        # an operation that finished first is resolved as usual, so the runtime
+        # carries its transfer, or the socket an accept took, on the cancellation
+        if (sel opt_finished.some) {
+            var finished: types.NativeCompletion = opt_finished.some;
+            if (code >= 0) { resolve_locked(core, ?finished); }
+        }
+    }
+    mutex.unlock(?core.lock);
+    if (controlled) { io_runtime.end_native_control(core.runtime); }
+    ret code;
+}
+
+# the runtime's release hook: settle a completion the caller is taking
+fun source_release(context: ptr, completion: *io_runtime.Completion) {
+    val core: *Core = context::*Core;
+    mutex.lock(?core.lock);
+    release_locked(core, completion);
+    mutex.unlock(?core.lock);
+}
+
+# settle what an operation held and free its slot
+# ---
+# core:       the locked core
+# completion: the completion the caller is taking
+pub fun release_locked(core: *Core, completion: *io_runtime.Completion) {
+    val slot: *Slot = slot_for(core, completion.token);
+    if (slot == nil) { ret; }
+    if (slot.native_active) {
+        panic.panic("std.net.async.core: completion released before native quiescence\n");
+    }
+    core.hooks.release(core.driver, slot, completion);
+    slot_release(core, slot, completion.token);
+}
+
+# hand an accepted socket to the runtime, stamped with its opening, so the
+# completion says it hands a socket over and a cancellation that claimed the
+# accept carries it
+fun hand_over(core: *Core, token: io_runtime.Token, socket: usize) err[io_error.Error] {
+    val accepted: io_handle.SocketHandle = io_handle.socket(socket);
+    ret io_runtime.complete_opened(core.runtime, token, accepted.value, accepted.opening);
+}
+
+# hand a backend completion to the runtime. an accepted socket no operation can take is closed
+fun resolve_locked(core: *Core, finished: *types.NativeCompletion) {
+    var token: io_runtime.Token;
+    if (!context_token(finished.context, ?token)) { ret; }
+    val took: bool  = finished.kind == io_runtime.ACCEPT && finished.resource != io_handle.INVALID_VALUE;
+    val slot: *Slot = slot_for(core, token);
+    if (slot == nil || finished.kind != slot.kind) {
+        if (took && finished.status >= 0) { os.sock_close(finished.resource); }
+        ret;
+    }
+    slot.native_active = false;
+
+    if (finished.status == types.STATUS_CANCELLED) {
+        # an accept whose abort landed after it took a connection hands it
+        # over on the cancellation (#927)
+        if (took) {
+            val err_handed: err[io_error.Error] = hand_over(core, token, finished.resource);
+            if (sel err_handed.err) { os.sock_close(finished.resource); }
+        }
+        val err_cancelled: err[io_error.Error] = io_runtime.complete_cancellation_transfer(core.runtime, token, finished.bytes, finished.items, finished.end_of_stream);
+        if (sel err_cancelled.err) {
+            panic.panic("std.net.async.core: asynchronous cancellation lost operation ownership\n");
+        }
+        ret;
+    }
+
+    if (finished.status < 0) {
+        io_runtime.fail(core.runtime, token, refusal(finished.status, finished.kind));
+        ret;
+    }
+    if (finished.kind == io_runtime.ACCEPT) {
+        val err_handed: err[io_error.Error] = hand_over(core, token, finished.resource);
+        if (sel err_handed.err && took) { os.sock_close(finished.resource); }
+        ret;
+    }
+    core.hooks.finish(core.driver, token, slot, finished);
+}
+
+# register a driver with a runtime and start its backend. the core starts at
+# the runtime's initial size, grows with it, and draws from the allocator the
+# runtime was made with
+# ---
+# core:      the core to initialize
+# runtime:   the runtime that dispatches it, which must outlive it
+# driver:    the driver
+# slot_size: the bytes of the driver's slot, which starts with a Slot
+# hooks:     the driver's protocol
+# ret:       ok, or the failure, which leaves nothing held
+pub fun init(core: *Core, runtime: *io_runtime.Runtime, driver: ptr, slot_size: usize, hooks: Hooks) err[io_error.Error] {
+    if (core == nil || runtime == nil || runtime.initial == 0) {
+        ret err[io_error.Error].err{invalid(io_error.OP_CREATE)};
+    }
+    val capacity: usize                = runtime.initial;
+    val made:     err[allocator.Error] = table.init(?core.slots, ?runtime.allocator, slot_size, capacity);
+    if (sel made.err) { ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)}; }
+    core.runtime           = runtime;
+    core.slot_live[0]      = 0;
+    core.active            = NONE;
+    core.backend_destroyed = false;
+    core.teardown          = 0;
+    core.lock              = mutex.make();
+    core.driver            = driver;
+    core.hooks             = hooks;
+
+    val res_registered: res[io_runtime.SourceToken, io_error.Error] = io_runtime.register_source(
+        runtime,
+        core::ptr,
+        source_dispatch,
+        source_cancel,
+        source_release,
+    );
+    if (sel res_registered.err) {
+        table.dnit(?core.slots);
+        core.runtime = nil;
+        ret err[io_error.Error].err{res_registered.err};
+    }
+    core.source = res_registered.ok;
+
+    val code: i64 = hooks.start(?core.backend, ?runtime.queue, ?runtime.allocator, capacity, io_runtime.source_id(core.source));
+    if (code < 0) {
+        io_runtime.unregister_source(runtime, core.source);
+        table.dnit(?core.slots);
+        core.runtime = nil;
+        ret err[io_error.Error].err{os.error(code, io_error.OP_CREATE)};
+    }
+    ret err[io_error.Error].ok{};
+}
+
+# operations cancelled on this driver whose native request has not yet reported
+# back. always 0 on linux and darwin, which cancel synchronously
+# ---
+# core: the core
+# ret:  the number of such operations
+pub fun awaiting_cancellations(core: *Core) usize {
+    if (core.runtime == nil)                   { ret 0; }
+    $if ($mach.build.sys == $mach.sys.windows) { ret native.awaiting_cancellations(?core.backend); }
+    $or                                        { ret 0; }
+}
+
+# wait for completions of the driver's runtime
+# ---
+# core:            the core
+# output:          receives completions
+# output_capacity: entries output holds
+# timeout_ms:      how long to block, -1 for no limit
+# ret:             completions written, or the failure
+pub fun wait(core: *Core, output: *io_runtime.Completion, output_capacity: usize, timeout_ms: i32) res[usize, io_error.Error] {
+    if (output == nil || output_capacity == 0 || timeout_ms < -1) {
+        ret res[usize, io_error.Error].err{invalid(io_error.OP_WAIT)};
+    }
+    ret io_runtime.wait(core.runtime, output, output_capacity, timeout_ms);
+}
+
+# the error of a table's refused release, keeping the native code it carries
+fun release_error(refused: allocator.Error) io_error.Error {
+    if (sel refused.release) { ret os.error(refused.release, io_error.OP_CLOSE); }
+    ret io_error.make(io_error.IO, io_error.OP_CLOSE);
+}
+
+# tear down an idle driver: retire its runtime source, close what it holds,
+# destroy its backend and free the tables. the runtime stays the caller's to
+# close
+# ---
+# core: the core
+# ret:  ok, INVALID for one that is not up, BUSY while any operation's
+#       completion has not been released, or the first refusal. the driver is
+#       still up, and dnit may be called again, exactly while runtime is not nil
+pub fun dnit(core: *Core) err[io_error.Error] {
+    if (core.runtime == nil) { ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)}; }
+    mutex.lock(?core.lock);
+    val busy: bool = core.active != NONE;
+    mutex.unlock(?core.lock);
+    if (busy) { ret err[io_error.Error].err{io_error.make(io_error.BUSY, io_error.OP_CLOSE)}; }
+    val res_retired: res[bool, io_error.Error] = io_runtime.retire_source(core.runtime, core.source);
+    if (sel res_retired.err) { ret err[io_error.Error].err{res_retired.err}; }
+
+    mutex.lock(?core.lock);
+    if (core.hooks.close != nil) {
+        val closed: i64 = core.hooks.close(core.driver);
+        if (core.teardown == 0 && closed < 0) { core.teardown = closed; }
+    }
+    if (!core.backend_destroyed) {
+        # a torn down backend holds no queue, whatever its releases reported
+        val code: i64 = native.dnit(?core.backend);
+        if (code < 0 && core.backend.queue != nil) {
+            mutex.unlock(?core.lock);
+            ret err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)};
+        }
+        if (core.teardown == 0 && code < 0) { core.teardown = code; }
+        core.backend_destroyed = true;
+    }
+    mutex.unlock(?core.lock);
+    val err_unregistered: err[io_error.Error] = io_runtime.release_source(core.runtime, core.source);
+
+    mutex.lock(?core.lock);
+    var err_tables: err[allocator.Error] = table.dnit(?core.slots);
+    if (core.hooks.free != nil) { err_tables = allocator.first_refusal(err_tables, core.hooks.free(core.driver)); }
+    val teardown: i64 = core.teardown;
+    core.runtime = nil;
+    mutex.unlock(?core.lock);
+
+    if (sel err_unregistered.err) { ret err[io_error.Error].err{err_unregistered.err}; }
+    if (sel err_tables.err)       { ret err[io_error.Error].err{release_error(err_tables.err)}; }
+    if (teardown < 0)             { ret err[io_error.Error].err{os.error(teardown, io_error.OP_CLOSE)}; }
+    ret err[io_error.Error].ok{};
+}

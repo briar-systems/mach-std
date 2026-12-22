@@ -45,6 +45,7 @@ $if (capability.HAS_CLOCK && capability.HAS_SOCKETS) {
     use std.io.lifecycle;
     use openings:   std.io.opening;
     use io_runtime: std.io.runtime;
+    use std.net.async.core;
     use std.net.async.types;
     use std.net.ip;
     use socket_api: std.net.socket;
@@ -113,34 +114,22 @@ fun waited_one(r: res[usize, io_error.Error]) bool {
     ret sel r.ok && r.ok == 1;
 }
 
-val SLOT_FREE:   u8 = 0;
-val SLOT_ACTIVE: u8 = 1;
-
+# what the driver keeps of one operation
+# ---
+# base:          the core's part
+# opening:       the socket's opening
+# owns_resource: the driver made the socket and closes it if the operation fails
 rec Slot {
-    state:         u8;
-    generation:    u32;
-    native_active: bool;
-    owns_resource: bool;
-    native:        types.Token;
-    kind:          io_runtime.Kind;
-    resource:      usize;
+    base:          core.Slot;
     opening:       u64;
+    owns_resource: bool;
 }
 
 # the driver borrows one io runtime and never creates a second native queue
+# ---
+# core: the runtime source, the backend and the operations in flight
 pub rec Driver {
-    runtime: *io_runtime.Runtime;
-    source:  io_runtime.SourceToken;
-    backend: impl.Backend;
-    # where every table's chunks come from
-    allocator: allocator.Allocator;
-    # indexed by runtime token index, and the runtime's generations tell
-    # every token apart, so a slot needs no generation floor of its own
-    slots: table.Table;
-    # active slots per chunk of the slot table
-    slot_live:         [table.DIRECTORY]usize;
-    backend_destroyed: bool;
-    lock:              mutex.Mutex;
+    core: core.Core;
 }
 
 # whether a byte range overlaps the driver, its platform backend or its
@@ -151,156 +140,31 @@ pub rec Driver {
 # len:    bytes in the range
 # ret:    true on overlap
 pub fun aliases(driver: *Driver, data: *u8, len: usize) bool {
-    if (!memory.range_valid(data, len))                     { ret true; }
-    if (len == 0)                                           { ret false; }
-    if (!memory.range_valid(driver::*u8, $size_of(Driver))) { ret true; }
-    # the locks are taken one at a time, so this nests under none of them
-    mutex.lock(?driver.lock);
-    val mine: bool = driver.runtime == nil || driver.slots.capacity == 0 ||
-        driver.backend_destroyed ||
-        memory.ranges_overlap(driver::*u8, $size_of(Driver), data, len) ||
-        table.aliases(?driver.slots, data, len);
-    mutex.unlock(?driver.lock);
-    if (mine) { ret true; }
-    ret io_runtime.aliases(driver.runtime, data, len) ||
-        impl.aliases(?driver.backend, data, len);
+    ret core.aliases(?driver.core, data, len);
 }
 
-fun slot_at(driver: *Driver, index: usize) *Slot {
-    ret table.at(?driver.slots, index)::*Slot;
-}
-
-fun init_slot(driver: *Driver, index: usize) {
-    val slot: *Slot = slot_at(driver, index);
-    slot.state         = SLOT_FREE;
-    slot.generation    = 0;
-    slot.native_active = false;
-    slot.owns_resource = false;
-}
-
-# set up the slot table's newest chunk, every slot free
-fun adopt_slots(driver: *Driver) {
-    val chunk: usize = driver.slots.chunk_count - 1;
-    var index: usize = table.chunk_start(?driver.slots, chunk);
-    for (index < driver.slots.capacity) {
-        init_slot(driver, index);
-        index = index + 1;
+# the core's finish hook
+fun finish_locked(context: ptr, token: io_runtime.Token, slot: *core.Slot, native: *types.NativeCompletion) {
+    val driver:  *Driver             = context::*Driver;
+    val runtime: *io_runtime.Runtime = driver.core.runtime;
+    if (native.kind == io_runtime.CONNECT) {
+        io_runtime.complete_opened(runtime, token, slot.resource, (slot::*Slot).opening);
     }
-    driver.slot_live[chunk] = 0;
-}
-
-# the runtime owns the index space, so the driver grows to whatever it hands out
-fun ensure_slot(driver: *Driver, index: usize) *Slot {
-    for (driver.slots.capacity <= index) {
-        if (!table.grow(?driver.slots)) { ret nil; }
-        adopt_slots(driver);
-    }
-    ret slot_at(driver, index);
-}
-
-fun invalid(operation: io_error.Operation) io_error.Error {
-    ret io_error.make(io_error.INVALID, operation);
-}
-
-fun exhausted(operation: io_error.Operation) io_error.Error {
-    ret io_error.make(io_error.RESOURCE_EXHAUSTED, operation);
-}
-
-fun operation_for_kind(kind: io_runtime.Kind) io_error.Operation {
-    if (kind == io_runtime.ACCEPT)       { ret io_error.OP_ACCEPT; }
-    if (kind == io_runtime.CONNECT)      { ret io_error.OP_CONNECT; }
-    if (kind == io_runtime.READ)         { ret io_error.OP_READ; }
-    if (kind == io_runtime.READABLE)     { ret io_error.OP_READ; }
-    if (kind == io_runtime.WRITE)        { ret io_error.OP_WRITE; }
-    if (kind == io_runtime.RECEIVE_FROM) { ret io_error.OP_RECEIVE; }
-    if (kind == io_runtime.SEND_TO)      { ret io_error.OP_SEND; }
-    if (kind == io_runtime.SHUTDOWN)     { ret io_error.OP_SHUTDOWN; }
-    if (kind == io_runtime.CLOSE)        { ret io_error.OP_CLOSE; }
-    ret io_error.OP_UNKNOWN;
-}
-
-fun token_context(token: io_runtime.Token) u64 {
-    ret (token.generation::u64 << 32) | (token.index::u64 + 1);
-}
-
-fun context_token(context: u64, token: *io_runtime.Token) bool {
-    val low: u64 = context & 0xffffffff;
-    if (token == nil || low == 0) { ret false; }
-    token.index      = (low - 1)::u32;
-    token.generation = (context >> 32)::u32;
-    ret token.generation != 0;
-}
-
-fun slot_for(driver: *Driver, token: io_runtime.Token) *Slot {
-    if (token.index::usize >= driver.slots.capacity) { ret nil; }
-    val slot: *Slot = slot_at(driver, token.index::usize);
-    if (slot.state != SLOT_ACTIVE || slot.generation != token.generation) { ret nil; }
-    ret slot;
-}
-
-fun publish_backend_locked(driver: *Driver, count: usize) {
-    var i: usize = 0;
-    for (i < count) {
-        var native: types.NativeCompletion;
-        if (impl.completion(?driver.backend, i, ?native) < 0) {
-            panic.panic("std.net.async: target completion ownership failed\n");
-        }
-        resolve_native_locked(driver, native);
-        i = i + 1;
-    }
-}
-
-fun source_dispatch(context: ptr, native_context: u64, events: u32, status: i64, flags: u64) bool {
-    val driver: *Driver = context::*Driver;
-    mutex.lock(?driver.lock);
-    var claimed: bool = false;
-    var count:   i64  = 0;
-    if (native_context == 0) {
-        count = impl.flush(?driver.backend);
+    or (native.kind == io_runtime.RECEIVE_FROM || native.kind == io_runtime.SEND_TO) {
+        io_runtime.complete_batch(runtime, token, native.bytes, native.items, native.resource);
     }
     or {
-        count = impl.dispatch(?driver.backend, native_context, events, status, flags, ?claimed);
+        io_runtime.complete(runtime, token, native.bytes, native.resource, native.end_of_stream);
     }
-    if (count < 0) {
-        mutex.unlock(?driver.lock);
-        panic.panic("std.net.async: native dispatch failed\n");
-    }
-    publish_backend_locked(driver, count::usize);
-    mutex.unlock(?driver.lock);
-    ret claimed;
 }
 
-fun source_cancel(context: ptr, token: io_runtime.Token, reason: io_error.Error) i64 {
-    val driver:     *Driver = context::*Driver;
-    val controlled: bool    = impl.CANCEL_NEEDS_NATIVE_CONTROL;
-    if (controlled) {
-        val err_entered: err[io_error.Error] = io_runtime.begin_native_control(driver.runtime);
-        if (sel err_entered.err) { ret err_entered.err.code; }
-    }
-    mutex.lock(?driver.lock);
-    val slot: *Slot = slot_for(driver, token);
-    var code: i64   = 0;
-    if (slot != nil && slot.native_active) {
-        var opt_finished: opt[types.NativeCompletion] = opt[types.NativeCompletion].none{};
-        code = impl.cancel(?driver.backend, slot.native, ?opt_finished);
-        # a pending cancellation keeps the kernel's hold until its packet is published
-        if (code >= 0 && code != io_runtime.CANCELLATION_PENDING) { slot.native_active = false; }
-        # an operation that finished first is resolved as usual, so the runtime
-        # carries its transfer, or the socket an accept took, on the cancellation
-        if (sel opt_finished.some) {
-            if (code >= 0) { resolve_native_locked(driver, opt_finished.some); }
-        }
-    }
-    mutex.unlock(?driver.lock);
-    if (controlled) { io_runtime.end_native_control(driver.runtime); }
-    ret code;
-}
-
-fun source_release(context: ptr, completion: *io_runtime.Completion) {
+# the core's release hook: a connect that failed leaves no one else to close its socket
+fun release_resource_locked(context: ptr, base: *core.Slot, completion: *io_runtime.Completion) {
     val driver: *Driver = context::*Driver;
-    mutex.lock(?driver.lock);
-    cleanup_locked(driver, completion);
-    mutex.unlock(?driver.lock);
+    val slot:   *Slot   = base::*Slot;
+    if (slot.owns_resource && completion.has_error) {
+        impl.close_socket(?driver.core.backend, base.resource, slot.opening);
+    }
 }
 
 # the driver starts at the runtime's initial size and grows with it
@@ -309,102 +173,45 @@ fun source_release(context: ptr, completion: *io_runtime.Completion) {
 # runtime: the runtime that dispatches it, which must outlive it
 # ret:     ok, or the failure
 pub fun init(driver: *Driver, runtime: *io_runtime.Runtime) err[io_error.Error] {
-    if (driver == nil || runtime == nil || runtime.initial == 0) {
-        ret err[io_error.Error].err{invalid(io_error.OP_CREATE)};
-    }
-    val capacity: usize = runtime.initial;
-    # the runtime owns the memory: the driver and its backend draw from the
-    # allocator the runtime was made with
-    driver.allocator = runtime.allocator;
-    val made: err[allocator.Error] = table.init(?driver.slots, ?driver.allocator, $size_of(Slot), capacity);
-    if (sel made.err) {
-        ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
-    }
-    driver.runtime = runtime;
-    adopt_slots(driver);
-    driver.backend_destroyed = false;
-    driver.lock              = mutex.make();
-    val res_registered: res[io_runtime.SourceToken, io_error.Error] = io_runtime.register_source(
-        runtime,
-        driver::ptr,
-        source_dispatch,
-        source_cancel,
-        source_release,
-    );
-    if (sel res_registered.err) {
-        table.dnit(?driver.slots);
-        driver.runtime = nil;
-        ret err[io_error.Error].err{res_registered.err};
-    }
-    driver.source = res_registered.ok;
-    val code: i64 = impl.init(?driver.backend, ?runtime.queue, ?driver.allocator, capacity, io_runtime.source_id(driver.source));
-    if (code < 0) {
-        io_runtime.unregister_source(runtime, driver.source);
-        table.dnit(?driver.slots);
-        driver.runtime = nil;
-        ret err[io_error.Error].err{os.error(code, io_error.OP_CREATE)};
-    }
-    ret err[io_error.Error].ok{};
+    ret core.init(?driver.core, runtime, driver::ptr, $size_of(Slot), core.Hooks{
+        start:   impl.init,
+        finish:  finish_locked,
+        release: release_resource_locked,
+        close:   nil,
+        free:    nil,
+    });
 }
 
+# claim an operation on a socket for the runtime and this driver
+# ---
+# handle: the socket and the opening its handle carries
+# buffer: the operation's buffer, vectors or packets, or nil
+# length: their count
+# ret:    the core's claim, or the runtime's refusal
 fun claim_locked(
     driver: *Driver,
     scope: *cancel.Scope,
     kind: io_runtime.Kind,
-    resource: usize,
-    opening: u64,
+    handle: io_handle.SocketHandle,
     buffer: *u8,
     length: usize,
     context: usize,
-    token: *io_runtime.Token,
-) res[bool, io_error.Error] {
-    val operation: io_runtime.Operation = io_runtime.Operation{
+) res[core.Claim, io_error.Error] {
+    val res_claimed: res[core.Claim, io_error.Error] = core.claim_locked(?driver.core, scope, io_runtime.Operation{
         kind:     kind,
-        resource: resource,
+        resource: handle.value,
         buffer:   buffer,
         length:   length,
         offset:   0,
         context:  context,
-    };
-    val res_submitted: res[io_runtime.Token, io_error.Error] = io_runtime.submit_scoped_owned(driver.runtime, driver.source, scope, operation);
-    if (sel res_submitted.err) {
-        ret res[bool, io_error.Error].err{res_submitted.err};
+    });
+    if (sel res_claimed.err) { ret res_claimed; }
+    val slot: *Slot = res_claimed.ok.slot::*Slot;
+    if (slot != nil) {
+        slot.opening       = handle.opening;
+        slot.owns_resource = false;
     }
-    @token = res_submitted.ok;
-    val slot: *Slot = ensure_slot(driver, token.index::usize);
-    if (slot == nil) {
-        io_runtime.fail(driver.runtime, @token, exhausted(io_error.OP_SUBMIT));
-        ret res[bool, io_error.Error].ok{false};
-    }
-    if (slot.state != SLOT_FREE) {
-        io_runtime.fail(driver.runtime, @token, io_error.make(io_error.BUSY, io_error.OP_SUBMIT));
-        ret res[bool, io_error.Error].ok{false};
-    }
-    val chunk: usize = table.chunk_of(?driver.slots, token.index::usize);
-    driver.slot_live[chunk] = driver.slot_live[chunk] + 1;
-    slot.state              = SLOT_ACTIVE;
-    slot.generation         = token.generation;
-    slot.native_active      = false;
-    slot.owns_resource      = false;
-    slot.kind               = kind;
-    slot.resource           = resource;
-    slot.opening            = opening;
-    ret res[bool, io_error.Error].ok{true};
-}
-
-fun publish_submission(driver: *Driver, token: io_runtime.Token, native: types.Token, code: i64) {
-    val slot: *Slot = slot_for(driver, token);
-    if (slot == nil) { ret; }
-    if (code >= 0) {
-        slot.native        = native;
-        slot.native_active = true;
-    }
-    or (code == types.STATUS_STALE) {
-        io_runtime.fail(driver.runtime, token, io_error.make(io_error.CLOSED, operation_for_kind(slot.kind)));
-    }
-    or {
-        io_runtime.fail(driver.runtime, token, os.error(code, operation_for_kind(slot.kind)));
-    }
+    ret res_claimed;
 }
 
 # a nonblocking listener for this driver's runtime
@@ -497,22 +304,22 @@ pub fun submit_accept(
     context: usize,
 ) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || listener == nil || !io_handle.socket_is_valid(listener.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_ACCEPT)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_ACCEPT)};
     }
-    mutex.lock(?driver.lock);
-    var token:       io_runtime.Token;
-    val res_claimed: res[bool, io_error.Error] = claim_locked(driver, scope, io_runtime.ACCEPT, listener.handle.value, listener.handle.opening, nil, 0, context, ?token);
+    mutex.lock(?driver.core.lock);
+    val res_claimed: res[core.Claim, io_error.Error] = claim_locked(driver, scope, io_runtime.ACCEPT, listener.handle, nil, 0, context);
     if (sel res_claimed.err) {
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
     }
-    if (res_claimed.ok) {
+    val claim: core.Claim = res_claimed.ok;
+    if (claim.slot != nil) {
         var native: types.Token;
-        val code:   i64 = impl.submit_accept(?driver.backend, listener.handle.value, listener.handle.opening, peer, token_context(token), ?native);
-        publish_submission(driver, token, native, code);
+        val code:   i64 = impl.submit_accept(?driver.core.backend, listener.handle.value, listener.handle.opening, peer, core.token_context(claim.token), ?native);
+        core.publish_submission_locked(?driver.core, claim, native, code);
     }
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    mutex.unlock(?driver.core.lock);
+    ret res[io_runtime.Token, io_error.Error].ok{claim.token};
 }
 
 # create a stream socket and queue its connect
@@ -531,33 +338,32 @@ pub fun submit_connect(
     context: usize,
 ) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CONNECT)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_CONNECT)};
     }
     val res_created: res[io_handle.SocketHandle, io_error.Error] = socket_api.create(ip.endpoint_family(endpoint), os.SOCK_STREAM, 0, socket_api.async_flags());
     if (sel res_created.err) {
         ret res[io_runtime.Token, io_error.Error].err{res_created.err};
     }
     val handle: io_handle.SocketHandle = res_created.ok;
-    mutex.lock(?driver.lock);
-    var token:       io_runtime.Token;
-    val res_claimed: res[bool, io_error.Error] = claim_locked(driver, scope, io_runtime.CONNECT, handle.value, handle.opening, nil, 0, context, ?token);
+    mutex.lock(?driver.core.lock);
+    val res_claimed: res[core.Claim, io_error.Error] = claim_locked(driver, scope, io_runtime.CONNECT, handle, nil, 0, context);
     if (sel res_claimed.err) {
         os.sock_close(handle.value);
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
     }
-    if (res_claimed.ok) {
-        val slot: *Slot = slot_for(driver, token);
-        slot.owns_resource = true;
+    val claim: core.Claim = res_claimed.ok;
+    if (claim.slot != nil) {
+        (claim.slot::*Slot).owns_resource = true;
         var native: types.Token;
-        val code:   i64 = impl.submit_connect(?driver.backend, handle.value, handle.opening, endpoint, token_context(token), ?native);
-        publish_submission(driver, token, native, code);
+        val code:   i64 = impl.submit_connect(?driver.core.backend, handle.value, handle.opening, endpoint, core.token_context(claim.token), ?native);
+        core.publish_submission_locked(?driver.core, claim, native, code);
     }
     or {
         os.sock_close(handle.value);
     }
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    mutex.unlock(?driver.core.lock);
+    ret res[io_runtime.Token, io_error.Error].ok{claim.token};
 }
 
 fun submit_buffer(
@@ -570,31 +376,31 @@ fun submit_buffer(
     context: usize,
 ) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || (buffer == nil && length != 0)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(operation_for_kind(kind))};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(core.operation_for_kind(kind))};
     }
-    mutex.lock(?driver.lock);
-    var token:       io_runtime.Token;
-    val res_claimed: res[bool, io_error.Error] = claim_locked(driver, scope, kind, handle.value, handle.opening, buffer, length, context, ?token);
+    mutex.lock(?driver.core.lock);
+    val res_claimed: res[core.Claim, io_error.Error] = claim_locked(driver, scope, kind, handle, buffer, length, context);
     if (sel res_claimed.err) {
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
     }
-    if (res_claimed.ok) {
+    val claim: core.Claim = res_claimed.ok;
+    if (claim.slot != nil) {
         var native: types.Token;
         var code:   i64;
         if (kind == io_runtime.READ) {
-            code = impl.submit_read(?driver.backend, handle.value, handle.opening, buffer, length, token_context(token), ?native);
+            code = impl.submit_read(?driver.core.backend, handle.value, handle.opening, buffer, length, core.token_context(claim.token), ?native);
         }
         or (kind == io_runtime.READABLE) {
-            code = impl.submit_readable(?driver.backend, handle.value, handle.opening, token_context(token), ?native);
+            code = impl.submit_readable(?driver.core.backend, handle.value, handle.opening, core.token_context(claim.token), ?native);
         }
         or {
-            code = impl.submit_write(?driver.backend, handle.value, handle.opening, buffer, length, token_context(token), ?native);
+            code = impl.submit_write(?driver.core.backend, handle.value, handle.opening, buffer, length, core.token_context(claim.token), ?native);
         }
-        publish_submission(driver, token, native, code);
+        core.publish_submission_locked(?driver.core, claim, native, code);
     }
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    mutex.unlock(?driver.core.lock);
+    ret res[io_runtime.Token, io_error.Error].ok{claim.token};
 }
 
 # queue a read into a borrowed buffer
@@ -617,7 +423,7 @@ fun submit_buffer(
 # ret:     the operation's token, or the refusal
 pub fun submit_read(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stream, buffer: *u8, length: usize, context: usize) res[io_runtime.Token, io_error.Error] {
     if (stream == nil || !io_handle.socket_is_valid(stream.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_READ)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_READ)};
     }
     ret submit_buffer(driver, scope, io_runtime.READ, stream.handle, buffer, length, context);
 }
@@ -640,7 +446,7 @@ pub fun submit_read(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stream, 
 # ret:     the wait's token, or the refusal
 pub fun submit_readable(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stream, context: usize) res[io_runtime.Token, io_error.Error] {
     if (stream == nil || !io_handle.socket_is_valid(stream.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_READ)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_READ)};
     }
     ret submit_buffer(driver, scope, io_runtime.READABLE, stream.handle, nil, 0, context);
 }
@@ -661,7 +467,7 @@ pub fun submit_readable(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stre
 # ret:     the operation's token, or the refusal
 pub fun submit_write(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stream, buffer: *u8, length: usize, context: usize) res[io_runtime.Token, io_error.Error] {
     if (stream == nil || !io_handle.socket_is_valid(stream.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_WRITE)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_WRITE)};
     }
     ret submit_buffer(driver, scope, io_runtime.WRITE, stream.handle, buffer, length, context);
 }
@@ -686,22 +492,22 @@ pub fun submit_write_vector(
     context: usize,
 ) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || stream == nil || !io_handle.socket_is_valid(stream.handle) || vectors == nil || count == 0) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_WRITE)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_WRITE)};
     }
-    mutex.lock(?driver.lock);
-    var token:       io_runtime.Token;
-    val res_claimed: res[bool, io_error.Error] = claim_locked(driver, scope, io_runtime.WRITE, stream.handle.value, stream.handle.opening, vectors::*u8, count, context, ?token);
+    mutex.lock(?driver.core.lock);
+    val res_claimed: res[core.Claim, io_error.Error] = claim_locked(driver, scope, io_runtime.WRITE, stream.handle, vectors::*u8, count, context);
     if (sel res_claimed.err) {
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
     }
-    if (res_claimed.ok) {
+    val claim: core.Claim = res_claimed.ok;
+    if (claim.slot != nil) {
         var native: types.Token;
-        val code:   i64 = impl.submit_write_vector(?driver.backend, stream.handle.value, stream.handle.opening, vectors, count, token_context(token), ?native);
-        publish_submission(driver, token, native, code);
+        val code:   i64 = impl.submit_write_vector(?driver.core.backend, stream.handle.value, stream.handle.opening, vectors, count, core.token_context(claim.token), ?native);
+        core.publish_submission_locked(?driver.core, claim, native, code);
     }
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    mutex.unlock(?driver.core.lock);
+    ret res[io_runtime.Token, io_error.Error].ok{claim.token};
 }
 
 fun submit_packets(
@@ -714,28 +520,28 @@ fun submit_packets(
     context: usize,
 ) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || socket == nil || !io_handle.socket_is_valid(socket.handle) || packets == nil || count == 0) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(operation_for_kind(kind))};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(core.operation_for_kind(kind))};
     }
-    mutex.lock(?driver.lock);
-    var token:       io_runtime.Token;
-    val res_claimed: res[bool, io_error.Error] = claim_locked(driver, scope, kind, socket.handle.value, socket.handle.opening, packets::*u8, count, context, ?token);
+    mutex.lock(?driver.core.lock);
+    val res_claimed: res[core.Claim, io_error.Error] = claim_locked(driver, scope, kind, socket.handle, packets::*u8, count, context);
     if (sel res_claimed.err) {
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
     }
-    if (res_claimed.ok) {
+    val claim: core.Claim = res_claimed.ok;
+    if (claim.slot != nil) {
         var native: types.Token;
         var code:   i64;
         if (kind == io_runtime.RECEIVE_FROM) {
-            code = impl.submit_receive_batch(?driver.backend, socket.handle.value, socket.handle.opening, packets, count, token_context(token), ?native);
+            code = impl.submit_receive_batch(?driver.core.backend, socket.handle.value, socket.handle.opening, packets, count, core.token_context(claim.token), ?native);
         }
         or {
-            code = impl.submit_send_batch(?driver.backend, socket.handle.value, socket.handle.opening, packets, count, token_context(token), ?native);
+            code = impl.submit_send_batch(?driver.core.backend, socket.handle.value, socket.handle.opening, packets, count, core.token_context(claim.token), ?native);
         }
-        publish_submission(driver, token, native, code);
+        core.publish_submission_locked(?driver.core, claim, native, code);
     }
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    mutex.unlock(?driver.core.lock);
+    ret res[io_runtime.Token, io_error.Error].ok{claim.token};
 }
 
 # receive up to count datagrams into packets
@@ -782,27 +588,27 @@ fun submit_control(
     accepted: *bool,
 ) res[io_runtime.Token, io_error.Error] {
     @accepted = false;
-    mutex.lock(?driver.lock);
-    var token:       io_runtime.Token;
-    val res_claimed: res[bool, io_error.Error] = claim_locked(driver, scope, kind, handle.value, handle.opening, nil, 0, context, ?token);
+    mutex.lock(?driver.core.lock);
+    val res_claimed: res[core.Claim, io_error.Error] = claim_locked(driver, scope, kind, handle, nil, 0, context);
     if (sel res_claimed.err) {
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
     }
-    if (res_claimed.ok) {
+    val claim: core.Claim = res_claimed.ok;
+    if (claim.slot != nil) {
         var native: types.Token;
         var code:   i64;
         if (kind == io_runtime.SHUTDOWN) {
-            code = impl.submit_shutdown_write(?driver.backend, handle.value, handle.opening, token_context(token), ?native);
+            code = impl.submit_shutdown_write(?driver.core.backend, handle.value, handle.opening, core.token_context(claim.token), ?native);
         }
         or {
-            code = impl.submit_close(?driver.backend, handle.value, handle.opening, token_context(token), ?native);
+            code = impl.submit_close(?driver.core.backend, handle.value, handle.opening, core.token_context(claim.token), ?native);
         }
-        publish_submission(driver, token, native, code);
+        core.publish_submission_locked(?driver.core, claim, native, code);
         @accepted = code >= 0;
     }
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    mutex.unlock(?driver.core.lock);
+    ret res[io_runtime.Token, io_error.Error].ok{claim.token};
 }
 
 # queue a shutdown of the write side, behind the writes already queued
@@ -816,7 +622,7 @@ fun submit_control(
 # ret:     the operation's token, or the refusal
 pub fun submit_shutdown_write(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stream, context: usize) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || stream == nil || !io_handle.socket_is_valid(stream.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_SHUTDOWN)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_SHUTDOWN)};
     }
     var accepted: bool = false;
     ret submit_control(driver, scope, io_runtime.SHUTDOWN, stream.handle, context, ?accepted);
@@ -845,7 +651,7 @@ pub fun submit_stream_close(
     context: usize,
 ) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || stream == nil || mode > lifecycle.ABORTIVE) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_CLOSE)};
     }
     if (!io_handle.socket_is_valid(stream.handle)) {
         ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_CLOSE)};
@@ -873,7 +679,7 @@ pub fun submit_stream_close(
 # ret:     the operation's token, or the refusal
 pub fun submit_datagram_close(driver: *Driver, scope: *cancel.Scope, socket: *udp.Socket, context: usize) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || socket == nil || !io_handle.socket_is_valid(socket.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_CLOSE)};
     }
     var accepted:      bool                                  = false;
     val res_submitted: res[io_runtime.Token, io_error.Error] = submit_control(driver, scope, io_runtime.CLOSE, socket.handle, context, ?accepted);
@@ -896,7 +702,7 @@ pub fun submit_datagram_close(driver: *Driver, scope: *cancel.Scope, socket: *ud
 # ret:      the close's token, or the refusal
 pub fun submit_listener_close(driver: *Driver, scope: *cancel.Scope, listener: *tcp.Listener, context: usize) res[io_runtime.Token, io_error.Error] {
     if (driver == nil || scope == nil || listener == nil || !io_handle.socket_is_valid(listener.handle)) {
-        ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)};
+        ret res[io_runtime.Token, io_error.Error].err{core.invalid(io_error.OP_CLOSE)};
     }
     var accepted:      bool                                  = false;
     val res_submitted: res[io_runtime.Token, io_error.Error] = submit_control(driver, scope, io_runtime.CLOSE, listener.handle, context, ?accepted);
@@ -916,11 +722,10 @@ pub rec Detached {
 # whether an operation on the socket under handle's opening has a completion
 # wait has not yet returned
 fun in_flight_locked(driver: *Driver, handle: io_handle.SocketHandle) bool {
-    var i: usize = 0;
-    for (i < driver.slots.capacity) {
-        val slot: *Slot = slot_at(driver, i);
-        if (slot.state == SLOT_ACTIVE && slot.resource == handle.value && slot.opening == handle.opening) { ret true; }
-        i = i + 1;
+    var slot: *core.Slot = core.slot_next(?driver.core, nil);
+    for (slot != nil) {
+        if (slot.resource == handle.value && (slot::*Slot).opening == handle.opening) { ret true; }
+        slot = core.slot_next(?driver.core, slot);
     }
     ret false;
 }
@@ -944,22 +749,22 @@ fun in_flight_locked(driver: *Driver, handle: io_handle.SocketHandle) bool {
 #         platform's refusal to give the socket up
 pub fun detach(driver: *Driver, stream: *tcp.Stream) res[Detached, io_error.Error] {
     if (driver == nil || stream == nil) {
-        ret res[Detached, io_error.Error].err{invalid(io_error.OP_CLOSE)};
+        ret res[Detached, io_error.Error].err{core.invalid(io_error.OP_CLOSE)};
     }
     if (!io_handle.socket_is_valid(stream.handle)) {
         ret res[Detached, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_CLOSE)};
     }
     val handle: io_handle.SocketHandle = stream.handle;
     if (!openings.reserve(handle.value)) {
-        ret res[Detached, io_error.Error].err{exhausted(io_error.OP_CLOSE)};
+        ret res[Detached, io_error.Error].err{core.exhausted(io_error.OP_CLOSE)};
     }
-    mutex.lock(?driver.lock);
+    mutex.lock(?driver.core.lock);
     if (in_flight_locked(driver, handle)) {
-        mutex.unlock(?driver.lock);
+        mutex.unlock(?driver.core.lock);
         ret res[Detached, io_error.Error].err{io_error.make(io_error.BUSY, io_error.OP_CLOSE)};
     }
-    val code: i64 = impl.detach(?driver.backend, handle.value, handle.opening);
-    mutex.unlock(?driver.lock);
+    val code: i64 = impl.detach(?driver.core.backend, handle.value, handle.opening);
+    mutex.unlock(?driver.core.lock);
     if (code == types.STATUS_STALE) {
         ret res[Detached, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_CLOSE)};
     }
@@ -982,12 +787,12 @@ pub fun detach(driver: *Driver, stream: *tcp.Stream) res[Detached, io_error.Erro
 # ret:      the stream, or the refusal, which leaves detached owning the socket
 pub fun adopt(driver: *Driver, detached: *Detached) res[tcp.Stream, io_error.Error] {
     if (driver == nil || detached == nil || !io_handle.socket_is_valid(detached.stream.handle)) {
-        ret res[tcp.Stream, io_error.Error].err{invalid(io_error.OP_OPEN)};
+        ret res[tcp.Stream, io_error.Error].err{core.invalid(io_error.OP_OPEN)};
     }
     val handle: io_handle.SocketHandle = detached.stream.handle;
-    mutex.lock(?driver.lock);
-    val code: i64 = impl.adopt(?driver.backend, handle.value, handle.opening);
-    mutex.unlock(?driver.lock);
+    mutex.lock(?driver.core.lock);
+    val code: i64 = impl.adopt(?driver.core.backend, handle.value, handle.opening);
+    mutex.unlock(?driver.core.lock);
     if (code == types.STATUS_STALE) {
         ret res[tcp.Stream, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_OPEN)};
     }
@@ -996,72 +801,6 @@ pub fun adopt(driver: *Driver, detached: *Detached) res[tcp.Stream, io_error.Err
     }
     detached.stream.handle = io_handle.invalid_socket();
     ret res[tcp.Stream, io_error.Error].ok{tcp.Stream{handle: handle}};
-}
-
-fun cleanup_locked(driver: *Driver, completion: *io_runtime.Completion) {
-    val slot: *Slot = slot_for(driver, completion.token);
-    if (slot == nil) { ret; }
-    if (slot.native_active) {
-        panic.panic("std.net.async: completion released before native quiescence\n");
-    }
-    if (slot.owns_resource && completion.has_error && slot.resource != io_handle.INVALID_VALUE) {
-        os.sock_close(slot.resource);
-    }
-    slot.state         = SLOT_FREE;
-    slot.owns_resource = false;
-    val chunk: usize = table.chunk_of(?driver.slots, completion.token.index::usize);
-    driver.slot_live[chunk] = driver.slot_live[chunk] - 1;
-    table.trim(?driver.slots, ?driver.slot_live[0], table.NO_INDEX, nil);
-}
-
-fun resolve_native_locked(driver: *Driver, native: types.NativeCompletion) {
-    var token: io_runtime.Token;
-    if (!context_token(native.context, ?token)) { ret; }
-    val slot: *Slot = slot_for(driver, token);
-    if (slot == nil || native.kind != slot.kind) {
-        if (native.kind == io_runtime.ACCEPT && native.status >= 0 && native.resource != io_handle.INVALID_VALUE) {
-            os.sock_close(native.resource);
-        }
-        ret;
-    }
-    slot.native_active = false;
-    if (native.status == types.STATUS_CANCELLED) {
-        # an accept whose abort landed after it took a connection hands it
-        # over on the cancellation (#927)
-        if (native.kind == io_runtime.ACCEPT && native.resource != io_handle.INVALID_VALUE) {
-            val taken:      io_handle.SocketHandle = io_handle.socket(native.resource);
-            val err_handed: err[io_error.Error]    = io_runtime.complete_opened(driver.runtime, token, taken.value, taken.opening);
-            if (sel err_handed.err) { os.sock_close(native.resource); }
-        }
-        val err_cancelled: err[io_error.Error] = io_runtime.complete_cancellation_transfer(driver.runtime, token, native.bytes, native.items, native.end_of_stream);
-        if (sel err_cancelled.err) {
-            panic.panic("std.net.async: asynchronous cancellation lost operation ownership\n");
-        }
-        ret;
-    }
-    var err_resolved: err[io_error.Error];
-    if (native.status == types.STATUS_STALE) {
-        err_resolved = io_runtime.fail(driver.runtime, token, io_error.make(io_error.CLOSED, operation_for_kind(native.kind)));
-    }
-    or (native.status < 0) {
-        err_resolved = io_runtime.fail(driver.runtime, token, os.error(native.status, operation_for_kind(native.kind)));
-    }
-    or (native.kind == io_runtime.ACCEPT) {
-        val accepted: io_handle.SocketHandle = io_handle.socket(native.resource);
-        err_resolved = io_runtime.complete_opened(driver.runtime, token, accepted.value, accepted.opening);
-    }
-    or (native.kind == io_runtime.CONNECT) {
-        err_resolved = io_runtime.complete_opened(driver.runtime, token, slot.resource, slot.opening);
-    }
-    or (native.kind == io_runtime.RECEIVE_FROM || native.kind == io_runtime.SEND_TO) {
-        err_resolved = io_runtime.complete_batch(driver.runtime, token, native.bytes, native.items, native.resource);
-    }
-    or {
-        err_resolved = io_runtime.complete(driver.runtime, token, native.bytes, native.resource, native.end_of_stream);
-    }
-    if (sel err_resolved.err && native.kind == io_runtime.ACCEPT && native.status >= 0 && native.resource != io_handle.INVALID_VALUE) {
-        os.sock_close(native.resource);
-    }
 }
 
 # operations cancelled on this driver whose native request has not yet
@@ -1073,13 +812,8 @@ fun resolve_native_locked(driver: *Driver, native: types.NativeCompletion) {
 # driver: the driver
 # ret:    the number of such operations
 pub fun awaiting_cancellations(driver: *Driver) usize {
-    if (driver == nil || driver.runtime == nil) { ret 0; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret impl.awaiting_cancellations(?driver.backend);
-    }
-    $or {
-        ret 0;
-    }
+    if (driver == nil) { ret 0; }
+    ret core.awaiting_cancellations(?driver.core);
 }
 
 # one thread owns wait; submission may run concurrently
@@ -1096,12 +830,8 @@ pub fun wait(
     output_capacity: usize,
     timeout_ms: i32,
 ) res[usize, io_error.Error] {
-    if (driver == nil || output == nil || output_capacity == 0 || timeout_ms < -1) {
-        ret res[usize, io_error.Error].err{invalid(io_error.OP_WAIT)};
-    }
-    val res_waited: res[usize, io_error.Error] = io_runtime.wait(driver.runtime, output, output_capacity, timeout_ms);
-    if (sel res_waited.err) { ret res[usize, io_error.Error].err{res_waited.err}; }
-    ret res[usize, io_error.Error].ok{res_waited.ok};
+    if (driver == nil) { ret res[usize, io_error.Error].err{core.invalid(io_error.OP_WAIT)}; }
+    ret core.wait(?driver.core, output, output_capacity, timeout_ms);
 }
 
 # tear down an idle driver: retire its runtime source, destroy its backend
@@ -1114,51 +844,8 @@ pub fun wait(
 #         completion has not been released, or the runtime's, backend's or
 #         allocator's refusal
 pub fun dnit(driver: *Driver) err[io_error.Error] {
-    if (driver == nil || driver.runtime == nil) {
-        ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
-    }
-    mutex.lock(?driver.lock);
-    var i: usize = 0;
-    for (i < driver.slots.capacity) {
-        if (slot_at(driver, i).state != SLOT_FREE) {
-            mutex.unlock(?driver.lock);
-            ret err[io_error.Error].err{io_error.make(io_error.BUSY, io_error.OP_CLOSE)};
-        }
-        i = i + 1;
-    }
-    mutex.unlock(?driver.lock);
-    val res_retired: res[bool, io_error.Error] = io_runtime.retire_source(driver.runtime, driver.source);
-    if (sel res_retired.err) {
-        ret err[io_error.Error].err{res_retired.err};
-    }
-    mutex.lock(?driver.lock);
-    var code: i64 = 0;
-    if (!driver.backend_destroyed) {
-        # a torn down backend holds no queue, whatever its releases reported
-        code = impl.dnit(?driver.backend);
-        if (code < 0 && driver.backend.queue != nil) {
-            mutex.unlock(?driver.lock);
-            ret err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)};
-        }
-        driver.backend_destroyed = true;
-    }
-    mutex.unlock(?driver.lock);
-    val err_released_source: err[io_error.Error] = io_runtime.release_source(driver.runtime, driver.source);
-    if (sel err_released_source.err) {
-        ret err[io_error.Error].err{err_released_source.err};
-    }
-    mutex.lock(?driver.lock);
-    val err_released: err[allocator.Error] = table.dnit(?driver.slots);
-    driver.runtime = nil;
-    mutex.unlock(?driver.lock);
-    if (sel err_released.err) {
-        if (sel err_released.err.release) {
-            ret err[io_error.Error].err{os.error(err_released.err.release, io_error.OP_CLOSE)};
-        }
-        ret err[io_error.Error].err{io_error.make(io_error.IO, io_error.OP_CLOSE)};
-    }
-    if (code < 0) { ret err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)}; }
-    ret err[io_error.Error].ok{};
+    if (driver == nil) { ret err[io_error.Error].err{core.invalid(io_error.OP_CLOSE)}; }
+    ret core.dnit(?driver.core);
 }
 
 test async_network__ownership_query_includes_driver_backend_and_runtime {
@@ -1186,24 +873,24 @@ test async_network__ownership_query_includes_driver_backend_and_runtime {
     val err_make: err[io_error.Error] = init(?driver, ?runtime);
     if (sel err_make.err) { ret 3; }
     if (!aliases(?driver, (?driver)::*u8, $size_of(Driver)) ||
-        !aliases(?driver, driver.slots.chunks[0]::*u8, $size_of(Slot) * 2) ||
-        !aliases(?driver, (?driver.backend)::*u8, $size_of(impl.Backend)) ||
-        !aliases(?driver, driver.backend.operations.chunks[0]::*u8, 1) ||
+        !aliases(?driver, driver.core.slots.chunks[0]::*u8, $size_of(Slot) * 2) ||
+        !aliases(?driver, (?driver.core.backend)::*u8, $size_of(impl.Backend)) ||
+        !aliases(?driver, driver.core.backend.operations.chunks[0]::*u8, 1) ||
         !aliases(?driver, runtime.slots.chunks[0]::*u8, 1) ||
         aliases(?driver, ?external[0], 8) ||
         aliases(?driver, (~(0::usize))::*u8, 1) ||
         !aliases(?driver, (~(0::usize) - 1)::*u8, 3)) { ret 4; }
     $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
-        if (!aliases(?driver, driver.backend.resources.chunks[0]::*u8, 1) ||
-            !aliases(?driver, driver.backend.resource_map::*u8, 1) ||
-            !aliases(?driver, driver.backend.native::*u8, 1) ||
-            !aliases(?driver, driver.backend.ready.chunks[0]::*u8, 1)) { ret 5; }
+        if (!aliases(?driver, driver.core.backend.resources.chunks[0]::*u8, 1) ||
+            !aliases(?driver, driver.core.backend.resource_map::*u8, 1) ||
+            !aliases(?driver, driver.core.backend.native::*u8, 1) ||
+            !aliases(?driver, driver.core.backend.ready.chunks[0]::*u8, 1)) { ret 5; }
     }
     $or {
-        if (!aliases(?driver, driver.backend.core.sockets.chunks[0]::*u8, 1) ||
-            !aliases(?driver, driver.backend.core.socket_map::*u8, 1) ||
-            !aliases(?driver, driver.backend.native::*u8, 1) ||
-            !aliases(?driver, driver.backend.completions.chunks[0]::*u8, 1)) { ret 5; }
+        if (!aliases(?driver, driver.core.backend.core.sockets.chunks[0]::*u8, 1) ||
+            !aliases(?driver, driver.core.backend.core.socket_map::*u8, 1) ||
+            !aliases(?driver, driver.core.backend.native::*u8, 1) ||
+            !aliases(?driver, driver.core.backend.completions.chunks[0]::*u8, 1)) { ret 5; }
     }
     if (refused(dnit(?driver)) ||
         !aliases(?driver, ?external[0], 1) ||
@@ -1437,7 +1124,7 @@ test async_network__work_outstanding_across_a_growth_completes_for_its_owner {
     val res_second_accept: res[io_runtime.Token, io_error.Error] = submit_accept(?second_driver, ?scope, ?second_listener, ?second_peer, 202);
     if (sel res_first_accept.err)  { ret 6; }
     if (sel res_second_accept.err) { ret 6; }
-    val held: *Slot = slot_at(?first_driver, res_first_accept.ok.index::usize);
+    val held: *core.Slot = core.slot_for(?first_driver.core, res_first_accept.ok);
 
     # keep growing the runtime while both accepts stay outstanding
     val res_now: time.InstantClock = time.instant();
@@ -1448,9 +1135,9 @@ test async_network__work_outstanding_across_a_growth_completes_for_its_owner {
         if (!ok_token(io_runtime.submit_timer(?runtime, far, 900 + pending))) { ret 8; }
         pending = pending + 1;
     }
-    if (io_runtime.capacity(?runtime) < 302)                              { ret 9; }
-    if (slot_at(?first_driver, res_first_accept.ok.index::usize) != held) { ret 10; }
-    if (held.generation != res_first_accept.ok.generation)                { ret 10; }
+    if (io_runtime.capacity(?runtime) < 302)                            { ret 9; }
+    if (core.slot_for(?first_driver.core, res_first_accept.ok) != held) { ret 10; }
+    if (held.generation != res_first_accept.ok.generation)              { ret 10; }
 
     val res_first_client:  res[tcp.Stream, io_error.Error] = tcp.connect(res_first_endpoint.ok);
     val res_second_client: res[tcp.Stream, io_error.Error] = tcp.connect(res_second_endpoint.ok);
@@ -2785,7 +2472,7 @@ fun native_control_cancel_worker(arg: *u8) {
 test async_network__a_cancel_that_settles_through_dispatch_does_not_wait_for_the_native_waiter {
     var pa: allocator.Allocator;
     page.make(?pa);
-    if (impl.CANCEL_NEEDS_NATIVE_CONTROL) { ret 77; }
+    if (core.CANCEL_NEEDS_NATIVE_CONTROL) { ret 77; }
     var runtime: io_runtime.Runtime;
     if (!ok_err(io_runtime.init(?runtime, ?pa, 1))) { ret 1; }
     var driver:   Driver;
@@ -2981,43 +2668,43 @@ test async_network__driver_slots_survive_a_shrink_and_stale_tokens_stay_refused 
     var runtime: io_runtime.Runtime;
     var driver:  Driver;
     if (!ok_err(io_runtime.init(?runtime, ?pa, 4)) || !ok_err(init(?driver, ?runtime))) { ret 1; }
-    mutex.lock(?driver.lock);
+    mutex.lock(?driver.core.lock);
     var tokens: [65]io_runtime.Token;
     var j:      usize = 0;
     for (j < 65) {
         tokens[j] = io_runtime.Token{index: j::u32, generation: (j + 1)::u32};
-        val slot: *Slot = ensure_slot(?driver, j);
+        val slot: *Slot = core.slot_take(?driver.core, tokens[j], io_runtime.READ, 0)::*Slot;
         if (slot == nil) { ret 2; }
-        val chunk: usize = table.chunk_of(?driver.slots, j);
-        driver.slot_live[chunk] = driver.slot_live[chunk] + 1;
-        slot.state              = SLOT_ACTIVE;
-        slot.generation         = tokens[j].generation;
-        slot.native_active      = false;
-        slot.owns_resource      = false;
-        j                       = j + 1;
+        slot.owns_resource = false;
+        j                  = j + 1;
     }
-    val low:      *Slot = slot_for(?driver, tokens[0]);
-    val chunks:   usize = driver.slots.chunk_count;
+    val low:      *core.Slot = core.slot_for(?driver.core, tokens[0]);
+    val chunks:   usize      = driver.core.slots.chunk_count;
     var released: io_runtime.Completion;
     # the top slot pins its chunk
     j = 1;
     for (j < 64) {
         released.token = tokens[j];
-        cleanup_locked(?driver, ?released);
+        core.release_locked(?driver.core, ?released);
         j = j + 1;
     }
-    if (driver.slots.chunk_count != chunks || slot_for(?driver, tokens[64]) == nil) { ret 3; }
+    if (driver.core.slots.chunk_count != chunks || core.slot_for(?driver.core, tokens[64]) == nil) { ret 3; }
     released.token = tokens[64];
-    cleanup_locked(?driver, ?released);
+    core.release_locked(?driver.core, ?released);
     # chunk 0 holds the low slot and chunk 1 stays as slack
-    if (driver.slots.chunk_count != 2 || slot_for(?driver, tokens[0]) != low) { ret 4; }
-    if (slot_for(?driver, tokens[64]) != nil)                                 { ret 5; }
-    # regrown, a slot starts free until the runtime hands out its index again
-    if (ensure_slot(?driver, 64) == nil)      { ret 6; }
-    if (slot_for(?driver, tokens[64]) != nil) { ret 7; }
+    if (driver.core.slots.chunk_count != 2 || core.slot_for(?driver.core, tokens[0]) != low) { ret 4; }
+    if (core.slot_for(?driver.core, tokens[64]) != nil)                                      { ret 5; }
+    # the index taken again is the new operation's alone
+    val again:   io_runtime.Token = io_runtime.Token{index: 64, generation: 66};
+    val retaken: *Slot            = core.slot_take(?driver.core, again, io_runtime.READ, 0)::*Slot;
+    if (retaken == nil) { ret 6; }
+    retaken.owns_resource = false;
+    if (core.slot_for(?driver.core, tokens[64]) != nil || core.slot_for(?driver.core, again) == nil) { ret 7; }
+    released.token = again;
+    core.release_locked(?driver.core, ?released);
     released.token = tokens[0];
-    cleanup_locked(?driver, ?released);
-    mutex.unlock(?driver.lock);
+    core.release_locked(?driver.core, ?released);
+    mutex.unlock(?driver.core.lock);
     if (refused(dnit(?driver)) || !ok_bool(io_runtime.close(?runtime)) || !ok_err(io_runtime.dnit(?runtime))) { ret 8; }
     ret 0;
 }
