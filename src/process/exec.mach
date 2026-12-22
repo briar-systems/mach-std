@@ -36,7 +36,6 @@ use io_handle: std.io.handle;
 use m_reader:  std.io.reader;
 use std.io.reader.ReadError;
 
-#[testing]
 use std.chrono.duration;
 use tm: std.chrono.time;
 use std.system.capability;
@@ -1045,19 +1044,78 @@ pub fun wait_any() res[Reaped, Error] {
 
 # how a supervised child ended
 # ---
-# status:     the status the child ended with
-# terminated: the deadline or a cancellation ended it rather than the child
-#             finishing on its own
-# reason:     the reason the scope carried when it ended, ACTIVE when the child
-#             won
+# status:     the child's exit status
+# terminated: true when the deadline or a cancellation ended it rather than the
+#             child finishing on its own
+# reason:     the reason the scope carried when it ended, active when the child won
 pub rec Supervised {
     status:     ExitStatus;
     terminated: bool;
     reason:     cancel.Reason;
 }
 
+# how long wait_within gives a group it asked to stop before it kills what is left
+pub val STOP_GRACE: duration.Duration = 2 * duration.SECOND;
+
 # how often a supervised wait looks at the child and the clock
-val SUPERVISE_POLL_NSEC: i64 = 2000000;
+val SUPERVISE_POLL: duration.Duration = 2 * duration.MILLISECOND;
+
+# stop a grouped child and every process in its group, and reap the child
+#
+# the group is asked with terminate_group and has STOP_GRACE to end. whatever is left of it
+# then, the child or a process it started, is killed. windows has no request to refuse, as
+# terminate_group already ends every process in the job.
+#
+# a group id is not reused while a process is left in the group, and an id just freed is the
+# last one handed out again, so the group is probed soundly after the child, whose pid it is,
+# was reaped
+# ---
+# child: child handle from a grouped spawn, not yet reaped
+# ret:   the child's exit status, or the native failure, which retains the child until it
+#        was reaped
+fun stop_group(child: Child) res[ExitStatus, Error] {
+    val err_asked: err[Error] = terminate_group(child);
+    if (sel err_asked.err) { ret res[ExitStatus, Error].err{err_asked.err}; }
+
+    # the group as this function still holds it, its pid zero once the child was reaped, so a
+    # failure from there on hands no child back
+    var group:  Child             = child;
+    var status: ExitStatus;
+    var killed: bool              = false;
+    var waited: duration.Duration = 0;
+    for {
+        if (group.pid != 0) {
+            val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
+            if (sel res_probe.err) { ret res[ExitStatus, Error].err{res_probe.err}; }
+            if (sel res_probe.ok.some) {
+                status    = res_probe.ok.some;
+                group.pid = 0;
+            }
+        }
+
+        if (group.pid == 0) {
+            val res_left: res[bool, Error] = group_alive(group);
+            if (sel res_left.err)       { ret res[ExitStatus, Error].err{res_left.err}; }
+            if (killed || !res_left.ok) { ret res[ExitStatus, Error].ok{status}; }
+        }
+
+        if (waited >= STOP_GRACE && !killed) {
+            val err_killed: err[Error] = kill_group(group);
+            if (sel err_killed.err) { ret res[ExitStatus, Error].err{err_killed.err}; }
+            killed = true;
+            cnt;
+        }
+        os.sleep(SUPERVISE_POLL);
+        waited = waited + SUPERVISE_POLL;
+    }
+}
+
+# kill a child that is in no group, and reap it
+fun stop_alone(child: Child) res[ExitStatus, Error] {
+    val err_killed: err[Error] = terminate_child(child);
+    if (sel err_killed.err) { ret res[ExitStatus, Error].err{err_killed.err}; }
+    ret wait(child);
+}
 
 # run a child to completion under a cancellation scope, terminating its whole
 # group if the scope ends first
@@ -1069,11 +1127,15 @@ val SUPERVISE_POLL_NSEC: i64 = 2000000;
 # if only the shell is signalled. so the group is what gets terminated, which is
 # why the child should come from one of the grouped spawns.
 #
+# the group is asked to stop first, SIGTERM on linux and darwin, so its processes can
+# clean up. what is left of it STOP_GRACE later is killed, so a process that ignores the
+# request, the child or one it started, outlives the scope by that much at most.
+#
 # successful supervision reaps the child. a wait or termination failure returns
 # its retained child for explicit retry or cleanup, alongside the original cause.
 #
-# a child that is not in a group is still supervised; expiry then terminates
-# just that child, and any grandchildren it started survive. that is a weaker
+# a child that is not in a group is still supervised; expiry then kills just
+# that child at once, and any grandchildren it started survive. that is a weaker
 # guarantee, not a silent one: prefer a grouped spawn when the child may spawn.
 # ---
 # child: child handle, ideally from a grouped spawn
@@ -1084,16 +1146,11 @@ pub fun wait_within(child: Child, scope: *cancel.Scope) res[Supervised, Error] {
         ret res[Supervised, Error].err{Error.native{Failure{kind: io_error.INVALID, operation: os.PROCESS_OP_WAIT, child: child}}};
     }
 
-    var terminated: bool = false;
     for {
         val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
         if (sel res_probe.err) { ret res[Supervised, Error].err{res_probe.err}; }
         if (sel res_probe.ok.some) {
-            ret res[Supervised, Error].ok{Supervised{
-                status:     res_probe.ok.some,
-                terminated: terminated,
-                reason:     cancel.reason(scope)
-            }};
+            ret res[Supervised, Error].ok{Supervised{status: res_probe.ok.some, reason: cancel.reason(scope)}};
         }
 
         # the child is still running, so ask whether it is still allowed to
@@ -1101,16 +1158,15 @@ pub fun wait_within(child: Child, scope: *cancel.Scope) res[Supervised, Error] {
         # a clock failure only skips this poll's expiry check, the next poll retries and an explicit cancel still ends the scope
         if (sel res_now.ok) { cancel.expire(scope, res_now.ok); }
         val why: cancel.Reason = cancel.reason(scope);
-        if (!sel why.active && !terminated) {
-            var err_stopped: err[Error];
-            if (child.pgid != 0)     { err_stopped = terminate_group(child); }
-            or                       { err_stopped = terminate_child(child); }
-            if (sel err_stopped.err) { ret res[Supervised, Error].err{err_stopped.err}; }
-            terminated = true;
-            # fall through and keep polling: the child still has to be reaped
-        }
-        os.sleep(SUPERVISE_POLL_NSEC);
+        if (!sel why.active) { brk; }
+        os.sleep(SUPERVISE_POLL);
     }
+
+    var res_stopped: res[ExitStatus, Error];
+    if (child.pgid != 0)     { res_stopped = stop_group(child); }
+    or                       { res_stopped = stop_alone(child); }
+    if (sel res_stopped.err) { ret res[Supervised, Error].err{res_stopped.err}; }
+    ret res[Supervised, Error].ok{Supervised{status: res_stopped.ok, terminated: true, reason: cancel.reason(scope)}};
 }
 
 # check if the process exited normally
@@ -2550,6 +2606,87 @@ test wait_within__expired_deadline_terminates_and_reaps {
         }
     }
     ret 0;
+}
+
+# windows ends a job without asking, so there is no request for a process to ignore
+$if ($mach.build.sys != $mach.sys.windows) {
+    # run a shell command as a group under a deadline that expires once the command has
+    # written to its stdout, and hold it to how its shell ended
+    # ---
+    # command: the command, which writes one line once it is ready to be stopped
+    # signum:  the signal its shell must have died of
+    # patient: the group must have been given the whole of STOP_GRACE
+    # ret:     0, or the failing check
+    #[testing]
+    fun stopped_by(command: str, signum: i32, patient: bool) i32 {
+        var fds: [2]usize;
+        if (os.pipe(?fds[0], ?fds[1]) < 0) { ret 1; }
+        var argv: [4]usize = make_argv2("/bin/sh", "-c");
+        argv[2] = command::usize;
+        val res_spawn: res[Child, Error] =
+            spawn_redirected_in_grouped("/bin/sh", (?argv[0])::**u8, Environment.inherit{}, "", os.INVALID_HANDLE, fds[1], os.INVALID_HANDLE);
+        os.close(fds[1]);
+        fin { os.close(fds[0]); }
+        if (sel res_spawn.err) { ret 2; }
+        val child: Child = res_spawn.ok;
+
+        var ready:       [8]u8;
+        val read:        i64             = os.read(fds[0], ?ready[0], 8);
+        val res_started: tm.InstantClock = tm.instant();
+        if (read <= 0 || sel res_started.err) {
+            kill_group(child);
+            wait(child);
+            ret 3;
+        }
+        if (sel res_started.err) { ret 3; }
+        var scope:    cancel.Scope;
+        val err_made: cancel.Operation = cancel.make_root(?scope, opt[tm.Instant].some{res_started.ok});
+        if (sel err_made.err) {
+            kill_group(child);
+            wait(child);
+            ret 4;
+        }
+
+        val res_supervised: res[Supervised, Error] = wait_within(child, ?scope);
+        val res_ended:      tm.InstantClock        = tm.instant();
+        cancel.dnit(?scope);
+        if (sel res_supervised.err || sel res_ended.err) {
+            kill_group(child);
+            ret 5;
+        }
+        if (sel res_supervised.err) { ret 5; }
+        if (sel res_ended.err)      { ret 5; }
+        val status: ExitStatus = res_supervised.ok.status;
+        if (!res_supervised.ok.terminated)                 { ret 6; }
+        if (!signaled(status) || signal(status) != signum) { ret 7; }
+        val took: duration.Duration = tm.instant_sub(res_ended.ok, res_started.ok);
+        if (patient && took < STOP_GRACE)   { ret 8; }
+        if (!patient && took >= STOP_GRACE) { ret 9; }
+
+        # nothing of the group is left, once whoever inherited its orphans reaped them
+        var polls: usize = 0;
+        for {
+            val res_left: res[bool, Error] = group_alive(child);
+            if (sel res_left.err) { ret 10; }
+            if (!res_left.ok)     { ret 0; }
+            if (polls >= 10000)   { ret 11; }
+            polls = polls + 1;
+            os.sleep(2 * duration.MILLISECOND);
+        }
+    }
+
+    test wait_within__a_group_that_stops_when_asked_is_not_waited_out {
+        ret stopped_by("echo ready; exec sleep 3600", 15, false);
+    }
+
+    test wait_within__a_child_that_ignores_the_request_is_killed {
+        ret stopped_by("trap '' TERM; echo ready; sleep 3600", 9, true);
+    }
+
+    # the shell ends when asked, and the process it started does not
+    test wait_within__a_grandchild_that_ignores_the_request_is_killed {
+        ret stopped_by("(trap '' TERM; echo ready; exec sleep 3600) & wait", 15, true);
+    }
 }
 
 test output__failed_wait_releases_capture_and_retains_the_child {
