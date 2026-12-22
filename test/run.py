@@ -64,21 +64,23 @@ class Suite:
         return next((target for target in host.targets if target in declared), None)
 
 
-def script(name):
-    return str(TEST / name / "verify.sh")
+# a suite's verify.sh under the bash on PATH. it is resolved here because windows
+# looks in System32 before PATH for a bare name
+def script(name, *args):
+    return [shutil.which("bash"), str(TEST / name / "verify.sh"), *args]
 
 
 # verify.sh taking no argument, the compiler, or the compiler and a target
 def bare(name, **needs):
-    return Suite(name, lambda host, mach, target: [["bash", script(name)]], **needs)
+    return Suite(name, lambda host, mach, target: [script(name)], **needs)
 
 
 def with_mach(name, **needs):
-    return Suite(name, lambda host, mach, target: [["bash", script(name), mach]], **needs)
+    return Suite(name, lambda host, mach, target: [script(name, mach)], **needs)
 
 
 def with_target(name, **needs):
-    return Suite(name, lambda host, mach, target: [["bash", script(name), mach, target]], **needs)
+    return Suite(name, lambda host, mach, target: [script(name, mach, target)], **needs)
 
 
 # a native darwin fixture, once a profile
@@ -97,8 +99,8 @@ def async_local_legs(host, mach, target):
 # the darwin probe runs on darwin and only cross-builds anywhere else
 def darwin_legs(host, mach, target):
     if host.sys == "darwin":
-        return [["bash", script("darwin"), mach, host.name]]
-    return [["bash", script("darwin"), mach, f"darwin-{arch}", "--build-only"] for arch in ("aarch64", "x86_64")]
+        return [script("darwin", mach, host.name)]
+    return [script("darwin", mach, f"darwin-{arch}", "--build-only") for arch in ("aarch64", "x86_64")]
 
 
 def darwin_note(host):
@@ -126,7 +128,7 @@ SUITES = (
     with_mach("freestanding", tools=("xargs", "nproc"), hosts=LINUX),
     with_mach("heap-cache"),
     with_target("process-status", tools=(os.environ.get("CC", "cc"),)),
-    with_target("relro"),
+    with_target("relro", tools=("python3",)),
     bare("secret", hosts=ANY),
     with_mach("selections", tools=("python3",), hosts=ANY),
     with_target("sigpipe"),
