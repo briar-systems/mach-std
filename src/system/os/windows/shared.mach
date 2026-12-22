@@ -945,6 +945,8 @@ pub val O_EXCL:      i32 = 0x200;
 pub val O_TRUNC:     i32 = 0x400;
 pub val O_APPEND:    i32 = 0x800;
 pub val O_DIRECTORY: i32 = 0x10000;
+# a last component that is a link is refused with ELOOP and not followed
+pub val O_NOFOLLOW: i32 = 0x20000;
 
 pub val AT_FDCWD:            i32 = -100;
 pub val AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
@@ -2102,14 +2104,22 @@ fun utf8_component(input: *u8, input_length: usize, output: *u16, output_length:
     ret 0;
 }
 
+# which dot entry a component is
+# ---
+# ret: 1 for ".", 2 for "..", 0 for any other name
+fun wide_dots(name: *u16, length: usize) usize {
+    if (length == 1 && name[0] == '.'::u16)                        { ret 1; }
+    if (length == 2 && name[0] == '.'::u16 && name[1] == '.'::u16) { ret 2; }
+    ret 0;
+}
+
 # a single wide component names one entry: not empty, not a dot entry, and
 # free of nul, separators and the stream delimiter
 fun wide_component(name: *u16, length: usize) i64 {
     if (name == nil || length == 0)   { ret EINVAL; }
     if (length > MAX_COMPONENT_UNITS) { ret ENAMETOOLONG; }
 
-    if (length == 1 && name[0] == '.'::u16)                        { ret EINVAL; }
-    if (length == 2 && name[0] == '.'::u16 && name[1] == '.'::u16) { ret EINVAL; }
+    if (wide_dots(name, length) != 0) { ret EINVAL; }
     var i: usize = 0;
     for (i < length) {
         val unit: u16 = name[i];
@@ -2126,17 +2136,51 @@ fun wide_len(name: *u16) usize {
     ret n;
 }
 
+# what an open does with a last name that is a link: opens what it names, opens
+# the link itself, or refuses it with ELOOP
+val LINKS_FOLLOW: u8 = 0;
+val LINKS_OPEN:   u8 = 1;
+val LINKS_REFUSE: u8 = 2;
+
+# whether the open object is a directory, and not a link to one
+fun holds_entries(handle: isize) bool {
+    var info: BY_HANDLE_FILE_INFORMATION;
+    if (GetFileInformationByHandle(handle, (?info)::*u8) == 0) { ret false; }
+    ret (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
+}
+
+# ELOOP when the open object is a link
 fun native_reparse(handle: isize) i64 {
     var info: BY_HANDLE_FILE_INFORMATION;
     if (GetFileInformationByHandle(handle, (?info)::*u8) == 0)       { ret last_error(); }
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { ret EACCES; }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { ret ELOOP; }
     ret 0;
 }
 
-# security is the descriptor a created object receives, nil for the inherited default
+# the access rights of a file opened with flags
+fun native_access(flags: i32) u32 {
+    val rw: i32 = flags & 3;
+    if (rw == O_RDONLY) { ret GENERIC_READ; }
+    if (rw == O_WRONLY) { ret GENERIC_WRITE; }
+    ret GENERIC_READ | GENERIC_WRITE;
+}
+
+# open one component of the directory root holds
+# ---
+# root:             the directory's handle
+# name:             the component, which no separator, dot entry or stream passes as
+# name_length:      its units
+# flags:            O_* flags, which choose the rights and what creation does
+# desired_override: the rights to ask for in place of those flags choose, or 0
+# write_through:    write through the file cache
+# kind:             FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, or 0 for either
+# links:            LINKS_FOLLOW, LINKS_OPEN or LINKS_REFUSE
+# security:         the descriptor a created object receives, nil for the inherited default
+# output:           receives the handle, written only on success
+# ret:              0, or a negative native code
 fun native_open_relative_kind(root: isize, name: *u16, name_length: usize, flags: i32,
     desired_override: u32, write_through: bool, kind: u32,
-    reject_reparse: bool, security: ptr, output: *isize) i64 {
+    links: u8, security: ptr, output: *isize) i64 {
     if (root == INVALID_HANDLE_VALUE || output == nil) { ret EINVAL; }
     val valid: i64 = wide_component(name, name_length);
     if (valid < 0) { ret valid; }
@@ -2158,20 +2202,16 @@ fun native_open_relative_kind(root: isize, name: *u16, name_length: usize, flags
         security_quality_of_service: nil,
     };
     var desired: u32 = desired_override;
-    if (desired == 0) {
-        val rw: i32 = flags & 3;
-        if (rw == O_RDONLY) { desired = GENERIC_READ; }
-        or (rw == O_WRONLY) { desired = GENERIC_WRITE; }
-        or                  { desired = GENERIC_READ | GENERIC_WRITE; }
-    }
+    if (desired == 0) { desired = native_access(flags); }
     desired = desired | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS;
     var disposition: u32 = FILE_OPEN;
     if ((flags & O_CREAT) != 0 && (flags & O_EXCL) != 0)  { disposition = FILE_CREATE; }
     or ((flags & O_CREAT) != 0 && (flags & O_TRUNC) != 0) { disposition = FILE_OVERWRITE_IF; }
     or ((flags & O_CREAT) != 0)                           { disposition = FILE_OPEN_IF; }
     or ((flags & O_TRUNC) != 0)                           { disposition = FILE_OVERWRITE; }
-    var options: u32 = FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT;
-    if (write_through) { options = options | FILE_WRITE_THROUGH; }
+    var options: u32 = FILE_SYNCHRONOUS_IO_NONALERT;
+    if (links != LINKS_FOLLOW) { options = options | FILE_OPEN_REPARSE_POINT; }
+    if (write_through)         { options = options | FILE_WRITE_THROUGH; }
     options = options | kind;
     if (kind == FILE_DIRECTORY_FILE) { options = options | FILE_OPEN_FOR_BACKUP_INTENT; }
 
@@ -2194,7 +2234,7 @@ fun native_open_relative_kind(root: isize, name: *u16, name_length: usize, flags
         0,
     );
     if (status < 0) { ret ntstatus_error(status); }
-    if (reject_reparse) {
+    if (links == LINKS_REFUSE) {
         val reparse: i64 = native_reparse(handle);
         if (reparse < 0) {
             CloseHandle(handle);
@@ -2210,23 +2250,93 @@ fun reads_either_kind(flags: i32) bool {
     ret (flags & 3) == O_RDONLY && (flags & (O_CREAT | O_TRUNC | O_APPEND)) == 0;
 }
 
-fun native_open_relative_handle(root: isize, name: *u16, name_length: usize, flags: i32,
-    desired: u32, write_through: bool, security: ptr, output: *isize) i64 {
-    var kind: u32 = FILE_NON_DIRECTORY_FILE;
-    if ((flags & O_DIRECTORY) != 0) { kind = FILE_DIRECTORY_FILE; }
-    or (reads_either_kind(flags))   { kind = 0; }
-    ret native_open_relative_kind(root, name, name_length, flags, desired, write_through, kind, true, security, output);
-}
-
+# where a path leads: a directory and the entry of it the path ends at
+# ---
+# fd:        the directory's descriptor
+# owned:     the walk opened fd, and native_parent_close closes it
+# directory: the path ended in a separator, so what it names is a directory
+# leaf:      the entry's name, borrowed from the path
+# length:    its units, 0 for a path that ends at the directory itself
 rec NativeParent {
-    fd:     i32;
-    owned:  bool;
-    leaf:   *u16;
-    length: usize;
+    fd:        i32;
+    owned:     bool;
+    directory: bool;
+    leaf:      *u16;
+    length:    usize;
 }
 
 fun native_parent_close(parent: *NativeParent) {
     if (parent.owned) { close(parent.fd); }
+}
+
+# how to open the entry a path names and not what a link there leads to. a
+# separator after a link asks for the directory it names all the same
+fun entry_links(parent: *NativeParent) u8 {
+    if (parent.directory) { ret LINKS_FOLLOW; }
+    ret LINKS_OPEN;
+}
+
+# open what a located path names. the parameters are native_open_relative_kind's
+# ---
+# ret: 0, EISDIR where a directory cannot be what kind asks for, ENOTDIR for a
+#      name with a separator after it that is no directory, or a negative
+#      native code
+fun native_open_leaf(parent: *NativeParent, flags: i32, desired: u32, write_through: bool, kind: u32,
+    links: u8, security: ptr, output: *isize) i64 {
+    val root: isize = get_handle(parent.fd);
+    if (root == INVALID_HANDLE_VALUE) { ret EBADF; }
+
+    # the path ended at a directory the walk already reached
+    if (parent.length == 0) {
+        if ((flags & O_CREAT) != 0 && (flags & O_EXCL) != 0) { ret EEXIST; }
+        if (kind == FILE_NON_DIRECTORY_FILE)                 { ret EISDIR; }
+        var rights: u32 = desired;
+        if (rights == 0) { rights = native_access(flags); }
+        ret reopen_directory(root, rights, output);
+    }
+    if (!parent.directory) {
+        ret native_open_relative_kind(root, parent.leaf, parent.length, flags, desired, write_through, kind, links, security, output);
+    }
+
+    if (kind == FILE_NON_DIRECTORY_FILE) { ret EISDIR; }
+    val opened: i64 = native_open_relative_kind(root, parent.leaf, parent.length, flags, desired, write_through,
+        FILE_DIRECTORY_FILE, links, security, output);
+    if (opened < 0 || links != LINKS_OPEN) { ret opened; }
+    val entry: i64 = native_reparse(@output);
+    if (entry < 0) {
+        CloseHandle(@output);
+        if (entry == ELOOP) { ret ENOTDIR; }
+    }
+    ret entry;
+}
+
+# a descriptor that owns handle, which is closed when none can be made
+fun adopt_handle(handle: isize, flags: i32) i64 {
+    val fd: i32 = alloc_open_fd(handle, flags);
+    if (fd < 0) { CloseHandle(handle); }
+    ret fd::i64;
+}
+
+# open what a located path names as a descriptor, creating it as flags ask
+# ---
+# mode: permission bits of a created object
+# ret:  the new descriptor, or a negative native code
+fun native_open_descriptor(parent: *NativeParent, flags: i32, mode: i32, links: u8) i64 {
+    var security:   OwnerSecurity;
+    var descriptor: ptr = nil;
+    if ((flags & O_CREAT) != 0 && owner_only(mode)) {
+        val built: i64 = owner_security(mode, (flags & O_DIRECTORY) != 0, ?security);
+        if (built < 0) { ret built; }
+        descriptor = (?security.descriptor)::ptr;
+    }
+
+    var kind: u32 = FILE_NON_DIRECTORY_FILE;
+    if ((flags & O_DIRECTORY) != 0) { kind = FILE_DIRECTORY_FILE; }
+    or (reads_either_kind(flags))   { kind = 0; }
+    var handle: isize = INVALID_HANDLE_VALUE;
+    val opened: i64   = native_open_leaf(parent, flags, 0, false, kind, links, descriptor, ?handle);
+    if (opened < 0) { ret opened; }
+    ret adopt_handle(handle, flags);
 }
 
 fun wide_separator(unit: u16) bool {
@@ -2247,75 +2357,181 @@ fun wide_verbatim(path: *u16) bool {
     ret path[0] == '\\'::u16 && path[1] == '\\'::u16 && path[2] == '?'::u16 && path[3] == '\\'::u16;
 }
 
-# open the directory an absolute path's final component sits in, by the W API.
-# the prefix keeps its trailing separator, which a drive or share root needs
-# and any other directory takes
+# the units of an absolute path that name its root: the drive, the share, or
+# what follows \\?\ and \\.\, without the separator after it, and none for a
+# path at the root of the current drive
+fun wide_root(path: *u16) usize {
+    if (!wide_separator(path[0])) { ret 2; }
+    if (!wide_separator(path[1])) { ret 0; }
+    var at:    usize = 2;
+    var names: usize = 2;
+    for (path[at] != 0) {
+        val start: usize = at;
+        for (path[at] != 0 && !wide_separator(path[at])) { at = at + 1; }
+        names = names - 1;
+        # \\?\UNC\server\share
+        if (start == 4 && at == 7 && wide_verbatim(path)
+            && (path[4] | 0x20) == 'u'::u16 && (path[5] | 0x20) == 'n'::u16 && (path[6] | 0x20) == 'c'::u16) { names = 2; }
+        if (names == 0)    { brk; }
+        if (path[at] != 0) { at = at + 1; }
+    }
+    ret at;
+}
+
+# locate an absolute path, whose directory the W API opens. the prefix keeps
+# its trailing separator, which a drive or share root needs and any other
+# directory takes. a path that ends at a root or in a dot entry is opened whole
 fun native_rooted_parent(path: *u16, parent: *NativeParent) i64 {
     val verbatim: bool  = wide_verbatim(path);
     val length:   usize = wide_len(path);
-    var last:     usize = length;
-    var at:       usize = 0;
-    for (at < length) {
-        if (path[at] == '\\'::u16 || (!verbatim && path[at] == '/'::u16)) { last = at; }
-        at = at + 1;
+    val root:     usize = wide_root(path);
+    var end:      usize = length;
+    for (end > root && rooted_separator(path[end - 1], verbatim)) { end = end - 1; }
+    var start: usize = end;
+    for (start > root && !rooted_separator(path[start - 1], verbatim)) { start = start - 1; }
+
+    var opened: i64 = 0;
+    parent.owned     = true;
+    parent.directory = end != length;
+    parent.leaf      = ?path[start];
+    parent.length    = end - start;
+    if (parent.length == 0 || (!verbatim && wide_dots(parent.leaf, parent.length) != 0)) {
+        parent.length = 0;
+        opened        = open_root_native(path);
     }
-    if (last + 1 >= length) { ret EINVAL; }
-    val keep:   usize = last + 1;
-    var prefix: WIDE_PATH;
-    prefix.size = (keep + 1) * 2;
-    prefix.data = allocate(prefix.size)::*u16;
-    if (prefix.data == nil) { ret ENOMEM; }
-    var i: usize = 0;
-    for (i < keep) {
-        prefix.data[i] = path[i];
-        i              = i + 1;
+    or {
+        var prefix: WIDE_PATH;
+        prefix.size = (start + 1) * 2;
+        prefix.data = allocate(prefix.size)::*u16;
+        if (prefix.data == nil) { ret ENOMEM; }
+        var i: usize = 0;
+        for (i < start) {
+            prefix.data[i] = path[i];
+            i              = i + 1;
+        }
+        prefix.data[start] = 0;
+        opened             = open_root_native(prefix.data);
+        wide_path_dnit(?prefix);
     }
-    prefix.data[keep] = 0;
-    val opened: i64 = open_root_native(prefix.data);
-    wide_path_dnit(?prefix);
     if (opened < 0) { ret opened; }
-    parent.fd     = opened::i32;
-    parent.owned  = true;
-    parent.leaf   = ?path[last + 1];
-    parent.length = length - last - 1;
+    parent.fd = opened::i32;
     ret 0;
 }
 
-# the directory holding a path's final component: an absolute path's own
-# parent whatever dirfd is, a relative one walked from dirfd
+fun rooted_separator(unit: u16, verbatim: bool) bool {
+    ret unit == '\\'::u16 || (!verbatim && unit == '/'::u16);
+}
+
+# the path the system has for an open object, whatever name it was reached by
+# ---
+# out: receives the verbatim path, released with wide_path_dnit
+# ret: 0, or a negative native code
+fun handle_path(handle: isize, out: *WIDE_PATH) i64 {
+    var units: u32 = GetFinalPathNameByHandleW(handle, nil, 0, 0);
+    for (units != 0) {
+        # room for the terminator, whether or not the count holds it
+        out.size = (units::usize + 1) * 2;
+        out.data = allocate(out.size)::*u16;
+        if (out.data == nil) { ret ENOMEM; }
+        val written: u32 = GetFinalPathNameByHandleW(handle, out.data, units + 1, 0);
+        if (written != 0 && written <= units) { ret 0; }
+        if (written == 0) {
+            val failed: i64 = last_error();
+            wide_path_dnit(out);
+            ret failed;
+        }
+        # renamed to something longer in between
+        wide_path_dnit(out);
+        units = written;
+    }
+    ret last_error();
+}
+
+# open the directory that holds an open one, a root holding itself. no handle
+# opens "..", so it is found by the directory's own path, past any link the
+# directory was reached through
+# ---
+# ret: the new descriptor, or a negative native code
+fun native_ascend(fd: i32) i64 {
+    val handle: isize = get_handle(fd);
+    if (handle == INVALID_HANDLE_VALUE) { ret EBADF; }
+    var path:  WIDE_PATH;
+    val named: i64 = handle_path(handle, ?path);
+    if (named < 0) { ret named; }
+    # only a root's path ends in a separator
+    var length: usize = wide_len(path.data);
+    for (length > 0 && path.data[length - 1] != '\\'::u16) { length = length - 1; }
+    path.data[length] = 0;
+    val opened: i64 = open_root_native(path.data);
+    wide_path_dnit(?path);
+    ret opened;
+}
+
+# open a directory below an open one, through a link
+# ---
+# ret: the new descriptor, or a negative native code
+fun native_descend(fd: i32, name: *u16, length: usize) i64 {
+    val root: isize = get_handle(fd);
+    if (root == INVALID_HANDLE_VALUE) { ret EBADF; }
+    var handle: isize = INVALID_HANDLE_VALUE;
+    val opened: i64   = native_open_relative_kind(root, name, length, O_RDONLY, 0, false, FILE_DIRECTORY_FILE, LINKS_FOLLOW, nil, ?handle);
+    if (opened < 0) { ret opened; }
+    ret adopt_handle(handle, O_RDONLY);
+}
+
+# locate the entry a path names, as openat resolves one: an absolute path
+# whatever dirfd is, and a relative one walked from dirfd a component at a
+# time, through links and dot entries. a last component that is a link is left
+# to the open. the native call takes no path of its own for this, since below a
+# handle it knows neither "." nor ".."
+# ---
+# dirfd:  the directory a relative path starts from, AT_FDCWD for the working one
+# path:   the path, borrowed by parent
+# parent: receives what the path leads to, closed with native_parent_close
+# ret:    0, or a negative native code, which leaves nothing to close
 fun native_parent(dirfd: i32, path: *u16, parent: *NativeParent) i64 {
     if (path == nil || path[0] == 0) { ret EINVAL; }
     if (wide_absolute(path))         { ret native_rooted_parent(path, parent); }
-    var current: i32  = dirfd;
-    var owned:   bool = false;
+    parent.fd    = dirfd;
+    parent.owned = false;
     if (dirfd == AT_FDCWD) {
         var dot: [2]u16 = [2]u16{'.'::u16, 0};
         val cwd: i64    = open_root_native(?dot[0]);
         if (cwd < 0) { ret cwd; }
-        current = cwd::i32;
-        owned   = true;
+        parent.fd    = cwd::i32;
+        parent.owned = true;
     }
+
     val length: usize = wide_len(path);
-    var start:  usize = 0;
-    for (start < length) {
-        var end: usize = start;
-        for (end < length && !wide_separator(path[end])) { end = end + 1; }
-        if (end == length) {
-            parent.fd     = current;
-            parent.owned  = owned;
+    var end:    usize = length;
+    for (wide_separator(path[end - 1])) { end = end - 1; }
+    parent.directory = end != length;
+    parent.leaf      = ?path[end];
+    parent.length    = 0;
+
+    var start: usize = 0;
+    for (start < end) {
+        var stop: usize = start;
+        for (stop < end && !wide_separator(path[stop])) { stop = stop + 1; }
+        val units: usize = stop - start;
+        val dots:  usize = wide_dots(?path[start], units);
+        if (stop == end && dots == 0) {
             parent.leaf   = ?path[start];
-            parent.length = end - start;
+            parent.length = units;
             ret 0;
         }
-        val next: i64 = open_relative_native(current, ?path[start], end - start, O_RDONLY | O_DIRECTORY, 0);
-        if (owned)    { close(current); }
-        if (next < 0) { ret next; }
-        current = next::i32;
-        owned   = true;
-        start   = end + 1;
+        if (units != 0 && dots != 1) {
+            var next: i64 = 0;
+            if (dots == 2) { next = native_ascend(parent.fd); }
+            or             { next = native_descend(parent.fd, ?path[start], units); }
+            native_parent_close(parent);
+            if (next < 0) { ret next; }
+            parent.fd    = next::i32;
+            parent.owned = true;
+        }
+        start = stop + 1;
     }
-    if (owned) { close(current); }
-    ret EINVAL;
+    ret 0;
 }
 
 # open_root_native for a UTF-8 path, converted once
@@ -2419,26 +2635,13 @@ pub fun open_relative_utf8(dirfd: i32, path: *u8, path_length: usize, flags: i32
     ret open_relative_native(dirfd, ?name[0], name_length, flags, mode);
 }
 
-# open one wide component from a pinned directory descriptor
+# open one wide component from a pinned directory descriptor. a link is refused
+# with ELOOP
 pub fun open_relative_native(dirfd: i32, name: *u16, name_length: usize, flags: i32, mode: i32) i64 {
-    val root: isize = get_handle(dirfd);
-    if (root == INVALID_HANDLE_VALUE) { ret EBADF; }
-    var security:   OwnerSecurity;
-    var descriptor: ptr = nil;
-    if ((flags & O_CREAT) != 0 && owner_only(mode)) {
-        val built: i64 = owner_security(mode, (flags & O_DIRECTORY) != 0, ?security);
-        if (built < 0) { ret built; }
-        descriptor = (?security.descriptor)::ptr;
-    }
-    var handle: isize = INVALID_HANDLE_VALUE;
-    val result: i64   = native_open_relative_handle(root, name, name_length, flags, 0, false, descriptor, ?handle);
-    if (result < 0) { ret result; }
-    val fd: i32 = alloc_open_fd(handle, flags);
-    if (fd < 0) {
-        CloseHandle(handle);
-        ret fd::i64;
-    }
-    ret fd::i64;
+    val valid: i64 = wide_component(name, name_length);
+    if (valid < 0) { ret valid; }
+    var parent: NativeParent = NativeParent{fd: dirfd, leaf: name, length: name_length};
+    ret native_open_descriptor(?parent, flags, mode, LINKS_REFUSE);
 }
 
 # pin a descriptor's handle and file pointer around one positioned transfer:
@@ -2708,7 +2911,7 @@ pub fun rename_relative_native(olddir: i32, old_name: *u16, old_length: usize, n
     if (old_root == INVALID_HANDLE_VALUE || new_root == INVALID_HANDLE_VALUE) { ret EBADF; }
     var source: isize = INVALID_HANDLE_VALUE;
     val opened: i64   = native_open_relative_kind(old_root, old_name, old_length, O_RDONLY,
-        DELETE_ACCESS | FILE_READ_ATTRIBUTES, true, 0, true, nil, ?source);
+        DELETE_ACCESS | FILE_READ_ATTRIBUTES, true, 0, LINKS_REFUSE, nil, ?source);
     if (opened < 0) { ret opened; }
     val result: i64 = native_rename_component(source, new_root, new_name, new_length);
     CloseHandle(source);
@@ -2831,11 +3034,17 @@ pub fun open(dirfd: i32, path: *u8, flags: i32, mode: i32) i64 {
 # unchanged, so a name holding an unpaired surrogate opens what it names
 pub fun open_native(dirfd: i32, path: *u16, flags: i32, mode: i32) i64 {
     if (path == nil || path[0] == 0) { ret EINVAL; }
-    if (dirfd != AT_FDCWD) {
+    # CreateFileW cannot replace what a name holds and refuse a link there, so
+    # O_NOFOLLOW takes the handle walk from the working directory too
+    if (dirfd != AT_FDCWD || (flags & O_NOFOLLOW) != 0) {
         var parent:  NativeParent;
         val located: i64 = native_parent(dirfd, path, ?parent);
         if (located < 0) { ret located; }
-        val result: i64 = open_relative_native(parent.fd, parent.leaf, parent.length, flags, mode);
+        var links: u8 = LINKS_FOLLOW;
+        if ((flags & O_NOFOLLOW) != 0 && !parent.directory) { links = LINKS_REFUSE; }
+        # a link takes the name a new file wants, whatever it leads to
+        or ((flags & O_CREAT) != 0 && (flags & O_EXCL) != 0) { links = LINKS_OPEN; }
+        val result: i64 = native_open_descriptor(?parent, flags, mode, links);
         native_parent_close(?parent);
         ret result;
     }
@@ -3269,8 +3478,8 @@ pub fun set_mode_at_native(dirfd: i32, name: *u16, mode: i32) i64 {
         ret ENOTSUP;
     }
     var handle: isize = INVALID_HANDLE_VALUE;
-    val opened: i64   = native_open_relative_kind(get_handle(parent.fd), parent.leaf, parent.length, O_RDONLY,
-        WRITE_DAC_ACCESS | WRITE_OWNER_ACCESS | READ_CONTROL_ACCESS, false, 0, true, nil, ?handle);
+    val opened: i64   = native_open_leaf(?parent, O_RDONLY, WRITE_DAC_ACCESS | WRITE_OWNER_ACCESS | READ_CONTROL_ACCESS,
+        false, 0, LINKS_REFUSE, nil, ?handle);
     native_parent_close(?parent);
     if (opened < 0) { ret opened; }
     val applied: i64 = apply_owner_mode(handle, mode);
@@ -3372,8 +3581,7 @@ pub fun retain_identity_at_native(dirfd: i32, path: *u16, access: identities.Acc
     val located: i64 = native_parent(dirfd, path, ?parent);
     if (located < 0) { ret located; }
     var handle: isize = INVALID_HANDLE_VALUE;
-    val opened: i64   = native_open_relative_kind(get_handle(parent.fd), parent.leaf,
-        parent.length, O_RDONLY, FILE_READ_ATTRIBUTES, false, 0, false, nil, ?handle);
+    val opened: i64   = native_open_leaf(?parent, O_RDONLY, FILE_READ_ATTRIBUTES, false, 0, entry_links(?parent), nil, ?handle);
     native_parent_close(?parent);
     if (opened < 0) { ret opened; }
     val fd: i32 = alloc_fd(handle);
@@ -3425,8 +3633,7 @@ pub fun identity_at_native(dirfd: i32, path: *u16, out: *identities.Identity) i6
         var parent:  NativeParent;
         val located: i64 = native_parent(dirfd, path, ?parent);
         if (located < 0) { ret located; }
-        val opened: i64 = native_open_relative_kind(get_handle(parent.fd), parent.leaf,
-            parent.length, O_RDONLY, FILE_READ_ATTRIBUTES, false, 0, false, nil, ?handle);
+        val opened: i64 = native_open_leaf(?parent, O_RDONLY, FILE_READ_ATTRIBUTES, false, 0, entry_links(?parent), nil, ?handle);
         native_parent_close(?parent);
         if (opened < 0) { ret opened; }
     }
@@ -3514,16 +3721,14 @@ pub fun stat_path_native(dirfd: i32, path: *u16, st: *stat_t, flags: i32) i64 {
         var parent:  NativeParent;
         val located: i64 = native_parent(dirfd, path, ?parent);
         if (located < 0) { ret located; }
-        val root:   isize = get_handle(parent.fd);
-        val follow: bool  = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+        var links: u8 = LINKS_FOLLOW;
+        if ((flags & AT_SYMLINK_NOFOLLOW) != 0) { links = entry_links(?parent); }
         var handle: isize = INVALID_HANDLE_VALUE;
         # read control reveals an owner-only dacl, and a caller denied it still
         # gets the attributes
-        var opened: i64 = native_open_relative_kind(root, parent.leaf, parent.length, O_RDONLY,
-            FILE_READ_ATTRIBUTES | READ_CONTROL_ACCESS, false, 0, follow, nil, ?handle);
+        var opened: i64 = native_open_leaf(?parent, O_RDONLY, FILE_READ_ATTRIBUTES | READ_CONTROL_ACCESS, false, 0, links, nil, ?handle);
         if (opened == EACCES) {
-            opened = native_open_relative_kind(root, parent.leaf, parent.length, O_RDONLY,
-                FILE_READ_ATTRIBUTES, false, 0, follow, nil, ?handle);
+            opened = native_open_leaf(?parent, O_RDONLY, FILE_READ_ATTRIBUTES, false, 0, links, nil, ?handle);
         }
         native_parent_close(?parent);
         if (opened < 0) { ret opened; }
@@ -3635,9 +3840,14 @@ fun unlink_relative(dirfd: i32, path: *u16, flags: i32, force: bool) i64 {
     var parent:  NativeParent;
     val located: i64 = native_parent(dirfd, path, ?parent);
     if (located < 0) { ret located; }
+    # a dot entry is not removed by that name
+    if (parent.length == 0) {
+        native_parent_close(?parent);
+        if ((flags & AT_REMOVEDIR) != 0) { ret EINVAL; }
+        ret EISDIR;
+    }
     var handle: isize = INVALID_HANDLE_VALUE;
-    val opened: i64   = native_open_relative_kind(get_handle(parent.fd), parent.leaf, parent.length,
-        O_RDONLY, DELETE_ACCESS | FILE_READ_ATTRIBUTES, false, 0, false, nil, ?handle);
+    val opened: i64   = native_open_leaf(?parent, O_RDONLY, DELETE_ACCESS | FILE_READ_ATTRIBUTES, false, 0, LINKS_OPEN, nil, ?handle);
     native_parent_close(?parent);
     if (opened < 0) { ret opened; }
     var code: i64 = unlink_handle(handle, flags, force);
@@ -3738,13 +3948,11 @@ fun native_rename_source(dirfd: i32, path: *u16, output: *isize) i64 {
     var parent:  NativeParent;
     val located: i64 = native_parent(dirfd, path, ?parent);
     if (located < 0) { ret located; }
-    val handle: isize = get_handle(parent.fd);
-    if (handle == INVALID_HANDLE_VALUE) {
-        native_parent_close(?parent);
-        ret EBADF;
+    # a dot entry is not moved by that name
+    var result: i64 = EBUSY;
+    if (parent.length != 0) {
+        result = native_open_leaf(?parent, O_RDONLY, DELETE_ACCESS | FILE_READ_ATTRIBUTES, true, 0, LINKS_OPEN, nil, output);
     }
-    val result: i64 = native_open_relative_kind(handle, parent.leaf, parent.length, O_RDONLY,
-        DELETE_ACCESS | FILE_READ_ATTRIBUTES, true, 0, true, nil, output);
     native_parent_close(?parent);
     ret result;
 }
@@ -3780,7 +3988,9 @@ pub fun rename_native(olddir: i32, oldpath: *u16, newdir: i32, newpath: *u16) i6
         var parent: NativeParent;
         result = native_parent(newdir, newpath, ?parent);
         if (result == 0) {
-            result = native_rename_component(source, get_handle(parent.fd), parent.leaf, parent.length);
+            if (parent.length == 0)                         { result = EBUSY; }
+            or (parent.directory && !holds_entries(source)) { result = ENOTDIR; }
+            or                                              { result = native_rename_component(source, get_handle(parent.fd), parent.leaf, parent.length); }
             native_parent_close(?parent);
         }
     }
@@ -6943,9 +7153,6 @@ fun watch_take(port: *WatchPort, slot: *WatchSlot) u32 {
     ret kind;
 }
 
-# the units of a handle's path the stack holds before the heap is asked
-val WATCH_PATH_UNITS: usize = 512;
-
 # the directory a descriptor names, opened again for overlapped reads of its
 # changes. a handle cannot be given another mode, so it is opened by the path
 # the system has for it, which is whatever name the descriptor was reached by
@@ -6953,33 +7160,14 @@ val WATCH_PATH_UNITS: usize = 512;
 # out: receives the handle, written only on success
 # ret: 0, or a negative native code
 fun watch_directory(fd: i32, out: *isize) i64 {
-    val named: isize = get_handle(fd);
-    var short: [WATCH_PATH_UNITS]u16;
-    var path:  *u16  = ?short[0];
-    var units: u32   = WATCH_PATH_UNITS::u32;
-    var heap:  usize = 0;
-    var got:   u32   = GetFinalPathNameByHandleW(named, path, units, 0);
-    if (got >= units) {
-        # too long for the stack: got is the units it needs, terminator included
-        heap = (got::usize + 1) * 2;
-        path = allocate(heap)::*u16;
-        if (path == nil) { ret ENOMEM; }
-        units = got + 1;
-        got   = GetFinalPathNameByHandleW(named, path, units, 0);
-    }
-    var result: i64 = 0;
-    if (got == 0) {
-        result = last_error();
-    }
-    or (got >= units) {
-        result = ENAMETOOLONG;
-    }
-    or {
-        val opened: isize = CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0);
-        if (opened == INVALID_HANDLE_VALUE) { result = last_error(); }
-        or                                  { @out = opened; }
-    }
-    if (heap != 0) { deallocate(path::ptr, heap); }
+    var path:  WIDE_PATH;
+    val named: i64 = handle_path(get_handle(fd), ?path);
+    if (named < 0) { ret named; }
+    var result: i64   = 0;
+    val opened: isize = CreateFileW(path.data, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0);
+    if (opened == INVALID_HANDLE_VALUE) { result = last_error(); }
+    or                                  { @out = opened; }
+    wide_path_dnit(?path);
     ret result;
 }
 
@@ -7000,9 +7188,8 @@ pub fun watch_add_native(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *
         val located: i64 = native_parent(dirfd, path, ?parent);
         if (located < 0) { ret located; }
         var refused: i64 = 0;
-        if (parent.length == 0)                                                                                       { refused = EINVAL; }
-        or (parent.length > WATCH_NAME_MAX)                                                                           { refused = ENAMETOOLONG; }
-        or (parent.leaf[0] == '.'::u16 && (parent.length == 1 || (parent.length == 2 && parent.leaf[1] == '.'::u16))) { refused = EINVAL; }
+        if (parent.length == 0 || parent.directory) { refused = EINVAL; }
+        or (parent.length > WATCH_NAME_MAX)         { refused = ENAMETOOLONG; }
         if (refused < 0) {
             native_parent_close(?parent);
             ret refused;
