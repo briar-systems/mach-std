@@ -51,6 +51,7 @@ $or {
     $error("std.io.runtime needs the clock, io queue and pages capabilities (std.system.capability.HAS_CLOCK, HAS_IO_QUEUE, HAS_PAGES)");
 }
 
+# what an operation does
 pub def Kind: u8;
 pub val ACCEPT:       Kind = 0;
 pub val CONNECT:      Kind = 1;
@@ -81,6 +82,13 @@ pub rec Token {
 }
 
 # buffer is borrowed from successful submission until its completion is dequeued
+# ---
+# kind:     what to do
+# resource: native resource it acts on
+# buffer:   bytes it reads or writes, borrowed
+# length:   length of buffer
+# offset:   file offset, for file kinds
+# context:  caller value the completion carries back
 pub rec Operation {
     kind:     Kind;
     resource: usize;
@@ -99,6 +107,17 @@ pub rec Operation {
 # completion hands the caller a socket in resource: a successful accept or
 # connect, or a cancelled accept that had already accepted, whose socket the
 # caller owns and closes like any other
+# ---
+# token:         the operation that ended
+# kind:          its kind
+# context:       the operation's context
+# bytes:         bytes transferred
+# items:         datagrams a batch filled
+# resource:      the native resource, or the socket handed over
+# opening:       the handed over socket's opening, else zero
+# has_error:     whether it ended in failure
+# error:         the failure when has_error
+# end_of_stream: whether a read reached the end
 pub rec Completion {
     token:         Token;
     kind:          Kind;
@@ -137,12 +156,18 @@ pub rec SourceToken {
 # offered each native event carrying the source's id, and every wake (context
 # 0). returns true when the source consumed the event
 pub def DispatchFun: fun(ptr, u64, u32, i64, u64) bool;
-pub def CancelFun:   fun(ptr, Token, io_error.Error) i64;
-pub def ReleaseFun:  fun(ptr, *Completion);
+# a source's hooks to cancel an operation and release a completion's resources
+# a canceller answers CANCELLATION_PENDING when it publishes later
+pub def CancelFun:  fun(ptr, Token, io_error.Error) i64;
+pub def ReleaseFun: fun(ptr, *Completion);
 pub val CANCELLATION_PENDING: i64 = 1;
 
 # wait is false when the driver must not poll: the runtime is closed or a
 # caller woke it, and woken says which
+# ---
+# wait:       whether the driver may poll
+# timeout_ms: the longest to wait, negative for no bound
+# woken:      whether this answers a caller's wake
 pub rec WaitPlan {
     wait:       bool;
     timeout_ms: i32;
@@ -247,11 +272,46 @@ rec DeadlineRecord {
     next:        usize;
 }
 
+# lifecycle states, as std.io.lifecycle names them
 pub val OPEN:    u8 = lifecycle.OPEN;
 pub val CLOSING: u8 = lifecycle.CLOSING;
 pub val CLOSED:  u8 = lifecycle.CLOSED;
 
 # one thread owns wait and dequeue, while submission and resolution may be concurrent
+# ---
+# queue:             the native queue waits block on
+# allocator:         where every table's chunks come from
+# slots:             one per live operation
+# timers:            heap of armed timers
+# sources:           registered backends
+# source_routes:     a route per source id ever issued
+# deadlines:         one record per scope deadline in use
+# deadline_index:    open addressed on (owner, at)
+# deadline_pool:     free deadline records
+# deadline_live:     deadline records in use
+# native_events:     the harvest batch
+# initial:           slots asked for at init
+# slot_pool:         free slots
+# head:              first queued completion
+# tail:              last queued completion
+# count:             queued completions
+# live:              operations not yet dequeued
+# timer_count:       armed timers
+# source_count:      registered sources
+# source_slots:      sources below this index are initialised
+# source_live:       registered sources per chunk of the source table
+# source_floor:      the source counterpart of the slot pool's floor
+# route_pool:        free source ids
+# collections_begun: native collections begun
+# collections_ended: native collections ended
+# unrouted:          events whose source id matched no source
+# native_controls:   native controllers holding the queue
+# lifecycle:         open, closing or closed
+# destroyed:         whether dnit ran
+# woken:             a caller's wake not yet answered
+# lock:              guards everything here
+# native_lock:       serializes native control with destruction
+# control_lock:      held for a whole native control, so a waiter can yield to one
 pub rec Runtime {
     queue: os.IoQueue;
     # where every table's chunks come from
@@ -317,6 +377,11 @@ pub rec Runtime {
 # partially torn-down or destroyed owner, reports overlap. an empty range owns
 # no bytes and reports none. endpoints are inclusive: a one-byte range at
 # usize::MAX is valid, and anything extending past it is malformed.
+# ---
+# runtime: the runtime to check against
+# data:    first byte of the range
+# len:     length of the range
+# ret:     true when the range overlaps
 pub fun aliases(runtime: *Runtime, data: *u8, len: usize) bool {
     if (!memory.range_valid(data, len))                       { ret true; }
     if (len == 0)                                             { ret false; }
@@ -363,6 +428,9 @@ fun bucket_at(runtime: *Runtime, index: usize) *usize {
 
 # the slot table is the runtime's current size, not a limit it was given
 # the slots the runtime holds now, which grow with load and fall back after it
+# ---
+# runtime: the runtime to inspect
+# ret:     the slot count, 0 for a nil or destroyed runtime
 pub fun capacity(runtime: *Runtime) usize {
     if (runtime == nil || runtime.destroyed) { ret 0; }
     ret runtime.slots.capacity;
@@ -970,6 +1038,9 @@ pub fun source_id(token: SourceToken) u16 {
 # source is released between the harvest of a native batch and the dispatch of
 # that source's event. a count that keeps rising with no releases points at a
 # backend reporting a wrong id
+# ---
+# runtime: the runtime to inspect
+# ret:     the count, 0 for a nil runtime
 pub fun unrouted_events(runtime: *Runtime) u64 {
     if (runtime == nil) { ret 0; }
     mutex.lock(?runtime.lock);
@@ -1443,6 +1514,11 @@ fun submit_scoped_with_source(
 
 # prior cancellation is observed or the returned token is atomically scope-owned.
 # a passed deadline refuses the submission with TIMEOUT
+# ---
+# runtime:   the runtime
+# scope:     the scope that owns the operation
+# operation: the operation, whose buffer is borrowed until its completion is dequeued
+# ret:       the operation's token, or the failure
 pub fun submit_scoped(runtime: *Runtime, scope: *cancel.Scope, operation: Operation) res[Token, io_error.Error] {
     ret submit_scoped_with_source(runtime, SourceToken{index: 0, generation: 0, tag: 0}, false, scope, operation);
 }
@@ -1531,12 +1607,27 @@ fun resolve(runtime: *Runtime, token: Token, transfer: bool, bytes: usize, items
 
 # a byte completion. one that finishes after a cancellation claimed the
 # operation is carried by the cancelled completion instead, and still succeeds
+# ---
+# runtime:       the runtime
+# token:         the operation's token
+# bytes:         bytes transferred
+# resource:      the native resource the operation concerns
+# end_of_stream: whether a read reached the end of its stream
+# ret:           nothing, or why the resolution was refused
 pub fun complete(runtime: *Runtime, token: Token, bytes: usize, resource: usize, end_of_stream: bool) err[io_error.Error] {
     ret resolve(runtime, token, true, bytes, 0, resource, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), end_of_stream);
 }
 
 # copy is atomic with terminal publication. after a cancellation claimed the
 # operation the copy still lands and the cancelled completion reports it
+# ---
+# runtime:       the runtime
+# token:         the operation's token
+# source:        the bytes to copy into the operation buffer
+# bytes:         how many bytes
+# resource:      the native resource the operation concerns
+# end_of_stream: whether a read reached the end of its stream
+# ret:           nothing, or why the resolution was refused
 pub fun complete_copy(runtime: *Runtime, token: Token, source: *u8, bytes: usize, resource: usize, end_of_stream: bool) err[io_error.Error] {
     ret resolve_with_copy(runtime, token, source, true, true, bytes, 0, resource, 0, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), end_of_stream);
 }
@@ -1556,17 +1647,33 @@ pub fun complete_opened(runtime: *Runtime, token: Token, resource: usize, openin
 
 # batch completions report byte progress and completed item count separately,
 # and after a cancellation claimed the operation both ride on its completion
+# ---
+# runtime:  the runtime
+# token:    the operation's token
+# bytes:    bytes transferred
+# items:    items completed
+# resource: the native resource the operation concerns
+# ret:      nothing, or why the resolution was refused
 pub fun complete_batch(runtime: *Runtime, token: Token, bytes: usize, items: usize, resource: usize) err[io_error.Error] {
     ret resolve(runtime, token, true, bytes, items, resource, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), false);
 }
 
 # a failure after a cancellation claimed the operation is refused with CLOSED:
 # the cancellation is reported in its place, with whatever transfer settled
+# ---
+# runtime: the runtime
+# token:   the operation's token
+# failure: why the operation failed
+# ret:     nothing, or why the resolution was refused
 pub fun fail(runtime: *Runtime, token: Token, failure: io_error.Error) err[io_error.Error] {
     ret resolve(runtime, token, false, 0, 0, 0, true, failure, false);
 }
 
 # asynchronous sources publish only after target ownership has quiesced
+# ---
+# runtime: the runtime
+# token:   the operation's token
+# ret:     nothing, or why the resolution was refused
 pub fun complete_cancellation(runtime: *Runtime, token: Token) err[io_error.Error] {
     ret complete_cancellation_transfer(runtime, token, 0, 0, false);
 }
@@ -1607,6 +1714,11 @@ pub fun complete_cancellation_transfer(runtime: *Runtime, token: Token, bytes: u
 
 # deadlines are absolute monotonic instants and never expire early
 # late delivery is limited only by native scheduling and runtime dequeue latency
+# ---
+# runtime:  the runtime
+# deadline: absolute monotonic instant to fire at
+# context:  caller value the completion carries back
+# ret:      the timer's token, or the failure
 pub fun submit_timer(runtime: *Runtime, deadline: time.Instant, context: usize) res[Token, io_error.Error] {
     if (runtime == nil || deadline.sec < 0 || deadline.nsec < 0 || deadline.nsec >= 1000000000) {
         ret res[Token, io_error.Error].err{invalid(io_error.OP_SUBMIT)};
@@ -1687,6 +1799,10 @@ pub fun submit_timer_scoped(runtime: *Runtime, scope: *cancel.Scope, deadline: t
 }
 
 # expiry and cancellation race under one lock and publish one terminal result
+# ---
+# runtime: the runtime
+# token:   the timer's token
+# ret:     nothing, or CLOSED when the timer already resolved
 pub fun cancel_timer(runtime: *Runtime, token: Token) err[io_error.Error] {
     if (runtime == nil) { ret err[io_error.Error].err{invalid(io_error.OP_SUBMIT)}; }
     mutex.lock(?runtime.lock);
@@ -1835,6 +1951,11 @@ fun take(runtime: *Runtime, output: *Completion, output_capacity: usize, answer_
 
 # drains completions and expires due deadlines without entering the native wait
 # a pending caller wake stays pending for the next wait or wait plan
+# ---
+# runtime:         the runtime
+# output:          receives completions
+# output_capacity: how many fit in output
+# ret:             completions written, or the failure
 pub fun poll(runtime: *Runtime, output: *Completion, output_capacity: usize) res[usize, io_error.Error] {
     if (runtime == nil || output == nil || output_capacity == 0) {
         ret res[usize, io_error.Error].err{invalid(io_error.OP_WAIT)};
@@ -2128,17 +2249,28 @@ fun post_wake(runtime: *Runtime, caller: bool) err[io_error.Error] {
 
 # ends a blocked wait early, or the next wait if none is blocked
 # wakes coalesce: one wait answers every wake that came before its return
+# ---
+# runtime: the runtime
+# ret:     nothing, or the failure
 pub fun wake(runtime: *Runtime) err[io_error.Error] {
     ret post_wake(runtime, true);
 }
 
 # makes a blocked wait collect every source again without ending it
 # a source that queues completions off the native queue calls this, not wake
+# ---
+# runtime: the runtime
+# ret:     nothing, or the failure
 pub fun notify(runtime: *Runtime) err[io_error.Error] {
     ret post_wake(runtime, false);
 }
 
 # close rejects new work and queues one terminal completion for every active operation
+# ---
+# runtime: the runtime to close
+# mode:    graceful or abortive
+# cause:   why it is closing
+# ret:     what this call changed and the lifecycle state, or the failure
 pub fun begin_close(runtime: *Runtime, mode: lifecycle.Mode, cause: lifecycle.Cause) res[lifecycle.CloseResult, io_error.Error] {
     if (runtime == nil) { ret res[lifecycle.CloseResult, io_error.Error].err{invalid(io_error.OP_CLOSE)}; }
     mutex.lock(?runtime.lock);
@@ -2241,6 +2373,9 @@ fun locked_dnit(runtime: *Runtime) err[io_error.Error] {
 # that is not closed or already destroyed is INVALID, one with live operations,
 # queued completions, a native controller or a registered source is BUSY, and
 # a refused dnit keeps every allocation
+# ---
+# runtime: the runtime to destroy
+# ret:     nothing, INVALID or BUSY
 pub fun dnit(runtime: *Runtime) err[io_error.Error] {
     if (runtime == nil) {
         ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
