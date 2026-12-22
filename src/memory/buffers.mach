@@ -335,14 +335,16 @@ rec SecretSlab {
 }
 
 rec ClassState {
-    size:          usize;
-    align:         usize;
-    secret:        bool;
-    high_water:    usize;
-    slab_stride:   usize;
-    slab_slots:    u8;
-    slab_bytes:    usize;
-    slabs:         *SecretSlab;
+    size:        usize;
+    align:       usize;
+    secret:      bool;
+    high_water:  usize;
+    slab_stride: usize;
+    slab_slots:  u8;
+    slab_bytes:  usize;
+    slabs:       *SecretSlab;
+    # headers kept for the next slab, over a backing that does not reclaim
+    spare_slabs:   *SecretSlab;
     slab_count:    usize;
     retained_head: u32;
     retained:      usize;
@@ -702,6 +704,32 @@ fun slab_link_head(cls: *ClassState, slab: *SecretSlab) {
     cls.slabs = slab;
 }
 
+# a zeroed slab header, a kept one first, nil when the backing refuses
+fun header_take(pool: *Pool, cls: *ClassState) *SecretSlab {
+    if (cls.spare_slabs != nil) {
+        val kept:  *SecretSlab = cls.spare_slabs;
+        var blank: SecretSlab;
+        cls.spare_slabs = kept.next;
+        @kept           = blank;
+        ret kept;
+    }
+    val res_node: res[*SecretSlab, A.Error] = A.zallocate[SecretSlab](?pool.plain, 1);
+    if (sel res_node.err) { ret nil; }
+    ret res_node.ok;
+}
+
+# a header goes back to the backing, or stays with its class when the backing
+# would never hand the bytes out again
+fun header_put(pool: *Pool, cls: *ClassState, slab: *SecretSlab) {
+    if (!A.reclaims(?pool.plain)) {
+        slab.next       = cls.spare_slabs;
+        cls.spare_slabs = slab;
+        ret;
+    }
+    val err_freed: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
+    if (sel err_freed.err) { pool.release_failures = pool.release_failures + 1; }
+}
+
 fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot: *u8) bool {
     var cursor: *SecretSlab = cls.slabs;
     for (cursor != nil) {
@@ -715,12 +743,10 @@ fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot
         }
         cursor = cursor.next;
     }
-    val res_node: res[*SecretSlab, A.Error] = A.zallocate[SecretSlab](?pool.plain, 1);
-    if (sel res_node.err) { ret false; }
-    val slab: *SecretSlab = res_node.ok;
+    val slab: *SecretSlab = header_take(pool, cls);
+    if (slab == nil) { ret false; }
     if (!welded_allocate(pool, cls.slab_bytes, ?slab.welded, ?slab.welded_gen)) {
-        val err_freed: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
-        if (sel err_freed.err) { pool.release_failures = pool.release_failures + 1; }
+        header_put(pool, cls, slab);
         ret false;
     }
     slab.free_mask = secret_slab_mask(cls.slab_slots) & ~1u64;
@@ -739,8 +765,7 @@ fun slab_release(pool: *Pool, cls: *ClassState, slab: *SecretSlab, slot_bit: u8)
         slab_unlink(cls, slab);
         cls.slab_count = cls.slab_count - 1;
         secret_release(pool, slab.welded, slab.welded_gen, cls.slab_bytes);
-        val err_freed: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
-        if (sel err_freed.err) { pool.release_failures = pool.release_failures + 1; }
+        header_put(pool, cls, slab);
         ret;
     }
     if (slab != cls.slabs) {
@@ -1826,8 +1851,9 @@ pub fun secret_source_view_typed[T](s: *SecretSource, chunk: Chunk, count: usize
     ret welded_as[T](s.fn_bind(s.ctx, chunk, shape_of[T](count)));
 }
 
-# bytes an allocator.fixed arena needs to hold a pool's slot metadata and the
-# given number of plain chunks of every class, for embedded use
+# bytes an allocator.fixed arena needs to hold a pool's slot metadata, its
+# secret slab headers and the given number of plain chunks of every class, for
+# embedded use
 #
 # a fixed arena does not reclaim, so the slot table never gives back what a
 # peak grew and the metadata part of the bound holds however often a peak
@@ -1855,6 +1881,14 @@ pub fun arena_bytes(config: Config, chunks: *usize) res[usize, A.Error] {
             !memory.range_scaled(chunks[c], round + align, ?bytes) ||
             bytes > ~(0::usize) - total) { ret res[usize, A.Error].err{A.Error.overflow{}}; }
         total = total + bytes;
+
+        # a secret class also keeps a slab header, at most one a chunk
+        if (config.classes[c].secret) {
+            var headers: usize = 0;
+            if (!memory.range_scaled(chunks[c], $size_of(SecretSlab) + table.ELEMENT_ALIGN, ?headers) ||
+                headers > ~(0::usize) - total) { ret res[usize, A.Error].err{A.Error.overflow{}}; }
+            total = total + headers;
+        }
         if (chunks[c] > ~(0::usize) - slots) { ret res[usize, A.Error].err{A.Error.overflow{}}; }
         slots = slots + chunks[c];
         c     = c + 1;
@@ -2933,6 +2967,37 @@ $if (capability.HOSTED) {
         if (!is_none(account_dnit(?pool, ?waiters[1])))           { ret 11; }
         if (ready(?pool, ?handles[0], 4) != 1 || handles[0] != 2) { ret 12; }
         if (!is_none(account_dnit(?pool, ?waiters[2])))           { ret 13; }
+        ret 0;
+    }
+
+    # a fixed arena never hands bytes out twice, so a slab header must be reused
+    test buffers__secret_slab_churn_over_a_fixed_arena_takes_no_new_bytes {
+        $if (!WELDED) { ret 77; }
+        secret_memory.accept_unlocked();
+        var arena: Arena;
+        if (!arena_init(?arena, 1 << 16)) { ret 1; }
+        fin { arena_dnit(?arena); }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 64, align: 0, secret: true, high_water: 0},
+        };
+        var pool: Pool;
+        if (!init(?pool, config(?classes[0], 1, 4096), ?arena.counted)) { ret 2; }
+        fin { dnit(?pool); }
+        var account: Account;
+        if (!is_none(account_init(?pool, ?account, 1, budgets_of(4096), 0))) { ret 3; }
+        var request: Request = ask(64);
+        request.secret = true;
+        var allocs: usize = 0;
+        var i:      usize = 0;
+        for (i < 64) {
+            val got: Acquired = acquire(?pool, ?account, request, false);
+            if (!sel got.status.ok)                            { ret 4; }
+            if (!is_none(release(?pool, ?account, got.chunk))) { ret 5; }
+            if (i == 0)                                        { allocs = arena.count.allocs; }
+            i = i + 1;
+        }
+        if (arena.count.allocs != allocs)            { ret 6; }
+        if (!is_none(account_dnit(?pool, ?account))) { ret 7; }
         ret 0;
     }
 
