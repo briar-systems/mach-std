@@ -8,9 +8,9 @@ writes formatted data to any io.Writer without allocation.
 
 format strings fill `{}` holes from the arguments in order, each rendered by
 its type: signed/unsigned integers (8 to 512 bits) in decimal, str as text, ptr as
-0x-hex, and f64, f32 and f16 each as the shortest decimal that round-trips at
-its own width, what write_f64, write_f32 and write_f16 write, so the f32
-nearest 0.1 prints as `0.1`. bool is u1 and char is u8, so they render as their
+0x-hex, and f64, f32, f16 and bf16 each as the shortest decimal that round-trips
+at its own width, what write_f64, write_f32, write_f16 and write_bf16 write, so
+the f32 nearest 0.1 prints as `0.1`. bool is u1 and char is u8, so they render as their
 numeric value, a bool prints 1 or 0. reach for the `{:c}` spec
 to render an integer's low byte as a character.
 
@@ -29,7 +29,7 @@ of a type with no rendering is a compile error.
 
 every float width writes four ways, each one algorithm over the
 std.math.ieee rows: shortest round-trip decimal (write_f64, write_f32,
-write_f16), canonical C99 hex (write_*_hex), C's `%.Ng` to a fixed number of
+write_f16, write_bf16), canonical C99 hex (write_*_hex), C's `%.Ng` to a fixed number of
 significant digits (write_*_g) and C's `%.Nf` to a fixed number of digits after
 the point (write_*_f), with write_float, write_float_hex, write_float_g and
 write_float_f taking any row's bit pattern.
@@ -48,9 +48,11 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | :--- | :--- | :--- |
 | [`FormatError`](#formaterror) | `tag` | every way a format can fail beyond the writer's own outcome |
 | [`F16WriteWork`](#f16writework) | `def` | write_float work storage for each row, a u32 array a caller declares and passes as ?work[0]: WRITE_BIGNUMS bignums of the row's limbs, the length write_float_work gives |
+| [`BF16WriteWork`](#bf16writework) | `def` |  |
 | [`F32WriteWork`](#f32writework) | `def` |  |
 | [`F64WriteWork`](#f64writework) | `def` |  |
 | [`F16WriteGWork`](#f16writegwork) | `def` | write_float_g work storage for each row, a u32 array a caller declares and passes as ?work[0]: the row's WriteWork and the words of its digits and line (two of the row's significant digits and LINE_SLACK bytes), the length write_float_g_work gives |
+| [`BF16WriteGWork`](#bf16writegwork) | `def` |  |
 | [`F32WriteGWork`](#f32writegwork) | `def` |  |
 | [`F64WriteGWork`](#f64writegwork) | `def` |  |
 
@@ -74,18 +76,22 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`put_f64`](#put_f64) | write a 64-bit float in shortest round-trippable decimal into storage |
 | [`put_f32`](#put_f32) | write a 32-bit float in shortest round-trippable decimal into storage |
 | [`write_f16`](#write_f16) | write a 16-bit float in shortest round-trippable decimal |
+| [`write_bf16`](#write_bf16) | write a bfloat16 in shortest round-trippable decimal |
 | [`write_float_hex`](#write_float_hex) | write a float of any ieee.Format row as a canonical C99 hex float |
 | [`write_f64_hex`](#write_f64_hex) | write a 64-bit float as a canonical C99 hex float, as write_float_hex |
 | [`write_f32_hex`](#write_f32_hex) | write a 32-bit float as a canonical C99 hex float, as write_float_hex |
 | [`write_f16_hex`](#write_f16_hex) | write a 16-bit float as a canonical C99 hex float, as write_float_hex |
+| [`write_bf16_hex`](#write_bf16_hex) | write a bfloat16 as a canonical C99 hex float, as write_float_hex |
 | [`write_float_g`](#write_float_g) | write a float of any ieee.Format row to a fixed number of significant digits |
 | [`write_f64_g`](#write_f64_g) | write a 64-bit float to `precision` significant digits, as write_float_g |
 | [`write_f32_g`](#write_f32_g) | write a 32-bit float to `precision` significant digits, as write_float_g |
 | [`write_f16_g`](#write_f16_g) | write a 16-bit float to `precision` significant digits, as write_float_g |
+| [`write_bf16_g`](#write_bf16_g) | write a bfloat16 to `precision` significant digits, as write_float_g |
 | [`write_float_f`](#write_float_f) | write a float of any ieee.Format row as C's `%.Nf`, rounded half to even at `places` decimals |
 | [`write_f64_f`](#write_f64_f) | write a 64-bit float to `places` digits after the point, as write_float_f |
 | [`write_f32_f`](#write_f32_f) | write a 32-bit float to `places` digits after the point, as write_float_f |
 | [`write_f16_f`](#write_f16_f) | write a 16-bit float to `places` digits after the point, as write_float_f |
+| [`write_bf16_f`](#write_bf16_f) | write a bfloat16 to `places` digits after the point, as write_float_f |
 | [`write_value`](#write_value) | write values in their default rendering, the `{}` of vformat without a format string |
 | [`vformat`](#vformat) | format a comptime-variadic pack into a writer |
 | [`format`](#format) | format a comptime-variadic pack into a writer |
@@ -134,6 +140,12 @@ write_float work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: WRITE_BIGNUMS bignums of the row's limbs, the length
 write_float_work gives
 
+### BF16WriteWork
+
+```mach
+pub def BF16WriteWork: [WRITE_BIGNUMS * ieee.BF16_LIMBS]u32
+```
+
 ### F32WriteWork
 
 ```mach
@@ -156,6 +168,12 @@ write_float_g work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: the row's WriteWork and the words of its digits and line
 (two of the row's significant digits and LINE_SLACK bytes), the length
 write_float_g_work gives. it also serves write_float and write_float_f
+
+### BF16WriteGWork
+
+```mach
+pub def BF16WriteGWork: [WRITE_BIGNUMS * ieee.BF16_LIMBS + (2 * ieee.BF16_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
+```
 
 ### F32WriteGWork
 
@@ -442,6 +460,20 @@ write a 16-bit float in shortest round-trippable decimal
 | `n` | value to format |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
+### write_bf16
+
+```mach
+pub fun write_bf16(w: *std.io.writer.Writer, n: bf16) res[usize, WriteError]
+```
+
+write a bfloat16 in shortest round-trippable decimal
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
 ### write_float_hex
 
 ```mach
@@ -498,6 +530,20 @@ pub fun write_f16_hex(w: *std.io.writer.Writer, n: f16) res[usize, WriteError]
 ```
 
 write a 16-bit float as a canonical C99 hex float, as write_float_hex
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_bf16_hex
+
+```mach
+pub fun write_bf16_hex(w: *std.io.writer.Writer, n: bf16) res[usize, WriteError]
+```
+
+write a bfloat16 as a canonical C99 hex float, as write_float_hex
 
 | Parameter | |
 | :--- | :--- |
@@ -574,6 +620,21 @@ write a 16-bit float to `precision` significant digits, as write_float_g
 | `precision` | significant digits |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
+### write_bf16_g
+
+```mach
+pub fun write_bf16_g(w: *std.io.writer.Writer, n: bf16, precision: usize) res[usize, WriteError]
+```
+
+write a bfloat16 to `precision` significant digits, as write_float_g
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `precision` | significant digits |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
 ### write_float_f
 
 ```mach
@@ -636,6 +697,21 @@ write a 16-bit float to `places` digits after the point, as write_float_f
 | `places` | digits after the point |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
+### write_bf16_f
+
+```mach
+pub fun write_bf16_f(w: *std.io.writer.Writer, n: bf16, places: usize) res[usize, WriteError]
+```
+
+write a bfloat16 to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
 ### write_value
 
 ```mach
@@ -666,7 +742,7 @@ pub fun vformat(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatEr
 format a comptime-variadic pack into a writer
 
 holes are type-directed `{}` matched to args in order: signed/unsigned int ->
-decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
+decimal, str -> text, ptr -> 0xHEX, f64/f32/f16/bf16 -> shortest round-trip decimal
 at its own width. specs:
 `{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
 width (right-align, also `{:>N}`), `{:<N}` left-align. `{{` and `}}` are

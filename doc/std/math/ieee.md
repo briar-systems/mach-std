@@ -7,7 +7,7 @@ ieee 754 binary interchange formats as data
 every float conversion in std (std.text.parse and std.format) reads its width
 from a Format row rather than from code: one exact decimal parse, one hex
 parse, one shortest writer and one fixed-precision writer serve every row, so a
-further binary format (bfloat16, binary128) is one more row. a value travels as
+further binary format (binary128) is one more row. a value travels as
 its bit pattern in the low end of a u128, wide enough for any row up to
 binary128. everything rounding and the subnormal range need is derived from
 the three fields here.
@@ -53,12 +53,15 @@ Source: [`src/math/ieee.mach`](../../../src/math/ieee.mach)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `F16` | `Format` | `Format{...}` | binary16, the f16 type |
+| `BF16` | `Format` | `Format{...}` | bfloat16, the bf16 type |
 | `F32` | `Format` | `Format{...}` | binary32, the f32 type |
 | `F64` | `Format` | `Format{...}` | binary64, the f64 type |
 | `F16_SIG_DIGITS` | `usize` | `(F16.bias + F16.mant_bits::i64 + 1 - ((F16.bias - 2) * 1233) / 4096)::usize` | max_sig_digits of each row, over its fields so storage can be declared from it |
+| `BF16_SIG_DIGITS` | `usize` | `(BF16.bias + BF16.mant_bits::i64 + 1 - ((BF16.bias - 2) * 1233) / 4096)::usize` |  |
 | `F32_SIG_DIGITS` | `usize` | `(F32.bias + F32.mant_bits::i64 + 1 - ((F32.bias - 2) * 1233) / 4096)::usize` |  |
 | `F64_SIG_DIGITS` | `usize` | `(F64.bias + F64.mant_bits::i64 + 1 - ((F64.bias - 2) * 1233) / 4096)::usize` |  |
 | `F16_LIMBS` | `usize` | `((((F16_SIG_DIGITS::i64 + ((F16.bias + F16.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F16.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` | bignum_limbs of each row, over its fields so storage can be declared from it |
+| `BF16_LIMBS` | `usize` | `((((BF16_SIG_DIGITS::i64 + ((BF16.bias + BF16.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + BF16.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
 | `F32_LIMBS` | `usize` | `((((F32_SIG_DIGITS::i64 + ((F32.bias + F32.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F32.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
 | `F64_LIMBS` | `usize` | `((((F64_SIG_DIGITS::i64 + ((F64.bias + F64.mant_bits::i64 + 1) * 1233) / 4096 + 3) * 3402) / 1024 + F64.mant_bits::i64 + 1 + 3 + 32 + 31) / 32)::usize` |  |
 
