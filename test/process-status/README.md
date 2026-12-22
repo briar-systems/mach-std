@@ -73,7 +73,7 @@ close or termination with `code`, `native_code`, `operation` and the retained
 `ReadError`, the retained `child` and the wait's failure beside it),
 `alloc`, `env`, `empty_name`, `unset`, `not_found`, `ungrouped` and
 `unsupported`. `exec.retained(error)` is the child an error still owns, pid
-zero for none, and `error_message(error)` renders it. Spawn, pipe, read, and
+zero for none, and `message(error)` renders it. Spawn, pipe, read, and
 termination stages use the corresponding `PROCESS_OP_*` values. If reading
 fails and waiting also fails, reading remains primary and the wait cause is
 kept beside it. Captured bytes are released on a failed wait.
