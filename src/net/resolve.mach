@@ -11,11 +11,19 @@
 # interrupt, on a helper thread that owns the request and frees it when the
 # system lets it finish. an operation here hands its backend a scope of its
 # own, which the caller's scope, a token cancellation, the runtime and the
-# deadline all end
+# deadline all end.
+#
+# nothing that ends a lookup waits for the backend. a lookup no worker has
+# started is taken back from the pool and completes at once, on the thread that
+# ended it, and one whose deadline passes there is ended by whoever polls or
+# waits for it. a started lookup's completion is queued by the last of those
+# still using the operation, so no hook and no holder of the resolver's lock
+# waits for another
 
 use std.allocator;
 use std.chrono.time;
 use io_error: std.io.error;
+#[testing]
 use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -113,24 +121,62 @@ $if ($mach.build.sys == $mach.sys.windows) {
 pub val MAX_HOST_LENGTH:    usize = 253;
 pub val MAX_SERVICE_LENGTH: usize = 31;
 
-val SLOT_FREE:   u8 = 0;
-val SLOT_ACTIVE: u8 = 1;
-val SLOT_QUEUED: u8 = 2;
+# where an operation slot is
+#
+# FREE:    on the free list
+# WAITING: its task is in the pool's queue
+# TAKEN:   claimed and not in the pool's queue: being submitted, with a worker,
+#          or taken back and settling
+# DONE:    its completion is in the ring
+val SLOT_FREE:    u8 = 0;
+val SLOT_WAITING: u8 = 1;
+val SLOT_TAKEN:   u8 = 2;
+val SLOT_DONE:    u8 = 3;
 
-# an operation index sentinel for the free and queued lists
+# an operation index sentinel for the free, waiting and queued lists
 val NO_OPERATION: u32 = 0xffffffff;
 
 pub val OPEN:      u8 = 0;
 pub val CLOSING:   u8 = 1;
 pub val DESTROYED: u8 = 2;
 
-# the futex-waited reason word mirrors cancellation.Reason as an integer
-val REASON_ACTIVE:    i64 = 0;
-val REASON_CANCELLED: i64 = 1;
-val REASON_TIMED_OUT: i64 = 2;
-val REASON_DESTROYED: i64 = 3;
-val REASON_INVALID:   i64 = 4;
-
+# one lookup, from its submission until its completion is dequeued
+#
+# holds counts who still uses the slot: the lookup itself until the backend is
+# through or was never started, the scope registration until it is detached or
+# its hook has finished, and each thread that is ending the run scope. the last
+# to let go queues the completion, so a queued completion is used by no one else
+# ---
+# state:                        a SLOT_ value
+# generation:                   uses of the slot, never 0 once claimed
+# index:                        the slot's own index
+# resolver:                     the resolver the slot belongs to
+# context:                      the caller's value the completion carries back
+# query:                        the query, pointing at the copies below
+# host:                         the operation's copy of the query's host
+# service:                      the operation's copy of the query's service
+# registration:                 ties the caller's scope to the operation, unused when the runtime owns it
+# holds:                        who still uses the slot
+# run_scope:                    the scope the adapter runs under, ended by
+#                               whatever ends the operation first, whose reason
+#                               it keeps
+# outcome:                      how the backend's part ended, NO_ERROR until it did
+# runtime_token:                the runtime's name for the operation
+# runtime_owned:                the runtime completes the operation
+# runtime_published:            the runtime has the operation's result
+# runtime_released:             the runtime's completion was dequeued
+# internal_dequeued:            the resolver's completion was dequeued
+# runtime_cancellation_pending: the runtime waits to be told the cancelled lookup ended
+# runtime_terminal_claimed:     the runtime ended the operation before its completion was queued
+# runtime_terminal_failure:     the failure the runtime ended it with
+# terminal_failure:             the failure of the queued completion
+# resolution:                   the result
+# next:                         the next operation of the list it is on: free,
+#                               waiting with a deadline, or done and unpublished
+# prev:                         the previous one, on the last two
+# linked:                       on the waiting or the queued list
+# routed:                       runtime_token is in the route table
+# completion_slot:              where the completion sits in the ring while queued
 rec Operation {
     state:                        u8;
     generation:                   u32;
@@ -140,11 +186,10 @@ rec Operation {
     query:                        types.Query;
     host:                         [254]u8;
     service:                      [32]u8;
-    scope:                        *cancellation.Scope;
     registration:                 cancellation.Registration;
-    cancellation_reason:          i64;
-    scope_use_done:               i64;
-    registration_done:            i64;
+    holds:                        u32;
+    run_scope:                    cancellation.Scope;
+    outcome:                      types.Error;
     runtime_token:                io_runtime.Token;
     runtime_owned:                bool;
     runtime_published:            bool;
@@ -155,21 +200,48 @@ rec Operation {
     runtime_terminal_failure:     io_error.Error;
     terminal_failure:             types.Error;
     resolution:                   types.Resolution;
-    # free list while free, queued-unpublished list while waiting to publish
-    next:          u32;
-    prev:          u32;
-    queued_linked: bool;
-    # whether runtime_token is in the route table
-    routed: bool;
-    # where the completion sits in the ring while queued
-    completion_slot: usize;
-    # the scope the adapter runs under, ended by whatever ends the operation
-    run_scope: cancellation.Scope;
+    next:                         u32;
+    prev:                         u32;
+    linked:                       bool;
+    routed:                       bool;
+    completion_slot:              usize;
 }
 
-# operation and completion storage is fixed after construction
-# the worker pool and allocator must remain live and drain accepted tasks
-# allocator callbacks must support concurrent calls from the pool's workers
+# a bounded set of lookups run on a worker pool
+#
+# operation and completion storage is fixed after construction. the worker pool
+# and allocator must remain live and drain accepted tasks, and the allocator's
+# callbacks must support concurrent calls from the pool's workers. the fields
+# are internal
+# ---
+# pool:               the pool lookups run on
+# allocator:          owns the resolver's storage and every result
+# fn_adapter:         the backend
+# adapter_context:    the context the backend is called with
+# result_limits:      the bounds of each resolution
+# runtime:            the attached io runtime, or nil
+# runtime_source:     the resolver's source there
+# runtime_registered: whether runtime_source is registered
+# operations:         capacity operation slots
+# completions:        a ring of capacity completions
+# capacity:           how many operations may be live
+# free_head:          first free slot
+# free_tail:          last free slot
+# queued_head:        oldest runtime-owned operation done and not yet published
+# queued_tail:        newest one
+# waiting_head:       oldest operation with a deadline in the pool's queue
+# waiting_tail:       newest one
+# expiry:             no waiting operation's deadline is earlier, none without one
+# routes:             operation index + 1 by runtime token, open addressed
+# route_capacity:     slots in routes, a power of two
+# head:               oldest completion in the ring
+# tail:               where the next completion goes
+# count:              completions in the ring
+# live:               operations claimed and not yet released
+# state:              OPEN, CLOSING or DESTROYED
+# lock:               guards every field above and the operations
+# ready:              signalled when a completion is queued, when expiry moves
+#                     earlier, when no operation is live and on close
 pub rec Resolver {
     pool:               *worker_pool.Pool;
     allocator:          *allocator.Allocator;
@@ -184,39 +256,24 @@ pub rec Resolver {
     capacity:           usize;
     free_head:          u32;
     free_tail:          u32;
-    # runtime-owned operations queued and not yet published, oldest first
-    queued_head: u32;
-    queued_tail: u32;
-    # open addressed on the runtime token index, holding operation index + 1
-    routes:         *u32;
-    route_capacity: usize;
-    head:           usize;
-    tail:           usize;
-    count:          usize;
-    live:           usize;
-    state:          u8;
-    lock:           mutex.Mutex;
-    ready:          condition.Condition;
+    queued_head:        u32;
+    queued_tail:        u32;
+    waiting_head:       u32;
+    waiting_tail:       u32;
+    expiry:             opt[time.Instant];
+    routes:             *u32;
+    route_capacity:     usize;
+    head:               usize;
+    tail:               usize;
+    count:              usize;
+    live:               usize;
+    state:              u8;
+    lock:               mutex.Mutex;
+    ready:              condition.Condition;
 }
 
 fun system_adapter(context: ptr, scope: *cancellation.Scope, query: *types.Query, owner: *allocator.Allocator, limits: types.ResultLimits, output: *types.Resolution) types.Error {
     ret target.resolve(scope, query, owner, limits, output);
-}
-
-fun reason_code(reason: cancellation.Reason) i64 {
-    if (sel reason.active)    { ret REASON_ACTIVE; }
-    if (sel reason.cancelled) { ret REASON_CANCELLED; }
-    if (sel reason.timed_out) { ret REASON_TIMED_OUT; }
-    if (sel reason.destroyed) { ret REASON_DESTROYED; }
-    ret REASON_INVALID;
-}
-
-fun reason_of(code: i64) cancellation.Reason {
-    if (code == REASON_ACTIVE)    { ret cancellation.Reason.active{}; }
-    if (code == REASON_CANCELLED) { ret cancellation.Reason.cancelled{}; }
-    if (code == REASON_TIMED_OUT) { ret cancellation.Reason.timed_out{}; }
-    if (code == REASON_DESTROYED) { ret cancellation.Reason.destroyed{}; }
-    ret cancellation.Reason.invalid{};
 }
 
 fun transition_changed(transition: cancellation.Transition) bool {
@@ -314,6 +371,9 @@ pub fun init_with_adapter(resolver: *Resolver, pool: *worker_pool.Pool, owner: *
     resolver.free_tail          = (capacity - 1)::u32;
     resolver.queued_head        = NO_OPERATION;
     resolver.queued_tail        = NO_OPERATION;
+    resolver.waiting_head       = NO_OPERATION;
+    resolver.waiting_tail       = NO_OPERATION;
+    resolver.expiry             = opt[time.Instant].none{};
     resolver.head               = 0;
     resolver.tail               = 0;
     resolver.count              = 0;
@@ -328,10 +388,6 @@ pub fun init_with_adapter(resolver: *Resolver, pool: *worker_pool.Pool, owner: *
         operation.generation                   = 0;
         operation.index                        = i::u32;
         operation.resolver                     = resolver;
-        operation.scope                        = nil;
-        operation.cancellation_reason          = REASON_ACTIVE;
-        operation.scope_use_done               = 1;
-        operation.registration_done            = 1;
         operation.runtime_token                = io_runtime.Token{index: 0, generation: 0};
         operation.runtime_owned                = false;
         operation.runtime_published            = false;
@@ -344,7 +400,8 @@ pub fun init_with_adapter(resolver: *Resolver, pool: *worker_pool.Pool, owner: *
         operation.next                         = NO_OPERATION;
         if (i + 1 < capacity) { operation.next = (i + 1)::u32; }
         operation.prev            = NO_OPERATION;
-        operation.queued_linked   = false;
+        operation.linked          = false;
+        operation.holds           = 0;
         operation.routed          = false;
         operation.completion_slot = 0;
         cancellation.registration_make(?operation.registration);
@@ -434,22 +491,21 @@ fun valid_query(query: *types.Query) bool {
     ret true;
 }
 
-# the run scope takes the deadline the operation is bound by, none where the
-# runtime enforces it
+# claim a free slot, held once for the lookup itself
+# ---
+# resolver: the locked resolver
+# deadline: the deadline the run scope takes, none where the runtime enforces it
+# ret:      the operation, or nil when every slot is in use
 fun claim_locked(resolver: *Resolver, deadline: opt[time.Instant]) *Operation {
     if (resolver.free_head == NO_OPERATION) { ret nil; }
     val operation: *Operation = ?resolver.operations[resolver.free_head::usize];
     resolver.free_head = operation.next;
     if (resolver.free_head == NO_OPERATION) { resolver.free_tail = NO_OPERATION; }
     operation.next       = NO_OPERATION;
-    operation.state      = SLOT_ACTIVE;
+    operation.state      = SLOT_TAKEN;
     operation.generation = operation.generation + 1;
     if (operation.generation == 0) { operation.generation = 1; }
     operation.context                      = 0;
-    operation.scope                        = nil;
-    operation.cancellation_reason          = REASON_ACTIVE;
-    operation.scope_use_done               = 1;
-    operation.registration_done            = 1;
     operation.runtime_token                = io_runtime.Token{index: 0, generation: 0};
     operation.runtime_owned                = false;
     operation.runtime_published            = false;
@@ -459,6 +515,8 @@ fun claim_locked(resolver: *Resolver, deadline: opt[time.Instant]) *Operation {
     operation.runtime_terminal_claimed     = false;
     operation.runtime_terminal_failure     = io_error.make(io_error.OTHER, io_error.OP_UNKNOWN);
     operation.terminal_failure             = shared.error(types.NO_ERROR, 0);
+    operation.outcome                      = shared.error(types.NO_ERROR, 0);
+    operation.holds                        = 1;
     cancellation.make_root(?operation.run_scope, deadline);
     cancellation.registration_make(?operation.registration);
     shared.clear(?operation.resolution, resolver.allocator);
@@ -506,39 +564,38 @@ fun route_remove(resolver: *Resolver, operation: *Operation) {
     resolver.routes[hole] = 0;
 }
 
-fun queued_link(resolver: *Resolver, operation: *Operation) {
-    operation.prev = resolver.queued_tail;
+# put an operation at the end of a list, given by its head and tail
+fun link(resolver: *Resolver, head: *u32, tail: *u32, operation: *Operation) {
+    operation.prev = @tail;
     operation.next = NO_OPERATION;
-    if (resolver.queued_tail == NO_OPERATION) { resolver.queued_head = operation.index; }
-    or                                        { resolver.operations[resolver.queued_tail::usize].next = operation.index; }
-    resolver.queued_tail    = operation.index;
-    operation.queued_linked = true;
+    if (@tail == NO_OPERATION) { @head = operation.index; }
+    or                         { resolver.operations[(@tail)::usize].next = operation.index; }
+    @tail            = operation.index;
+    operation.linked = true;
 }
 
-fun queued_unlink(resolver: *Resolver, operation: *Operation) {
-    if (!operation.queued_linked)       { ret; }
-    if (operation.prev == NO_OPERATION) { resolver.queued_head = operation.next; }
+# take an operation off the list it is on, if any
+fun unlink(resolver: *Resolver, head: *u32, tail: *u32, operation: *Operation) {
+    if (!operation.linked)              { ret; }
+    if (operation.prev == NO_OPERATION) { @head = operation.next; }
     or                                  { resolver.operations[operation.prev::usize].next = operation.next; }
-    if (operation.next == NO_OPERATION) { resolver.queued_tail = operation.prev; }
+    if (operation.next == NO_OPERATION) { @tail = operation.prev; }
     or                                  { resolver.operations[operation.next::usize].prev = operation.prev; }
-    operation.prev          = NO_OPERATION;
-    operation.next          = NO_OPERATION;
-    operation.queued_linked = false;
+    operation.prev   = NO_OPERATION;
+    operation.next   = NO_OPERATION;
+    operation.linked = false;
 }
 
 fun mark_published(resolver: *Resolver, operation: *Operation) {
     operation.runtime_published = true;
-    queued_unlink(resolver, operation);
+    unlink(resolver, ?resolver.queued_head, ?resolver.queued_tail, operation);
 }
 
+# give an operation's slot back, its completion dequeued or its submission refused
 fun release_locked(resolver: *Resolver, operation: *Operation) {
-    queued_unlink(resolver, operation);
+    unlink(resolver, ?resolver.queued_head, ?resolver.queued_tail, operation);
     route_remove(resolver, operation);
     operation.state                        = SLOT_FREE;
-    operation.scope                        = nil;
-    operation.cancellation_reason          = REASON_ACTIVE;
-    operation.scope_use_done               = 1;
-    operation.registration_done            = 1;
     operation.runtime_token                = io_runtime.Token{index: 0, generation: 0};
     operation.runtime_owned                = false;
     operation.runtime_published            = false;
@@ -556,6 +613,8 @@ fun release_locked(resolver: *Resolver, operation: *Operation) {
     if (resolver.free_tail == NO_OPERATION) { resolver.free_head = operation.index; }
     or                                      { resolver.operations[resolver.free_tail::usize].next = operation.index; }
     resolver.free_tail = operation.index;
+    # every waiter, not just the one that took the last completion, has nothing left to wait for
+    if (resolver.live == 0) { condition.broadcast(?resolver.ready); }
 }
 
 fun copy_string(source: *u8, output: *u8, capacity: usize) *u8 {
@@ -617,8 +676,10 @@ fun enqueue_locked(resolver: *Resolver, operation: *Operation, failure: types.Er
     resolver.tail              = (resolver.tail + 1) % resolver.capacity;
     resolver.count             = resolver.count + 1;
     operation.terminal_failure = failure;
-    operation.state            = SLOT_QUEUED;
-    if (operation.runtime_owned && !operation.runtime_published) { queued_link(resolver, operation); }
+    operation.state            = SLOT_DONE;
+    if (operation.runtime_owned && !operation.runtime_published) {
+        link(resolver, ?resolver.queued_head, ?resolver.queued_tail, operation);
+    }
     if (resolver.runtime == nil) {
         condition.signal(?resolver.ready);
     }
@@ -630,14 +691,130 @@ fun enqueue_locked(resolver: *Resolver, operation: *Operation, failure: types.Er
     }
 }
 
-fun claim_reason(operation: *Operation, reason: cancellation.Reason) bool {
-    var expected: i64  = REASON_ACTIVE;
-    val changed:  bool = atomic.cas(?operation.cancellation_reason, ?expected, reason_code(reason));
-    if (!changed) { ret false; }
-    os.thread_wake(?operation.cancellation_reason);
-    if (sel reason.timed_out) { cancellation.timeout(?operation.run_scope); }
-    or                        { cancellation.cancel(?operation.run_scope); }
+# move an operation's run scope out of active, for the reason given
+#
+# the first reason stands. the hooks the adapter attached run on this thread
+# ---
+# ret: whether this call ended it
+fun run_scope_end(operation: *Operation, reason: cancellation.Reason) bool {
+    if (sel reason.timed_out) { ret transition_changed(cancellation.timeout(?operation.run_scope)); }
+    ret transition_changed(cancellation.cancel(?operation.run_scope));
+}
+
+# take a lookup back from the pool before a worker starts it
+# ---
+# ret: true when it will never run, false when it is not in the pool's queue
+fun recall_locked(resolver: *Resolver, operation: *Operation) bool {
+    if (operation.state != SLOT_WAITING)                                                                        { ret false; }
+    if (!worker_pool.withdraw(resolver.pool, worker_pool.Task{context: operation::ptr, fn_run: run_operation})) { ret false; }
+    operation.state = SLOT_TAKEN;
+    unlink(resolver, ?resolver.waiting_head, ?resolver.waiting_tail, operation);
     ret true;
+}
+
+# let go of one hold, queueing the completion after the last
+fun drop_locked(resolver: *Resolver, operation: *Operation) {
+    operation.holds = operation.holds - 1;
+    if (operation.holds != 0) { ret; }
+
+    var failure: types.Error         = operation.outcome;
+    val reason:  cancellation.Reason = cancellation.reason(?operation.run_scope);
+    if (operation.runtime_terminal_claimed) { failure = runtime_error(operation.runtime_terminal_failure); }
+    or (!sel reason.active)                 { failure = shared.ended(reason); }
+    if (failure.kind != types.NO_ERROR)     { failed_result_dnit(operation); }
+    enqueue_locked(resolver, operation, failure);
+}
+
+# the lookup is through with an operation, whether the backend ran, never
+# started or was not needed: detach the caller's scope and let go
+#
+# a registration a cancel already claimed keeps its own hold until its hook is
+# done, so this never waits for one
+fun settle_locked(resolver: *Resolver, operation: *Operation) {
+    if (!operation.runtime_owned && transition_changed(cancellation.unregister(?operation.registration))) {
+        operation.holds = operation.holds - 1;
+    }
+    drop_locked(resolver, operation);
+}
+
+# end an operation whose completion is not queued yet
+#
+# one no worker has started completes here. otherwise its run scope ends and the
+# backend, which watches it, settles the operation. the lock is dropped for that,
+# since the hooks of the run scope are the backend's, and a hold keeps the slot
+# ---
+# resolver:  the locked resolver, locked again on return
+# operation: a waiting or taken operation
+# reason:    why it ends
+# ret:       whether this call ended it, false when something else had
+fun end_locked(resolver: *Resolver, operation: *Operation, reason: cancellation.Reason) bool {
+    if (recall_locked(resolver, operation)) {
+        # nothing ran under the run scope, so it has no hooks
+        val ended: bool = run_scope_end(operation, reason);
+        settle_locked(resolver, operation);
+        ret ended;
+    }
+    operation.holds = operation.holds + 1;
+    mutex.unlock(?resolver.lock);
+    val changed: bool = run_scope_end(operation, reason);
+    mutex.lock(?resolver.lock);
+    drop_locked(resolver, operation);
+    ret changed;
+}
+
+# the earlier of two deadlines, where none is no deadline
+fun earlier(a: opt[time.Instant], b: opt[time.Instant]) opt[time.Instant] {
+    if (sel a.none)                          { ret b; }
+    if (sel b.none)                          { ret a; }
+    if (time.instant_before(b.some, a.some)) { ret b; }
+    ret a;
+}
+
+# record a waiting operation's deadline, for whoever polls or waits to enforce
+fun watch_deadline_locked(resolver: *Resolver, operation: *Operation, deadline: time.Instant) {
+    link(resolver, ?resolver.waiting_head, ?resolver.waiting_tail, operation);
+    if (sel resolver.expiry.some && !time.instant_before(deadline, resolver.expiry.some)) { ret; }
+    resolver.expiry = opt[time.Instant].some{deadline};
+    # a waiter sleeps until the expiry it saw
+    condition.broadcast(?resolver.ready);
+}
+
+# complete the waiting operations whose deadline has passed
+#
+# a started lookup needs no such help, its backend watches the run scope
+# ---
+# resolver: the locked resolver
+# ret:      when the next one may be due, none when no waiting operation has a
+#           deadline or the clock cannot be read
+fun expire_waiting_locked(resolver: *Resolver) opt[time.Instant] {
+    val opt_expiry: opt[time.Instant] = resolver.expiry;
+    if (sel opt_expiry.none) { ret opt_expiry; }
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err)                                  { ret opt[time.Instant].none{}; }
+    if (time.instant_before(res_now.ok, opt_expiry.some)) { ret opt_expiry; }
+
+    var earliest: opt[time.Instant] = opt[time.Instant].none{};
+    var index:    u32               = resolver.waiting_head;
+    for (index != NO_OPERATION) {
+        val operation: *Operation = ?resolver.operations[index::usize];
+        index = operation.next;
+        val opt_deadline: opt[time.Instant] = read_deadline(?operation.run_scope);
+        if (sel opt_deadline.none) { cnt; }
+        if (time.instant_before(res_now.ok, opt_deadline.some)) {
+            earliest = earlier(earliest, opt_deadline);
+            cnt;
+        }
+        # one a worker has just picked up expires there
+        if (recall_locked(resolver, operation)) {
+            run_scope_end(operation, cancellation.Reason.timed_out{});
+            settle_locked(resolver, operation);
+        }
+        or {
+            unlink(resolver, ?resolver.waiting_head, ?resolver.waiting_tail, operation);
+        }
+    }
+    resolver.expiry = earliest;
+    ret earliest;
 }
 
 fun runtime_token_equal(a: io_runtime.Token, b: io_runtime.Token) bool {
@@ -676,7 +853,7 @@ fun resolver_io_error(failure: types.Error) io_error.Error {
 }
 
 fun queued_completion_locked(resolver: *Resolver, operation: *Operation) *types.Completion {
-    if (operation.state != SLOT_QUEUED || operation.internal_dequeued) { ret nil; }
+    if (operation.state != SLOT_DONE || operation.internal_dequeued) { ret nil; }
     val completion: *types.Completion = ?resolver.completions[operation.completion_slot];
     if (completion.token.index != operation.index || completion.token.generation != operation.generation) { ret nil; }
     ret completion;
@@ -696,6 +873,14 @@ fun rewrite_queued_runtime_terminal_locked(resolver: *Resolver, operation: *Oper
     completion.error           = failure;
 }
 
+# the runtime's canceller: end the operation, whose completion then reports the
+# runtime's failure
+# ---
+# context: the resolver
+# token:   the runtime's name for the operation
+# failure: why the runtime ends it
+# ret:     0 when the runtime may publish the cancellation now, or
+#          CANCELLATION_PENDING while a backend still runs
 fun runtime_cancel(context: ptr, token: io_runtime.Token, failure: io_error.Error) i64 {
     val resolver: *Resolver = context::*Resolver;
     mutex.lock(?resolver.lock);
@@ -704,7 +889,11 @@ fun runtime_cancel(context: ptr, token: io_runtime.Token, failure: io_error.Erro
         mutex.unlock(?resolver.lock);
         ret 0;
     }
-    if (operation.state == SLOT_QUEUED) {
+    if (operation.state != SLOT_DONE && end_locked(resolver, operation, runtime_cancel_reason(failure))) {
+        operation.runtime_terminal_claimed = true;
+        operation.runtime_terminal_failure = failure;
+    }
+    if (operation.state == SLOT_DONE) {
         if (!operation.runtime_published && !operation.internal_dequeued) {
             operation.runtime_terminal_claimed = true;
             operation.runtime_terminal_failure = failure;
@@ -713,10 +902,6 @@ fun runtime_cancel(context: ptr, token: io_runtime.Token, failure: io_error.Erro
         mark_published(resolver, operation);
         mutex.unlock(?resolver.lock);
         ret 0;
-    }
-    if (claim_reason(operation, runtime_cancel_reason(failure))) {
-        operation.runtime_terminal_claimed = true;
-        operation.runtime_terminal_failure = failure;
     }
     operation.runtime_cancellation_pending = true;
     mutex.unlock(?resolver.lock);
@@ -762,33 +947,26 @@ fun runtime_dispatch(context: ptr, native_context: u64, events: u32, status: i64
     ret false;
 }
 
+# the scope registration's hook. it runs on the cancelling thread, with no lock held
 fun cancel_callback(context: ptr, reason: cancellation.Reason) {
     val operation: *Operation = context::*Operation;
-    claim_reason(operation, reason);
+    val resolver:  *Resolver  = operation.resolver;
+    mutex.lock(?resolver.lock);
+    end_locked(resolver, operation, reason);
+    mutex.unlock(?resolver.lock);
 }
 
+# the scope registration's completion hook, which gives up the registration's hold
 fun cancel_complete(context: ptr, reason: cancellation.Reason) {
     val operation: *Operation = context::*Operation;
-    for (atomic.load(?operation.scope_use_done) == 0) {
-        os.thread_wait(?operation.scope_use_done, 0);
-    }
+    val resolver:  *Resolver  = operation.resolver;
+    mutex.lock(?resolver.lock);
     if (!transition_changed(cancellation.finish(?operation.registration))) {
-        claim_reason(operation, cancellation.Reason.invalid{});
+        mutex.unlock(?resolver.lock);
+        panic.panic("std.net.resolve: cancellation completion lost ownership\n");
     }
-    atomic.store(?operation.registration_done, 1);
-    os.thread_wake(?operation.registration_done);
-}
-
-fun wait_for_cancellation(operation: *Operation) cancellation.Reason {
-    for (atomic.load(?operation.registration_done) == 0) {
-        os.thread_wait(?operation.registration_done, 0);
-    }
-    ret reason_of(atomic.load(?operation.cancellation_reason));
-}
-
-fun finish_scope_use(operation: *Operation) {
-    atomic.store(?operation.scope_use_done, 1);
-    os.thread_wake(?operation.scope_use_done);
+    drop_locked(resolver, operation);
+    mutex.unlock(?resolver.lock);
 }
 
 fun read_deadline(scope: *cancellation.Scope) opt[time.Instant] {
@@ -796,21 +974,6 @@ fun read_deadline(scope: *cancellation.Scope) opt[time.Instant] {
     if (sel res_query.err)     { ret opt[time.Instant].none{}; }
     if (sel res_query.ok.some) { ret opt[time.Instant].some{res_query.ok.some.at}; }
     ret opt[time.Instant].none{};
-}
-
-# a deadline the run scope reached becomes the operation's reason
-fun claim_expiry(operation: *Operation) {
-    val why: cancellation.Reason = shared.scope_reason(?operation.run_scope);
-    if (sel why.timed_out) { claim_reason(operation, why); }
-}
-
-fun settle_registration(operation: *Operation) cancellation.Reason {
-    if (transition_changed(cancellation.unregister(?operation.registration))) {
-        atomic.store(?operation.registration_done, 1);
-        os.thread_wake(?operation.registration_done);
-        ret reason_of(atomic.load(?operation.cancellation_reason));
-    }
-    ret wait_for_cancellation(operation);
 }
 
 fun failed_result_dnit(operation: *Operation) {
@@ -822,46 +985,37 @@ fun failed_result_dnit(operation: *Operation) {
     }
 }
 
-# the pool task of one lookup: run the adapter unless the operation has ended, then queue its completion
+# run the backend and check what it delivered
+fun run_adapter(resolver: *Resolver, operation: *Operation) types.Error {
+    val failure: types.Error = resolver.fn_adapter(resolver.adapter_context, ?operation.run_scope, ?operation.query,
+        resolver.allocator, resolver.result_limits, ?operation.resolution);
+    if (failure.kind != types.NO_ERROR)                                       { ret failure; }
+    if (!compacted(?operation.resolution))                                    { ret shared.error(types.MALFORMED, 0); }
+    if (!shared.within_limits(?operation.resolution, resolver.result_limits)) { ret shared.error(types.OVERLOADED, 0); }
+    ret failure;
+}
+
+# the pool task of one lookup: run the backend unless the operation has ended, then settle it
 fun run_operation(context: ptr) bool {
-    val operation: *Operation  = context::*Operation;
-    val resolver:  *Resolver   = operation.resolver;
-    var failure:   types.Error = shared.error(types.NO_ERROR, 0);
-    claim_expiry(operation);
-    if (atomic.load(?operation.cancellation_reason) == REASON_ACTIVE) {
-        failure = resolver.fn_adapter(resolver.adapter_context, ?operation.run_scope, ?operation.query,
-            resolver.allocator, resolver.result_limits, ?operation.resolution);
-    }
-    claim_expiry(operation);
-    if (!operation.runtime_owned) { finish_scope_use(operation); }
+    val operation: *Operation = context::*Operation;
+    val resolver:  *Resolver  = operation.resolver;
+    mutex.lock(?resolver.lock);
+    operation.state = SLOT_TAKEN;
+    unlink(resolver, ?resolver.waiting_head, ?resolver.waiting_tail, operation);
+    mutex.unlock(?resolver.lock);
+
+    var outcome: types.Error         = shared.error(types.NO_ERROR, 0);
+    val before:  cancellation.Reason = shared.scope_reason(?operation.run_scope);
+    if (sel before.active) { outcome = run_adapter(resolver, operation); }
+    # a deadline the backend ran past ends the lookup too
+    val after:     cancellation.Reason = shared.scope_reason(?operation.run_scope);
+    val succeeded: bool                = sel after.active && outcome.kind == types.NO_ERROR;
 
     mutex.lock(?resolver.lock);
-    var reason: cancellation.Reason = reason_of(atomic.load(?operation.cancellation_reason));
-    if (!operation.runtime_owned) { reason = settle_registration(operation); }
-
-    if (operation.runtime_owned && operation.runtime_terminal_claimed) {
-        failed_result_dnit(operation);
-        failure = runtime_error(operation.runtime_terminal_failure);
-    }
-    or (!sel reason.active) {
-        failed_result_dnit(operation);
-        failure = shared.ended(reason);
-    }
-    or (failure.kind != types.NO_ERROR) {
-        failed_result_dnit(operation);
-    }
-    or (!compacted(?operation.resolution)) {
-        failed_result_dnit(operation);
-        failure = shared.error(types.MALFORMED, 0);
-    }
-    or (!shared.within_limits(?operation.resolution, resolver.result_limits)) {
-        failed_result_dnit(operation);
-        failure = shared.error(types.OVERLOADED, 0);
-    }
-
-    enqueue_locked(resolver, operation, failure);
+    operation.outcome = outcome;
+    settle_locked(resolver, operation);
     mutex.unlock(?resolver.lock);
-    ret failure.kind == types.NO_ERROR;
+    ret succeeded;
 }
 
 # a delivered resolution is valid, non-empty and compacted; anything else is malformed
@@ -869,20 +1023,6 @@ fun compacted(resolution: *types.Resolution) bool {
     if (!shared.valid(resolution) || resolution.len == 0) { ret false; }
     val err_deduplicated: err[types.Error] = shared.deduplicate(resolution);
     ret sel err_deduplicated.ok;
-}
-
-fun complete_immediate_locked(resolver: *Resolver, operation: *Operation, failure: types.Error) {
-    var final_error: types.Error         = failure;
-    var reason:      cancellation.Reason = reason_of(atomic.load(?operation.cancellation_reason));
-    if (!operation.runtime_owned) {
-        finish_scope_use(operation);
-        reason = settle_registration(operation);
-    }
-    if (!sel reason.active) {
-        failed_result_dnit(operation);
-        final_error = shared.ended(reason);
-    }
-    enqueue_locked(resolver, operation, final_error);
 }
 
 # complete a query the engine can answer itself: a host that is an address or
@@ -897,12 +1037,13 @@ fun answer_locked(resolver: *Resolver, operation: *Operation) bool {
     var port:    u16          = 0;
     val numeric: bool         = parse_service(query.service, ?port);
     if (sel host.refused || (!numeric && (query.flags & types.NUMERIC_SERVICE) != 0)) {
-        complete_immediate_locked(resolver, operation, shared.error(types.NO_NAME, 0));
+        operation.outcome = shared.error(types.NO_NAME, 0);
+        settle_locked(resolver, operation);
         ret true;
     }
     if (sel host.name || !numeric) { ret false; }
-    complete_immediate_locked(resolver, operation,
-        shared.deliver_host(query, host, resolver.result_limits, ?operation.resolution, port));
+    operation.outcome = shared.deliver_host(query, host, resolver.result_limits, ?operation.resolution, port);
+    settle_locked(resolver, operation);
     ret true;
 }
 
@@ -953,33 +1094,31 @@ pub fun submit(resolver: *Resolver, scope: *cancellation.Scope, query: *types.Qu
     copy_query(operation, query, context);
     val token: types.Token = types.Token{index: operation.index, generation: operation.generation};
 
-    operation.scope = scope;
-    atomic.store(?operation.scope_use_done, 0);
-    atomic.store(?operation.registration_done, 0);
     val attached: cancellation.Reason = cancellation.attach_with_completion(scope, ?operation.registration, cancel_callback, cancel_complete, operation::ptr);
     if (!sel attached.active) {
         release_locked(resolver, operation);
         mutex.unlock(?resolver.lock);
         ret res[types.Token, types.Error].err{shared.ended(attached)};
     }
+    operation.holds = operation.holds + 1;
 
     if (answer_locked(resolver, operation)) {
         mutex.unlock(?resolver.lock);
         ret res[types.Token, types.Error].ok{token};
     }
     val status: worker_pool.Status = worker_pool.try_submit(resolver.pool, worker_pool.Task{context: operation::ptr, fn_run: run_operation});
-    if (!sel status.accepted) {
-        finish_scope_use(operation);
-        if (transition_changed(cancellation.unregister(?operation.registration))) {
-            atomic.store(?operation.registration_done, 1);
-            os.thread_wake(?operation.registration_done);
-            release_locked(resolver, operation);
-            mutex.unlock(?resolver.lock);
-            ret res[types.Token, types.Error].err{pool_error(status)};
-        }
-        val reason: cancellation.Reason = wait_for_cancellation(operation);
-        failed_result_dnit(operation);
-        enqueue_locked(resolver, operation, shared.ended(reason));
+    if (sel status.accepted) {
+        operation.state = SLOT_WAITING;
+        if (sel opt_deadline.some) { watch_deadline_locked(resolver, operation, opt_deadline.some); }
+    }
+    or (transition_changed(cancellation.unregister(?operation.registration))) {
+        release_locked(resolver, operation);
+        mutex.unlock(?resolver.lock);
+        ret res[types.Token, types.Error].err{pool_error(status)};
+    }
+    or {
+        # the scope ended meanwhile, and its hook completes the operation
+        drop_locked(resolver, operation);
     }
     mutex.unlock(?resolver.lock);
     ret res[types.Token, types.Error].ok{token};
@@ -1011,10 +1150,7 @@ pub fun submit_runtime(resolver: *Resolver, scope: *cancellation.Scope,
         ret res[io_runtime.Token, types.Error].err{shared.error(types.OVERLOADED, 0)};
     }
     copy_query(operation, query, context);
-    operation.runtime_owned     = true;
-    operation.scope             = nil;
-    operation.scope_use_done    = 1;
-    operation.registration_done = 1;
+    operation.runtime_owned = true;
     val runtime_operation: io_runtime.Operation = io_runtime.Operation{
         kind:     io_runtime.RESOLVE,
         resource: 0,
@@ -1041,27 +1177,36 @@ pub fun submit_runtime(resolver: *Resolver, scope: *cancellation.Scope,
     }
     val status: worker_pool.Status = worker_pool.try_submit(resolver.pool,
         worker_pool.Task{context: operation::ptr, fn_run: run_operation});
-    if (!sel status.accepted) {
-        enqueue_locked(resolver, operation, pool_error(status));
+    if (sel status.accepted) {
+        operation.state = SLOT_WAITING;
+    }
+    or {
+        operation.outcome = pool_error(status);
+        settle_locked(resolver, operation);
     }
     mutex.unlock(?resolver.lock);
     ret res[io_runtime.Token, types.Error].ok{token};
 }
 
 # cancel a live operation
+#
+# a lookup no worker has started completes before this returns. a running one
+# completes when its backend sees the cancellation. neither is waited for
 # ---
-# ret: whether this call changed the operation's reason (false when a
-#      deadline or an earlier cancellation already ended it); `invalid` for a
-#      nil resolver or an out-of-range token, `stale` for a token whose slot
-#      has been reused or released, `busy` for a runtime-owned operation,
-#      which the runtime's own cancellation reaches
+# resolver: the resolver
+# token:    the operation, as submit returned it
+# ret:      whether this call changed the operation's reason (false when a
+#           deadline or an earlier cancellation already ended it); `invalid` for a
+#           nil resolver or an out-of-range token, `stale` for a token whose slot
+#           has been reused or released, `busy` for a runtime-owned operation,
+#           which the runtime's own cancellation reaches
 pub fun cancel(resolver: *Resolver, token: types.Token) res[bool, StateError] {
     if (resolver == nil || token.index::usize >= resolver.capacity) {
         ret res[bool, StateError].err{StateError.invalid{}};
     }
     mutex.lock(?resolver.lock);
     val operation: *Operation = ?resolver.operations[token.index::usize];
-    if (operation.state != SLOT_ACTIVE || operation.generation != token.generation) {
+    if (operation.state == SLOT_FREE || operation.state == SLOT_DONE || operation.generation != token.generation) {
         mutex.unlock(?resolver.lock);
         ret res[bool, StateError].err{StateError.stale{}};
     }
@@ -1069,7 +1214,7 @@ pub fun cancel(resolver: *Resolver, token: types.Token) res[bool, StateError] {
         mutex.unlock(?resolver.lock);
         ret res[bool, StateError].err{StateError.busy{}};
     }
-    val changed: bool = claim_reason(operation, cancellation.Reason.cancelled{});
+    val changed: bool = end_locked(resolver, operation, cancellation.Reason.cancelled{});
     mutex.unlock(?resolver.lock);
     ret res[bool, StateError].ok{changed};
 }
@@ -1106,9 +1251,32 @@ fun dequeue_locked(resolver: *Resolver, output: *types.Completion, capacity: usi
 pub fun poll(resolver: *Resolver, output: *types.Completion, capacity: usize) usize {
     if (resolver == nil || output == nil || capacity == 0) { ret 0; }
     mutex.lock(?resolver.lock);
+    expire_waiting_locked(resolver);
     val copied: usize = dequeue_locked(resolver, output, capacity);
     mutex.unlock(?resolver.lock);
     ret copied;
+}
+
+# sleep until a completion is ready or no operation is live, completing the
+# waiting operations whose deadline passes meanwhile
+# ---
+# resolver: the locked resolver, unlocked while asleep
+# limit:    when to give up, none to wait as long as it takes
+# ret:      false when limit passed first
+fun await_locked(resolver: *Resolver, limit: opt[time.Instant]) bool {
+    for {
+        val opt_expiry: opt[time.Instant] = expire_waiting_locked(resolver);
+        if (resolver.count != 0 || resolver.live == 0 || resolver.state == DESTROYED) { ret true; }
+
+        val until: opt[time.Instant] = earlier(opt_expiry, limit);
+        if (sel until.none) {
+            condition.wait(?resolver.ready, ?resolver.lock);
+            cnt;
+        }
+        val status: condition.WaitStatus = condition.wait_until(?resolver.ready, ?resolver.lock, until.some);
+        if (sel limit.none || sel status.notified)                          { cnt; }
+        if (sel limit.some && !time.instant_before(until.some, limit.some)) { ret false; }
+    }
 }
 
 # block until a completion is ready or no operation is live, then take them
@@ -1125,9 +1293,7 @@ pub fun wait(resolver: *Resolver, output: *types.Completion, capacity: usize) us
     if (resolver == nil || output == nil || capacity == 0) { ret 0; }
     if (resolver.runtime != nil)                           { ret poll(resolver, output, capacity); }
     mutex.lock(?resolver.lock);
-    for (resolver.count == 0 && resolver.live != 0 && resolver.state != DESTROYED) {
-        condition.wait(?resolver.ready, ?resolver.lock);
-    }
+    await_locked(resolver, opt[time.Instant].none{});
     val copied: usize = dequeue_locked(resolver, output, capacity);
     mutex.unlock(?resolver.lock);
     ret copied;
@@ -1146,12 +1312,9 @@ pub fun wait_until(resolver: *Resolver, output: *types.Completion, capacity: usi
     if (resolver == nil || output == nil || capacity == 0) { ret 0; }
     if (resolver.runtime != nil)                           { ret poll(resolver, output, capacity); }
     mutex.lock(?resolver.lock);
-    for (resolver.count == 0 && resolver.live != 0 && resolver.state != DESTROYED) {
-        val status: condition.WaitStatus = condition.wait_until(?resolver.ready, ?resolver.lock, deadline);
-        if (!sel status.notified) {
-            mutex.unlock(?resolver.lock);
-            ret 0;
-        }
+    if (!await_locked(resolver, opt[time.Instant].some{deadline})) {
+        mutex.unlock(?resolver.lock);
+        ret 0;
     }
     val copied: usize = dequeue_locked(resolver, output, capacity);
     mutex.unlock(?resolver.lock);
@@ -1309,8 +1472,8 @@ rec Pool {
 rec Gate {
     entered: i64;
     release: i64;
-    # the reason code of the adapter's scope once released
-    seen: i64;
+    # the reason of the adapter's scope once released
+    seen: cancellation.Reason;
 }
 
 #[testing]
@@ -1401,16 +1564,6 @@ fun transition_wait_entered(transition: *ScopeTransition) {
 }
 
 #[testing]
-fun operation_wait_reason(operation: *Operation) cancellation.Reason {
-    var code: i64 = atomic.load(?operation.cancellation_reason);
-    for (code == REASON_ACTIVE) {
-        os.thread_wait(?operation.cancellation_reason, REASON_ACTIVE);
-        code = atomic.load(?operation.cancellation_reason);
-    }
-    ret reason_of(code);
-}
-
-#[testing]
 fun gate_wait_entered(gate: *Gate) {
     for (atomic.load(?gate.entered) == 0) { os.thread_wait(?gate.entered, 0); }
 }
@@ -1461,7 +1614,7 @@ fun gated_adapter(context: ptr, scope: *cancellation.Scope, query: *types.Query,
     limits: types.ResultLimits, output: *types.Resolution) types.Error {
     gate_run(context);
     val gate: *Gate = context::*Gate;
-    atomic.store(?gate.seen, reason_code(cancellation.reason(scope)));
+    gate.seen = cancellation.reason(scope);
     ret fake_adapter(nil, scope, query, owner, limits, output);
 }
 
@@ -1684,7 +1837,7 @@ test resolver__queued_scope_and_token_cancellation_complete_distinctly {
     if (transition_thread.tid < 0) { ret 5; }
     transition_wait_entered(?transition);
     val first_token:  types.Token         = res_first.ok;
-    val first_reason: cancellation.Reason = operation_wait_reason(?resolver.operations[first_token.index::usize]);
+    val first_reason: cancellation.Reason = cancellation.wait(?resolver.operations[first_token.index::usize].run_scope);
     if (!sel first_reason.cancelled) { ret 6; }
     gate_release(?gate);
     if (!thread_joined(?transition_thread) || atomic.load(?transition.result) == 0) { ret 6; }
@@ -1695,6 +1848,125 @@ test resolver__queued_scope_and_token_cancellation_complete_distinctly {
         || completions[0].error.kind != types.CANCELLED || completions[1].error.kind != types.CANCELLED) { ret 7; }
     if (!scope_ok(cancellation.dnit(?scopes[0])) || !scope_ok(cancellation.dnit(?scopes[1]))
         || !resolver_cleanup(?resolver, ?pool)) { ret 8; }
+    ret 0;
+}
+
+# take one completion that must already be there and must be the given failure
+#[testing]
+fun takes(resolver: *Resolver, context: usize, kind: types.ErrorKind) bool {
+    var completion: types.Completion;
+    if (poll(resolver, ?completion, 1) != 1) { ret false; }
+    ret completion.has_error && completion.context == context && completion.error.kind == kind;
+}
+
+# the only worker is held by another lookup throughout, so whatever ends a
+# queued one has to complete it alone. a wait for the worker never returns
+test resolver__a_queued_lookup_ends_without_a_free_worker {
+    if (!resolver_threads_supported()) { ret 77; }
+    var owner: allocator.Allocator;
+    page.make(?owner);
+    var pool: Pool;
+    if (!pool_init(?pool, 4)) { ret 1; }
+    var gate:     Gate = Gate{entered: 0, release: 0};
+    var resolver: Resolver;
+    if (!made(init_with_adapter(?resolver, ?pool.pool, ?owner, 2, limits(), (?gate)::ptr, gated_adapter))) { ret 2; }
+    var running: cancellation.Scope;
+    if (!scope_ok(cancellation.make_root(?running, opt[time.Instant].none{}))) { ret 3; }
+    var query:       types.Query                   = query_of("busy", nil, 0);
+    val res_running: res[types.Token, types.Error] = submit(?resolver, ?running, ?query, 1);
+    if (sel res_running.err) { ret 4; }
+    gate_wait_entered(?gate);
+
+    # by its scope, which is free for destruction as soon as the cancel returns
+    var scope: cancellation.Scope;
+    cancellation.make_root(?scope, opt[time.Instant].none{});
+    val res_scoped: res[types.Token, types.Error] = submit(?resolver, ?scope, ?query, 2);
+    if (sel res_scoped.err)                          { ret 5; }
+    if (!scope_changed(cancellation.cancel(?scope))) { ret 6; }
+    if (!takes(?resolver, 2, types.CANCELLED))       { ret 7; }
+    if (!scope_destroyed(?scope))                    { ret 8; }
+
+    # by its token
+    cancellation.make_root(?scope, opt[time.Instant].none{});
+    val res_tokened: res[types.Token, types.Error] = submit(?resolver, ?scope, ?query, 3);
+    if (sel res_tokened.err)                   { ret 9; }
+    if (!cancelled(?resolver, res_tokened.ok)) { ret 10; }
+    if (!takes(?resolver, 3, types.CANCELLED)) { ret 11; }
+    if (!scope_destroyed(?scope))              { ret 12; }
+
+    # by its deadline, which the waiting caller enforces
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err) { ret 13; }
+    cancellation.make_root(?scope, opt[time.Instant].some{time.instant_add(res_now.ok, 20000000)});
+    val res_expiring: res[types.Token, types.Error] = submit(?resolver, ?scope, ?query, 4);
+    if (sel res_expiring.err) { ret 14; }
+    var completion: types.Completion;
+    if (wait(?resolver, ?completion, 1) != 1 || completion.context != 4 || completion.error.kind != types.TIMED_OUT) { ret 15; }
+    if (!scope_destroyed(?scope))                                                                                    { ret 16; }
+
+    # by an ancestor both lookups share, whose cancel reaches the queued one first
+    cancellation.make_child(?scope, ?running, opt[time.Instant].none{});
+    val res_child: res[types.Token, types.Error] = submit(?resolver, ?scope, ?query, 5);
+    if (sel res_child.err)                             { ret 17; }
+    if (!scope_changed(cancellation.cancel(?running))) { ret 18; }
+    if (!takes(?resolver, 5, types.CANCELLED))         { ret 19; }
+    if (worker_pool.stats(?pool.pool).queued != 0)     { ret 20; }
+    if (poll(?resolver, ?completion, 1) != 0)          { ret 21; }
+
+    gate_release(?gate);
+    if (wait(?resolver, ?completion, 1) != 1 || completion.context != 1 || completion.error.kind != types.CANCELLED) { ret 22; }
+    if (!sel gate.seen.cancelled)                                                                                    { ret 23; }
+    if (!scope_destroyed(?scope) || !scope_destroyed(?running))                                                      { ret 24; }
+    if (!resolver_cleanup(?resolver, ?pool))                                                                         { ret 25; }
+    ret 0;
+}
+
+test resolver__a_queued_runtime_lookup_ends_without_a_free_worker {
+    if (!resolver_threads_supported()) { ret 77; }
+    var pa: allocator.Allocator;
+    page.make(?pa);
+    var owner: allocator.Allocator;
+    page.make(?owner);
+    var runtime: io_runtime.Runtime;
+    if (!ok_err(io_runtime.init(?runtime, ?pa, 2))) { ret 1; }
+    var pool: Pool;
+    if (!pool_init(?pool, 2)) { ret 2; }
+    var gate:     Gate = Gate{entered: 0, release: 0};
+    var resolver: Resolver;
+    if (!made(init_runtime_with_adapter(?resolver, ?runtime, ?pool.pool, ?owner, 2,
+        limits(), (?gate)::ptr, gated_adapter))) { ret 3; }
+    var scopes: [2]cancellation.Scope;
+    cancellation.make_root(?scopes[0], opt[time.Instant].none{});
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err) { ret 4; }
+    cancellation.make_root(?scopes[1], opt[time.Instant].some{time.instant_add(res_now.ok, 20000000)});
+    var query:       types.Query                        = query_of("busy", nil, 0);
+    val res_running: res[io_runtime.Token, types.Error] = submit_runtime(?resolver, ?scopes[0], ?query, 1);
+    if (sel res_running.err) { ret 5; }
+    gate_wait_entered(?gate);
+    val res_queued: res[io_runtime.Token, types.Error] = submit_runtime(?resolver, ?scopes[1], ?query, 2);
+    if (sel res_queued.err) { ret 6; }
+
+    # the runtime times the queued lookup out and has its completion at once
+    var output:     io_runtime.Completion;
+    val res_expiry: res[usize, io_error.Error] = io_runtime.wait(?runtime, ?output, 1, -1);
+    if (sel res_expiry.err)                                             { ret 7; }
+    if (res_expiry.ok != 1 || output.context != 2 || !output.has_error) { ret 8; }
+    if (output.error.kind != io_error.TIMEOUT)                          { ret 9; }
+    if (!takes(?resolver, 2, types.TIMED_OUT))                          { ret 10; }
+
+    gate_release(?gate);
+    val res_last: res[usize, io_error.Error] = io_runtime.wait(?runtime, ?output, 1, -1);
+    if (sel res_last.err)                                            { ret 11; }
+    if (res_last.ok != 1 || output.context != 1 || output.has_error) { ret 12; }
+    var completion: types.Completion;
+    if (poll(?resolver, ?completion, 1) != 1 || completion.has_error) { ret 13; }
+    if (!released(?completion.resolution))                            { ret 14; }
+    if (!scope_destroyed(?scopes[0]) || !scope_destroyed(?scopes[1])) { ret 15; }
+    if (!closed(?resolver) || !destroyed(?resolver)
+        || !ok_bool(io_runtime.close(?runtime))
+        || !ok_err(io_runtime.dnit(?runtime))
+        || !pool_dnit(?pool)) { ret 16; }
     ret 0;
 }
 
@@ -1719,7 +1991,7 @@ test resolver__token_cancellation_retains_the_scope_through_a_running_adapter {
     if (wait(?resolver, ?completion, 1) != 1 || !completion.has_error
         || completion.error.kind != types.CANCELLED || completion.context != 31) { ret 6; }
     # the running adapter's scope ended with the operation
-    if (atomic.load(?gate.seen) != REASON_CANCELLED)                                 { ret 8; }
+    if (!sel gate.seen.cancelled)                                                    { ret 8; }
     if (!scope_ok(cancellation.dnit(?scope)) || !resolver_cleanup(?resolver, ?pool)) { ret 7; }
     ret 0;
 }
@@ -1777,17 +2049,13 @@ test resolver__token_cancellation_and_deadline_preserve_the_first_reason {
     if (transition_thread.tid < 0) { ret 13; }
     transition_wait_entered(?transition);
     val deadline_operation: *Operation          = ?resolver.operations[deadline_token.index::usize];
-    val deadline_reason:    cancellation.Reason = operation_wait_reason(deadline_operation);
+    val deadline_reason:    cancellation.Reason = cancellation.wait(?deadline_operation.run_scope);
     if (!sel deadline_reason.timed_out || cancelled(?resolver, deadline_token)) { ret 14; }
-    # the transition thread claims the reason before it ends the run scope, so
-    # the adapter is let go only once the run scope it reads has ended
-    val run_reason: cancellation.Reason = cancellation.wait(?deadline_operation.run_scope);
-    if (!sel run_reason.timed_out) { ret 14; }
     gate_release(?gate);
     if (!thread_joined(?transition_thread) || atomic.load(?transition.result) == 0) { ret 15; }
     if (wait(?resolver, ?completion, 1) != 1 || !completion.has_error
         || completion.error.kind != types.TIMED_OUT || completion.context != 42) { ret 16; }
-    if (atomic.load(?gate.seen) != REASON_TIMED_OUT)                                 { ret 18; }
+    if (!sel gate.seen.timed_out)                                                    { ret 18; }
     if (!scope_ok(cancellation.dnit(?scope)) || !resolver_cleanup(?resolver, ?pool)) { ret 17; }
     ret 0;
 }
@@ -2244,7 +2512,7 @@ test regression__resolver_publication_leaves_other_sources_readiness {
     var polls:  usize = 0;
     for (!queued) {
         mutex.lock(?resolver.lock);
-        queued = resolver.operations[0].state == SLOT_QUEUED;
+        queued = resolver.operations[0].state == SLOT_DONE;
         mutex.unlock(?resolver.lock);
         if (!queued) {
             if (polls >= 20000) { ret 15; }
