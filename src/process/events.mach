@@ -23,11 +23,11 @@ $if (capability.HAS_IO_QUEUE && capability.HAS_PROCESS) {
     use std.system.os;
 
     $if ($mach.build.sys == $mach.sys.linux) {
-        use std.system.os.linux;
         use native_os: std.system.os.linux;
     }
     $or ($mach.build.sys == $mach.sys.darwin) {
         use native_os: std.system.os.darwin;
+        #[testing]
         use std.system.os.darwin.libsystem;
     }
     $or ($mach.build.sys == $mach.sys.windows) {
@@ -120,7 +120,13 @@ val BIT_RELOAD:        usize = 16;
 val BIT_RESIZE:        usize = 32;
 
 # the posix signal a terminal resize raises, the same number on linux and darwin
-val SIGWINCH: usize = 28;
+val SIGWINCH: i32 = 28;
+
+$if ($mach.build.sys != $mach.sys.windows) {
+    # terminate, interrupt and reload, and the set of the three
+    val SIGNALS:      [3]i32 = [3]i32{15, 2, 1};
+    val SIGNALS_MASK: u64    = (1 << (15 - 1)) | (1 << (2 - 1)) | (1 << (1 - 1));
+}
 
 # the signal handler reads and writes these, so they are words, whose atomics
 # take no lock on any target (std.sync.atomic)
@@ -132,9 +138,10 @@ var global_handlers:   usize = 0;
 var global_ending:      usize = 0;
 var global_queue:       usize = 0;
 var global_owned_queue: os.IoQueue;
-var global_native:      [12]usize;
+# the actions terminate, interrupt and reload had before the source was opened
+var global_native: [3]os.SignalAction;
 # the action SIGWINCH had before watch_resize, and whether it is watched
-var global_resize_native: [4]usize;
+var global_resize_native: os.SignalAction;
 var global_resize:        usize = 0;
 
 # whether source is the open owner of the process's events
@@ -223,17 +230,6 @@ fun ok_bool(r: res[bool, io_error.Error]) bool {
     ret sel r.ok;
 }
 
-$if ($mach.build.sys == $mach.sys.linux && $mach.build.arch == $mach.arch.x86_64) {
-    # the return from a signal handler, which the kernel leaves to the program on x86_64
-    #[symbol("_std_process_rt_sigreturn")]
-    fun linux_sigreturn() {
-        asm x86-64 {
-            mov rax, 15
-            syscall
-        }
-    }
-}
-
 # whether the console handler can no longer be added or removed. kernel32 may hold its handler
 # list while a handler runs, so once one blocks on a close event SetConsoleCtrlHandler could
 # wait for it until the process ends. the handler then stays installed, and passes on every
@@ -246,73 +242,24 @@ fun handler_pinned() bool {
 # ---
 # ret: 0, or the native refusal with every action as it was
 fun native_install() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        var mask_index:     usize = 2;
-        var flags:          usize = 0;
-        var restorer:       usize = 0;
-        $if ($mach.build.arch == $mach.arch.x86_64) {
-            syscall_number = 13;
-            mask_index     = 3;
-            flags          = 0x04000000;
-            restorer       = linux_sigreturn::usize;
-        }
-        $or ($mach.build.arch == $mach.arch.aarch64) {
-            mask_index = 3;
-        }
-        var action: [4]usize;
-        action[0]          = native_event::usize;
-        action[1]          = flags;
-        action[2]          = restorer;
-        action[3]          = 0;
-        action[mask_index] = (1 << (1 - 1)) | (1 << (2 - 1)) | (1 << (15 - 1));
-        var installed: usize = 0;
-        var signals:   [3]usize;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var i: usize = 0;
-        for (i < 3) {
-            val result: i64 = linux.syscall4(syscall_number, signals[i], (?action[0])::usize, (?global_native[i * 4])::usize, 8);
-            if (result < 0) {
-                for (installed > 0) {
-                    installed = installed - 1;
-                    linux.syscall4(syscall_number, signals[installed], (?global_native[installed * 4])::usize, 0, 8);
-                }
-                ret result;
-            }
-            installed = installed + 1;
-            i         = i + 1;
-        }
-        ret 0;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        var action: [2]usize;
-        action[0] = native_event::usize;
-        action[1] = ((1 << (1 - 1)) | (1 << (2 - 1)) | (1 << (15 - 1)))::usize;
-        var signals: [3]i32;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var installed: usize = 0;
-        var i:         usize = 0;
-        for (i < 3) {
-            if (libsystem.sigaction(signals[i], ?action[0], ?global_native[i * 2]) != 0) {
-                val result: i64 = libsystem.fail_errno();
-                for (installed > 0) {
-                    installed = installed - 1;
-                    libsystem.sigaction(signals[installed], ?global_native[installed * 2], nil);
-                }
-                ret result;
-            }
-            installed = installed + 1;
-            i         = i + 1;
-        }
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (handler_pinned())                                   { ret 0; }
+        if (SetConsoleCtrlHandler(native_event::usize, 1) == 0) { ret windows.last_error(); }
         ret 0;
     }
     $or {
-        if (handler_pinned())                                   { ret 0; }
-        if (SetConsoleCtrlHandler(native_event::usize, 1) == 0) { ret windows.last_error(); }
+        var i: usize = 0;
+        for (i < 3) {
+            val result: i64 = os.signal_install(SIGNALS[i], native_event::usize, SIGNALS_MASK, false, ?global_native[i]);
+            if (result < 0) {
+                for (i > 0) {
+                    i = i - 1;
+                    os.signal_restore(SIGNALS[i], ?global_native[i]);
+                }
+                ret result;
+            }
+            i = i + 1;
+        }
         ret 0;
     }
 }
@@ -321,56 +268,28 @@ fun native_install() i64 {
 # ---
 # ret: 0, or the first native refusal, after every action was tried
 fun native_restore() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 13; }
-        var signals: [3]usize;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var result: i64   = 0;
-        var i:      usize = 3;
-        for (i > 0) {
-            i = i - 1;
-            val restored: i64 = linux.syscall4(syscall_number, signals[i], (?global_native[i * 4])::usize, 0, 8);
-            if (restored < 0 && result == 0) { result = restored; }
-        }
-        ret result;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        var signals: [3]i32;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var result: i64   = 0;
-        var i:      usize = 3;
-        for (i > 0) {
-            i = i - 1;
-            if (libsystem.sigaction(signals[i], ?global_native[i * 2], nil) != 0 && result == 0) { result = libsystem.fail_errno(); }
-        }
-        ret result;
-    }
-    $or {
+    $if ($mach.build.sys == $mach.sys.windows) {
         if (handler_pinned())                                   { ret 0; }
         if (SetConsoleCtrlHandler(native_event::usize, 0) == 0) { ret windows.last_error(); }
         ret 0;
     }
+    $or {
+        var result: i64   = 0;
+        var i:      usize = 3;
+        for (i > 0) {
+            i = i - 1;
+            val restored: i64 = os.signal_restore(SIGNALS[i], ?global_native[i]);
+            if (restored < 0 && result == 0) { result = restored; }
+        }
+        ret result;
+    }
 }
 
+# deliver a signal, or run the console handler for a CTRL_*_EVENT code
 #[testing]
 fun native_raise(code: i32) i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 129;
-        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 62; }
-        ret linux.syscall2(syscall_number, os.getpid()::usize, code::usize);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        if (libsystem.raise(code) != 0) { ret libsystem.fail_errno(); }
-        ret 0;
-    }
-    $or {
-        ret native_event(code)::i64 - 1;
-    }
+    $if ($mach.build.sys == $mach.sys.windows) { ret native_event(code)::i64 - 1; }
+    $or                                        { ret os.signal_raise(code); }
 }
 
 # wait for every handler that saw the source open to be done with it. the state is no longer
@@ -408,55 +327,16 @@ fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
 # the action SIGWINCH takes while it is watched: the event handler, restarting what it
 # interrupts, since a resize is no reason for a read to fail
 fun resize_install() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        var mask_index:     usize = 2;
-        var flags:          usize = 0x10000000;
-        var restorer:       usize = 0;
-        $if ($mach.build.arch == $mach.arch.x86_64) {
-            syscall_number = 13;
-            mask_index     = 3;
-            flags          = 0x10000000 | 0x04000000;
-            restorer       = linux_sigreturn::usize;
-        }
-        $or ($mach.build.arch == $mach.arch.aarch64) {
-            mask_index = 3;
-        }
-        var action: [4]usize;
-        action[0]          = native_event::usize;
-        action[1]          = flags;
-        action[2]          = restorer;
-        action[3]          = 0;
-        action[mask_index] = 1 << (SIGWINCH - 1);
-        ret linux.syscall4(syscall_number, SIGWINCH, (?action[0])::usize, (?global_resize_native[0])::usize, 8);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        # struct sigaction: the handler, then a 32-bit mask and 32-bit flags, SA_RESTART 2
-        var action: [2]usize;
-        action[0] = native_event::usize;
-        action[1] = (1 << (SIGWINCH - 1)) | (2 << 32);
-        if (libsystem.sigaction(SIGWINCH::i32, ?action[0], ?global_resize_native[0]) != 0) { ret libsystem.fail_errno(); }
-        ret 0;
-    }
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
     $or {
-        ret 0;
+        ret os.signal_install(SIGWINCH, native_event::usize, 1 << (SIGWINCH - 1)::u64, true, ?global_resize_native);
     }
 }
 
 # put back the action resize_install replaced
 fun resize_restore() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 13; }
-        ret linux.syscall4(syscall_number, SIGWINCH, (?global_resize_native[0])::usize, 0, 8);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        if (libsystem.sigaction(SIGWINCH::i32, ?global_resize_native[0], nil) != 0) { ret libsystem.fail_errno(); }
-        ret 0;
-    }
-    $or {
-        ret 0;
-    }
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or                                        { ret os.signal_restore(SIGWINCH, ?global_resize_native); }
 }
 
 # deliver RESIZE when the terminal is resized, from now until close. a source delivers it only
