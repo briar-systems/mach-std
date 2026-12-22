@@ -49,8 +49,9 @@ pub tag Reason: u8 { active; cancelled; timed_out; destroyed; invalid; }
 # invalid:   nil operands, a deadline outside the target range, a scope
 #            parented to itself, or a scope that was never made
 # destroyed: the scope (or the parent) has already been destroyed
-# busy:      destruction refused while children, registrations, waiters,
-#            running callbacks or in-flight callers remain
+# busy:      a scope refused destruction while children, registrations, waiters,
+#            running callbacks or in-flight callers remain, or a
+#            registration refused a wait while a scope still lists it
 pub tag StateError: u8 { invalid; destroyed; busy; }
 
 # the effective absolute monotonic deadline of a scope
@@ -98,14 +99,19 @@ val REG_CANCELLED: i64 = 2;
 val REG_COMPLETED: i64 = 3;
 val REG_CLAIMING:  i64 = 4;
 val REG_DETACHING: i64 = 5;
+val REG_AWAITED:   i64 = 6;
 val GATE_CLOSED:   i64 = -1;
 
 # a caller-owned slot that ties a cancellation callback to a scope
 #
 # prepare it with registration_make, then attach it. the fields are internal.
+#
+# the storage may be reclaimed or attached again once unregister returned true
+# or registration_wait returned ok. with a completion hook, the hook's own
+# finish says the same.
 # ---
 # root:       root of the scope it is attached to, nil while unattached
-# scope:      scope it is listed on, nil while unattached or once claimed
+# scope:      scope it is attached to, nil while unattached or once its callback runs
 # prev:       previous registration on the scope's list
 # next:       next registration on the scope's list, or on a cancel's claim list
 # callback:   hook run when the scope is cancelled or times out
@@ -359,16 +365,39 @@ pub fun attach_with_completion(scope: *Scope, registration: *Registration, callb
 #               nil
 pub fun finish(registration: *Registration) Transition {
     if (registration == nil) { ret Transition.err{StateError.invalid{}}; }
-    var expected: i64 = REG_CANCELLED;
-    ret Transition.ok{atomic.cas(?registration.state, ?expected, REG_COMPLETED)};
+    ret Transition.ok{registration_complete(registration)};
+}
+
+# end a claim on a registration and wake a registration_wait that sleeps on it
+#
+# the storage belongs to the caller again as soon as the state changes, so past
+# that only the state's address is used
+# ---
+# registration: registration to complete
+# ret:          false when no cancel held it
+fun registration_complete(registration: *Registration) bool {
+    val state:    *i64 = ?registration.state;
+    var expected: i64  = REG_CANCELLED;
+    if (atomic.cas(state, ?expected, REG_COMPLETED)) { ret true; }
+    if (expected != REG_AWAITED)                     { ret false; }
+
+    # only the completing side leaves the awaited state
+    atomic.store(state, REG_COMPLETED);
+    os.thread_wake(state);
+    ret true;
 }
 
 # completion wins only while the registration remains owned by its scope
+#
+# this never waits. on false a cancel may still run the callback and read the
+# registration and its context, so neither may be reclaimed until
+# registration_wait returns ok or, where there is one, the completion hook has
+# called finish
 # ---
 # registration: registration to detach from its scope
 # ret:          true when this call detached the registration, false when
-#               cancellation already claimed it (the completion hook owns it),
-#               invalid for nil
+#               cancellation already claimed it or it was not attached, invalid
+#               for nil
 pub fun unregister(registration: *Registration) Transition {
     if (registration == nil) { ret Transition.err{StateError.invalid{}}; }
     var expected: i64 = REG_ACTIVE;
@@ -383,6 +412,32 @@ pub fun unregister(registration: *Registration) Transition {
     atomic.store(?registration.state, REG_COMPLETED);
     mutex.unlock(?scope.lock);
     ret Transition.ok{true};
+}
+
+# block until no cancel holds a registration
+#
+# after an unregister that answered false, this returns once the claiming cancel
+# has run every hook and will not touch the registration or its context again.
+# one thread waits on a registration at a time. a hook of the same registration,
+# or a caller holding a lock such a hook takes, must not call it, since the hook
+# could then never return
+# ---
+# registration: registration to wait for
+# ret:          ok once the storage may be reclaimed or attached again, busy while
+#               a scope still lists it (unregister it first), invalid for nil
+pub fun registration_wait(registration: *Registration) Operation {
+    if (registration == nil) { ret Operation.err{StateError.invalid{}}; }
+    for {
+        var state: i64 = atomic.load(?registration.state);
+        if (state == REG_UNUSED || state == REG_COMPLETED)  { ret Operation.ok{}; }
+        if (state != REG_CANCELLED && state != REG_AWAITED) { ret Operation.err{StateError.busy{}}; }
+
+        # say that someone sleeps, so the canceller wakes it. a claim that ended
+        # meanwhile fails the exchange and the next pass returns
+        if (state == REG_AWAITED || atomic.cas(?registration.state, ?state, REG_AWAITED)) {
+            os.thread_wait(?registration.state, REG_AWAITED);
+        }
+    }
 }
 
 fun wake_scope(scope: *Scope) {
@@ -484,13 +539,8 @@ fun transition(scope: *Scope, reason: i64) Transition {
         val callback_reason: Reason        = reason_of(registration.reason);
         registration.root = nil;
         callback(context, callback_reason);
-        if (completion::usize == 0) {
-            var expected: i64 = REG_CANCELLED;
-            atomic.cas(?registration.state, ?expected, REG_COMPLETED);
-        }
-        or {
-            completion(context, callback_reason);
-        }
+        if (completion::usize == 0) { registration_complete(registration); }
+        or                          { completion(context, callback_reason); }
         ran          = ran + 1;
         registration = next;
     }
@@ -965,6 +1015,56 @@ test cancel_scope__registration_reuse_waits_for_callback_return {
     ret 0;
 }
 
+# a callback that stays in the canceller for a while after it started
+#[testing]
+rec SlowCallbackContext {
+    started:  i64;
+    finished: i64;
+}
+
+#[testing]
+fun slow_callback(context: ptr, why: Reason) {
+    val slow: *SlowCallbackContext = context::*SlowCallbackContext;
+    atomic.store(?slow.started, 1);
+    os.sleep(20000000);
+    atomic.store(?slow.finished, 1);
+}
+
+test registration_wait__returns_once_the_callback_has {
+    var registration: Registration;
+    val err_nil:      Operation = registration_wait(nil);
+    if (!sel err_nil.err)         { ret 1; }
+    if (!sel err_nil.err.invalid) { ret 2; }
+    registration_make(?registration);
+    if (!made(registration_wait(?registration))) { ret 3; }
+
+    var scope: Scope;
+    var slow:  SlowCallbackContext;
+    if (!made(make_root(?scope, opt[time.Instant].none{})))                     { ret 4; }
+    if (!is_active(attach(?scope, ?registration, slow_callback, (?slow)::ptr))) { ret 5; }
+    val err_listed: Operation = registration_wait(?registration);
+    if (!sel err_listed.err)      { ret 6; }
+    if (!sel err_listed.err.busy) { ret 7; }
+
+    var cancel_result: i64               = 0;
+    var context:       CancelRaceContext = CancelRaceContext{scope: ?scope, result: ?cancel_result};
+    var worker:        thread.Thread;
+    thread.spawn_with(cancel_race_worker, (?context)::*u8, ?worker);
+    if (worker.tid < 0) { ret 8; }
+    for (atomic.load(?slow.started) == 0) { atomic.spin_hint(); }
+    val detached: bool = changed(unregister(?registration));
+    val waited:   bool = made(registration_wait(?registration));
+    val finished: i64  = atomic.load(?slow.finished);
+    # the storage is this frame's again, so a canceller still reading it would fault
+    registration = Registration{};
+    thread.join(?worker);
+    if (detached)            { ret 9; }
+    if (!waited)             { ret 10; }
+    if (finished != 1)       { ret 11; }
+    if (!made(dnit(?scope))) { ret 12; }
+    ret 0;
+}
+
 test cancel_scope__inherited_monotonic_deadlines_preserve_the_first_reason {
     var root:            Scope;
     var child:           Scope;
@@ -1049,8 +1149,7 @@ fun child_churn_worker(arg: *u8) {
         }
         or (!changed(unregister(?registration))) {
             # the cancel owns the registration until it completes it
-            if (atomic.load(?registration.state) == REG_ACTIVE) { result = 1; }
-            for (atomic.load(?registration.state) != REG_COMPLETED) { atomic.spin_hint(); }
+            if (!made(registration_wait(?registration))) { result = 1; }
             i = context.rounds;
         }
         i = i + 1;
