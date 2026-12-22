@@ -422,6 +422,7 @@ val SIGCHLD:     usize = 17;
 val SIGKILL:     usize = 9;
 val SIGTERM:     usize = 15;
 val SIGPIPE:     usize = 13;
+val SIG_DFL:     usize = 0;
 val SIG_IGN:     usize = 1;
 
 # linux's kernel signal set has 64 bits on every supported 64-bit ISA. this is
@@ -2978,6 +2979,11 @@ fun spawn_main(ctx: *SpawnCtx) {
     if (ctx.cwd != nil && syscall1(SYS_CHDIR, ctx.cwd::usize) < 0) {
         syscall1(SYS_EXIT_GROUP, 126);
     }
+    # without CLONE_SIGHAND the child has its own dispositions, so the parent
+    # keeps ignoring the signal
+    if (atomic.load(?sigpipe_ignored) != 0 && sigpipe_dispose(SIG_DFL) < 0) {
+        syscall1(SYS_EXIT_GROUP, 126);
+    }
     exec(ctx.pathname, ctx.argv, Environment.given{ctx.envp});
     syscall1(SYS_EXIT_GROUP, 127);
     # exec replaces the image and exit_group never returns; trap loudly rather
@@ -3391,25 +3397,44 @@ pub fun pipe(fds: *i32) i64 {
     ret syscall2(SYS_PIPE2, fds::usize, 0);
 }
 
-# ignore SIGPIPE for this process
+# whether ignore_sigpipe is what made this process ignore SIGPIPE, 0 when the
+# process already did, as one started by a program that ignores it does. an
+# ignored signal stays ignored across execve, so a spawned child reads this to
+# undo what was done here and to keep what was inherited
+var sigpipe_ignored: i64 = 0;
+
+# give SIGPIPE a disposition in the calling process
 #
 # rt_sigaction's first two words are the handler and flags on every supported
-# ISA. x86_64 and aarch64 then carry a restorer word before the signal mask;
-# riscv64 puts the mask in the third word. a zeroed four-word buffer satisfies
+# ISA. x86_64 and aarch64 then carry a restorer word before the signal mask,
+# and riscv puts the mask in the third word. a zeroed four-word buffer satisfies
 # both layouts because this disposition has no flags, restorer, or masked
 # signals. the kernel reads only its own layout and the trailing word is inert.
+# ---
+# handler: SIG_DFL or SIG_IGN
+# ret:     0 on success, or negative errno
+fun sigpipe_dispose(handler: usize) i64 {
+    var action: [4]usize;
+    action[0] = handler;
+    ret syscall4(SYS_RT_SIGACTION, SIGPIPE, (?action[0])::usize, 0, KERNEL_SIGSET_SIZE);
+}
+
+# ignore SIGPIPE for this process
 #
 # the disposition is process-wide: after success, writes from every thread
 # return EPIPE when their pipe has no reader instead of terminating the process.
+# a child a spawn function starts gets the default back, unless this process
+# was itself started ignoring the signal. exec leaves it ignored.
 # ---
 # ret: 0 on success, or negative errno
 pub fun ignore_sigpipe() i64 {
-    var action: [4]usize;
-    action[0] = SIG_IGN;
-    action[1] = 0;
-    action[2] = 0;
-    action[3] = 0;
-    ret syscall4(SYS_RT_SIGACTION, SIGPIPE, (?action[0])::usize, 0, KERNEL_SIGSET_SIZE);
+    var previous: [4]usize;
+    val read:     i64 = syscall4(SYS_RT_SIGACTION, SIGPIPE, 0, (?previous[0])::usize, KERNEL_SIGSET_SIZE);
+    if (read < 0) { ret read; }
+
+    # recorded first, so no child is spawned between the two without it
+    if (previous[0] != SIG_IGN) { atomic.store(?sigpipe_ignored, 1); }
+    ret sigpipe_dispose(SIG_IGN);
 }
 
 # suspend execution for the given number of nanoseconds
@@ -5090,6 +5115,44 @@ fun spawn_test_exit_code(pid: i64) i64 {
     if (waited.pid != pid)                       { ret -1; }
     if (status.kind != os_shared.PROCESS_EXITED) { ret -2; }
     ret status.code::i64;
+}
+
+# a child that ends by SIGPIPE when its disposition is the default, and exits 3
+# when the signal is ignored
+# ---
+# status: receives how the child ended
+# ret:    false when it could not be started or waited for
+#[testing]
+fun sigpipe_child(status: *os_shared.ProcessStatus) bool {
+    var argv: [4]*u8;
+    argv[0] = "sh";
+    argv[1] = "-c";
+    argv[2] = "kill -PIPE $$; exit 3";
+    argv[3] = nil;
+    val pid: i64 = spawn("/bin/sh", ?argv[0], Environment.inherit{});
+    if (pid < 0) { ret false; }
+    val waited: os_shared.WaitResult = wait_pid(pid, status, 0);
+    ret waited.pid == pid;
+}
+
+test ignore_sigpipe__children_get_the_default_unless_the_process_inherited_the_ignore {
+    var status: os_shared.ProcessStatus;
+    if (sigpipe_dispose(SIG_IGN) < 0 || ignore_sigpipe() != 0)       { ret 1; }
+    if (!sigpipe_child(?status))                                     { ret 2; }
+    if (status.kind != os_shared.PROCESS_EXITED || status.code != 3) { ret 3; }
+
+    if (sigpipe_dispose(SIG_DFL) < 0 || ignore_sigpipe() != 0)                      { ret 4; }
+    if (!sigpipe_child(?status))                                                    { ret 5; }
+    if (status.kind != os_shared.PROCESS_SIGNALED || status.signal != SIGPIPE::i32) { ret 6; }
+
+    # this process still ignores it: a write to a pipe with no reader returns
+    var fds: [2]i32;
+    if (pipe(?fds[0]) < 0) { ret 7; }
+    close(fds[0]);
+    val wrote: i64 = write(fds[1], "x", 1);
+    close(fds[1]);
+    if (wrote != EPIPE) { ret 8; }
+    ret 0;
 }
 
 # a close-on-exec descriptor redirected to itself must survive execve (#722)
