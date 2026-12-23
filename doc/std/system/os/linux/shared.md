@@ -220,6 +220,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sock_set_rcvtimeo`](#sock_set_rcvtimeo) | set the receive timeout on a socket |
 | [`random_fill`](#random_fill) | fill a buffer with cryptographic random bytes via getrandom |
 | [`clock_gettime`](#clock_gettime) | get time from a clock source |
+| [`capture_clock`](#capture_clock) | find the kernel's clock_gettime, once at entry after capture_envp |
 | [`error_message`](#error_message) | return a human-readable message for a negated errno code |
 
 ---
@@ -3628,6 +3629,14 @@ get time from a clock source
 | `clock_id` | clock to query (CLOCK_REALTIME, CLOCK_MONOTONIC) |
 | `ts` | pointer to timespec to fill |
 | **returns** | 0 on success, negative errno on failure |
+
+### capture_clock
+
+```mach
+pub fun capture_clock()
+```
+
+find the kernel's clock_gettime, once at entry after capture_envp
 
 ### error_message
 

@@ -20,5 +20,6 @@ The directory's root module is [`std.system.os.linux`](../linux.md).
 | [`riscv64`](riscv64.md) | riscv64-specific linux thread primitives |
 | [`shared`](shared.md) | code shared across all linux ISA implementations |
 | [`thread`](thread.md) | thread creation, join and detach on linux, and the calling thread's block |
+| [`vdso`](vdso.md) | the functions the linux kernel maps into every process, its vDSO |
 | [`x86_64`](x86_64.md) | x86_64-specific linux thread primitives |
 
