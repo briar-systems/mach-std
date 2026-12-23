@@ -33,7 +33,7 @@ The directory's root module is [`std.net.async`](../async.md).
 | [`local`](local.md) | portable bounded asynchronous local byte streams |
 | [`readiness`](readiness.md) | bounded readiness engine shared by the linux and darwin socket backends engine for std.net.async.unix and std.net.async.local.unix, signatures may change in a minor release (README, API surface) a backend brings a Protocol: its operation record, the one nonblocking try at an operation, and how it admits a socket |
 | [`types`](types.md) | portable asynchronous network descriptors |
-| [`unix`](unix.md) | bounded linux and darwin readiness backend for internet sockets backend for std.net.async, signatures may change in a minor release (README, API surface) the engine is std.net.async.readiness, and std.net.async.linux and .darwin hold the control-message layout that differs between the two |
+| [`unix`](unix.md) | bounded linux and darwin readiness backend for internet sockets backend for std.net.async, signatures may change in a minor release (README, API surface) the engine is std.net.async.readiness, and std.net.async.linux and .darwin hold the control-message layout and the batch calls that differ between the two |
 | [`windows`](windows.md) | bounded windows IOCP backend and overlapped socket operations backend for std.net.async, signatures may change in a minor release (README, API surface) |
 
 | Directory | |

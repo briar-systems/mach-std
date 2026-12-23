@@ -56,6 +56,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `ESRCH` | `val` | [`std.system.os.linux.shared.ESRCH`](linux/shared.md#constants) |  |
 | `EINTR` | `val` | [`std.system.os.linux.shared.EINTR`](linux/shared.md#constants) |  |
 | `EIO` | `val` | [`std.system.os.linux.shared.EIO`](linux/shared.md#constants) |  |
+| `EMSGSIZE` | `val` | [`std.system.os.linux.shared.EMSGSIZE`](linux/shared.md#constants) |  |
 | `ENXIO` | `val` | [`std.system.os.linux.shared.ENXIO`](linux/shared.md#constants) |  |
 | `E2BIG` | `val` | [`std.system.os.linux.shared.E2BIG`](linux/shared.md#constants) |  |
 | `EBADF` | `val` | [`std.system.os.linux.shared.EBADF`](linux/shared.md#constants) |  |
@@ -292,6 +293,10 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `sock_write_vector` | `fun` | [`std.system.os.linux.shared.sock_write_vector`](linux/shared.md#sock_write_vector) | write several buffers to a socket in one call, without SIGPIPE |
 | `sock_send_message` | `fun` | [`std.system.os.linux.shared.sock_send_message`](linux/shared.md#sock_send_message) | send buffers with an optional address and control records, without SIGPIPE |
 | `sock_receive_message` | `fun` | [`std.system.os.linux.shared.sock_receive_message`](linux/shared.md#sock_receive_message) | receive into buffers along with the sender's address and control records |
+| `MessageHeader` | `rec` | [`std.system.os.linux.shared.MessageHeader`](linux/shared.md#messageheader) | one message of a batch, the native msghdr |
+| `Message` | `rec` | [`std.system.os.linux.shared.Message`](linux/shared.md#message) | a message and what became of it, the native mmsghdr |
+| `sock_send_messages` | `fun` | [`std.system.os.linux.shared.sock_send_messages`](linux/shared.md#sock_send_messages) | send messages in order with one call, without SIGPIPE |
+| `sock_receive_messages` | `fun` | [`std.system.os.linux.shared.sock_receive_messages`](linux/shared.md#sock_receive_messages) | receive messages with one call, as many as are queued on a nonblocking socket |
 | `MSG_CTRUNC` | `val` | [`std.system.os.linux.shared.MSG_CTRUNC`](linux/shared.md#constants) |  |
 | `MSG_CMSG_CLOEXEC` | `val` | [`std.system.os.linux.shared.MSG_CMSG_CLOEXEC`](linux/shared.md#constants) |  |
 | `SCM_RIGHTS` | `val` | [`std.system.os.linux.shared.SCM_RIGHTS`](linux/shared.md#constants) |  |

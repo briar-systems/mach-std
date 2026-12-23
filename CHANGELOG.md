@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.4.0] - 2026-12-23
+
+### Added
+
+- `std.system.os.linux` has `sock_send_messages` and `sock_receive_messages`, which carry several messages in one system call, with `Message` and `MessageHeader` (#1375).
+
+### Changed
+
+- A batch of datagrams on linux goes to the kernel in one system call where it took one for each. Datagrams of one size to one peer, the last of which may be shorter, go as one message the kernel cuts up (`UDP_SEGMENT`). 40 datagrams of 1200 bytes over loopback cost 560 ns each where they cost 4290, measured on a Ryzen 7 5800X3D. A path that cannot cut messages up gets the datagrams as they are (#1375).
+
 ## [11.3.0] - 2026-12-23
 
 ### Added
