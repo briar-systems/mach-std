@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `std.process.exec.spawn_shell_with_options(command, envp, options)` starts a command through the host's shell with the `SpawnOptions` of `spawn_with_options`: the directory, the three streams, `grouped`, `detached` and `foreground`. Use it to send a shell command's output to a file, or to stop it together with everything it started. Spawning `cmd.exe` yourself with `spawn_with_options` corrupts a command that holds quotes (#1367).
+- `std.system.os.spawn_command_line_with` is `spawn_command_line` with the child's three streams and a `std.system.os.SpawnPlacement`, which says whether the child leads a group and has the terminal. Only windows starts a program from a command line, so every other host answers `UNSUPPORTED` (#1367).
+
+### Fixed
+
+- `std.process.exec.spawn_shell` and `run_shell` on windows take an empty `cwd` as this process's directory, as every other spawn does and as they do on linux and macOS. They handed the empty name to the system (#1367).
+
 ## [11.1.0] - 2026-12-23
 
 ### Added

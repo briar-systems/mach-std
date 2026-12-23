@@ -337,6 +337,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `spawn_redirected_in_detached` | `fun` | [`std.system.os.windows.spawn.spawn_redirected_in_detached`](spawn.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed in its own new job object with no console |
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.windows.spawn.spawn_redirected_in_detached_native`](spawn.md#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
 | `spawn_command_line` | `fun` | [`std.system.os.windows.spawn.spawn_command_line`](spawn.md#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
+| `spawn_command_line_with` | `fun` | [`std.system.os.windows.spawn.spawn_command_line_with`](spawn.md#spawn_command_line_with) | spawn a program from a verbatim native command line, with redirected streams and a placement |
 | `terminal_reclaim` | `fun` | [`std.system.os.windows.spawn.terminal_reclaim`](spawn.md#terminal_reclaim) | every group shares the console on windows, so there is nothing to take back |
 | `thread_priority` | `fun` | [`std.system.os.windows.thread.thread_priority`](thread.md#thread_priority) | the calling thread's priority level |
 | `set_thread_priority` | `fun` | [`std.system.os.windows.thread.set_thread_priority`](thread.md#set_thread_priority) | move the calling thread to a priority level by its thread priority |

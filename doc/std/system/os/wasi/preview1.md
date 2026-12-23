@@ -80,6 +80,7 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`environment_name_compare_native`](#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
 | [`known_folder`](#known_folder) | this host registers no folders by id, so naming one always fails |
 | [`spawn_command_line`](#spawn_command_line) | the preview cannot start processes, so this always fails |
+| [`spawn_command_line_with`](#spawn_command_line_with) | the preview cannot start processes, so this always fails |
 | [`terminate`](#terminate) | exit the process with the given code |
 | [`abort`](#abort) | abort the process immediately with exit code 255 |
 | [`getpid`](#getpid) | the preview runs one process and knows no other |
@@ -892,6 +893,26 @@ the preview cannot start processes, so this always fails
 | `cwd` | unused |
 | **returns** | ENOTSUP |
 
+### spawn_command_line_with
+
+```mach
+pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+the preview cannot start processes, so this always fails
+
+| Parameter | |
+| :--- | :--- |
+| `application` | unused |
+| `command_line` | unused |
+| `envp` | unused |
+| `cwd` | unused |
+| `stdin_fd` | unused |
+| `stdout_fd` | unused |
+| `stderr_fd` | unused |
+| `placement` | unused |
+| **returns** | ENOTSUP |
+
 ### terminate
 
 ```mach
@@ -1336,6 +1357,7 @@ linear memory holds its stack with no bound the module can read
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](../shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](../shared.md#waitresult) | what a wait for a child came to |
 | `Environment` | `def` | [`std.system.os.shared.Environment`](../shared.md#environment) | the environment of a UTF-8 spawn, its entries in UTF-8 |
+| `SpawnPlacement` | `tag` | [`std.system.os.shared.SpawnPlacement`](../shared.md#spawnplacement) | where a spawn puts its child |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](../shared.md#constants) |  |
 | `PROCESS_OP_STATUS` | `val` | [`std.system.os.shared.PROCESS_OP_STATUS`](../shared.md#constants) |  |
 | `PROCESS_OP_CLOSE` | `val` | [`std.system.os.shared.PROCESS_OP_CLOSE`](../shared.md#constants) |  |

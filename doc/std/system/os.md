@@ -77,6 +77,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`spawn_redirected_in_detached_native`](#spawn_redirected_in_detached_native) | spawn_redirected_in_detached from an executable, arguments, environment and directory in native units |
 | [`spawn_redirected_in_foreground`](#spawn_redirected_in_foreground) | spawn_redirected_in with the child leading a new group that has this process's terminal |
 | [`spawn_redirected_in_foreground_native`](#spawn_redirected_in_foreground_native) | spawn_redirected_in_foreground from an executable, arguments, environment and directory in native units |
+| [`spawn_command_line_with`](#spawn_command_line_with) | spawn_command_line with the child's directory, standard handles and placement |
 | [`pipe`](#pipe) | a unidirectional pipe, neither end inherited across exec (see set_inheritable) unless it takes a standard stream's place |
 | [`set_inheritable`](#set_inheritable) | choose whether a program this process executes keeps a file or pipe handle |
 | [`watch_add`](#watch_add) | watch what a UTF-8 path names against dir, as kind says |
@@ -1045,6 +1046,29 @@ directory in native units
 | `error_out` | the child's standard error |
 | **returns** | the child's pid, which names its group, or a negative native code |
 
+### spawn_command_line_with
+
+```mach
+pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: std.system.os.shared.Environment, cwd: *u8, input: usize, output: usize, error_out: usize, placement: std.system.os.shared.SpawnPlacement) i64
+```
+
+spawn_command_line with the child's directory, standard handles and placement
+
+the streams, the directory and the placement mean what they mean in the
+spawn_redirected_in family, only the command line is not built from arguments
+
+| Parameter | |
+| :--- | :--- |
+| `application` | the nul-terminated path of the executable |
+| `command_line` | the complete native command line, program name included |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | the child's working directory, or nil to inherit this process's |
+| `input` | the child's standard input, or INVALID_HANDLE to inherit this process's |
+| `output` | the child's standard output, or INVALID_HANDLE to inherit this process's |
+| `error_out` | the child's standard error, or INVALID_HANDLE to inherit this process's |
+| `placement` | the child's group and terminal |
+| **returns** | the child's pid, which names its group unless placed plain, or a negative native code |
+
 ### pipe
 
 ```mach
@@ -1286,6 +1310,7 @@ it, otherwise the name of its kind
 | `EnvironmentOf` | `tag` | [`std.system.os.shared.EnvironmentOf`](os/shared.md#environmentof) | the spawns take the executable, the arguments, the environment entries and the working directory as UTF-8 or, in the _native forms, as nul-terminated std.runtime.native units that reach the kernel unchanged |
 | `Environment` | `def` | [`std.system.os.shared.Environment`](os/shared.md#environment) | the environment of a UTF-8 spawn, its entries in UTF-8 |
 | `NativeEnvironment` | `def` | [`std.system.os.shared.NativeEnvironment`](os/shared.md#nativeenvironment) | the environment of a native spawn, its entries in std.runtime.native units |
+| `SpawnPlacement` | `tag` | [`std.system.os.shared.SpawnPlacement`](os/shared.md#spawnplacement) | where a spawn puts its child |
 | `spawn` |  | [`std.system.os.linux.shared.spawn`](os/linux/shared.md#spawn), [`std.system.os.darwin.shared.spawn`](os/darwin/shared.md#spawn), [`std.system.os.windows.spawn`](os/windows/spawn.md) or [`std.system.os.wasi.preview1.spawn`](os/wasi/preview1.md#spawn) | create a child process running the given program |
 | `spawn_in` | `fun` | [`std.system.os.linux.shared.spawn_in`](os/linux/shared.md#spawn_in), [`std.system.os.darwin.shared.spawn_in`](os/darwin/shared.md#spawn_in), [`std.system.os.windows.spawn.spawn_in`](os/windows/spawn.md#spawn_in) or [`std.system.os.wasi.preview1.spawn_in`](os/wasi/preview1.md#spawn_in) | create a child process running the given program from `cwd` |
 | `spawn_native` | `fun` | [`std.system.os.linux.shared.spawn`](os/linux/shared.md#spawn), [`std.system.os.darwin.shared.spawn`](os/darwin/shared.md#spawn), [`std.system.os.windows.spawn.spawn_native`](os/windows/spawn.md#spawn_native) or [`std.system.os.wasi.preview1.spawn`](os/wasi/preview1.md#spawn) | create a child process running the given program |

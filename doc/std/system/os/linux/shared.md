@@ -168,6 +168,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`environment_name_compare_native`](#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
 | [`known_folder`](#known_folder) | this host registers no folders by id, so naming one always fails |
 | [`spawn_command_line`](#spawn_command_line) | a program takes an argument array here and no command line, so this always fails |
+| [`spawn_command_line_with`](#spawn_command_line_with) | a program takes an argument array here and no command line, so this always fails |
 | [`thread_wait`](#thread_wait) | block until the value at addr changes from expected |
 | [`thread_wait_until`](#thread_wait_until) | block until the word changes or an absolute monotonic deadline is reached |
 | [`thread_wake`](#thread_wake) | wake one thread blocked on a futex wait at addr |
@@ -2809,6 +2810,26 @@ a program takes an argument array here and no command line, so this always fails
 | `command_line` | unused |
 | `envp` | unused |
 | `cwd` | unused |
+| **returns** | ENOTSUP |
+
+### spawn_command_line_with
+
+```mach
+pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+a program takes an argument array here and no command line, so this always fails
+
+| Parameter | |
+| :--- | :--- |
+| `application` | unused |
+| `command_line` | unused |
+| `envp` | unused |
+| `cwd` | unused |
+| `stdin_fd` | unused |
+| `stdout_fd` | unused |
+| `stderr_fd` | unused |
+| `placement` | unused |
 | **returns** | ENOTSUP |
 
 ### thread_wait

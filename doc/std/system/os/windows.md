@@ -196,6 +196,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.windows.spawn.spawn_redirected_in_detached_native`](windows/spawn.md#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
 | `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.windows.spawn.spawn_redirected_in_grouped_native`](windows/spawn.md#spawn_redirected_in_grouped_native) | spawn as spawn_redirected_in_grouped does, from nul-terminated UTF-16 given as is |
 | `spawn_command_line` | `fun` | [`std.system.os.windows.spawn.spawn_command_line`](windows/spawn.md#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
+| `spawn_command_line_with` | `fun` | [`std.system.os.windows.spawn.spawn_command_line_with`](windows/spawn.md#spawn_command_line_with) | spawn a program from a verbatim native command line, with redirected streams and a placement |
 | `getpid` | `fun` | [`std.system.os.windows.process.getpid`](windows/process.md#getpid) | return the current process ID |
 | `pipe` | `fun` | [`std.system.os.windows.descriptor.pipe`](windows/descriptor.md#pipe) | create a unidirectional pipe |
 | `set_inheritable` | `fun` | [`std.system.os.windows.descriptor.set_inheritable`](windows/descriptor.md#set_inheritable) | choose whether child processes inherit a handle |
