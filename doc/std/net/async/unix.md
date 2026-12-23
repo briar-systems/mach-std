@@ -5,7 +5,7 @@
 bounded linux and darwin readiness backend for internet sockets
 backend for std.net.async, signatures may change in a minor release (README, API surface)
 the engine is std.net.async.readiness, and std.net.async.linux and .darwin hold
-the control-message layout that differs between the two.
+the control-message layout and the batch calls that differ between the two.
 a local socket carries descriptor rights this byte backend cannot observe. std.net.async.local owns those.
 attached handles remain exclusively owned by this backend through completion and close.
 

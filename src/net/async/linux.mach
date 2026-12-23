@@ -1,7 +1,8 @@
 # the linux part of the linux and darwin readiness backend for internet sockets
 # backend for std.net.async, signatures may change in a minor release (README, API surface)
 # std.net.async.unix holds the backend. what differs on linux is the packet
-# metadata a datagram carries in its control messages.
+# metadata a datagram carries in its control messages, and that a batch goes to
+# the kernel in one call.
 
 $if ($mach.build.sys != $mach.sys.linux) {
     $error("std.net.async.linux: requires linux target");
@@ -10,14 +11,16 @@ $if ($mach.build.sys != $mach.sys.linux) {
 use std.net.async.types;
 use std.net.ip;
 use std.system.os.linux;
+use std.system.os.shared;
+use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 
-pub val MSG_TRUNC:        i32 = 0x20;
-val     IP_PKTINFO:       i32 = 8;
-val     IPV6_RECVPKTINFO: i32 = 49;
-val     IPV6_PKTINFO:     i32 = 50;
+val MSG_TRUNC:        i32 = 0x20;
+val IP_PKTINFO:       i32 = 8;
+val IPV6_RECVPKTINFO: i32 = 49;
+val IPV6_PKTINFO:     i32 = 50;
 
 # ask the kernel to report each datagram's local destination and interface
 # ---
@@ -134,4 +137,259 @@ pub fun packet_send_metadata(packet: *types.Packet, control: *u8, length: *usize
         ret 0;
     }
     ret linux.ENOTSUP;
+}
+
+# the most messages and datagrams one call carries. 64 is as many segments as
+# every supported kernel takes in a message
+val MESSAGES: usize = 16;
+val SEGMENTS: usize = 64;
+
+# the most bytes one segmented message carries, an IPv4 datagram's limit
+val SEGMENTED_BYTES: usize = 65507;
+
+val IPPROTO_UDP: i32 = 17;
+val UDP_SEGMENT: i32 = 103;
+
+# the native address of an internet peer, at most a sockaddr_in6
+def Address: [7]u32;
+
+# what one message lends the kernel beside its buffers
+# ---
+# address: the peer
+# control: the control records
+rec Envelope {
+    address: Address;
+    control: [16]u64;
+}
+
+# the storage a batch describes its messages in
+# ---
+# messages:      message_limit messages
+# envelopes:     one for each message
+# vectors:       vector_limit buffers, in order across the messages
+# message_limit: the most messages one call carries
+# vector_limit:  the most datagrams one call carries
+rec Room {
+    messages:      *linux.Message;
+    envelopes:     *Envelope;
+    vectors:       *shared.IoVector;
+    message_limit: usize;
+    vector_limit:  usize;
+}
+
+# whether two packets go to one peer from one local address and interface
+fun same_path(a: *types.Packet, b: *types.Packet) bool {
+    if (a.peer.port != b.peer.port || a.peer.scope != b.peer.scope || !ip.addr_equal(a.peer.addr, b.peer.addr)) { ret false; }
+    if (a.interface_index != b.interface_index || a.has_local_destination != b.has_local_destination)           { ret false; }
+    ret !a.has_local_destination || ip.addr_equal(a.local_destination, b.local_destination);
+}
+
+# count the packets one segmented message can carry: they share a path and a
+# size, and only the last may be shorter. an empty datagram is no segment
+# ---
+# packets: the packets, the first of which is always counted
+# limit:   entries in packets, at least 1
+# ret:     packets from the first that go together
+fun segment_count(packets: *types.Packet, limit: usize) usize {
+    val size:  usize = packets[0].length;
+    var total: usize = size;
+    var count: usize = 1;
+    for (count < limit && packets[count - 1].length == size) {
+        val length: usize = packets[count].length;
+        if (length == 0 || length > size || total + length > SEGMENTED_BYTES)         { ret count; }
+        if (packets[count].buffer == nil || !same_path(?packets[0], ?packets[count])) { ret count; }
+        total = total + length;
+        count = count + 1;
+    }
+    ret count;
+}
+
+# describe the packets at the front of a batch to the kernel
+# ---
+# room:      receives the messages
+# packets:   the packets
+# count:     entries in packets, at least 1
+# segmented: whether packets that can share a message do
+# ret:       messages described, or a negative native error when the first packet
+#            cannot be sent. a later one ends the messages before it
+fun describe(room: Room, packets: *types.Packet, count: usize, segmented: bool) i64 {
+    var limit: usize = count;
+    if (limit > room.vector_limit) { limit = room.vector_limit; }
+    var messages: usize = 0;
+    var taken:    usize = 0;
+    for (messages < room.message_limit && taken < limit) {
+        val first:          *types.Packet = ?packets[taken];
+        val control:        *u8           = (?room.envelopes[messages].control[0])::*u8;
+        var control_length: usize         = 0;
+        var refusal:        i64           = packet_send_metadata(first, control, ?control_length);
+        if (first.buffer == nil && first.length != 0) { refusal = linux.EINVAL; }
+        if (refusal < 0) {
+            if (messages != 0) { ret messages::i64; }
+            ret refusal;
+        }
+
+        var datagrams: usize = 1;
+        if (segmented) { datagrams = segment_count(first, limit - taken); }
+        if (datagrams > 1) {
+            val base: usize = control::usize + control_length;
+            @(base::*usize)            = HEADER + 2;
+            @((base + WORD)::*i32)     = IPPROTO_UDP;
+            @((base + WORD + 4)::*i32) = UDP_SEGMENT;
+            @((base + HEADER)::*u16)   = first.length::u16;
+            control_length             = control_length + align_control(HEADER + 2);
+        }
+
+        var i: usize = 0;
+        for (i < datagrams) {
+            room.vectors[taken + i] = shared.IoVector{data: first[i].buffer, length: first[i].length};
+            i                       = i + 1;
+        }
+        val address: *u8 = (?room.envelopes[messages].address[0])::*u8;
+        room.messages[messages] = linux.Message{
+            header: linux.MessageHeader{
+                address:        address,
+                address_length: ip.to_sockaddr(first.peer, address)::u32,
+                vectors:        ?room.vectors[taken],
+                vector_count:   datagrams,
+                control:        control,
+                control_length: control_length,
+            },
+        };
+        messages = messages + 1;
+        taken    = taken + datagrams;
+    }
+    ret messages::i64;
+}
+
+# send datagrams through storage of the caller's size
+# ---
+# room:     the storage, whose limits are how much one call carries
+# resource: the native datagram socket
+# packets:  the datagrams
+# count:    entries in packets, at least 1
+# ret:      the packets sent, or the error when none was
+fun send_through(room: Room, resource: usize, packets: *types.Packet, count: usize) i64 {
+    var sent:      usize = 0;
+    var segmented: bool  = true;
+    for (sent < count) {
+        val messages: i64 = describe(room, ?packets[sent], count - sent, segmented);
+        var result:   i64 = messages;
+        if (messages > 0) { result = linux.sock_send_messages(resource, room.messages, messages::usize); }
+
+        # a path that cannot cut a message up, or whose limit the size is over,
+        # refuses it whole, and the datagrams may still go out one by one
+        val refused: bool = result == linux.EINVAL || result == linux.EIO || result == linux.EMSGSIZE;
+        if (messages > 0 && refused && room.messages[0].header.vector_count > 1) { segmented = false; }
+        or (result < 0) {
+            if (sent != 0) { ret sent::i64; }
+            ret result;
+        }
+        or {
+            var i: usize = 0;
+            for (i < result::usize) {
+                sent = sent + room.messages[i].header.vector_count;
+                i    = i + 1;
+            }
+        }
+    }
+    ret sent::i64;
+}
+
+# send datagrams until count or the first failure
+#
+# datagrams of one size to one peer go out as one message the kernel cuts up
+# ---
+# resource: the native datagram socket
+# packets:  the datagrams
+# count:    entries in packets
+# ret:      the packets sent, or the error when none was
+pub fun send_packets(resource: usize, packets: *types.Packet, count: usize) i64 {
+    if (packets == nil || count == 0) { ret linux.EINVAL; }
+    # a lone datagram does not pay for clearing a batch's storage
+    if (count == 1) {
+        var message:  linux.Message;
+        var envelope: Envelope;
+        var vector:   shared.IoVector;
+        ret send_through(Room{messages: ?message, envelopes: ?envelope, vectors: ?vector, message_limit: 1, vector_limit: 1}, resource, packets, count);
+    }
+    var messages:  [MESSAGES]linux.Message;
+    var envelopes: [MESSAGES]Envelope;
+    var vectors:   [SEGMENTS]shared.IoVector;
+    ret send_through(Room{messages: ?messages[0], envelopes: ?envelopes[0], vectors: ?vectors[0], message_limit: MESSAGES, vector_limit: SEGMENTS}, resource, packets, count);
+}
+
+# receive queued datagrams through storage of the caller's size
+# ---
+# room:     the storage, whose limits are how much one call carries
+# resource: the native datagram socket, nonblocking
+# packets:  the storage, and what each datagram brought
+# count:    entries in packets, at least 1
+# ret:      the packets received, or the native error when none was
+fun receive_through(room: Room, resource: usize, packets: *types.Packet, count: usize) i64 {
+    var received: usize = 0;
+    for (received < count) {
+        var wanted: usize = count - received;
+        if (wanted > room.message_limit) { wanted = room.message_limit; }
+        var i: usize = 0;
+        for (i < wanted) {
+            val packet:   *types.Packet = ?packets[received + i];
+            val envelope: *Envelope     = ?room.envelopes[i];
+            room.vectors[i]  = shared.IoVector{data: packet.buffer, length: packet.capacity};
+            room.messages[i] = linux.Message{
+                header: linux.MessageHeader{
+                    address:        (?envelope.address[0])::*u8,
+                    address_length: $size_of(Address)::u32,
+                    vectors:        ?room.vectors[i],
+                    vector_count:   1,
+                    control:        (?envelope.control[0])::*u8,
+                    control_length: $size_of([16]u64),
+                },
+            };
+            i = i + 1;
+        }
+
+        val result: i64 = linux.sock_receive_messages(resource, room.messages, wanted);
+        if (result < 0) {
+            if (received != 0) { ret received::i64; }
+            ret result;
+        }
+        i = 0;
+        for (i < result::usize) {
+            val packet:  *types.Packet  = ?packets[received];
+            val message: *linux.Message = ?room.messages[i];
+            if (!ip.from_sockaddr((?room.envelopes[i].address[0])::*u8, ?packet.peer)) {
+                if (received != 0) { ret received::i64; }
+                ret linux.ENOTSUP;
+            }
+            packet.length      = message.length::usize;
+            packet.truncated   = (message.header.flags & MSG_TRUNC::u32) != 0;
+            packet.zero_length = message.length == 0;
+            packet_metadata(packet, (?room.envelopes[i].control[0])::*u8, message.header.control_length);
+            received = received + 1;
+            i        = i + 1;
+        }
+        # fewer than asked for is all there was
+        if (result::usize < wanted) { ret received::i64; }
+    }
+    ret received::i64;
+}
+
+# receive the datagrams that are queued, up to count
+# ---
+# resource: the native datagram socket, nonblocking
+# packets:  the storage, and what each datagram brought
+# count:    entries in packets
+# ret:      the packets received, or the native error when none was
+pub fun receive_packets(resource: usize, packets: *types.Packet, count: usize) i64 {
+    if (packets == nil || count == 0) { ret linux.EINVAL; }
+    if (count == 1) {
+        var message:  linux.Message;
+        var envelope: Envelope;
+        var vector:   shared.IoVector;
+        ret receive_through(Room{messages: ?message, envelopes: ?envelope, vectors: ?vector, message_limit: 1, vector_limit: 1}, resource, packets, count);
+    }
+    var messages:  [MESSAGES]linux.Message;
+    var envelopes: [MESSAGES]Envelope;
+    var vectors:   [MESSAGES]shared.IoVector;
+    ret receive_through(Room{messages: ?messages[0], envelopes: ?envelopes[0], vectors: ?vectors[0], message_limit: MESSAGES, vector_limit: MESSAGES}, resource, packets, count);
 }

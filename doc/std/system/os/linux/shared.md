@@ -21,6 +21,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`SignalAction`](#signalaction) | `rec` | one signal's whole disposition, in the kernel's layout |
 | [`WatchSlot`](#watchslot) | `rec` | one watch, held by its caller at a fixed address from watch_add to watch_drop |
 | [`WatchPort`](#watchport) | `rec` | a watcher: one inotify instance and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
+| [`MessageHeader`](#messageheader) | `rec` | one message of a batch, the native msghdr |
+| [`Message`](#message) | `rec` | a message and what became of it, the native mmsghdr |
 
 | Functions | |
 | :--- | :--- |
@@ -197,6 +199,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sock_write_vector`](#sock_write_vector) | write several buffers to a socket in one call, without SIGPIPE |
 | [`sock_send_message`](#sock_send_message) | send buffers with an optional address and control records, without SIGPIPE |
 | [`sock_receive_message`](#sock_receive_message) | receive into buffers along with the sender's address and control records |
+| [`sock_send_messages`](#sock_send_messages) | send messages in order with one call, without SIGPIPE |
+| [`sock_receive_messages`](#sock_receive_messages) | receive messages with one call, as many as are queued on a nonblocking socket |
 | [`sock_recv_close_rights`](#sock_recv_close_rights) | receives bytes and closes every descriptor the kernel installed for them |
 | [`local_stream_recv`](#local_stream_recv) | byte reception for local streams: rights a peer attaches are observed and closed |
 | [`sock_set_nonblocking`](#sock_set_nonblocking) | switch a socket between blocking and nonblocking |
@@ -304,6 +308,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `ENAMETOOLONG` | `i64` | `-36` |  |
 | `ENOTEMPTY` | `i64` | `-39` |  |
 | `ELOOP` | `i64` | `-40` |  |
+| `EMSGSIZE` | `i64` | `-90` |  |
 | `ENOTSUP` | `i64` | `-95` |  |
 | `ERANGE` | `i64` | `-34` |  |
 | `EADDRINUSE` | `i64` | `-98` |  |
@@ -545,6 +550,48 @@ its caller at a fixed address from watch_open to watch_close
 | `filled` | `u32` | the bytes of buffer the kernel wrote |
 | `resume` | `bool` | the last read ran out of room inside a record, which the next takes up |
 | `buffer` | `[WATCH_WORDS]u32` | records read from the kernel and not yet reported |
+
+### MessageHeader
+
+```mach
+pub rec MessageHeader {
+    address:        *u8;
+    address_length: u32;
+    vectors:        *IoVector;
+    vector_count:   usize;
+    control:        *u8;
+    control_length: usize;
+    flags:          u32;
+}
+```
+
+one message of a batch, the native msghdr
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `address` | `*u8` | the peer's native address, or nil |
+| `address_length` | `u32` | bytes of it |
+| `vectors` | `*IoVector` | the buffers, in order |
+| `vector_count` | `usize` | number of buffers |
+| `control` | `*u8` | control records, or nil |
+| `control_length` | `usize` | bytes of them |
+| `flags` | `u32` | MSG_* flags a received message carries |
+
+### Message
+
+```mach
+pub rec Message {
+    header: MessageHeader;
+    length: u32;
+}
+```
+
+a message and what became of it, the native mmsghdr
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `header` | `MessageHeader` | the message. a receive updates its lengths and flags |
+| `length` | `u32` | bytes sent or received |
 
 ## Functions
 
@@ -3272,6 +3319,36 @@ receive into buffers along with the sender's address and control records
 | `control_length` | capacity of control in, its filled length out |
 | `flags` | receives the message flags, such as MSG_CTRUNC |
 | **returns** | bytes received, EINVAL for a bad argument, or negative errno |
+
+### sock_send_messages
+
+```mach
+pub fun sock_send_messages(fd: usize, messages: *Message, count: usize) i64
+```
+
+send messages in order with one call, without SIGPIPE
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | socket fd |
+| `messages` | the messages, length is set on each one sent |
+| `count` | number of messages, at least 1 |
+| **returns** | messages sent, or the first one's negative errno when none was. an error past the first is not reported, sending the rest again meets it |
+
+### sock_receive_messages
+
+```mach
+pub fun sock_receive_messages(fd: usize, messages: *Message, count: usize) i64
+```
+
+receive messages with one call, as many as are queued on a nonblocking socket
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | socket fd |
+| `messages` | the messages, whose lengths give the storage and receive what came |
+| `count` | number of messages, at least 1 |
+| **returns** | messages received, or a negative errno when none was |
 
 ### sock_recv_close_rights
 
