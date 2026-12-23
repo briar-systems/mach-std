@@ -42,7 +42,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`stale`](#stale) | whether a handle under opening names a socket that was closed and its value reused, or detached |
 | [`begin`](#begin) | claim an operation and queue it on its socket's lane |
 | [`settle_locked`](#settle_locked) | end a call that queued no operation but may have dropped a replaced resource: trim, and wake the waiter for the operations that completed with it |
-| [`submission_done`](#submission_done) | end a submission: drive the resource once, trim, unlock and wake the waiter |
+| [`submission_done`](#submission_done) | end a submission: drive its lane once, trim, unlock and wake the waiter |
 | [`init`](#init) | initial is the size the backend starts at: the operation, resource and ready tables grow on demand and the resource map rehashes with them |
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait for the stream to be readable without a buffer: the completion reports end_of_stream at orderly EOF, and nothing is read |
@@ -112,7 +112,7 @@ pub rec Resource {
     write_head:   u32;
     write_tail:   u32;
     close_index:  u32;
-    armed:        bool;
+    armed:        u32;
     watched:      bool;
     closing:      bool;
     write_closed: bool;
@@ -139,7 +139,7 @@ one native socket the engine tracks: its queued operations and its registration
 | `write_head` | `u32` | first queued write lane operation, NONE when empty |
 | `write_tail` | `u32` | last queued write lane operation, NONE when empty |
 | `close_index` | `u32` | the submitted close that has not run yet, NONE when none |
-| `armed` | `bool` | a native registration is armed for it |
+| `armed` | `u32` | the readiness events its native registration is armed for |
 | `watched` | `bool` | it holds a native registration |
 | `closing` | `bool` | a close was submitted, so new operations are refused |
 | `write_closed` | `bool` | the write side was shut down |
@@ -545,15 +545,17 @@ trim, and wake the waiter for the operations that completed with it
 ### submission_done
 
 ```mach
-pub fun submission_done(backend: *Backend, resource: *Resource)
+pub fun submission_done(backend: *Backend, resource: *Resource, lane: u8)
 ```
 
-end a submission: drive the resource once, trim, unlock and wake the waiter
+end a submission: drive its lane once, trim, unlock and wake the waiter. the
+other lane is left alone, as its registration says when to try it
 
 | Parameter | |
 | :--- | :--- |
 | `backend` | the backend, locked on entry and unlocked on return |
 | `resource` | the resource the submission queued on |
+| `lane` | the lane it queued on, LANE_NONE for a close |
 
 ### init
 

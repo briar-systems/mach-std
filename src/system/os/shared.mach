@@ -5,6 +5,7 @@
 use std.runtime.native.view.Unit;
 use std.sync.atomic;
 use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.size.usize;
 use std.types.string.str;
 
@@ -94,15 +95,26 @@ pub rec WatchNotice {
 # ---
 # handle:       the epoll or kqueue descriptor, or the completion port, which is also a
 #               Waitable ready while the queue holds anything its wait would take
-# wake_pending: 1 from the first wake request until a poll harvests the posted
-#               wake, so later requests in that window post nothing
+# wake_pending: 1 from the first wake request until a poll takes it, so later
+#               requests in that window do nothing
+# exposed:      1 while something other than a poll of the queue may wait on
+#               handle, as in a new queue. 0 only for an owner that keeps handle
+#               to itself
+# waiters:      the polls that may block
 #
-# wake_pending is a word because a signal handler can wake the queue, and word
-# atomics take no lock on any target
+# a wake reaches the kernel only when exposed or waiters is not 0. a poll that
+# may block counts itself and then looks at wake_pending, and a wake sets
+# wake_pending and then looks at the count, so whichever comes second sees the
+# first, and the poll does not block or the wake is posted.
+#
+# all are words because a signal handler can wake the queue, and word atomics
+# take no lock on any target
 pub rec IoQueue {
     handle:       usize;
     wake:         usize;
     wake_pending: usize;
+    exposed:      usize;
+    waiters:      usize;
 }
 
 # what a completion reports, as bits. READ and WRITE are readiness, and a peer
@@ -134,15 +146,16 @@ pub rec IoCompletion {
 }
 
 # whether this request must post the native wake: only the first since the
-# last harvest does. a later request finds its work done by the collector that
-# harvests the posted wake, because the collector clears the flag after taking
-# the wake and before it looks for work
+# last harvest does, and only for a waiter. a later request finds its work done
+# by the poll that takes the pending one, because that poll clears the flag
+# before its caller looks for work
 # ---
 # queue: the queue
 # ret:   true when the caller must post the wake
 pub fun io_wake_claim(queue: *IoQueue) bool {
     var expected: usize = 0;
-    ret atomic.cas_word(?queue.wake_pending, ?expected, 1);
+    if (!atomic.cas_word(?queue.wake_pending, ?expected, 1)) { ret false; }
+    ret atomic.load_word(?queue.exposed) != 0 || atomic.load_word(?queue.waiters) != 0;
 }
 
 # the posted wake was taken, or a claimed one could not be posted
@@ -150,6 +163,35 @@ pub fun io_wake_claim(queue: *IoQueue) bool {
 # queue: the queue
 pub fun io_wake_harvested(queue: *IoQueue) {
     atomic.store_word(?queue.wake_pending, 0);
+}
+
+# start a poll of the queue
+# ---
+# queue:      the queue
+# timeout_ms: how long the caller lets the poll block, negative for no limit
+# ret:        how long it may block, which is not at all while a wake is pending
+pub fun io_poll_begin(queue: *IoQueue, timeout_ms: i32) i32 {
+    if (timeout_ms != 0)                            { atomic.fetch_add_word(?queue.waiters, 1); }
+    if (atomic.load_word(?queue.wake_pending) != 0) { ret 0; }
+    ret timeout_ms;
+}
+
+# end a poll of the queue, reporting a wake that is pending but was not
+# collected, which is one no waiter needed when it was asked for
+# ---
+# queue:       the queue
+# timeout_ms:  the timeout io_poll_begin was given
+# completions: what the poll filled
+# capacity:    records completions holds. a pending wake that does not fit stays
+#              pending
+# result:      completions filled, or a negative native code
+# ret:         completions filled now, or that code
+pub fun io_poll_end(queue: *IoQueue, timeout_ms: i32, completions: *IoCompletion, capacity: usize, result: i64) i64 {
+    if (timeout_ms != 0)                                                                       { atomic.fetch_sub_word(?queue.waiters, 1); }
+    if (result < 0 || result::usize >= capacity || atomic.load_word(?queue.wake_pending) == 0) { ret result; }
+    io_wake_harvested(queue);
+    completions[result::usize] = IoCompletion{events: IO_EVENT_WAKE};
+    ret result + 1;
 }
 
 # a registered readiness context carries its source id in the top 16 bits, the
