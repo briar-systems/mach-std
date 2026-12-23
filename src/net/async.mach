@@ -492,6 +492,10 @@ pub fun submit_write(driver: *Driver, scope: *cancel.Scope, stream: *tcp.Stream,
 # set, so a file cut short under the caller shows. cancelling follows
 # submit_write.
 #
+# on windows a send that is cancelled, or whose file is cut short, once bytes of
+# it have gone out ends the connection: the peer sees a reset and what is
+# submitted next completes with an error
+#
 # a file or stream the platform cannot send this way completes UNSUPPORTED with
 # nothing sent, and the caller reads the file and writes the bytes instead.
 # the socket is closed through this driver once submitted (module header)
@@ -2371,16 +2375,19 @@ test async_network__a_file_range_goes_out_between_the_writes_around_it {
         i = i + 1;
     }
     val res_position: res[i64, io_error.Error] = io_stream.seek(file, 0, io_stream.SEEK_CUR);
-    if (sel res_position.err)                                     { ret 25; }
-    if (res_position.ok != 7)                                     { ret 26; }
-    if (refused(tcp.stream_close(?client)))                       { ret 27; }
-    if (!readable_teardown(?runtime, ?driver, ?scope, ?listener)) { ret 28; }
+    if (sel res_position.err)                                                                  { ret 25; }
+    if (res_position.ok != 7)                                                                  { ret 26; }
+    if (!ok_token(submit_stream_close(?driver, ?scope, ?server, lifecycle.ABORTIVE, 7)))       { ret 29; }
+    if (!waited_one(wait(?driver, ?output[0], 1, 5000)) || output[0].kind != io_runtime.CLOSE) { ret 30; }
+    if (refused(tcp.stream_close(?client)))                                                    { ret 27; }
+    if (!readable_teardown(?runtime, ?driver, ?scope, ?listener))                              { ret 28; }
     ret 0;
 }
 
-# over a stream that takes no more, a cancelled file and one cut short under its
-# send both report exactly what the peer receives (#1373)
-test async_network__a_blocked_file_send_accounts_for_every_byte {
+# send a file until a send stays queued, since nothing reads the other end, then
+# cut the file short under it or cancel it, and account for what the peer gets
+#[testing]
+fun blocked_file_send(cut: bool) i32 {
     var runtime:  io_runtime.Runtime;
     var driver:   Driver;
     var scope:    cancel.Scope;
@@ -2411,7 +2418,6 @@ test async_network__a_blocked_file_send_accounts_for_every_byte {
     var file: io_stream.File = res_file.ok;
     fin { io_stream.close(?file); }
 
-    # send until one stays queued, since nothing reads the other end
     var output:  io_runtime.Completion;
     var sent:    usize = 0;
     var sends:   usize = 0;
@@ -2425,43 +2431,67 @@ test async_network__a_blocked_file_send_accounts_for_every_byte {
         if (!blocked) { sent = sent + output.bytes; }
         sends = sends + 1;
     }
-    if (!blocked)                                                                                                     { ret 11; }
-    if (!scope_changed(cancel.cancel(?child)))                                                                        { ret 12; }
-    if (!waited_one(wait(?driver, ?output, 1, 5000)) || !output.has_error || output.error.kind != io_error.CANCELLED) { ret 13; }
-    sent = sent + output.bytes;
-    if (!scope_ok(cancel.dnit(?child))) { ret 14; }
+    if (!blocked) { ret 11; }
 
-    # the next is still queued when the file is cut to less than its offset
-    if (!ok_token(submit_send_file(?driver, ?scope, ?server, file, 4096, SENT_FILE, 2))) { ret 15; }
-    val err_cut: err[fs.FsError] = fs.write_bytes(path, bytes, 100, 0o600);
-    if (sel err_cut.err) { ret 16; }
     var received: usize = 0;
-    var ended:    bool  = false;
-    for (!ended) {
-        val res_read: res[usize, io_error.Error] = tcp.stream_read(?client, bytes, SENT_FILE);
-        if (sel res_read.err)            { ret 17; }
-        if (received > sent + SENT_FILE) { ret 17; }
-        received = received + res_read.ok;
-        val res_waited: res[usize, io_error.Error] = wait(?driver, ?output, 1, 0);
-        if (sel res_waited.err) { ret 18; }
-        ended = res_waited.ok != 0;
+    if (cut) {
+        val err_cut: err[fs.FsError] = fs.write_bytes(path, bytes, 100, 0o600);
+        if (sel err_cut.err) { ret 12; }
+        var ended: bool = false;
+        for (!ended) {
+            val res_read: res[usize, io_error.Error] = tcp.stream_read(?client, bytes, SENT_FILE);
+            if (sel res_read.err) { ret 13; }
+            received = received + res_read.ok;
+            val res_waited: res[usize, io_error.Error] = wait(?driver, ?output, 1, 0);
+            if (sel res_waited.err) { ret 14; }
+            ended = res_waited.ok != 0;
+        }
+        if (output.has_error || output.bytes >= SENT_FILE || output.end_of_stream != (output.bytes == 0)) { ret 15; }
     }
-    if (output.has_error || output.context != 2 || output.end_of_stream != (output.bytes == 0)) { ret 19; }
+    or {
+        if (!scope_changed(cancel.cancel(?child)))                        { ret 16; }
+        if (!waited_one(wait(?driver, ?output, 1, 5000)))                 { ret 17; }
+        if (!output.has_error || output.error.kind != io_error.CANCELLED) { ret 18; }
+    }
     sent = sent + output.bytes;
+    if (!scope_ok(cancel.dnit(?child))) { ret 19; }
 
-    if (!ok_token(submit_stream_close(?driver, ?scope, ?server, lifecycle.GRACEFUL, 3))) { ret 20; }
-    if (!waited_one(wait(?driver, ?output, 1, 5000)) || output.has_error)                { ret 21; }
-    var more: bool = true;
-    for (more) {
-        val res_read: res[usize, io_error.Error] = tcp.stream_read(?client, bytes, SENT_FILE);
-        if (sel res_read.err) { ret 22; }
-        received = received + res_read.ok;
-        more     = res_read.ok != 0;
+    # windows ends the connection with a send it could not finish, and elsewhere
+    # the stream goes on after exactly the bytes reported
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (cut && received != sent)                                        { ret 20; }
+        if (!ok_token(submit_write(?driver, ?scope, ?server, bytes, 4, 2))) { ret 21; }
+        if (!waited_one(wait(?driver, ?output, 1, 5000)))                   { ret 22; }
+        if (!output.has_error)                                              { ret 23; }
     }
-    if (received != sent)                                         { ret 23; }
-    if (refused(tcp.stream_close(?client)))                       { ret 24; }
-    if (!readable_teardown(?runtime, ?driver, ?scope, ?listener)) { ret 25; }
+    $or {
+        for (received < sent) {
+            val res_read: res[usize, io_error.Error] = tcp.stream_read(?client, bytes, SENT_FILE);
+            if (sel res_read.err) { ret 20; }
+            if (res_read.ok == 0) { ret 20; }
+            received = received + res_read.ok;
+        }
+        var tail: [4]u8 = "tail";
+        if (!ok_token(submit_write(?driver, ?scope, ?server, ?tail[0], 4, 2)))               { ret 21; }
+        if (!ok_token(submit_stream_close(?driver, ?scope, ?server, lifecycle.GRACEFUL, 3))) { ret 22; }
+        if (read_out(?client, bytes, SENT_FILE) != 4 || received != sent)                    { ret 23; }
+        if (bytes[0] != 't' || bytes[3] != 'l')                                              { ret 24; }
+        if (!waited_one(wait(?driver, ?output, 1, 5000)) || output.has_error)                { ret 25; }
+        if (!waited_one(wait(?driver, ?output, 1, 5000)) || output.has_error)                { ret 25; }
+    }
+    if (!ok_token(submit_stream_close(?driver, ?scope, ?server, lifecycle.ABORTIVE, 4))) { ret 26; }
+    if (!waited_one(wait(?driver, ?output, 1, 5000)) || output.kind != io_runtime.CLOSE) { ret 27; }
+    if (refused(tcp.stream_close(?client)))                                              { ret 28; }
+    if (!readable_teardown(?runtime, ?driver, ?scope, ?listener))                        { ret 29; }
     ret 0;
+}
+
+test async_network__a_cancelled_file_send_reports_what_the_peer_gets {
+    ret blocked_file_send(false);
+}
+
+test async_network__a_file_cut_short_under_its_send_ends_the_send {
+    ret blocked_file_send(true);
 }
 
 # a read cancelled through its scope completes with the scope's reason once the

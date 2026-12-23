@@ -375,6 +375,10 @@ file that ends at or before offset completes with zero bytes and end_of_stream
 set, so a file cut short under the caller shows. cancelling follows
 submit_write.
 
+on windows a send that is cancelled, or whose file is cut short, once bytes of
+it have gone out ends the connection: the peer sees a reset and what is
+submitted next completes with an error
+
 a file or stream the platform cannot send this way completes UNSUPPORTED with
 nothing sent, and the caller reads the file and writes the bytes instead.
 the socket is closed through this driver once submitted (module header)
