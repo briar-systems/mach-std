@@ -1,0 +1,440 @@
+# hashes over the positions of a list the caller owns
+#
+# an index of length n covers positions 0 to n - 1 of the list, and the caller
+# changes the two together: push to both, truncate both, swap_remove from both.
+# it never sees a key. a lookup hands back each position whose hash matches,
+# and the caller compares the entry there with what it looks for, so a key may
+# be stored in the entry, computed from it or live somewhere else entirely:
+#
+#     var it: index.Cursor = index.find(?ix, hash);
+#     var at: usize        = 0;
+#     for (index.next(?ix, ?it, ?at)) {
+#         if (same(?list.data[at], wanted)) { ret opt[usize].some{at}; }
+#     }
+#
+# WHICH TO USE. `Map` finds a value by its key and removes in any order.
+# `OrderedMap` is a list of entries found by key, for a walk in insertion order
+# or an entry named by its position. an `Index` is for the list an `OrderedMap`
+# does not fit: a key that is not a stored value of its own, several entries
+# under one key, or a hash or equality of the caller's.
+#
+# NEWEST FIRST. positions with equal hashes are found from the highest down, so
+# an entry pushed over an older one of the same key hides it, and a truncate
+# past the newer one finds the older again.
+#
+# THE TABLE. one buffer of `cap` slots, a power of two. a slot serves two
+# unrelated ends: slot `i` holds the hash of position `i` and the next lower
+# position of the same chain, and the head of chain `i`. every chain runs from
+# its highest position down, so the last position is always the head of its
+# chain, which is what makes a truncate a store for each position dropped.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+use std.allocator;
+use std.collections.natural;
+use std.memory;
+use std.system.capability;
+
+$if (capability.HOSTED) {
+    #[testing]
+    use std.allocator.testing;
+}
+
+# the end of a chain, which no position reaches
+val NONE: u32 = 0xFFFFFFFF;
+
+# the smallest capacity an index grows to
+val DEFAULT_CAPACITY: usize = 16;
+
+# the largest capacity, whose positions all stay below `NONE`
+val MAX_CAPACITY: usize = 0x80000000;
+
+# one slot of the table
+# ---
+# hash: the hash kept for the position of this slot's number
+# next: the next lower position of that position's chain, or `NONE`
+# head: the highest position of the chain of this slot's number, or `NONE`
+rec Slot {
+    hash: u32;
+    next: u32;
+    head: u32;
+}
+
+# hashes over the positions of a list
+# ---
+# alloc: allocator for the table
+# slots: the table
+# len:   number of positions indexed
+# cap:   number of slots, a power of two or zero
+pub rec Index {
+    alloc: *allocator.Allocator;
+    slots: *Slot;
+    len:   usize;
+    cap:   usize;
+}
+
+# a walk over the positions whose hash matches one
+# ---
+# hash: the hash looked for, as the table keeps it
+# at:   the next position to look at, or `NONE`
+pub rec Cursor {
+    hash: u32;
+    at:   u32;
+}
+
+# create an empty index
+#
+# an empty index owns nothing until the first growth.
+# ---
+# alloc: allocator to use for the table
+# ret:   a new empty Index
+pub fun init(alloc: *allocator.Allocator) Index {
+    ret Index{alloc: alloc};
+}
+
+# free the table and reset the index
+# ---
+# ix:  the index
+# ret: ok when the table was released (or there was none), or the allocator's
+#      refusal, in which case the index is left as it was
+pub fun dnit(ix: *Index) err[allocator.Error] {
+    if (ix.cap != 0) {
+        val err_freed: err[allocator.Error] = allocator.deallocate[Slot](ix.alloc, ix.slots, ix.cap);
+        if (sel err_freed.err) { ret err_freed; }
+    }
+    ix.slots = nil;
+    ix.len   = 0;
+    ix.cap   = 0;
+    ret err[allocator.Error].ok{};
+}
+
+# return the number of positions indexed
+# ---
+# ix:  the index
+# ret: number of positions
+pub fun length(ix: *Index) usize {
+    ret ix.len;
+}
+
+# check if the index covers no position
+# ---
+# ix:  the index
+# ret: true if the index is empty
+pub fun is_empty(ix: *Index) bool {
+    ret ix.len == 0;
+}
+
+# forget every position but keep the table
+# ---
+# ix: the index
+pub fun clear(ix: *Index) {
+    heads_reset(ix);
+    ix.len = 0;
+}
+
+# make room for further positions
+#
+# after it the next `additional` pushes cannot be refused. a refusal leaves
+# the index unchanged.
+# ---
+# ix:         the index
+# additional: number of positions to make room for
+# ret:        the capacity, the allocator's refusal, or overflow past 2^31
+#             positions
+pub fun reserve(ix: *Index, additional: usize) res[usize, allocator.Error] {
+    if (additional <= ix.cap - ix.len)      { ret res[usize, allocator.Error].ok{ix.cap}; }
+    if (additional > MAX_CAPACITY - ix.len) { ret res[usize, allocator.Error].err{allocator.Error.overflow{}}; }
+
+    var cap: usize = DEFAULT_CAPACITY;
+    if (ix.cap != 0) { cap = ix.cap; }
+    for (cap < ix.len + additional) { cap = cap * 2; }
+
+    val res_slots: res[*Slot, allocator.Error] = allocator.reallocate[Slot](ix.alloc, ix.slots, ix.cap, cap);
+    if (sel res_slots.err) { ret res[usize, allocator.Error].err{res_slots.err}; }
+    ix.slots = res_slots.ok;
+    ix.cap   = cap;
+
+    # the hashes stand, but which chain each belongs to follows the capacity
+    heads_reset(ix);
+    var at: usize = 0;
+    for (at < ix.len) {
+        link_newest(ix, at::u32);
+        at = at + 1;
+    }
+    ret res[usize, allocator.Error].ok{cap};
+}
+
+# index the next position, the one at the index's length
+#
+# nothing is replaced: earlier positions of the same hash stay, and are found
+# after this one. push the entry to the list first and the hash second, and a
+# refusal here leaves an entry to take back off the list. or `reserve` first.
+# ---
+# ix:   the index
+# hash: the hash of the entry at that position, which need not be well spread
+# ret:  the new length, or a refusal as `reserve` gives it, which leaves the
+#       index unchanged
+pub fun push(ix: *Index, hash: u64) res[usize, allocator.Error] {
+    if (ix.len == ix.cap) {
+        val res_room: res[usize, allocator.Error] = reserve(ix, 1);
+        if (sel res_room.err) { ret res_room; }
+    }
+    ix.slots[ix.len].hash = kept(hash);
+    link_newest(ix, ix.len::u32);
+    ix.len = ix.len + 1;
+    ret res[usize, allocator.Error].ok{ix.len};
+}
+
+# begin a walk over the positions a hash may be at
+#
+# any change to the index ends the walk.
+# ---
+# ix:   the index
+# hash: the hash to look for, computed as the one pushed was
+# ret:  a cursor before the highest matching position
+#[inline("always")]
+pub fun find(ix: *Index, hash: u64) Cursor {
+    if (ix.cap == 0) { ret Cursor{hash: 0, at: NONE}; }
+    val h: u32 = kept(hash);
+    ret Cursor{hash: h, at: ix.slots[chain_of(ix, h)].head};
+}
+
+# advance to the next position the hash may be at
+#
+# every position pushed with the hash is yielded. another may be too, since
+# part of the hash is kept, so the caller always compares the entry.
+# ---
+# ix:  the index
+# it:  the cursor, advanced past the position yielded
+# out: set to the position
+# ret: true with `out` set, or false when the walk is over
+#[inline("always")]
+pub fun next(ix: *Index, it: *Cursor, out: *usize) bool {
+    for (it.at != NONE) {
+        val at: u32 = it.at;
+        it.at = ix.slots[at].next;
+        if (ix.slots[at].hash == it.hash) {
+            @out = at::usize;
+            ret true;
+        }
+    }
+    ret false;
+}
+
+# forget every position from `len` on, keeping the table
+#
+# costs a step for each position dropped, and hashes and compares nothing.
+# ---
+# ix:  the index
+# len: the new length, at most the current length
+# ret: false when `len` is past the current length, which changes nothing
+pub fun truncate(ix: *Index, len: usize) bool {
+    if (len > ix.len) { ret false; }
+    for (ix.len > len) {
+        ix.len = ix.len - 1;
+        val last: *Slot = ?ix.slots[ix.len];
+        ix.slots[chain_of(ix, last.hash)].head = last.next;
+    }
+    ret true;
+}
+
+# forget one position, the last one taking its number
+#
+# what `vector.swap_remove` does to the list, which the caller does with it.
+# the moved position is found in the order of its new number.
+# ---
+# ix:  the index
+# at:  the position to forget
+# ret: false when `at` is not indexed, which changes nothing
+pub fun swap_remove(ix: *Index, at: usize) bool {
+    if (at >= ix.len) { ret false; }
+    val last: usize = ix.len - 1;
+    val hash: u32   = ix.slots[last].hash;
+
+    unlink(ix, at::u32);
+    if (at != last) {
+        unlink(ix, last::u32);
+        ix.slots[at].hash = hash;
+        link_ordered(ix, at::u32);
+    }
+    ix.len = last;
+    ret true;
+}
+
+# a copy of the index on another allocator, without rehashing
+# ---
+# ix:    the index
+# alloc: allocator for the copy's table
+# ret:   the copy, or the allocator's refusal
+pub fun clone(ix: *Index, alloc: *allocator.Allocator) res[Index, allocator.Error] {
+    var c: Index = init(alloc);
+    if (ix.cap == 0) { ret res[Index, allocator.Error].ok{c}; }
+
+    val res_slots: res[*Slot, allocator.Error] = allocator.allocate[Slot](alloc, ix.cap);
+    if (sel res_slots.err) { ret res[Index, allocator.Error].err{res_slots.err}; }
+    memory.copy[Slot](res_slots.ok, ix.slots, ix.cap);
+    c.slots = res_slots.ok;
+    c.len   = ix.len;
+    c.cap   = ix.cap;
+    ret res[Index, allocator.Error].ok{c};
+}
+
+# the half of a hash the table keeps, spread so that a hash whose low or high
+# bits never vary still reaches every chain
+#[inline("always")]
+fun kept(hash: u64) u32 {
+    var given: u64 = hash;
+    ret (natural.hash[u64](?given) >> 32)::u32;
+}
+
+# the chain a kept hash belongs to
+#[inline("always")]
+fun chain_of(ix: *Index, hash: u32) usize {
+    ret hash::usize & (ix.cap - 1);
+}
+
+# empty every chain
+fun heads_reset(ix: *Index) {
+    var i: usize = 0;
+    for (i < ix.cap) {
+        ix.slots[i].head = NONE;
+        i                = i + 1;
+    }
+}
+
+# put a position, whose hash is set and which is above every linked one, at the
+# head of its chain
+#[inline("always")]
+fun link_newest(ix: *Index, at: u32) {
+    val slot:  *Slot = ?ix.slots[at];
+    val chain: *Slot = ?ix.slots[chain_of(ix, slot.hash)];
+    slot.next  = chain.head;
+    chain.head = at;
+}
+
+# put a position, whose hash is set, into its chain below every higher one
+fun link_ordered(ix: *Index, at: u32) {
+    var link: *u32 = ?ix.slots[chain_of(ix, ix.slots[at].hash)].head;
+    for (@link != NONE && @link > at) { link = ?ix.slots[@link].next; }
+    ix.slots[at].next = @link;
+    @link             = at;
+}
+
+# take a linked position out of its chain
+fun unlink(ix: *Index, at: u32) {
+    var link: *u32 = ?ix.slots[chain_of(ix, ix.slots[at].hash)].head;
+    for (@link != at) { link = ?ix.slots[@link].next; }
+    @link = ix.slots[at].next;
+}
+
+$if (capability.HOSTED) {
+    # whether the index finds exactly the positions a scan of `hashes` does, for
+    # every hash below `kinds`, from the highest down
+    #[testing]
+    fun agrees(ix: *Index, hashes: *u64, len: usize, kinds: u64) bool {
+        if (length(ix) != len) { ret false; }
+        var h: u64 = 0;
+        for (h < kinds) {
+            var it:   Cursor = find(ix, h);
+            var at:   usize  = 0;
+            var scan: usize  = len;
+            for (next(ix, ?it, ?at)) {
+                for (scan > 0 && hashes[scan - 1] != h) { scan = scan - 1; }
+                if (scan == 0 || at != scan - 1) { ret false; }
+                scan = scan - 1;
+            }
+            for (scan > 0) {
+                scan = scan - 1;
+                if (hashes[scan] == h) { ret false; }
+            }
+            h = h + 1;
+        }
+        ret true;
+    }
+
+    # pushes, truncates and removals in a mixed order, each checked against a
+    # plain list of the hashes, with few enough hashes that most are shared
+    test index__matches_a_scan_through_every_change {
+        var t:        testing.Testing;
+        val err_made: err[allocator.Error] = testing.init(?t);
+        if (sel err_made.err) { ret 1; }
+        fin { testing.dnit(?t); }
+
+        var hashes: [256]u64;
+        var len:    usize = 0;
+        var ix:     Index = init(testing.allocator_of(?t));
+        var seed:   u64   = 0x9E3779B97F4A7C15;
+        var step:   u64   = 0;
+        for (step < 1200) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            val pick: u64 = (seed >> 40) % 16;
+            val draw: u64 = seed >> 48;
+            if (pick < 11 && len < 256) {
+                hashes[len] = draw % 24;
+                val res_pushed: res[usize, allocator.Error] = push(?ix, hashes[len]);
+                if (sel res_pushed.err) { ret 2; }
+                len = len + 1;
+                if (res_pushed.ok != len) { ret 3; }
+            }
+            or (pick < 15 && len > 0) {
+                val at: usize = draw::usize % len;
+                if (!swap_remove(?ix, at)) { ret 4; }
+                len        = len - 1;
+                hashes[at] = hashes[len];
+            }
+            or (len > 0) {
+                len = len - draw::usize % (len / 4 + 1);
+                if (!truncate(?ix, len)) { ret 5; }
+            }
+            if (!agrees(?ix, ?hashes[0], len, 24)) { ret 6; }
+            step = step + 1;
+        }
+
+        if (truncate(?ix, len + 1) || swap_remove(?ix, len)) { ret 7; }
+
+        var res_copy: res[Index, allocator.Error] = clone(?ix, testing.allocator_of(?t));
+        if (sel res_copy.err) { ret 8; }
+        clear(?ix);
+        if (!agrees(?ix, ?hashes[0], 0, 24))            { ret 9; }
+        if (!agrees(?res_copy.ok, ?hashes[0], len, 24)) { ret 10; }
+
+        val err_copy: err[allocator.Error] = dnit(?res_copy.ok);
+        val err_ix:   err[allocator.Error] = dnit(?ix);
+        if (sel err_copy.err || sel err_ix.err) { ret 11; }
+        if (testing.leaked(?t))                 { ret 12; }
+    }
+
+    test reserve__a_refused_growth_changes_nothing {
+        var t:        testing.Testing;
+        val err_made: err[allocator.Error] = testing.init(?t);
+        if (sel err_made.err) { ret 1; }
+        fin { testing.dnit(?t); }
+
+        var hashes: [16]u64;
+        var ix:     Index = init(testing.allocator_of(?t));
+        var i:      usize = 0;
+        for (i < 16) {
+            hashes[i] = i::u64 % 5;
+            val res_pushed: res[usize, allocator.Error] = push(?ix, hashes[i]);
+            if (sel res_pushed.err) { ret 2; }
+            i = i + 1;
+        }
+
+        testing.fail_at_ordinal(?t, testing.attempt_count(?t) + 1);
+        val res_refused: res[usize, allocator.Error] = push(?ix, 3);
+        if (sel res_refused.ok)              { ret 3; }
+        if (!agrees(?ix, ?hashes[0], 16, 5)) { ret 4; }
+        testing.clear_failure(?t);
+
+        val res_vast: res[usize, allocator.Error] = reserve(?ix, 0x80000000);
+        if (sel res_vast.ok)            { ret 5; }
+        if (!sel res_vast.err.overflow) { ret 6; }
+        val err_ix: err[allocator.Error] = dnit(?ix);
+        if (sel err_ix.err || testing.leaked(?t)) { ret 7; }
+    }
+}

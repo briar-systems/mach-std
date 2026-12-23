@@ -4,6 +4,10 @@
 
 open addressing over groups of eight control bytes
 
+a walk is in no order the caller can rely on. `OrderedMap` keeps the order
+entries were added in, and `Index` finds positions in a list of the caller's
+own (`std.collections.ordered_map`, `std.collections.index`).
+
 Source: [`src/collections/map.mach`](../../../src/collections/map.mach)
 
 Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.siphash`](../crypto/hash/siphash.md).
