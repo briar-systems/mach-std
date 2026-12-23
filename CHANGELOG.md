@@ -126,6 +126,7 @@ std 11.0.0 comes out of a review of the whole library. It breaks the public API 
 - `error_message` has text for every classified code on darwin and windows.
 - `wait_input` reports a hung-up terminal as `EIO` instead of ready forever.
 - On windows, arrows and non-ASCII keys decode as on other hosts, a character split across two console writes is written whole, and closing the console waits for the program to act.
+- On windows, opening a file for reading respects its sharing mode and its permissions in a process that holds the backup privilege. The open asked for backup access, which that privilege lets past both.
 - On windows, unlink and rename through the working directory tell files from directories and refuse a `.` entry.
 - The freestanding and uefi entries enable the vector state the target was built for, so an image built for RISC-V V or AVX no longer traps on its first vector instruction.
 - A uefi panic after `ExitBootServices` goes to the installed sink instead of faulting.
