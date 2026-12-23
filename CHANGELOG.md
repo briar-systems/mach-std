@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.0.1] - 2026-12-23
+
+### Changed
+
+- `std.collections.map.Map` is faster with integer keys. Building one takes 24% less time, looking up 18% less and walking 19% less, measured on 40000 random `u64` keys (#1355, #1356).
+- An integer's hash (`std.collections.natural`) is one wide multiply with its halves folded, so a walk of a map or a set visits integer keys in another order. That order was never specified.
+- `Map` grows at three quarters full, where it grew at seven eighths, so some sizes take more memory.
+- `MapBy` spreads a caller's hash by the same step, so a hash whose bits differ only near the top no longer puts its keys in a few groups.
+
 ## [11.0.0] - 2026-12-22
 
 std 11.0.0 comes out of a review of the whole library. It breaks the public API in the places listed first, and it changes some behaviour where no signature changes: opened files and pipes are no longer inherited by child programs, `wait_within` kills a process group that ignores the stop request, and several calls now refuse input they used to accept. `[project] mach` stays `^8.23.0`.
