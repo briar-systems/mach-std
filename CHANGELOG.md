@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- A log record is formatted once where it was formatted twice, and text that needs no escape is copied whole. A request line of 167 bytes takes 510 ns to encode where it took 1300, measured on a Ryzen 7 5800X3D. The bytes and outcomes are the same, but `record.encode` may now write to its storage before it refuses a record (#1380).
+
 ## [11.4.0] - 2026-12-23
 
 ### Added
