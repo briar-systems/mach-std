@@ -28,12 +28,6 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.async.iocp.port
 
 ---
 
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `false` | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
-
 ## Types
 
 ### Operation
@@ -70,6 +64,15 @@ pub fun init(backend: *Backend, queue: *std.system.os.shared.IoQueue, a: *std.al
 
 initial is the size the backend starts at: every table grows on demand
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `queue` | the runtime's queue, borrowed |
+| `a` | where the tables come from, whose context outlives the backend |
+| `initial` | the records each table starts with |
+| `source_id` | the runtime's id for this driver, never 0 |
+| **returns** | 0, or a negative native error |
+
 ### detach
 
 ```mach
@@ -79,6 +82,13 @@ pub fun detach(backend: *Backend, resource: usize, opening: u64) i64
 give up a socket with nothing on it, so another backend can take it: the
 socket leaves the completion port and stays open, and its record is retired
 under opening so a handle still carrying it is refused as stale
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| **returns** | 0, or a negative native error or STATUS_STALE |
 
 ### submit_read
 
@@ -107,6 +117,15 @@ pub fun submit_readable(backend: *Backend, resource: usize, opening: u64, contex
 
 wait for the stream to be readable without a buffer: an overlapped zero-byte
 receive, settled on completion by the queued byte count
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
 
 ### submit_write
 
@@ -227,10 +246,12 @@ post a send of count datagrams, one after another, each to its own peer
 | `Packet` | `rec` | [`std.net.async.types.Packet`](types.md#packet) | packet storage is borrowed until its operation completes |
 | `Token` | `rec` | [`std.net.async.types.Token`](types.md#token) | names one operation a backend holds, refused once the slot is reused |
 | `NativeCompletion` | `rec` | [`std.net.async.types.NativeCompletion`](types.md#nativecompletion) | what a backend reports for one finished operation |
+| `CANCEL_NEEDS_NATIVE_CONTROL` | `val` | [`std.net.async.iocp.port.CANCEL_NEEDS_NATIVE_CONTROL`](iocp/port.md#constants) | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
 | `Backend` | `rec` | [`std.net.async.iocp.port.Backend`](iocp/port.md#backend) | a bounded completion port backend |
 | `aliases` | `fun` | [`std.net.async.iocp.port.aliases`](iocp/port.md#aliases) | whether a caller range overlaps memory the backend owns |
 | `submit_shutdown_write` | `fun` | [`std.net.async.iocp.port.submit_shutdown_write`](iocp/port.md#submit_shutdown_write) | a shutdown waits for the socket's writes, and runs once none is left |
 | `submit_close` | `fun` | [`std.net.async.iocp.port.submit_close`](iocp/port.md#submit_close) | a close aborts the socket's requests and completes once they have all left |
+| `close_socket` | `fun` | [`std.net.async.iocp.port.close_socket`](iocp/port.md#close_socket) | close a socket without a completion |
 | `cancel` | `fun` | [`std.net.async.iocp.port.cancel`](iocp/port.md#cancel) | cancellation is asynchronous for a request the kernel holds |
 | `flush` | `fun` | [`std.net.async.iocp.port.flush`](iocp/port.md#flush) | publish the settled controls without waiting |
 | `dispatch` | `fun` | [`std.net.async.iocp.port.dispatch`](iocp/port.md#dispatch) | handle one packet the runtime's shared queue delivered |

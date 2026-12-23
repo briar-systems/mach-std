@@ -8,6 +8,10 @@ Source: [`src/io/file/windows.mach`](../../../../src/io/file/windows.mach)
 
 Uses types from [`std.system.os`](../../system/os.md).
 
+| Type | | |
+| :--- | :--- | :--- |
+| [`Parent`](#parent) | `rec` | the pinned directory that holds a confined path's last component |
+
 | Functions | |
 | :--- | :--- |
 | [`confined_name`](#confined_name) | a confined UTF-8 path converted once, released with os.native_path_dnit |
@@ -15,12 +19,38 @@ Uses types from [`std.system.os`](../../system/os.md).
 | [`open_root_native`](#open_root_native) | opens a directory named in native units as a confinement root |
 | [`open_confined`](#open_confined) | open_confined_native for a UTF-8 path, converted once |
 | [`open_confined_native`](#open_confined_native) | every component is resolved from a pinned directory handle |
+| [`parent_leaf`](#parent_leaf) | the name of a parent's last component |
+| [`parent_close`](#parent_close) | releases a parent, leaving the root it may stand for open |
+| [`open_confined_for_sync`](#open_confined_for_sync) | opens a confined file for the flush a replacement needs, which takes write access |
+| [`open_parent`](#open_parent) | opens every directory of a confined path and stops short of its last component |
 | [`rename_confined_native`](#rename_confined_native) | rename one entry under root to another through parents opened from root, following neither leaf |
 | [`read_at`](#read_at) | reads at an offset |
 | [`write_at`](#write_at) | writes at an offset |
 | [`unmap_file`](#unmap_file) | releases a file mapping |
 
 ---
+
+## Types
+
+### Parent
+
+```mach
+pub rec Parent {
+    handle:      i32;
+    owned:       bool;
+    leaf:        *u16;
+    leaf_length: usize;
+}
+```
+
+the pinned directory that holds a confined path's last component
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `handle` | `i32` | the directory handle |
+| `owned` | `bool` | false when handle is the root, which the caller keeps |
+| `leaf` | `*u16` | the last component, borrowed from the path |
+| `leaf_length` | `usize` | its length in units |
 
 ## Functions
 
@@ -95,6 +125,60 @@ every component is resolved from a pinned directory handle
 | `flags` | open flags for the final component |
 | `mode` | permission bits when the final component is created |
 | **returns** | the opened handle, owned by the caller, or a negative native error code, EINVAL for a path that starts with a slash or an empty, "." or ".." component |
+
+### parent_leaf
+
+```mach
+pub fun parent_leaf(parent: *Parent) *u16
+```
+
+the name of a parent's last component
+
+| Parameter | |
+| :--- | :--- |
+| `parent` | a parent open_parent filled |
+| **returns** | the name in UTF-16 units, borrowed from the path the parent was opened from |
+
+### parent_close
+
+```mach
+pub fun parent_close(parent: *Parent)
+```
+
+releases a parent, leaving the root it may stand for open
+
+| Parameter | |
+| :--- | :--- |
+| `parent` | a parent open_parent filled |
+
+### open_confined_for_sync
+
+```mach
+pub fun open_confined_for_sync(root: i32, path: *u16) i64
+```
+
+opens a confined file for the flush a replacement needs, which takes write access
+
+| Parameter | |
+| :--- | :--- |
+| `root` | the root directory handle |
+| `path` | the relative path in UTF-16 units |
+| **returns** | the opened handle, owned by the caller, or a negative native error code |
+
+### open_parent
+
+```mach
+pub fun open_parent(root: i32, path: *u16, output: *Parent) i64
+```
+
+opens every directory of a confined path and stops short of its last component
+
+| Parameter | |
+| :--- | :--- |
+| `root` | the root directory handle |
+| `path` | the relative path in UTF-16 units, split at either slash |
+| `output` | receives the parent, released by parent_close |
+| **returns** | 0, or a negative native error code, EINVAL for a path open_confined_native refuses |
 
 ### rename_confined_native
 

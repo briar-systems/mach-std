@@ -21,10 +21,11 @@ never a crash:
   misuse     a stale ref, a foreign chunk, a held or in-flight violation, or
              a concurrent entry
 an account refused as exhausted or memory is registered, when it asks, at most
-once and in FIFO order. each release wakes the oldest waiter: it moves to the
-ready list, `ready` drains ready handles oldest first, and the optional notify
-callback runs once per account woken. without notify a release makes no
-callbacks and never allocates.
+once and in FIFO order. the oldest waiter is woken by each release, by a close
+that returns a reservation and by the close of a woken account that has not
+asked again: it moves to the ready list, `ready` drains ready handles oldest
+first, and the optional notify callback runs once per account woken. without
+notify a release makes no callbacks and never allocates.
 
 a secret class is backed by welded storage from std.memory.secret, held as a
 borrow so the pool itself carries no welded pointer: its chunks carry no plain
@@ -123,6 +124,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.memory.table`](table.m
 | [`source_ready`](#source_ready) | drain woken account handles into output, oldest first |
 | [`source_lanes`](#source_lanes) | budget lanes per account the source declares |
 | [`source_measure`](#source_measure) | the bytes an acquisition of `request` would charge on a source |
+| [`secret_source_ready`](#secret_source_ready) | drain woken account handles from a secret source, as `source_ready` |
 | [`secret_source_lanes`](#secret_source_lanes) | budget lanes per account a secret source declares, as `source_lanes` |
 | [`secret_source_measure`](#secret_source_measure) | the bytes an acquisition would charge on a secret source, as `source_measure` |
 | [`secret_source_account_init`](#secret_source_account_init) | open an account on a secret source, as `source_account_init` |
@@ -131,7 +133,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.memory.table`](table.m
 | [`secret_source_release`](#secret_source_release) | release a secret chunk, wiping it in full |
 | [`secret_source_view`](#secret_source_view) | the welded view of a held secret chunk, nil when stale, as `secret` |
 | [`secret_source_view_typed`](#secret_source_view_typed) | a held secret chunk viewed as count values of T, as `secret_typed` |
-| [`arena_bytes`](#arena_bytes) | bytes an allocator.fixed arena needs to hold a pool's slot metadata and the given number of plain chunks of every class, for embedded use |
+| [`arena_bytes`](#arena_bytes) | bytes an allocator.fixed arena needs to hold a pool's slot metadata, its secret slab headers and the given number of plain chunks of every class, for embedded use |
 
 ---
 
@@ -139,10 +141,10 @@ Uses types from [`std.allocator`](../allocator.md), [`std.memory.table`](table.m
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MAX_CLASSES` | `usize` | `32` |  |
-| `MAX_LANES` | `usize` | `8` |  |
-| `OVERSIZE` | `u16` | `0xffff` |  |
-| `WELDED` | `bool` | `true` where `capability.HAS_PAGES`; `false` otherwise | welded storage goes through std.memory.secret borrows, so no welded pointer is ever held behind the pool's untyped context |
+| `MAX_CLASSES` | `usize` | `32` | the most size classes a pool declares |
+| `MAX_LANES` | `usize` | `8` | the most budget lanes per account |
+| `OVERSIZE` | `u16` | `0xffff` | the class of a chunk larger than every declared class |
+| `WELDED` | `bool` | `true` where `capability.HAS_PAGES`; `false` otherwise | whether this target has welded storage, so secret classes work |
 | `SECRET_ALIGN_MAX` | `usize` | `secret_memory.ALIGN` where `capability.HAS_PAGES`; `0` otherwise | the largest alignment a secret class or request may declare: every welded allocation starts on a page boundary at least this aligned |
 
 ## Types
@@ -177,6 +179,11 @@ pub rec Ref {
 ```
 
 a chunk's identity: an index and a generation, stale once released
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `index` | `u32` | the slot index |
+| `generation` | `u32` | the slot generation the chunk was acquired under |
 
 ### Chunk
 
@@ -293,6 +300,7 @@ pub rec Account {
     open:           bool;
     waiting:        bool;
     is_ready:       bool;
+    woken:          bool;
     prev:           *Account;
     next:           *Account;
 }
@@ -301,6 +309,23 @@ pub rec Account {
 an owner of chunks and budgets, embedded by the caller
 
 the fields belong to the source that opened it. it must not move while open.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `pool` | `*Pool` | the pool that opened it |
+| `handle` | `u64` | the caller's identity, reported by ready and notify |
+| `budgets` | `[8]usize` | byte budget per lane |
+| `used` | `[8]usize` | bytes charged per lane |
+| `reserve` | `usize` | bytes reserved out of the global budget |
+| `reserved_slots` | `usize` | slot records backed for the reservation |
+| `held` | `usize` | bytes held over all lanes |
+| `chunks` | `usize` | chunks held |
+| `open` | `bool` | whether the account is open |
+| `waiting` | `bool` | queued for a wake-up |
+| `is_ready` | `bool` | woken and not yet drained |
+| `woken` | `bool` | woken and not asked again since |
+| `prev` | `*Account` | earlier account on the waiting or ready list |
+| `next` | `*Account` | later account on the same list |
 
 ### Shape
 
@@ -378,6 +403,7 @@ pub rec SecretSource {
     fn_lanes:         fun(ptr) usize;
     fn_measure:       fun(ptr, Request) usize;
     fn_bind:          fun(ptr, Chunk, Shape) *^u8;
+    fn_ready:         fun(ptr, *u64, usize) usize;
 }
 ```
 
@@ -398,6 +424,7 @@ returns a welded pointer, so a record holding a secret source is welded
 | `fn_lanes` | `fun(ptr) usize` | budget lanes per account, 0 when undeclared |
 | `fn_measure` | `fun(ptr, Request) usize` | the bytes an acquisition would charge, 0 when refused |
 | `fn_bind` | `fun(ptr, Chunk, Shape) *^u8` | bind a held secret chunk to a typed shape, as `secret_bind` |
+| `fn_ready` | `fun(ptr, *u64, usize) usize` | drain woken account handles, oldest first, returning the count |
 
 ### ClassConfig
 
@@ -507,6 +534,28 @@ pub rec Snapshot {
 
 a point-in-time view of a pool
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `classes` | `[32]ClassCounters` | counters per class |
+| `class_count` | `usize` | classes declared |
+| `bytes_live` | `usize` | bytes held |
+| `bytes_peak` | `usize` | the most bytes held at once |
+| `reserved` | `usize` | bytes reserved by open accounts |
+| `overflow` | `usize` | bytes held past reservations |
+| `accounts` | `usize` | open accounts |
+| `waiters` | `usize` | accounts queued for a wake-up |
+| `ready` | `usize` | woken accounts not yet drained |
+| `misuse` | `u64` | calls refused as misuse |
+| `oversize_live` | `usize` | oversize chunks held |
+| `oversize_bytes` | `usize` | bytes in them |
+| `acquisitions` | `u64` | chunks acquired |
+| `oversize_acquired` | `u64` | oversize chunks acquired |
+| `oversize_returned` | `u64` | oversize chunks released |
+| `refusals` | `u64` | acquisitions refused |
+| `budget_refusals` | `u64` | those refused by a lane budget |
+| `backing_allocations` | `u64` | chunks taken from the backing |
+| `release_failures` | `u64` | releases a backing refused |
+
 ### Pool
 
 ```mach
@@ -548,12 +597,52 @@ pub rec Pool {
     refusals:            u64;
     budget_refusals:     u64;
     backing_allocations: u64;
-    # backing releases the backing refused
-    release_failures: u64;
+    release_failures:    u64;
 }
 ```
 
 std's buffer source
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `entrant` | `i64` | claimed while a call is inside |
+| `misuse` | `i64` | calls refused as misuse |
+| `made` | `bool` | whether init succeeded and dnit has not run |
+| `classes` | `[32]ClassState` | the declared classes |
+| `class_count` | `usize` | how many |
+| `lanes` | `usize` | budget lanes per account |
+| `global_budget` | `usize` | total bytes the pool may hand out |
+| `reserved_total` | `usize` | bytes reserved by open accounts |
+| `overflow_used` | `usize` | bytes held past reservations |
+| `bytes_live` | `usize` | bytes held |
+| `bytes_peak` | `usize` | the most bytes held at once |
+| `slots` | `std.memory.table.Table` | the slot metadata |
+| `slot_pool` | `std.memory.table.Pool` | free slots |
+| `retained_in` | `[table.DIRECTORY]usize` | retained chunks per slot table chunk |
+| `slots_in_use` | `usize` | slots of held chunks |
+| `slots_retained` | `usize` | slots of retained chunks |
+| `slots_reserved` | `usize` | unused reserved slots |
+| `plain` | `std.allocator.Allocator` | backing for plain chunks and metadata |
+| `notify` | `fun(ptr, u64)` | called once per account woken, or nil |
+| `notify_context` | `ptr` | first argument to notify |
+| `trap` | `fun(ptr)` | called on every misuse, or nil |
+| `trap_context` | `ptr` | first argument to trap |
+| `wait_head` | `*Account` | oldest waiting account |
+| `wait_tail` | `*Account` | newest waiting account |
+| `ready_head` | `*Account` | oldest woken account |
+| `ready_tail` | `*Account` | newest woken account |
+| `accounts` | `usize` | open accounts |
+| `waiters` | `usize` | waiting accounts |
+| `ready_count` | `usize` | woken accounts not yet drained |
+| `oversize_live` | `usize` | oversize chunks held |
+| `oversize_bytes` | `usize` | bytes in them |
+| `acquisitions` | `u64` | chunks acquired |
+| `oversize_acquired` | `u64` | oversize chunks acquired |
+| `oversize_returned` | `u64` | oversize chunks released |
+| `refusals` | `u64` | acquisitions refused |
+| `budget_refusals` | `u64` | those refused by a lane budget |
+| `backing_allocations` | `u64` | chunks taken from the backing |
+| `release_failures` | `u64` | backing releases the backing refused |
 
 ## Functions
 
@@ -575,13 +664,18 @@ make a pool
 ### dnit
 
 ```mach
-pub fun dnit(pool: *Pool) bool
+pub fun dnit(pool: *Pool) err[std.allocator.Error]
 ```
 
 release every retained chunk and the slot metadata
 
 refused while any account is open, so no held chunk is ever leaked or freed
-under its owner
+under its owner. a release the backing refuses does not stop the teardown
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool, nil or one never made is ok |
+| **returns** | ok, invalid with the pool untouched while an account is open or another entry is inside, or the first refused release with the pool torn down |
 
 ### account_init
 
@@ -608,6 +702,15 @@ pub fun account_dnit(pool: *Pool, account: *Account) Reason
 
 close an account holding no chunks, unlinking any registration
 
+the oldest waiter is woken when the account returns a reservation, and again
+when it was woken and closes without having asked again
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `account` | an open account of this pool |
+| **returns** | none, or misuse |
+
 ### acquire
 
 ```mach
@@ -631,6 +734,16 @@ acquire every requested chunk or none
 a partial set is released inside the pool, without waking anyone, before the
 refusal is reported. `out` holds count chunks on success
 
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `account` | an open account of this pool |
+| `requests` | count requests |
+| `count` | how many chunks |
+| `out` | receives count chunks on success |
+| `register` | on exhausted or memory, register the account for one wake-up |
+| **returns** | the outcome, with the first chunk on success |
+
 ### release
 
 ```mach
@@ -642,6 +755,13 @@ give a chunk back
 a secret chunk is wiped in full. the oldest waiter, if any, is woken. a
 refused release leaves the chunk held by its caller
 
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `account` | the account holding the chunk |
+| `chunk` | the chunk |
+| **returns** | none, or misuse |
+
 ### secret
 
 ```mach
@@ -650,6 +770,12 @@ pub fun secret(pool: *Pool, chunk: Chunk) *^u8
 
 the welded view of a held secret chunk, nil for a plain or stale one, or one
 this hold already views as a type
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `chunk` | a held chunk |
+| **returns** | the welded view, or nil |
 
 ### secret_bind
 
@@ -697,6 +823,12 @@ pub fun data(pool: *Pool, ref: Ref) *u8
 
 the address of a held plain chunk, nil when the ref is stale or secret
 
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `ref` | a held chunk |
+| **returns** | the address, or nil |
+
 ### retain
 
 ```mach
@@ -704,6 +836,12 @@ pub fun retain(pool: *Pool, ref: Ref) Reason
 ```
 
 count an in-flight user, such as an operation the chunk was handed to
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `ref` | a held chunk |
+| **returns** | none, or misuse |
 
 ### settle
 
@@ -713,6 +851,12 @@ pub fun settle(pool: *Pool, ref: Ref) Reason
 
 end one in-flight use
 
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `ref` | a held chunk |
+| **returns** | none, or misuse for a chunk with no use in flight |
+
 ### in_flight
 
 ```mach
@@ -720,6 +864,12 @@ pub fun in_flight(pool: *Pool, ref: Ref) bool
 ```
 
 whether a held chunk has in-flight users
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `ref` | a held chunk |
+| **returns** | false for a stale ref too |
 
 ### lanes
 
@@ -768,6 +918,12 @@ pub fun snapshot(pool: *Pool, output: *Snapshot) bool
 
 a point-in-time view of the pool's counters
 
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `output` | receives the counters |
+| **returns** | whether it was written |
+
 ### source
 
 ```mach
@@ -776,6 +932,11 @@ pub fun source(pool: *Pool) Source
 
 the pool as a Source, borrowing the pool
 
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| **returns** | the source, valid while the pool is |
+
 ### secret_source
 
 ```mach
@@ -783,6 +944,11 @@ pub fun secret_source(pool: *Pool) SecretSource
 ```
 
 the pool as a SecretSource, borrowing the pool
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| **returns** | the source, valid while the pool is |
 
 ### source_account_init
 
@@ -809,6 +975,12 @@ pub fun source_account_dnit(s: *Source, account: *Account) Reason
 
 close an account, dropping any registration it holds
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `account` | the account |
+| **returns** | none, or the refusal |
+
 ### source_acquire
 
 ```mach
@@ -829,6 +1001,16 @@ pub fun source_acquire_n(s: *Source, account: *Account, requests: *Request, coun
 
 acquire every requested chunk, or none of them
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `account` | the account |
+| `requests` | count requests |
+| `count` | how many chunks |
+| `out` | receives count chunks on success |
+| `register` | whether an exhausted or memory refusal registers the account |
+| **returns** | the outcome, with the first chunk on success |
+
 ### source_release
 
 ```mach
@@ -836,6 +1018,13 @@ pub fun source_release(s: *Source, account: *Account, chunk: Chunk) Reason
 ```
 
 release a chunk to its source
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `account` | the account |
+| `chunk` | the chunk |
+| **returns** | none, or the refusal |
 
 ### source_data
 
@@ -845,6 +1034,12 @@ pub fun source_data(s: *Source, ref: Ref) *u8
 
 the address of a held plain chunk, nil when the ref is stale
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `ref` | a held chunk |
+| **returns** | the address, or nil |
+
 ### source_retain
 
 ```mach
@@ -852,6 +1047,12 @@ pub fun source_retain(s: *Source, ref: Ref) Reason
 ```
 
 count one more in-flight user of a held chunk
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `ref` | a held chunk |
+| **returns** | none, or the refusal |
 
 ### source_settle
 
@@ -861,6 +1062,12 @@ pub fun source_settle(s: *Source, ref: Ref) Reason
 
 count one in-flight user of a held chunk finished
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `ref` | a held chunk |
+| **returns** | none, or the refusal |
+
 ### source_in_flight
 
 ```mach
@@ -868,6 +1075,12 @@ pub fun source_in_flight(s: *Source, ref: Ref) bool
 ```
 
 whether a held chunk has in-flight users
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `ref` | a held chunk |
+| **returns** | false for a stale ref too |
 
 ### source_ready
 
@@ -910,6 +1123,21 @@ borrower can size a budget before acquiring
 | :--- | :--- |
 | **returns** | the charge, 0 when the source declines to measure or would refuse |
 
+### secret_source_ready
+
+```mach
+pub fun secret_source_ready(s: *SecretSource, output: *u64, capacity: usize) usize
+```
+
+drain woken account handles from a secret source, as `source_ready`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the source |
+| `output` | receives the handles |
+| `capacity` | handles output holds |
+| **returns** | how many handles were written, at most capacity |
+
 ### secret_source_lanes
 
 ```mach
@@ -917,6 +1145,11 @@ pub fun secret_source_lanes(s: *SecretSource) usize
 ```
 
 budget lanes per account a secret source declares, as `source_lanes`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the secret source |
+| **returns** | the lane count, 0 when the source declares none |
 
 ### secret_source_measure
 
@@ -926,6 +1159,12 @@ pub fun secret_source_measure(s: *SecretSource, request: Request) usize
 
 the bytes an acquisition would charge on a secret source, as `source_measure`
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the secret source |
+| `request` | the request to measure |
+| **returns** | the charge, 0 when refused |
+
 ### secret_source_account_init
 
 ```mach
@@ -934,6 +1173,15 @@ pub fun secret_source_account_init(s: *SecretSource, account: *Account, handle: 
 
 open an account on a secret source, as `source_account_init`
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the secret source |
+| `account` | caller-embedded account |
+| `handle` | the value secret_source_ready reports |
+| `budgets` | one byte budget per lane |
+| `reserve` | bytes reserved for the account |
+| **returns** | none, or the refusal |
+
 ### secret_source_account_dnit
 
 ```mach
@@ -941,6 +1189,12 @@ pub fun secret_source_account_dnit(s: *SecretSource, account: *Account) Reason
 ```
 
 close an account on a secret source
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the secret source |
+| `account` | the account |
+| **returns** | none, or the refusal |
 
 ### secret_source_acquire
 
@@ -962,6 +1216,13 @@ pub fun secret_source_release(s: *SecretSource, account: *Account, chunk: Chunk)
 
 release a secret chunk, wiping it in full
 
+| Parameter | |
+| :--- | :--- |
+| `s` | the secret source |
+| `account` | the account |
+| `chunk` | the chunk |
+| **returns** | none, or the refusal |
+
 ### secret_source_view
 
 ```mach
@@ -969,6 +1230,12 @@ pub fun secret_source_view(s: *SecretSource, chunk: Chunk) *^u8
 ```
 
 the welded view of a held secret chunk, nil when stale, as `secret`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the secret source |
+| `chunk` | a held chunk |
+| **returns** | the welded view, or nil |
 
 ### secret_source_view_typed
 
@@ -981,14 +1248,23 @@ a held secret chunk viewed as count values of T, as `secret_typed`
 nil as well for a source without `fn_bind`, or storage it returns that is not
 aligned for T
 
+| Parameter | |
+| :--- | :--- |
+| `[T]` | the element type |
+| `s` | the secret source |
+| `chunk` | a held chunk |
+| `count` | elements wanted |
+| **returns** | the typed view, or nil |
+
 ### arena_bytes
 
 ```mach
 pub fun arena_bytes(config: Config, chunks: *usize) res[usize, std.allocator.Error]
 ```
 
-bytes an allocator.fixed arena needs to hold a pool's slot metadata and the
-given number of plain chunks of every class, for embedded use
+bytes an allocator.fixed arena needs to hold a pool's slot metadata, its
+secret slab headers and the given number of plain chunks of every class, for
+embedded use
 
 a fixed arena does not reclaim, so the slot table never gives back what a
 peak grew and the metadata part of the bound holds however often a peak

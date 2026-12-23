@@ -52,7 +52,7 @@ resolve a hostname via a DNS A record query
 queries the target's configured nameservers for the literal name, without
 search-domain expansion. writes the first address from the response into
 addr. windows configures its resolver through the winsock surface instead
-of resolv.conf, so this is not found there; use std.net.resolve.
+of resolv.conf, so this is not found there. use std.net.resolve.
 
 | Parameter | |
 | :--- | :--- |
@@ -69,10 +69,11 @@ pub fun resolve(scope: *std.sync.cancel.Scope, hostname: str, addr: *std.net.ip.
 
 resolve a hostname to an IPv4 address
 
-per RFC 6761 the name `localhost` and any name ending in `.localhost`
-resolve to the loopback address (127.0.0.1) without consulting the hosts
-file or a nameserver, this is resolver behavior, not hosts-file content,
-and so is portable across platforms whose hosts file omits localhost.
+a numeric IPv4 address is its own answer, and a numeric IPv6 one is not found,
+with neither the hosts file nor a nameserver asked. per RFC 6761 the name
+`localhost` and any name ending in `.localhost` resolve to the loopback address
+(127.0.0.1), also without either. this is resolver behavior, not hosts-file
+content, and so is portable across platforms whose hosts file omits localhost.
 other names fall back to the hosts file, then DNS with the target's
 search-domain policy applied. on windows a name the hosts file does not
 hold is not found.
@@ -80,7 +81,7 @@ hold is not found.
 | Parameter | |
 | :--- | :--- |
 | `scope` | bounds and cancels the DNS lookup |
-| `hostname` | null-terminated hostname to resolve |
+| `hostname` | null-terminated hostname or numeric address to resolve |
 | `addr` | pointer to an IPv4 to fill on success |
 | **returns** | whether the name resolved, or the hosts, configuration or lookup failure |
 

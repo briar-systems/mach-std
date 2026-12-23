@@ -18,7 +18,7 @@ bytes a read took, which the caller must consume, or a write sent
 
 Source: [`src/net/async/local.mach`](../../../../src/net/async/local.mach)
 
-Uses types from [`std.allocator`](../../allocator.md), [`std.io.error`](../../io/error.md), [`std.io.lifecycle`](../../io/lifecycle.md), [`std.io.runtime`](../../io/runtime.md), [`std.memory.table`](../../memory/table.md), [`std.net.local.endpoint`](../local/endpoint.md), [`std.net.local.types`](../local/types.md), [`std.sync.cancel`](../../sync/cancel.md), [`std.sync.mutex`](../../sync/mutex.md).
+Uses types from [`std.io.error`](../../io/error.md), [`std.io.lifecycle`](../../io/lifecycle.md), [`std.io.runtime`](../../io/runtime.md), [`std.memory.table`](../../memory/table.md), [`std.net.async.core`](core.md), [`std.net.local.endpoint`](../local/endpoint.md), [`std.net.local.types`](../local/types.md), [`std.sync.cancel`](../../sync/cancel.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -38,14 +38,14 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.error`](../../io
 | [`listener_rename`](#listener_rename) | managed listeners must rename through their owning driver |
 | [`submit_accept`](#submit_accept) | queue an accept on a listening listener |
 | [`submit_connect`](#submit_connect) | create a stream socket and queue its connect to a local endpoint |
-| [`submit_read`](#submit_read) | a read cancelled through its scope completes with has_error set and the cancel or timeout reason, and still reports in bytes and end_of_stream what it took before the cancellation took effect |
+| [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait until the local stream is readable, at orderly end of stream, or failed, without holding a buffer |
-| [`submit_write`](#submit_write) | cancelling a write does not unsend it |
+| [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the stream's write side, behind the writes already queued |
 | [`submit_stream_close`](#submit_stream_close) | close a stream the driver holds |
 | [`submit_listener_close`](#submit_listener_close) | close a listener, removing its socket file when the listener owns it |
 | [`awaiting_cancellations`](#awaiting_cancellations) | operations cancelled on this driver whose native request has not yet reported back |
-| [`wait`](#wait) | returns 0 only on timeout, a caller's io.runtime.wake, or a closed runtime |
+| [`wait`](#wait) | wait for completions |
 | [`accepted`](#accepted) | the stream an accept completion hands over, whether it succeeded or was cancelled after its stream was already accepted |
 | [`connected`](#connected) | the stream a connect completion opened |
 | [`detach`](#detach) | take an open stream out of this driver, so another driver, on this thread or another, can adopt it |
@@ -103,25 +103,12 @@ adopted is closed with std.net.local.stream_close
 
 ```mach
 pub rec Driver {
-    runtime: *std.io.runtime.Runtime;
-    source:  std.io.runtime.SourceToken;
-    backend: impl.Backend;
-    # where every table's chunks come from
-    allocator: std.allocator.Allocator;
-    slots:     std.memory.table.Table;
-    listeners: std.memory.table.Table;
-    streams:   std.memory.table.Table;
-    # active slots per chunk of the slot table, which is indexed by runtime
-    # token index and so needs no generation floor of its own
-    slot_live: [table.DIRECTORY]usize;
-    # free entries, lowest chunk first, each pool's floor the generation a
-    # regrown chunk's entries start from
-    listener_pool:     std.memory.table.Pool;
-    stream_pool:       std.memory.table.Pool;
-    backend_destroyed: bool;
-    cleanup_code:      i64;
-    instance:          u64;
-    lock:              std.sync.mutex.Mutex;
+    core:          std.net.async.core.Core;
+    listeners:     std.memory.table.Table;
+    streams:       std.memory.table.Table;
+    listener_pool: std.memory.table.Pool;
+    stream_pool:   std.memory.table.Pool;
+    instance:      u64;
 }
 ```
 
@@ -129,16 +116,12 @@ an asynchronous local stream driver: a runtime source over the platform backend
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `runtime` | `*std.io.runtime.Runtime` | the runtime it is registered with, borrowed |
-| `source` | `std.io.runtime.SourceToken` | its source registration in the runtime |
-| `backend` | `impl.Backend` | the platform backend |
-| `slots` | `std.memory.table.Table` | one slot per runtime token index routed here |
+| `core` | `std.net.async.core.Core` | the runtime source, the backend and the operations in flight |
 | `listeners` | `std.memory.table.Table` | listener entries |
 | `streams` | `std.memory.table.Table` | stream entries |
-| `backend_destroyed` | `bool` | dnit has already released the backend |
-| `cleanup_code` | `i64` | the first native failure while closing at dnit |
+| `listener_pool` | `std.memory.table.Pool` | the free listeners, lowest chunk first. its floor is the generation a regrown chunk's entries start from |
+| `stream_pool` | `std.memory.table.Pool` | the free streams, the same way |
 | `instance` | `u64` | this driver's process-unique number, stamped on its tokens |
-| `lock` | `std.sync.mutex.Mutex` | guards the tables and the backend |
 
 ## Functions
 
@@ -151,6 +134,13 @@ pub fun aliases(driver: *Driver, data: *u8, len: usize) bool
 whether a byte range overlaps the driver, its platform backend or its
 borrowed runtime. the contract is std.io.runtime.aliases's
 
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `data` | start of the range |
+| `len` | bytes in the range |
+| **returns** | true on overlap |
+
 ### init
 
 ```mach
@@ -158,6 +148,12 @@ pub fun init(driver: *Driver, runtime: *std.io.runtime.Runtime) err[std.io.error
 ```
 
 the driver starts at the runtime's initial size and grows with it
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver to initialise |
+| `runtime` | the runtime that dispatches it, which must outlive it |
+| **returns** | ok, or the failure |
 
 ### submit_bind
 
@@ -246,6 +242,13 @@ pub fun listener_rename(
 
 managed listeners must rename through their owning driver
 
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `listener` | the listener's token |
+| `replacement` | the new endpoint |
+| **returns** | ok, or the refusal or native failure |
+
 ### submit_accept
 
 ```mach
@@ -286,7 +289,7 @@ create a stream socket and queue its connect to a local endpoint
 | `scope` | the cancel scope the operation joins |
 | `remote` | the endpoint to connect to |
 | `context` | the caller's context, carried to the completion |
-| **returns** | the operation's token, whose completion goes to connected, or the refusal: INVALID for a bad argument, the socket creation failure, RESOURCE_EXHAUSTED when no stream entry can be made, or the runtime's refusal |
+| **returns** | the operation's token, whose completion goes to connected, or the refusal: INVALID for a bad argument, the socket creation failure, RESOURCE_EXHAUSTED when no stream entry can be made, or the runtime's refusal. a connect to a listener with a full backlog is not queued: its completion carries the refusal, WOULD_BLOCK on linux, and the caller retries |
 
 ### submit_read
 
@@ -294,12 +297,24 @@ create a stream socket and queue its connect to a local endpoint
 pub fun submit_read(driver: *Driver, scope: *std.sync.cancel.Scope, stream: *Stream, buffer: *u8, length: usize, context: usize) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue a read into a borrowed buffer
+
 a read cancelled through its scope completes with has_error set and the
 cancel or timeout reason, and still reports in bytes and end_of_stream what it
 took before the cancellation took effect. those bytes are in buffer and
 belong to the stream: the peer considers them delivered and no later read
 returns them, so a caller that cancels a read consumes bytes from the
 cancelled completion like any other read's
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `buffer` | where the bytes go, borrowed until completion |
+| `length` | the buffer size in bytes |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_readable
 
@@ -311,15 +326,35 @@ wait until the local stream is readable, at orderly end of stream, or failed,
 without holding a buffer. the completion is the same as net.async's
 submit_readable: kind READABLE, zero bytes, end_of_stream at orderly EOF
 
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
+
 ### submit_write
 
 ```mach
 pub fun submit_write(driver: *Driver, scope: *std.sync.cancel.Scope, stream: *Stream, buffer: *u8, length: usize, context: usize) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue a write from a borrowed buffer
+
 cancelling a write does not unsend it. a cancelled write completes with
 has_error set and reports in bytes what it sent before the cancellation took
 effect, so the stream continues after exactly those bytes
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `buffer` | the bytes to send, borrowed until completion |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_shutdown_write
 
@@ -349,8 +384,9 @@ pub fun submit_stream_close(
 ) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
-close a stream the driver holds. a graceful close shuts the write side down,
-and an abortive close cancels pending reads and closes the socket
+close a stream the driver holds. a graceful close shuts the write side down
+behind the queued writes. an abortive close cancels every pending operation,
+writes and a pending shutdown included, and closes the socket
 
 | Parameter | |
 | :--- | :--- |
@@ -389,6 +425,11 @@ refusing with a nonzero count is waiting for the kernel, which a caller
 settles by continuing to wait. always 0 on linux and darwin, which cancel
 synchronously
 
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| **returns** | the number of such operations |
+
 ### wait
 
 ```mach
@@ -400,7 +441,17 @@ pub fun wait(
 ) res[usize, std.io.error.Error]
 ```
 
+wait for completions. one thread owns wait, submission may run concurrently
+
 returns 0 only on timeout, a caller's io.runtime.wake, or a closed runtime
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `output` | receives completions |
+| `output_capacity` | entries output holds |
+| `timeout_ms` | how long to block, -1 for no limit |
+| **returns** | completions written, or the failure |
 
 ### accepted
 
@@ -414,6 +465,8 @@ accepts takes the stream from every accept completion and serves or closes it
 
 | Parameter | |
 | :--- | :--- |
+| `driver` | the driver |
+| `completion` | the accept's completion |
 | **returns** | the stream, which the caller now owns, or the completion's error when it hands nothing over |
 
 ### connected

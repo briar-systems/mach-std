@@ -10,7 +10,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Kind`](#kind) | `def` |  |
+| [`Kind`](#kind) | `def` | what an event reports, one of the kinds below |
 | [`Event`](#event) | `rec` | one lifecycle event, as next drains it |
 | [`Capabilities`](#capabilities) | `rec` | which kinds of event the target can deliver |
 | [`Source`](#source) | `rec` | the process's one event source, filled by make or make_runtime |
@@ -20,14 +20,14 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | [`watch_resize`](#watch_resize) | deliver RESIZE when the terminal is resized, from now until close |
 | [`waitable`](#waitable) | what a wait can watch beside its own objects to end when an event is pending: the source's wait queue, ready while it holds anything to take, an event's wake or anything else watched on it, which `wait(source, 0)` takes |
 | [`make`](#make) | claim the process's event source with its own wait queue |
-| [`make_runtime`](#make_runtime) | the source must close before the runtime whose queue it borrows |
+| [`make_runtime`](#make_runtime) | claim the process's event source on a runtime's wait queue |
 | [`capabilities`](#capabilities-1) | which kinds of event this target delivers |
 | [`notify_service_stop`](#notify_service_stop) | windows service handlers call this for stop, shutdown, or preshutdown control |
 | [`next`](#next) | events are coalesced by kind and drained in service-to-resize priority order |
 | [`begin_runtime_drain`](#begin_runtime_drain) | begin the graceful close of a runtime in answer to a termination event |
 | [`wait`](#wait) | standalone sources may wait directly, runtime-attached sources use runtime wait |
 | [`queue`](#queue) | the wait queue a standalone source waits on and every event wakes, so a caller can watch more on it (a child's end, std.process.exec.watch_exit) and have `wait` return for either |
-| [`close`](#close) | release the process's event source: the native handlers are restored, the owned queue closed and the runtime registration released; the first refusal is reported after every step has run |
+| [`close`](#close) | release the process's event source: the native handlers are restored, the owned queue closed and the runtime registration released |
 
 ---
 
@@ -35,11 +35,11 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `SERVICE_STOP` | `Kind` | `0` |  |
-| `CONSOLE_CLOSE` | `Kind` | `1` |  |
-| `TERMINATE` | `Kind` | `2` |  |
-| `INTERRUPT` | `Kind` | `3` |  |
-| `RELOAD` | `Kind` | `4` |  |
+| `SERVICE_STOP` | `Kind` | `0` | the service manager asked for a stop, which the program reports through notify_service_stop |
+| `CONSOLE_CLOSE` | `Kind` | `1` | the console window closed, the user logged off or the system shuts down |
+| `TERMINATE` | `Kind` | `2` | SIGTERM on posix, Ctrl-Break on windows |
+| `INTERRUPT` | `Kind` | `3` | SIGINT on posix, Ctrl-C on windows |
+| `RELOAD` | `Kind` | `4` | SIGHUP, on posix alone |
 | `RESIZE` | `Kind` | `5` | the terminal was resized, delivered only once watch_resize asks for it |
 
 ## Types
@@ -49,6 +49,8 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 ```mach
 pub def Kind: u8
 ```
+
+what an event reports, one of the kinds below
 
 ### Event
 
@@ -124,7 +126,7 @@ once asked, since a caller that ends on any event would otherwise end on a resiz
 | Parameter | |
 | :--- | :--- |
 | `source` | the open source |
-| **returns** | ok, also when already watched; CLOSED for a source that is not the open owner, UNSUPPORTED where capabilities says resize is not delivered, or the native failure |
+| **returns** | ok, also when already watched. CLOSED for a source that is not the open owner, UNSUPPORTED where capabilities says resize is not delivered, or the native failure |
 
 ### waitable
 
@@ -149,6 +151,10 @@ pub fun make(source: *Source) err[std.io.error.Error]
 
 claim the process's event source with its own wait queue
 
+a SIGINT or SIGHUP the process ignores when the source opens stays ignored, for it and
+for the children it starts, so a program run under nohup or as a shell's background job
+is not ended by its terminal
+
 | Parameter | |
 | :--- | :--- |
 | `source` | the source to fill, which close releases |
@@ -160,11 +166,20 @@ claim the process's event source with its own wait queue
 pub fun make_runtime(source: *Source, runtime: *std.io.runtime.Runtime) err[std.io.error.Error]
 ```
 
-the source must close before the runtime whose queue it borrows
+claim the process's event source on a runtime's wait queue. the source must
+close before the runtime whose queue it borrows
+
+an ignored SIGINT or SIGHUP stays ignored, as make leaves it
 
 an event that becomes pending ends the runtime's wait with zero completions,
 as a caller wake does: the caller drains with next after every wait return,
 the same as after the standalone wait
+
+| Parameter | |
+| :--- | :--- |
+| `source` | the source to fill, which close releases |
+| `runtime` | the open runtime to attach to |
+| **returns** | BUSY when another source owns the process, CLOSED for a runtime that is not open, or the native failure |
 
 ### capabilities
 
@@ -186,6 +201,11 @@ pub fun notify_service_stop(source: *Source) err[std.io.error.Error]
 
 windows service handlers call this for stop, shutdown, or preshutdown control
 
+| Parameter | |
+| :--- | :--- |
+| `source` | the open source to deliver SERVICE_STOP through |
+| **returns** | CLOSED for a source that is not the open owner, UNSUPPORTED off windows, or the native failure to wake the waiter |
+
 ### next
 
 ```mach
@@ -196,6 +216,7 @@ events are coalesced by kind and drained in service-to-resize priority order
 
 | Parameter | |
 | :--- | :--- |
+| `source` | the open source |
 | **returns** | the next pending event, absent when none is pending, or CLOSED for a source that is not the open owner |
 
 ### begin_runtime_drain
@@ -228,7 +249,9 @@ the wait also returns when anything else watched on the source's queue is ready
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | whether an event is pending after the wait, or the failure |
+| `source` | the open source, made by make |
+| `timeout_ms` | how long to wait, 0 to only look and -1 without limit |
+| **returns** | whether an event is pending after the wait, INVALID for a source that is not the open owner or is attached to a runtime, or the native failure |
 
 ### queue
 
@@ -242,6 +265,7 @@ can watch more on it (a child's end, std.process.exec.watch_exit) and have
 
 | Parameter | |
 | :--- | :--- |
+| `source` | the open source |
 | **returns** | the queue, borrowed until close, or nil for a source that is not the open owner or is attached to a runtime |
 
 ### close
@@ -251,6 +275,14 @@ pub fun close(source: *Source) err[std.io.error.Error]
 ```
 
 release the process's event source: the native handlers are restored, the
-owned queue closed and the runtime registration released; the first
+owned queue closed and the runtime registration released. the first
 refusal is reported after every step has run
+
+after CONSOLE_CLOSE the process is still ended by the system's time limit, so a
+close leaves the program running to finish its cleanup
+
+| Parameter | |
+| :--- | :--- |
+| `source` | the open source |
+| **returns** | CLOSED for a source that is not the open owner, BUSY while another close runs, or the first refusal |
 

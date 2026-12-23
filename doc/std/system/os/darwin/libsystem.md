@@ -53,7 +53,7 @@ the PLAIN names on purpose:
     cancel is already pending, so with none ever requested the plain entry
     point does exactly what its `$NOCANCEL` twin does.
   - the plain name is the public one. `$NOCANCEL` is a suffixed variant symbol
-    that exists to serve libpthread's internals; binding it would put the same
+    that exists to serve libpthread's internals. binding it would put the same
     "Apple never promised you this" question back into the layer whose whole
     purpose is to answer it.
 
@@ -89,6 +89,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`PollFd`](#pollfd) | `rec` | darwin's struct pollfd, 8 bytes |
 | [`DlInfo`](#dlinfo) | `rec` | what dladdr reports of the image holding an address |
 | [`ResourceLimit`](#resourcelimit) | `rec` | a resource limit, the layout of struct rlimit |
+| [`ProcFdInfo`](#procfdinfo) | `rec` | one open descriptor, the layout of struct proc_fdinfo |
 | [`Kevent`](#kevent) | `rec` | pointer-only storage with the SDK field offsets and stronger alignment |
 
 | Functions | |
@@ -123,6 +124,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`unlinkat`](#unlinkat) | remove a name relative to a directory |
 | [`renameat`](#renameat) | rename a path, each side relative to its own directory |
 | [`symlink`](#symlink) | create a symbolic link |
+| [`readlink`](#readlink) | read the path a symbolic link holds, cut short where it does not fit and never terminated |
 | [`mkdirat`](#mkdirat) | create a directory relative to a directory |
 | [`faccessat`](#faccessat) | check access to a path relative to a directory |
 | [`getcwd`](#getcwd) | `getcwd(3)` replaces the open(".") + fcntl(F_GETPATH) dance the raw-syscall backend needed |
@@ -149,7 +151,9 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`tcgetattr`](#tcgetattr) | read a terminal's settings |
 | [`tcsetattr`](#tcsetattr) | apply a terminal's settings |
 | [`tcflush`](#tcflush) | discard a terminal's queued data |
-| [`signal`](#signal) | install a process-wide signal disposition |
+| [`tcgetpgrp`](#tcgetpgrp) | the process group that has a terminal |
+| [`tcsetpgrp`](#tcsetpgrp) | give a terminal to a process group of the caller's session |
+| [`sigprocmask`](#sigprocmask) | change the calling thread's blocked signals, bit n - 1 for signal n |
 | [`sigaction`](#sigaction) | examine or change a signal's disposition |
 | [`raise`](#raise) | send a signal to the calling thread |
 | [`clock_gettime`](#clock_gettime) | time |
@@ -185,11 +189,12 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`fcntl`](#fcntl) | `fcntl` is C-variadic |
 | [`fchmod`](#fchmod) | set a file's permission bits through an open descriptor |
 | [`fchmodat`](#fchmodat) | set the permission bits of a path relative to a directory |
+| [`proc_pidinfo`](#proc_pidinfo) | read one flavor of information about a process |
 | [`fork`](#fork) | create a child process duplicating the caller |
 | [`vfork`](#vfork) | create a child process through vfork |
 | [`execve`](#execve) | replace the process image, returning only on failure |
 | [`wait4`](#wait4) | wait for a child to change state |
-| [`waitid`](#waitid) | `info` is a `siginfo_t *` (104 bytes on darwin); the caller passes storage and never reads it, so it is taken as bytes |
+| [`waitid`](#waitid) | `info` is a `siginfo_t *` (104 bytes on darwin) |
 | [`kill`](#kill) | send a signal to a process, or to a process group for a negated pid |
 | [`getpid`](#getpid) | the calling process's id |
 | [`setpgid`](#setpgid) | set the process group of a process |
@@ -237,11 +242,14 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `ISIG` | `u64` | `0x0080` |  |
 | `IEXTEN` | `u64` | `0x0400` |  |
 | `TIOCGWINSZ` | `u64` | `0x40087468` | the window-size request, _IOR('t', 104, struct winsize) |
+| `FIONREAD` | `u64` | `0x4004667F` | the queued-input request, _IOR('f', 127, int) |
 | `POLLIN` | `i16` | `0x0001` |  |
 | `POLLOUT` | `i16` | `0x0004` |  |
 | `POLLERR` | `i16` | `0x0008` |  |
 | `POLLHUP` | `i16` | `0x0010` |  |
 | `POLLNVAL` | `i16` | `0x0020` |  |
+| `SIG_BLOCK` | `i32` | `1` | how sigprocmask changes the blocked signals |
+| `SIG_SETMASK` | `i32` | `3` |  |
 | `PTHREAD_MUTEX_BYTES` | `usize` | `64` | opaque pthread object sizes, from \<sys/_pthread/_pthread_types.h> on LP64 |
 | `PTHREAD_COND_BYTES` | `usize` | `48` |  |
 | `PTHREAD_ATTR_BYTES` | `usize` | `64` |  |
@@ -251,8 +259,9 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `P_PID` | `i32` | `1` | waitid selectors and options (\<sys/wait.h>) |
 | `WEXITED` | `i32` | `0x4` |  |
 | `WNOWAIT` | `i32` | `0x20` |  |
-| `RLIMIT_MEMLOCK` | `i32` | `6` | resource limits (\<sys/resource.h>); `rlim_t` is u64 on LP64 |
+| `RLIMIT_MEMLOCK` | `i32` | `6` | resource limits (\<sys/resource.h>) |
 | `RLIMIT_NOFILE` | `i32` | `8` |  |
+| `PROC_PIDLISTFDS` | `i32` | `1` | the proc_pidinfo flavor that lists a process's open descriptors (\<sys/proc_info.h>) |
 
 ## Types
 
@@ -399,6 +408,22 @@ a resource limit, the layout of struct rlimit
 | :--- | :--- | :--- |
 | `current` | `u64` | the soft limit in force |
 | `maximum` | `u64` | the hard limit |
+
+### ProcFdInfo
+
+```mach
+pub rec ProcFdInfo {
+    fd:   i32;
+    kind: u32;
+}
+```
+
+one open descriptor, the layout of struct proc_fdinfo
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `fd` | `i32` | the descriptor number |
+| `kind` | `u32` | what it refers to |
 
 ### Kevent
 
@@ -941,6 +966,23 @@ create a symbolic link
 | `linkpath` | the path of the link to create |
 | **returns** | 0, or -1 with errno set |
 
+### readlink
+
+```mach
+#[library("libsystem")]
+pub ext fun readlink(path: *u8, buf: *u8, size: usize) isize
+```
+
+read the path a symbolic link holds, cut short where it does not fit and never
+terminated
+
+| Parameter | |
+| :--- | :--- |
+| `path` | the path of the link |
+| `buf` | receives the target |
+| `size` | bytes buf holds |
+| **returns** | the bytes written, or -1 with errno set |
+
 ### mkdirat
 
 ```mach
@@ -1003,7 +1045,7 @@ relative or pass through symlinks
 | Parameter | |
 | :--- | :--- |
 | `buf` | destination buffer |
-| `bufsize` | its capacity in bytes, the terminator included; set to the capacity needed when it is too small |
+| `bufsize` | its capacity in bytes, the terminator included. set to the capacity needed when it is too small |
 | **returns** | 0, or -1 when the path does not fit |
 
 ### realpath
@@ -1372,21 +1414,50 @@ discard a terminal's queued data
 | `queue` | which queue, such as TCIFLUSH |
 | **returns** | 0, or -1 with errno set |
 
-### signal
+### tcgetpgrp
 
 ```mach
 #[library("libsystem")]
-pub ext fun signal(sig: i32, handler: usize) usize
+pub ext fun tcgetpgrp(fd: i32) i32
 ```
 
-install a process-wide signal disposition
-
-signal(3) is sufficient for SIG_IGN and keeps darwin on its supported
-libSystem surface instead of reproducing the platform's sigaction layout.
+the process group that has a terminal
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | previous handler, or all-bits-one with errno set on failure |
+| `fd` | the terminal descriptor, which must be the caller's controlling terminal |
+| **returns** | the group id, or -1 with errno set |
+
+### tcsetpgrp
+
+```mach
+#[library("libsystem")]
+pub ext fun tcsetpgrp(fd: i32, pgid: i32) i32
+```
+
+give a terminal to a process group of the caller's session
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the terminal descriptor, which must be the caller's controlling terminal |
+| `pgid` | the group |
+| **returns** | 0, or -1 with errno set |
+
+### sigprocmask
+
+```mach
+#[library("libsystem")]
+pub ext fun sigprocmask(how: i32, set: *u32, previous: *u32) i32
+```
+
+change the calling thread's blocked signals, bit n - 1 for signal n
+
+| Parameter | |
+| :--- | :--- |
+| `how` | SIG_BLOCK to add the set, SIG_SETMASK to replace what is blocked |
+| `set` | the signals, or nil to change nothing |
+| `previous` | receives what was blocked before, or nil |
+| **returns** | 0, or -1 with errno set |
 
 ### sigaction
 
@@ -1428,19 +1499,19 @@ pub ext fun clock_gettime(clock_id: i32, ts: *u8) i32
 time
 
 darwin has no `clock_gettime` BSD trap at all. the backend used to call
-syscall 427 and read the result as a time; whatever that number is on current
+syscall 427 and read the result as a time. whatever that number is on current
 macOS, it is not one - `now()` came back BELOW the unix epoch, and the three
 `std.chrono.time` tests had been failing on darwin for as long as nothing was
 running them.
 
-`clock_gettime(3)` is real, public, and has shipped since macOS 10.12; it is
+`clock_gettime(3)` is real, public, and has shipped since macOS 10.12. it is
 implemented in userspace over `mach_absolute_time()` and the commpage rather
 than as a trap, which is exactly why looking for a syscall number for it was
 never going to work. 10.12 is older than any macOS that runs on hardware
 these targets support, so binding it moves no floor - unlike
 `os_sync_wait_on_address`, which is why the thread layer went a different way.
 
-`timespec` here is the same layout `shared.mach` declares; it is taken as
+`timespec` here is the same layout `shared.mach` declares. it is taken as
 `*u8` only to keep this module free of a dependency back on that one.
 
 ### nanosleep
@@ -1461,7 +1532,7 @@ returning early or restarting the full interval.
 | Parameter | |
 | :--- | :--- |
 | `req` | requested interval |
-| `rem` | filled with the unslept remainder when interrupted; may be nil |
+| `rem` | filled with the unslept remainder when interrupted. may be nil |
 | **returns** | 0, or -1 with errno set (EINTR when a signal cut the sleep short) |
 
 ### pthread_create
@@ -1858,7 +1929,7 @@ pub ext fun fcntl(fd: i32, cmd: i32, ...) i32
 ```
 
 `fcntl` is C-variadic. the two-argument commands (F_GETFL, F_GETFD) pass no
-tail at all and are called with none; F_SETFD / F_SETFL / F_DUPFD pass a
+tail at all and are called with none. F_SETFD / F_SETFL / F_DUPFD pass a
 single int. every tail this module ever passes is an int or a pointer, never
 a float, which is what keeps `AL` at zero on the SysV x86_64 leg.
 
@@ -1893,6 +1964,24 @@ set the permission bits of a path relative to a directory
 | `mode` | permission bits |
 | `flags` | AT_SYMLINK_NOFOLLOW or 0 |
 | **returns** | 0, or -1 with errno set |
+
+### proc_pidinfo
+
+```mach
+#[library("libsystem")]
+pub ext fun proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: ptr, size: i32) i32
+```
+
+read one flavor of information about a process
+
+| Parameter | |
+| :--- | :--- |
+| `pid` | the process |
+| `flavor` | PROC_PIDLISTFDS or another |
+| `arg` | flavor specific, 0 for PROC_PIDLISTFDS |
+| `buffer` | receives the records |
+| `size` | bytes buffer holds |
+| **returns** | bytes written, or 0 or below with errno set on failure |
 
 ### fork
 
@@ -1960,7 +2049,7 @@ wait for a child to change state
 pub ext fun waitid(idtype: i32, id: u32, info: *u8, options: i32) i32
 ```
 
-`info` is a `siginfo_t *` (104 bytes on darwin); the caller passes storage
+`info` is a `siginfo_t *` (104 bytes on darwin). the caller passes storage
 and never reads it, so it is taken as bytes
 
 ### kill

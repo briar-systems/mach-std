@@ -1,11 +1,11 @@
-[std](../../README.md) / [runtime](../README.md) / [windows](README.md) / **aarch64**
+[std](../../README.md) / [runtime](../README.md) / [windows](README.md) / **start**
 
-# std.runtime.windows.aarch64
+# std.runtime.windows.start
 
-aarch64 Windows entrypoint
+windows program start, the same on every architecture
 
-provides `_start` (via `mainCRTStartup`), the PE entry point for aarch64
-Windows executables.
+provides `_start` (via `mainCRTStartup`), the PE entry point of windows
+executables.
 
 windows does not pass argc/argv on the stack. this entrypoint:
   1. calls _rt_init to install the main thread's block
@@ -20,7 +20,7 @@ user code must define:
   #[symbol("main")]
   fun main(argc: i64, argv: **u8) i64 { ... }
 
-Source: [`src/runtime/windows/aarch64.mach`](../../../../src/runtime/windows/aarch64.mach)
+Source: [`src/runtime/windows/start.mach`](../../../../src/runtime/windows/start.mach)
 
 Uses types from [`std.runtime.native.view`](../native/view.md).
 
@@ -48,10 +48,13 @@ the arguments as the UTF-16 units the command line held, for std.runtime.native
 ### _start
 
 ```mach
-#[naked]
 #[symbol("mainCRTStartup")]
 pub fun _start()
 ```
 
 the PE entry, the steps the module comment lists
+
+the loader calls it as any function, with the stack aligned as the platform's
+convention states, so it is ordinary mach code: the compiler gives its frame the
+unwind data a stack walk needs to pass it
 

@@ -4,7 +4,7 @@
 
 linux terminal keyboard input backend (see ../terminal.mach)
 
-raw ioctl(TCGETS/TCSETSF) over std.system.os.linux's syscall3 -- no libc,
+raw ioctl(TCGETS/TCSETSF) over std.system.os.linux's ioctl -- no libc,
 matching the rest of std.system.os.linux. owns only the genuinely per-os
 pieces (mode toggle and single-byte poll); the portable Key type and arrow
 decoding live in the parent. raw-mode state is a single process-global toggle

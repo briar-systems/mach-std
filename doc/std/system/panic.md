@@ -30,7 +30,8 @@ shader has no write target and no process to end.
 
 THE FREESTANDING ARM HAS NO WRITE TARGET of its own, so the program installs one with
 `install` and the arm parks the core after it, or parks at once when none is installed. a
-wasm module has no core to park, so it traps instead.
+wasm module has no core to park, so it traps instead. the uefi arm does the same once
+ExitBootServices has left it without a console.
 The hook is set at run time rather than overridden at link time because a sink usually
 drives a device the program brings up itself, so a panic before that point must park
 rather than call into a device that is not ready yet.
@@ -43,8 +44,8 @@ Source: [`src/system/panic.mach`](../../../src/system/panic.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`panic_sink`](#panic_sink) | write(2, msg, len) then exit_group(255) |
 | [`install`](#install) | install the program's panic sink |
+| [`panic_sink`](#panic_sink) | write(2, msg, len) then exit_group(255) |
 | [`panic`](#panic) | write a null-terminated message to stderr and abort |
 
 ---
@@ -56,6 +57,27 @@ Source: [`src/system/panic.mach`](../../../src/system/panic.mach)
 | `PANIC_EXIT` | `u32` | `255` | the process exit status a panic terminates with |
 
 ## Functions
+
+### install
+
+Only where `$mach.build.sys == $mach.sys.freestanding || $mach.build.sys == $mach.sys.uefi`.
+
+```mach
+pub fun install(sink: fun(*u8, usize))
+```
+
+install the program's panic sink
+
+bare metal has no write target std could know, so the program says where a
+message goes: a uart, a framebuffer, a debug port. a uefi program is in the
+same position after ExitBootServices, and until then its panics go to the
+firmware console whatever is installed. the sink is called with the message
+and the core is parked when it returns, so a panic never returns either way.
+installing nil restores the default, which only parks.
+
+| Parameter | |
+| :--- | :--- |
+| `sink` | called with the message bytes and their length |
 
 ### panic_sink
 
@@ -75,25 +97,6 @@ only as a guard, matching `std.system.os.exit`; it is NOT the terminator.
 | :--- | :--- |
 | `msg` | message bytes |
 | `len` | message length |
-
-### install
-
-Only where `$mach.build.sys == $mach.sys.freestanding` and not `$mach.build.sys == $mach.sys.linux`, `$mach.build.sys == $mach.sys.darwin`, `$mach.build.sys == $mach.sys.wasi`, `$mach.build.sys == $mach.sys.windows` nor `$mach.build.sys == $mach.sys.uefi`.
-
-```mach
-pub fun install(sink: fun(*u8, usize))
-```
-
-install the program's panic sink
-
-bare metal has no write target std could know, so the program says where a
-message goes: a uart, a framebuffer, a debug port. the sink is called with
-the message and the core is parked when it returns, so a panic never
-returns either way. installing nil restores the default, which only parks.
-
-| Parameter | |
-| :--- | :--- |
-| `sink` | called with the message bytes and their length |
 
 ### panic
 

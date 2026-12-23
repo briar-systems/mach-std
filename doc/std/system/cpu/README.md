@@ -31,4 +31,5 @@ The directory's root module is [`std.system.cpu`](../cpu.md).
 | Module | |
 | :--- | :--- |
 | [`features`](features.md) | the per-architecture feature record, its build-time selection, and the probe that needs no operating system |
+| [`xsave`](xsave.md) | the x86-64 extended vector state, turned on for code that runs with no operating system |
 

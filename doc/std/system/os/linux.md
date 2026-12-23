@@ -2,9 +2,10 @@
 
 # std.system.os.linux
 
-linux OS interface with ISA dispatch
+linux OS interface
 
-forwards the complete surface from the selected ISA backend.
+forwards the complete surface: threads and the thread pointer's block from
+std.system.os.linux.thread, everything else from std.system.os.linux.shared.
 consumers who need linux-specific functionality import this module
 directly rather than going through std.system.os.
 
@@ -36,6 +37,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `AT_FDCWD` | `val` | [`std.system.os.linux.shared.AT_FDCWD`](linux/shared.md#constants) |  |
 | `AT_SYMLINK_NOFOLLOW` | `val` | [`std.system.os.linux.shared.AT_SYMLINK_NOFOLLOW`](linux/shared.md#constants) |  |
 | `AT_REMOVEDIR` | `val` | [`std.system.os.linux.shared.AT_REMOVEDIR`](linux/shared.md#constants) |  |
+| `X_OK` | `val` | [`std.system.os.linux.shared.X_OK`](linux/shared.md#constants) | the access mode that asks whether a file may be executed or a directory searched |
 | `LOCK_SH` | `val` | [`std.system.os.linux.shared.LOCK_SH`](linux/shared.md#constants) | advisory file-lock operations |
 | `LOCK_EX` | `val` | [`std.system.os.linux.shared.LOCK_EX`](linux/shared.md#constants) |  |
 | `LOCK_NB` | `val` | [`std.system.os.linux.shared.LOCK_NB`](linux/shared.md#constants) |  |
@@ -110,8 +112,8 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `lock` | `fun` | [`std.system.os.linux.shared.lock`](linux/shared.md#lock) | lock a memory region into physical RAM via mlock |
 | `unlock` | `fun` | [`std.system.os.linux.shared.unlock`](linux/shared.md#unlock) | unlock a previously locked memory region via munlock |
 | `advise` | `fun` | [`std.system.os.linux.shared.advise`](linux/shared.md#advise) | advise the kernel on expected access patterns via madvise |
-| `page_size` | `fun` | [`std.system.os.linux.x86_64.page_size`](linux/x86_64.md#page_size), [`std.system.os.linux.aarch64.page_size`](linux/aarch64.md#page_size), [`std.system.os.linux.riscv64.page_size`](linux/riscv64.md#page_size) or [`std.system.os.linux.riscv32.page_size`](linux/riscv32.md#page_size) | return the system page size |
-| `map_alignment` | `fun` | [`std.system.os.linux.x86_64.map_alignment`](linux/x86_64.md#map_alignment), [`std.system.os.linux.aarch64.map_alignment`](linux/aarch64.md#map_alignment), [`std.system.os.linux.riscv64.map_alignment`](linux/riscv64.md#map_alignment) or [`std.system.os.linux.riscv32.map_alignment`](linux/riscv32.md#map_alignment) | the alignment map_file requires of an offset, the page size |
+| `page_size` | `fun` | [`std.system.os.linux.shared.page_size`](linux/shared.md#page_size) | return the system page size |
+| `map_alignment` | `fun` | [`std.system.os.linux.shared.map_alignment`](linux/shared.md#map_alignment) | the alignment map_file requires of an offset, the page size |
 | `allocate_huge` | `fun` | [`std.system.os.linux.shared.allocate_huge`](linux/shared.md#allocate_huge) | allocate memory backed by huge pages via mmap |
 | `numa_node_count` | `fun` | [`std.system.os.linux.shared.numa_node_count`](linux/shared.md#numa_node_count) | return the number of NUMA nodes via get_mempolicy |
 | `numa_current_node` | `fun` | [`std.system.os.linux.shared.numa_current_node`](linux/shared.md#numa_current_node) | return the NUMA node of the current CPU via getcpu |
@@ -144,14 +146,20 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `stat_birth` | `fun` | [`std.system.os.linux.shared.stat_birth`](linux/shared.md#stat_birth) | the birth time of a stat record, when the filesystem recorded one |
 | `unlink` | `fun` | [`std.system.os.linux.shared.unlink`](linux/shared.md#unlink) | unlinkat: remove a file or directory relative to a directory fd |
 | `unlink_native` | `fun` | [`std.system.os.linux.shared.unlink`](linux/shared.md#unlink) | unlinkat: remove a file or directory relative to a directory fd |
+| `unlink_force` | `fun` | [`std.system.os.linux.shared.unlink_force`](linux/shared.md#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
+| `unlink_force_native` | `fun` | [`std.system.os.linux.shared.unlink_force`](linux/shared.md#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
 | `rename` | `fun` | [`std.system.os.linux.shared.rename`](linux/shared.md#rename) | renameat: rename a file relative to directory fds |
 | `rename_native` | `fun` | [`std.system.os.linux.shared.rename`](linux/shared.md#rename) | renameat: rename a file relative to directory fds |
+| `ioctl` | `fun` | [`std.system.os.linux.shared.ioctl`](linux/shared.md#ioctl) | control a device |
 | `symlink` | `fun` | [`std.system.os.linux.shared.symlink`](linux/shared.md#symlink) | create a symbolic link at linkpath pointing to target |
 | `symlink_native` | `fun` | [`std.system.os.linux.shared.symlink`](linux/shared.md#symlink) | create a symbolic link at linkpath pointing to target |
+| `read_link` | `fun` | [`std.system.os.linux.shared.read_link`](linux/shared.md#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
+| `read_link_native` | `fun` | [`std.system.os.linux.shared.read_link`](linux/shared.md#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
 | `make_dir` | `fun` | [`std.system.os.linux.shared.make_dir`](linux/shared.md#make_dir) | mkdirat: create a directory relative to a directory fd |
 | `make_dir_native` | `fun` | [`std.system.os.linux.shared.make_dir`](linux/shared.md#make_dir) | mkdirat: create a directory relative to a directory fd |
-| `directory_init` | `fun` | [`std.system.os.linux.shared.directory_init`](linux/shared.md#directory_init) | fd and its aliases lend exclusive enumeration and seek access until close |
+| `directory_init` | `fun` | [`std.system.os.linux.shared.directory_init`](linux/shared.md#directory_init) | start enumerating a directory from its first entry, whatever the descriptor's position, so entries made since it was opened are listed too |
 | `directory_next` | `fun` | [`std.system.os.linux.shared.directory_next`](linux/shared.md#directory_next) | read the next entry of a directory |
+| `directory_refused_native` | `fun` | [`std.system.os.linux.shared.directory_refused_native`](linux/shared.md#directory_refused_native) | the name the last directory_next refused, of which this system has none, since its names are bytes |
 | `directory_dnit` | `fun` | [`std.system.os.linux.shared.directory_dnit`](linux/shared.md#directory_dnit) | consumes the owner, including when native release reports failure |
 | `access` | `fun` | [`std.system.os.linux.shared.access`](linux/shared.md#access) | faccessat: check file accessibility relative to a directory fd |
 | `access_native` | `fun` | [`std.system.os.linux.shared.access`](linux/shared.md#access) | faccessat: check file accessibility relative to a directory fd |
@@ -176,16 +184,27 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `spawn_redirected_in` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in`](linux/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
+| `spawn_redirected_in_foreground` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_foreground`](linux/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| `terminal_reclaim` | `fun` | [`std.system.os.linux.shared.terminal_reclaim`](linux/shared.md#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
 | `spawn_native` | `fun` | [`std.system.os.linux.shared.spawn`](linux/shared.md#spawn) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
 | `spawn_in_native` | `fun` | [`std.system.os.linux.shared.spawn_in`](linux/shared.md#spawn_in) | create a child process running the given program from `cwd` |
 | `spawn_redirected_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected`](linux/shared.md#spawn_redirected) | spawn a child with its standard streams bound to caller-supplied descriptors |
 | `spawn_redirected_in_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in`](linux/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
+| `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_foreground`](linux/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| `spawn_command_line` | `fun` | [`std.system.os.linux.shared.spawn_command_line`](linux/shared.md#spawn_command_line) | a program takes an argument array here and no command line, so this always fails |
 | `getpid` | `fun` | [`std.system.os.linux.shared.getpid`](linux/shared.md#getpid) | return the current process ID |
 | `running_under_user_emulation` | `fun` | [`std.system.os.linux.shared.running_under_user_emulation`](linux/shared.md#running_under_user_emulation) | detect a user-mode emulator such as qemu-user |
-| `pipe` | `fun` | [`std.system.os.linux.shared.pipe`](linux/shared.md#pipe) | create a unidirectional pipe |
+| `pipe` | `fun` | [`std.system.os.linux.shared.pipe`](linux/shared.md#pipe) | create a unidirectional pipe, both ends close-on-exec (see set_inheritable) unless an end takes a standard stream's number (see keep_stream) |
+| `set_inheritable` | `fun` | [`std.system.os.linux.shared.set_inheritable`](linux/shared.md#set_inheritable) | choose whether a descriptor stays open across exec |
 | `ignore_sigpipe` | `fun` | [`std.system.os.linux.shared.ignore_sigpipe`](linux/shared.md#ignore_sigpipe) | ignore SIGPIPE for this process |
+| `SignalAction` | `rec` | [`std.system.os.linux.shared.SignalAction`](linux/shared.md#signalaction) | one signal's whole disposition, in the kernel's layout |
+| `signal_install` | `fun` | [`std.system.os.linux.shared.signal_install`](linux/shared.md#signal_install) | set the process's disposition of a signal |
+| `signal_restore` | `fun` | [`std.system.os.linux.shared.signal_restore`](linux/shared.md#signal_restore) | put back a disposition signal_install returned |
+| `signal_ignored` | `fun` | [`std.system.os.linux.shared.signal_ignored`](linux/shared.md#signal_ignored) | whether the process ignores a signal, as one a parent started ignoring it does |
+| `console_watch` | `fun` | [`std.system.os.linux.shared.console_watch`](linux/shared.md#console_watch) | linux has no console events |
+| `console_unwatch` | `fun` | [`std.system.os.linux.shared.console_unwatch`](linux/shared.md#console_unwatch) | linux has no console events |
 | `sleep` | `fun` | [`std.system.os.linux.shared.sleep`](linux/shared.md#sleep) | suspend execution for the given number of nanoseconds |
 | `cpu_count` | `fun` | [`std.system.os.linux.shared.cpu_count`](linux/shared.md#cpu_count) | the number of CPUs available to this process |
 | `cpu_features` | `fun` | [`std.system.os.linux.shared.cpu_features`](linux/shared.md#cpu_features) | the running processor's instruction-set extensions |
@@ -203,6 +222,10 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `getenv_native` | `fun` | [`std.system.os.linux.shared.getenv`](linux/shared.md#getenv) | the environment is the bytes the kernel passed, so its native reads are the reads themselves |
 | `environ_native` | `fun` | [`std.system.os.linux.shared.environ`](linux/shared.md#environ) | pointer to the environment captured by the runtime at program start (null-terminated array of "NAME=value" strings) |
 | `temp_dir` | `fun` | [`std.system.os.linux.shared.temp_dir`](linux/shared.md#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| `temp_dir_native` | `fun` | [`std.system.os.linux.shared.temp_dir`](linux/shared.md#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| `environment_name_compare` | `fun` | [`std.system.os.linux.shared.environment_name_compare`](linux/shared.md#environment_name_compare) | compare complete variable names, byte by byte |
+| `environment_name_compare_native` | `fun` | [`std.system.os.linux.shared.environment_name_compare_native`](linux/shared.md#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
+| `known_folder` | `fun` | [`std.system.os.linux.shared.known_folder`](linux/shared.md#known_folder) | this host registers no folders by id, so naming one always fails |
 | `fork` | `fun` | [`std.system.os.linux.shared.fork`](linux/shared.md#fork) | create a new child process |
 | `vfork` | `fun` | [`std.system.os.linux.shared.vfork`](linux/shared.md#vfork) | create child process sharing memory with parent |
 | `exec` | `fun` | [`std.system.os.linux.shared.exec`](linux/shared.md#exec) | execve: replace the current process image with a new program |
@@ -216,7 +239,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `set_open_file_limit` | `fun` | [`std.system.os.linux.shared.set_open_file_limit`](linux/shared.md#set_open_file_limit) | set this process's open-file limit |
 | `locked_memory_limit` | `fun` | [`std.system.os.linux.shared.locked_memory_limit`](linux/shared.md#locked_memory_limit) | read this process's locked-memory limit in bytes |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
-| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | pid is positive for an observation, zero for no event or an error |
+| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |
 | `PROCESS_OP_STATUS` | `val` | [`std.system.os.shared.PROCESS_OP_STATUS`](shared.md#constants) |  |
 | `PROCESS_OP_CLOSE` | `val` | [`std.system.os.shared.PROCESS_OP_CLOSE`](shared.md#constants) |  |
@@ -261,10 +284,10 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `SOCKADDR_IN_SIZE` | `val` | [`std.system.os.linux.shared.SOCKADDR_IN_SIZE`](linux/shared.md#constants) |  |
 | `SOCKADDR_IN6_SIZE` | `val` | [`std.system.os.linux.shared.SOCKADDR_IN6_SIZE`](linux/shared.md#constants) |  |
 | `SOCKADDR_STORAGE_SIZE` | `val` | [`std.system.os.linux.shared.SOCKADDR_STORAGE_SIZE`](linux/shared.md#constants) |  |
-| `sock_send` | `fun` | [`std.system.os.linux.shared.sock_send`](linux/shared.md#sock_send) | send data on a connected socket |
+| `sock_send` | `fun` | [`std.system.os.linux.shared.sock_send`](linux/shared.md#sock_send) | send data on a connected socket, without SIGPIPE |
 | `sock_recv` | `fun` | [`std.system.os.linux.shared.sock_recv`](linux/shared.md#sock_recv) | receive data from a connected socket |
 | `IoVector` | `rec` | [`std.system.os.shared.IoVector`](shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
-| `sock_write_vector` | `fun` | [`std.system.os.linux.shared.sock_write_vector`](linux/shared.md#sock_write_vector) | write several buffers to a socket in one call |
+| `sock_write_vector` | `fun` | [`std.system.os.linux.shared.sock_write_vector`](linux/shared.md#sock_write_vector) | write several buffers to a socket in one call, without SIGPIPE |
 | `sock_send_message` | `fun` | [`std.system.os.linux.shared.sock_send_message`](linux/shared.md#sock_send_message) | send buffers with an optional address and control records, without SIGPIPE |
 | `sock_receive_message` | `fun` | [`std.system.os.linux.shared.sock_receive_message`](linux/shared.md#sock_receive_message) | receive into buffers along with the sender's address and control records |
 | `MSG_CTRUNC` | `val` | [`std.system.os.linux.shared.MSG_CTRUNC`](linux/shared.md#constants) |  |
@@ -288,7 +311,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `sock_accept` | `fun` | [`std.system.os.linux.shared.sock_accept`](linux/shared.md#sock_accept) | accept a connection on a listening socket |
 | `sock_accept_flags` | `fun` | [`std.system.os.linux.shared.sock_accept_flags`](linux/shared.md#sock_accept_flags) | accept a connection with the accepted socket's blocking and inheritance chosen |
 | `sock_connect` | `fun` | [`std.system.os.linux.shared.sock_connect`](linux/shared.md#sock_connect) | connect a socket to a remote address |
-| `sock_sendto` | `fun` | [`std.system.os.linux.shared.sock_sendto`](linux/shared.md#sock_sendto) | send data to a specific address |
+| `sock_sendto` | `fun` | [`std.system.os.linux.shared.sock_sendto`](linux/shared.md#sock_sendto) | send data to a specific address, without SIGPIPE |
 | `sock_recvfrom` | `fun` | [`std.system.os.linux.shared.sock_recvfrom`](linux/shared.md#sock_recvfrom) | receive data and source address |
 | `sock_peek_readable` | `fun` | [`std.system.os.linux.shared.sock_peek_readable`](linux/shared.md#sock_peek_readable) | peek at a stream socket without consuming or blocking |
 | `sock_shutdown` | `fun` | [`std.system.os.linux.shared.sock_shutdown`](linux/shared.md#sock_shutdown) | shut down part or all of a socket connection |
@@ -297,20 +320,20 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `sock_local_addr` | `fun` | [`std.system.os.linux.shared.sock_local_addr`](linux/shared.md#sock_local_addr) | the address a socket is bound to |
 | `sock_remote_addr` | `fun` | [`std.system.os.linux.shared.sock_remote_addr`](linux/shared.md#sock_remote_addr) | the address of a connected socket's peer |
 | `sock_inheritable` | `fun` | [`std.system.os.linux.shared.sock_inheritable`](linux/shared.md#sock_inheritable) | whether a socket stays open across exec |
-| `IoCompletion` | `rec` | [`std.system.os.linux.shared.IoCompletion`](linux/shared.md#iocompletion) | context is opaque to the OS and zero is reserved for the runtime wake source source: the id of the source that registered the context, 0 for a wake |
-| `IO_EVENT_READ` | `val` | [`std.system.os.linux.shared.IO_EVENT_READ`](linux/shared.md#constants) |  |
-| `IO_EVENT_WRITE` | `val` | [`std.system.os.linux.shared.IO_EVENT_WRITE`](linux/shared.md#constants) |  |
-| `IO_EVENT_ERROR` | `val` | [`std.system.os.linux.shared.IO_EVENT_ERROR`](linux/shared.md#constants) |  |
-| `IO_EVENT_HANGUP` | `val` | [`std.system.os.linux.shared.IO_EVENT_HANGUP`](linux/shared.md#constants) |  |
-| `IO_EVENT_WAKE` | `val` | [`std.system.os.linux.shared.IO_EVENT_WAKE`](linux/shared.md#constants) |  |
+| `IoCompletion` | `rec` | [`std.system.os.shared.IoCompletion`](shared.md#iocompletion) | one completion a poll collected |
+| `IO_EVENT_READ` | `val` | [`std.system.os.shared.IO_EVENT_READ`](shared.md#constants) | what a completion reports, as bits |
+| `IO_EVENT_WRITE` | `val` | [`std.system.os.shared.IO_EVENT_WRITE`](shared.md#constants) |  |
+| `IO_EVENT_ERROR` | `val` | [`std.system.os.shared.IO_EVENT_ERROR`](shared.md#constants) |  |
+| `IO_EVENT_HANGUP` | `val` | [`std.system.os.shared.IO_EVENT_HANGUP`](shared.md#constants) |  |
+| `IO_EVENT_WAKE` | `val` | [`std.system.os.shared.IO_EVENT_WAKE`](shared.md#constants) |  |
 | `io_queue_create` | `fun` | [`std.system.os.linux.shared.io_queue_create`](linux/shared.md#io_queue_create) | open a completion queue: an epoll instance with a wake eventfd watched under context 0 |
 | `io_queue_wait` | `fun` | [`std.system.os.linux.shared.io_queue_wait`](linux/shared.md#io_queue_wait) | wait for one completion and discard it |
-| `io_queue_watch` | `fun` | [`std.system.os.linux.shared.io_queue_watch`](linux/shared.md#io_queue_watch) | registers a resource that has no registration on the queue yet |
+| `io_queue_watch` | `fun` | [`std.system.os.linux.shared.io_queue_watch`](linux/shared.md#io_queue_watch) | registers a resource that has no registration on the queue yet, for one readiness event |
 | `io_queue_rearm` | `fun` | [`std.system.os.linux.shared.io_queue_rearm`](linux/shared.md#io_queue_rearm) | arms again a registration the caller made with io_queue_watch |
 | `duplicate_to` | `fun` | [`std.system.os.linux.shared.duplicate_to`](linux/shared.md#duplicate_to) | makes the descriptor to name what from names, closing whatever to named before, in one step |
 | `io_queue_unwatch` | `fun` | [`std.system.os.linux.shared.io_queue_unwatch`](linux/shared.md#io_queue_unwatch) | remove a resource's registration from the queue |
-| `io_queue_poll` | `fun` | [`std.system.os.linux.shared.io_queue_poll`](linux/shared.md#io_queue_poll) | completions is also the kernel scratch buffer |
-| `io_queue_wake` | `fun` | [`std.system.os.linux.shared.io_queue_wake`](linux/shared.md#io_queue_wake) | nil is invalid use and a closed queue is EBADF on every platform |
+| `io_queue_poll` | `fun` | [`std.system.os.linux.shared.io_queue_poll`](linux/shared.md#io_queue_poll) | collect ready completions, waiting up to timeout_ms |
+| `io_queue_wake` | `fun` | [`std.system.os.linux.shared.io_queue_wake`](linux/shared.md#io_queue_wake) | wake a thread waiting on the queue |
 | `io_queue_close` | `fun` | [`std.system.os.linux.shared.io_queue_close`](linux/shared.md#io_queue_close) | close a queue's descriptors and mark it closed |
 | `WatchPort` | `rec` | [`std.system.os.linux.shared.WatchPort`](linux/shared.md#watchport) | a watcher: one inotify instance and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
 | `WatchSlot` | `rec` | [`std.system.os.linux.shared.WatchSlot`](linux/shared.md#watchslot) | one watch, held by its caller at a fixed address from watch_add to watch_drop |
@@ -326,18 +349,19 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.linux.shared.sock_set_rcvtimeo`](linux/shared.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.linux.shared.DNS_HOSTS_PATH`](linux/shared.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.linux.shared.random_fill`](linux/shared.md#random_fill) | random |
-| `thread_spawn` | `fun` | [`std.system.os.linux.x86_64.thread_spawn`](linux/x86_64.md#thread_spawn), [`std.system.os.linux.aarch64.thread_spawn`](linux/aarch64.md#thread_spawn), [`std.system.os.linux.riscv64.thread_spawn`](linux/riscv64.md#thread_spawn) or [`std.system.os.linux.riscv32.thread_spawn`](linux/riscv32.md#thread_spawn) | threads |
-| `thread_join` | `fun` | [`std.system.os.linux.x86_64.thread_join`](linux/x86_64.md#thread_join), [`std.system.os.linux.aarch64.thread_join`](linux/aarch64.md#thread_join), [`std.system.os.linux.riscv64.thread_join`](linux/riscv64.md#thread_join) or [`std.system.os.linux.riscv32.thread_join`](linux/riscv32.md#thread_join) | wait for a thread thread_spawn made to end and its stack to be released |
-| `thread_detach` | `fun` | [`std.system.os.linux.x86_64.thread_detach`](linux/x86_64.md#thread_detach), [`std.system.os.linux.aarch64.thread_detach`](linux/aarch64.md#thread_detach), [`std.system.os.linux.riscv64.thread_detach`](linux/riscv64.md#thread_detach) or [`std.system.os.linux.riscv32.thread_detach`](linux/riscv32.md#thread_detach) | give up joining a thread thread_spawn made |
+| `thread_spawn` | `fun` | [`std.system.os.linux.thread.thread_spawn`](linux/thread.md#thread_spawn) | threads |
+| `thread_join` | `fun` | [`std.system.os.linux.thread.thread_join`](linux/thread.md#thread_join) | wait for a thread thread_spawn made to end and its stack to be released |
+| `thread_detach` | `fun` | [`std.system.os.linux.thread.thread_detach`](linux/thread.md#thread_detach) | give up joining a thread thread_spawn made |
 | `thread_current_id` | `fun` | [`std.system.os.linux.shared.thread_current_id`](linux/shared.md#thread_current_id) | the calling thread's kernel thread id |
 | `thread_current_name` | `fun` | [`std.system.os.linux.shared.thread_current_name`](linux/shared.md#thread_current_name) | read the calling thread's native diagnostic name |
 | `thread_wait` | `fun` | [`std.system.os.linux.shared.thread_wait`](linux/shared.md#thread_wait) | block until the value at addr changes from expected |
 | `thread_wait_until` | `fun` | [`std.system.os.linux.shared.thread_wait_until`](linux/shared.md#thread_wait_until) | block until the word changes or an absolute monotonic deadline is reached |
 | `thread_wake` | `fun` | [`std.system.os.linux.shared.thread_wake`](linux/shared.md#thread_wake) | wake one thread blocked on a futex wait at addr |
-| `thread_block` | `fun` | [`std.system.os.linux.x86_64.thread_block`](linux/x86_64.md#thread_block), [`std.system.os.linux.aarch64.thread_block`](linux/aarch64.md#thread_block), [`std.system.os.linux.riscv64.thread_block`](linux/riscv64.md#thread_block) or [`std.system.os.linux.riscv32.thread_block`](linux/riscv32.md#thread_block) | the calling thread's block, read through fs:[0] without a system call |
-| `thread_block_enter` | `fun` | [`std.system.os.linux.x86_64.thread_block_enter`](linux/x86_64.md#thread_block_enter), [`std.system.os.linux.aarch64.thread_block_enter`](linux/aarch64.md#thread_block_enter), [`std.system.os.linux.riscv64.thread_block_enter`](linux/riscv64.md#thread_block_enter) or [`std.system.os.linux.riscv32.thread_block_enter`](linux/riscv32.md#thread_block_enter) | install block as the calling thread's, as its fs base |
-| `thread_exit_arm` | `fun` | [`std.system.os.linux.x86_64.thread_exit_arm`](linux/x86_64.md#thread_exit_arm), [`std.system.os.linux.aarch64.thread_exit_arm`](linux/aarch64.md#thread_exit_arm), [`std.system.os.linux.riscv64.thread_exit_arm`](linux/riscv64.md#thread_exit_arm) or [`std.system.os.linux.riscv32.thread_exit_arm`](linux/riscv32.md#thread_exit_arm) | run f(arg) when the calling thread ends, for a thread std did not create |
-| `stack_bounds` | `fun` | [`std.system.os.linux.x86_64.stack_bounds`](linux/x86_64.md#stack_bounds), [`std.system.os.linux.aarch64.stack_bounds`](linux/aarch64.md#stack_bounds), [`std.system.os.linux.riscv64.stack_bounds`](linux/riscv64.md#stack_bounds) or [`std.system.os.linux.riscv32.stack_bounds`](linux/riscv32.md#stack_bounds) | the calling thread's stack bounds, read without a system call |
+| `thread_wake_all` | `fun` | [`std.system.os.linux.shared.thread_wake_all`](linux/shared.md#thread_wake_all) | wake every thread blocked on a futex wait at addr |
+| `thread_block` | `fun` | [`std.system.os.linux.thread.thread_block`](linux/thread.md#thread_block) | the calling thread's block, found from the thread pointer without a system call |
+| `thread_block_enter` | `fun` | [`std.system.os.linux.thread.thread_block_enter`](linux/thread.md#thread_block_enter) | install block as the calling thread's, through its thread pointer |
+| `thread_exit_arm` | `fun` | [`std.system.os.linux.thread.thread_exit_arm`](linux/thread.md#thread_exit_arm) | run f(arg) when the calling thread ends, for a thread std did not create |
+| `stack_bounds` | `fun` | [`std.system.os.linux.thread.stack_bounds`](linux/thread.md#stack_bounds) | the calling thread's stack bounds, read without a system call |
 | `clock_gettime` | `fun` | [`std.system.os.linux.shared.clock_gettime`](linux/shared.md#clock_gettime) | time |
 | `error_kind` | `fun` | [`std.system.os.errors.error_kind`](errors.md#error_kind) | errno |
 | `error_message` | `fun` | [`std.system.os.linux.shared.error_message`](linux/shared.md#error_message) | return a human-readable message for a negated errno code |

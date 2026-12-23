@@ -25,7 +25,7 @@ first reads `__mach_timing_available` and runs without the mode where it is
 
 nothing turns the mode on at start or per thread. `enable`, `disable` and
 `read` are for code that manages the mode itself. the enable sequence is
-`msr dit, 1` then `dsb nsh; isb sy`.
+`msr dit, 1`, then `dsb nsh`, then `isb sy`.
 
 the module imports no other std module but bool, so the runtimes and
 crypto.ct can call it without a cycle. the test of `enable`, which needs the
@@ -40,7 +40,7 @@ Source: [`src/system/dit.mach`](../../../src/system/dit.mach)
 | [`available`](#available) | whether the processor provides the mode and the process may switch it |
 | [`enable`](#enable) | set PSTATE.DIT for the calling thread |
 | [`disable`](#disable) | clear PSTATE.DIT for the calling thread, synchronized as enable is |
-| [`read`](#read) | the calling thread's PSTATE.DIT, `DIT_BIT` when the mode is on |
+| [`read`](#read) | read the calling thread's PSTATE.DIT |
 | [`engage`](#engage) | set the mode for the calling thread where the processor provides it |
 
 ---
@@ -113,7 +113,11 @@ Only where `$mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.s
 pub fun read() u64
 ```
 
-the calling thread's PSTATE.DIT, `DIT_BIT` when the mode is on
+read the calling thread's PSTATE.DIT
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | `DIT_BIT` when the mode is on, 0 when it is off |
 
 ### engage
 

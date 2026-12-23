@@ -25,6 +25,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`owned_dup`](#owned_dup) | an owned copy of a string whose extent is exactly its length plus one |
 | [`owned_dnit`](#owned_dnit) | release an owned string's extent and leave the record owning nothing |
 | [`str_len`](#str_len) | calculate the length of a null-terminated string |
+| [`str_view`](#str_view) | view a whole string, without its terminator |
 | [`str_is_empty`](#str_is_empty) | check if the string is empty or nil |
 | [`str_equals`](#str_equals) | compare two null-terminated strings for equality |
 | [`str_region_equals`](#str_region_equals) | compare a region of a string against a pattern |
@@ -42,7 +43,6 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`str_contains_char`](#str_contains_char) | check if a string contains a character |
 | [`str_find_char`](#str_find_char) | find the first occurrence of a character and return a pointer to it |
 | [`str_find_last_char`](#str_find_last_char) | find the last occurrence of a character and return a pointer to it |
-| [`str_copy`](#str_copy) | create a copy of a string using the given allocator |
 | [`str_copy_slice`](#str_copy_slice) | create a copy of a slice of a string using the given allocator |
 | [`str_join`](#str_join) | join any number of strings into one newly allocated string |
 | [`str_trim`](#str_trim) | trim leading and trailing whitespace from a string, returning a new allocated string |
@@ -102,7 +102,7 @@ because that is what its constructor reserved. a producer whose buffer may
 be larger than its final text (an environment value read into a probe, a
 path normalized in place) cannot be released by length, so it hands the
 caller this record instead. the record holds no pointer to itself and may
-be copied into its final storage; exactly one copy is released.
+be copied into its final storage. exactly one copy is released.
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -172,7 +172,21 @@ calculate the length of a null-terminated string
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string, or nil, which has length 0 |
 | **returns** | length of the string (not including null terminator) |
+
+### str_view
+
+```mach
+pub fun str_view(s: str) View
+```
+
+view a whole string, without its terminator
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the string, or nil, which reads as the empty one |
+| **returns** | a view of the string's bytes, borrowed from it |
 
 ### str_is_empty
 
@@ -184,6 +198,7 @@ check if the string is empty or nil
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string, or nil |
 | **returns** | true if the string has zero length or is nil |
 
 ### str_equals
@@ -196,6 +211,7 @@ compare two null-terminated strings for equality
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string |
 | `other` | the other string to compare against |
 | **returns** | true if the strings are equal |
 
@@ -209,6 +225,7 @@ compare a region of a string against a pattern
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string the region is in |
 | `start` | byte offset into s |
 | `len` | number of bytes to compare |
 | `other` | null-terminated string to compare against |
@@ -224,6 +241,7 @@ compare two null-terminated strings lexically
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to order |
 | `other` | the other string to compare against |
 | **returns** | \<0 if s \< other, 0 if equal, >0 if s > other |
 
@@ -237,6 +255,7 @@ check if the string starts with the given prefix
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to test |
 | `prefix` | the prefix to check |
 | **returns** | true if the string starts with prefix |
 
@@ -250,6 +269,7 @@ check if the string ends with the given suffix
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to test |
 | `suffix` | the suffix to check |
 | **returns** | true if the string ends with suffix |
 
@@ -263,6 +283,7 @@ find the first index of a substring
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `sub` | the substring to find |
 | **returns** | the index of the first occurrence, or none. an empty or nil sub matches at 0 |
 
@@ -274,8 +295,12 @@ pub fun str_index_of_from(s: str, sub: str, from: usize) opt[usize]
 
 find the first index of a substring at or after a starting offset
 
+every call measures s. a caller that searches one string repeatedly measures it
+once and calls std.types.view.span_index_of
+
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `sub` | the substring to find |
 | `from` | byte offset to begin scanning at |
 | **returns** | the index of the first occurrence at or after from, or none. an empty or nil sub matches at from when from is within s |
@@ -290,6 +315,7 @@ find the last index of a substring
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `sub` | the substring to find |
 | **returns** | the index of the last occurrence, or none. an empty or nil sub matches at the length of s |
 
@@ -303,6 +329,7 @@ check if the string contains the given substring
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `sub` | the substring to check |
 | **returns** | true if the string contains sub. an empty or nil sub is contained in every string, including an empty or nil one |
 
@@ -316,6 +343,7 @@ find the first occurrence of a substring and return a pointer to it
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `sub` | the substring to find |
 | **returns** | pointer into s at the first occurrence, or none. an empty or nil sub yields s itself |
 
@@ -329,6 +357,7 @@ find the last occurrence of a substring and return a pointer to it
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `sub` | the substring to find |
 | **returns** | pointer into s at the last occurrence, or none. an empty or nil sub yields the empty tail of s |
 
@@ -342,6 +371,7 @@ find the first occurrence of a character in a string
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `c` | character to find |
 | **returns** | the index of the first occurrence, or none |
 
@@ -355,6 +385,7 @@ find the last occurrence of a character in a string
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `c` | character to find |
 | **returns** | the index of the last occurrence, or none |
 
@@ -368,6 +399,7 @@ check if a string contains a character
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `c` | character to find |
 | **returns** | true if c appears in s |
 
@@ -381,6 +413,7 @@ find the first occurrence of a character and return a pointer to it
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `c` | character to find |
 | **returns** | pointer into s at the first occurrence, or none |
 
@@ -394,22 +427,9 @@ find the last occurrence of a character and return a pointer to it
 
 | Parameter | |
 | :--- | :--- |
+| `s` | the string to search |
 | `c` | character to find |
 | **returns** | pointer into s at the last occurrence, or none |
-
-### str_copy
-
-```mach
-pub fun str_copy(a: *std.allocator.Allocator, s: str) res[str, StrError]
-```
-
-create a copy of a string using the given allocator
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator to use for the copy |
-| `s` | string to copy |
-| **returns** | the copied string, or the allocator's refusal |
 
 ### str_copy_slice
 
@@ -418,6 +438,9 @@ pub fun str_copy_slice(a: *std.allocator.Allocator, s: str, start: usize, len: u
 ```
 
 create a copy of a slice of a string using the given allocator
+
+std.text.string.str_dup copies a whole string, and str_dup_range a span of
+bytes that are not a terminated string.
 
 | Parameter | |
 | :--- | :--- |
@@ -547,5 +570,5 @@ occurrences are found left to right and do not overlap. a nil or empty
 | `s` | string to replace within |
 | `old` | substring to replace |
 | `new` | replacement substring |
-| **returns** | the replaced string, or the allocator's refusal |
+| **returns** | the replaced string, or the allocator's refusal (`overflow` when its length does not fit usize) |
 

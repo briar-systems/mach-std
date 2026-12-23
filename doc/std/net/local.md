@@ -119,6 +119,11 @@ pub fun filesystem_native(name: *Unit) res[std.net.local.endpoint.Endpoint, std.
 
 a filesystem endpoint from a path in native units (see endpoint.filesystem_native)
 
+| Parameter | |
+| :--- | :--- |
+| `name` | the path in native units, copied |
+| **returns** | the endpoint, or the refusal |
+
 ### abstract
 
 ```mach
@@ -198,7 +203,7 @@ filesystem ownership is race-free when the caller controls mutations in the pare
 | :--- | :--- |
 | `bound` | the endpoint to bind |
 | `options` | ownership, stale policy and permissions |
-| **returns** | the bound listener, not yet listening, which the caller closes with listener_close, INVALID for an unsupported endpoint or bad options, or the bind failure |
+| **returns** | the bound listener, not yet listening, which the caller closes with listener_close, INVALID for an unsupported endpoint or bad options, ADDRESS_IN_USE when a server answers at the path, or the bind failure |
 
 ### listener_start
 
@@ -266,6 +271,13 @@ pub fun stream_read(stream: *std.net.local.types.Stream, buffer: *u8, length: us
 exclusively borrow the stream receive queue and close state, including raw aliases.
 darwin rejects ancillary input without consuming it and leaves the stream owned.
 
+| Parameter | |
+| :--- | :--- |
+| `stream` | the stream |
+| `buffer` | where the bytes go |
+| `length` | the buffer size in bytes |
+| **returns** | bytes read, 0 at end of stream, or the failure |
+
 ### stream_write
 
 ```mach
@@ -316,6 +328,12 @@ pub fun listener_rename(listener: *std.net.local.types.Listener, replacement: st
 rename never knowingly replaces an occupied path
 callers must serialize parent directory mutation where atomic no-replace rename is unavailable
 
+| Parameter | |
+| :--- | :--- |
+| `listener` | the listener to move |
+| `replacement` | the new filesystem endpoint |
+| **returns** | ok, or the refusal or native failure |
+
 ### stream_close
 
 ```mach
@@ -352,19 +370,19 @@ the listener is marked closed whatever the outcome
 
 | Name | Kind | From | |
 | :--- | :--- | :--- | :--- |
-| `Kind` | `def` | [`std.net.local.endpoint.Kind`](local/endpoint.md#kind) |  |
+| `Kind` | `def` | [`std.net.local.endpoint.Kind`](local/endpoint.md#kind) | how an endpoint is named |
 | `Endpoint` | `rec` | [`std.net.local.endpoint.Endpoint`](local/endpoint.md#endpoint) | names are byte sequences and are never truncated or implicitly normalized |
 | `Capabilities` | `rec` | [`std.net.local.endpoint.Capabilities`](local/endpoint.md#capabilities) | what the target's local transport supports |
-| `FILESYSTEM` | `val` | [`std.net.local.endpoint.FILESYSTEM`](local/endpoint.md#constants) |  |
-| `ABSTRACT` | `val` | [`std.net.local.endpoint.ABSTRACT`](local/endpoint.md#constants) |  |
-| `TARGET` | `val` | [`std.net.local.endpoint.TARGET`](local/endpoint.md#constants) |  |
-| `Ownership` | `def` | [`std.net.local.types.Ownership`](local/types.md#ownership) |  |
-| `BORROWED` | `val` | [`std.net.local.types.BORROWED`](local/types.md#constants) |  |
-| `OWNED` | `val` | [`std.net.local.types.OWNED`](local/types.md#constants) |  |
-| `StalePolicy` | `def` | [`std.net.local.types.StalePolicy`](local/types.md#stalepolicy) |  |
-| `REJECT_STALE` | `val` | [`std.net.local.types.REJECT_STALE`](local/types.md#constants) |  |
-| `REMOVE_STALE_SOCKET` | `val` | [`std.net.local.types.REMOVE_STALE_SOCKET`](local/types.md#constants) |  |
-| `INHERIT_PERMISSIONS` | `val` | [`std.net.local.types.INHERIT_PERMISSIONS`](local/types.md#constants) |  |
+| `FILESYSTEM` | `val` | [`std.net.local.endpoint.FILESYSTEM`](local/endpoint.md#constants) | a path in the filesystem |
+| `ABSTRACT` | `val` | [`std.net.local.endpoint.ABSTRACT`](local/endpoint.md#constants) | a name in linux's abstract namespace, with no file |
+| `TARGET` | `val` | [`std.net.local.endpoint.TARGET`](local/endpoint.md#constants) | reserved for an address form of a target's own, which no target has yet |
+| `Ownership` | `def` | [`std.net.local.types.Ownership`](local/types.md#ownership) | whether a listener removes its socket file when it closes |
+| `BORROWED` | `val` | [`std.net.local.types.BORROWED`](local/types.md#constants) | the socket file is left in place |
+| `OWNED` | `val` | [`std.net.local.types.OWNED`](local/types.md#constants) | the socket file is removed with the listener |
+| `StalePolicy` | `def` | [`std.net.local.types.StalePolicy`](local/types.md#stalepolicy) | what a bind does about a socket file already at its path |
+| `REJECT_STALE` | `val` | [`std.net.local.types.REJECT_STALE`](local/types.md#constants) | the bind fails while a file is at the path |
+| `REMOVE_STALE_SOCKET` | `val` | [`std.net.local.types.REMOVE_STALE_SOCKET`](local/types.md#constants) | a socket file nothing answers at is replaced |
+| `INHERIT_PERMISSIONS` | `val` | [`std.net.local.types.INHERIT_PERMISSIONS`](local/types.md#constants) | leave the socket file's permissions as the process creates them |
 | `BindOptions` | `rec` | [`std.net.local.types.BindOptions`](local/types.md#bindoptions) | how a listener is bound |
 | `ListenOptions` | `rec` | [`std.net.local.types.ListenOptions`](local/types.md#listenoptions) | how a listener is bound and started |
 | `Listener` | `rec` | [`std.net.local.types.Listener`](local/types.md#listener) | a bound local listener |

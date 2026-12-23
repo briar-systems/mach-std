@@ -45,7 +45,8 @@ The directory's root module is [`std.net.local`](../local.md).
 | Module | |
 | :--- | :--- |
 | [`endpoint`](endpoint.md) | tagged local transport endpoints and target capabilities |
+| [`raw`](raw.md) | raw local stream sockets: the steps the blocking and the asynchronous transports share, over the os contract, each answering with a native code |
 | [`types`](types.md) | local transport descriptor and ownership types |
-| [`unix`](unix.md) | unix-domain local byte streams |
-| [`windows`](windows.md) | windows af_unix local byte streams |
+| [`unix`](unix.md) | what local byte streams need of linux and darwin: the socket file's identity, staleness and permissions, byte reads and peer credentials |
+| [`windows`](windows.md) | what local byte streams need of windows: the socket file's identity, and the options and peer credentials it does not have |
 

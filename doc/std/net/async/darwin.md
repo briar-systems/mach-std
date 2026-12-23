@@ -23,7 +23,7 @@ Uses types from [`std.net.async.types`](types.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MSG_TRUNC` | `i32` | `0x10` |  |
+| `MSG_TRUNC` | `i32` | `0x10` | the received message flag for a datagram cut short |
 
 ## Functions
 
@@ -68,5 +68,5 @@ build the control messages that send a packet from its local destination and int
 | `packet` | the packet to send |
 | `control` | at least 48 bytes of control message storage |
 | `length` | receives the control message length, 0 when the packet asks for neither |
-| **returns** | 0, or a negative native error for metadata the family cannot carry |
+| **returns** | 0, or a negative native error for metadata the family cannot carry  darwin takes an IPv4 datagram's source address from the interface index when one is given, so a packet with a local destination sends from that address and leaves the interface to routing |
 

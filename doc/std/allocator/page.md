@@ -17,11 +17,26 @@ Uses types from [`std.allocator`](../allocator.md).
 
 | Functions | |
 | :--- | :--- |
+| [`release`](#release) | give pages of the platform allocator back to it |
 | [`make`](#make) | initialize a page-backed Allocator |
 
 ---
 
 ## Functions
+
+### release
+
+```mach
+pub fun release(p: ptr, size: usize) err[std.allocator.Error]
+```
+
+give pages of the platform allocator back to it
+
+| Parameter | |
+| :--- | :--- |
+| `p` | first byte of the pages |
+| `size` | their size in bytes |
+| **returns** | ok, or `release` with the system's refusal |
 
 ### make
 

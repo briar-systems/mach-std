@@ -12,7 +12,7 @@ Source: [`src/sync/mutex.mach`](../../../src/sync/mutex.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Mutex`](#mutex) | `def` |  |
+| [`Mutex`](#mutex) | `def` | a lock, zero when free, so a zeroed one is made |
 
 | Functions | |
 | :--- | :--- |
@@ -29,8 +29,10 @@ Source: [`src/sync/mutex.mach`](../../../src/sync/mutex.mach)
 ### Mutex
 
 ```mach
-pub def Mutex: i64
+pub def Mutex: u32
 ```
+
+a lock, zero when free, so a zeroed one is made. a waiter sleeps on the word itself
 
 ## Functions
 

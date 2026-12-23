@@ -49,6 +49,9 @@ pub fun allocate(size: usize) ptr
 
 whole zero-filled pages, kept ones first
 
+the first kept span that covers the request serves it, else the last one
+together with new memory when it reaches the end
+
 | Parameter | |
 | :--- | :--- |
 | `size` | bytes wanted |
@@ -75,6 +78,13 @@ pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr
 ```
 
 resize a page allocation, in place when its pages still hold it
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the pages, or nil to allocate |
+| `old_size` | their size in bytes |
+| `new_size` | the size wanted, 0 to give them back |
+| **returns** | the pages, or nil with p untouched when memory is exhausted |
 
 ### grow
 

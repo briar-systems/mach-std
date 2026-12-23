@@ -22,8 +22,8 @@ Source: [`src/simd/reduce.mach`](../../../src/simd/reduce.mach)
 | [`hsum_f64x2`](#hsum_f64x2) | horizontal sum of f64x2 lanes |
 | [`hsum_i32x4`](#hsum_i32x4) | horizontal sum of i32x4 lanes (wrapping) |
 | [`hsum_u32x4`](#hsum_u32x4) | horizontal sum of u32x4 lanes (wrapping) |
-| [`hmin_f32x4`](#hmin_f32x4) | horizontal minimum of f32x4 lanes |
-| [`hmax_f32x4`](#hmax_f32x4) | horizontal maximum of f32x4 lanes |
+| [`hmin_f32x4`](#hmin_f32x4) | horizontal minimum of f32x4 lanes, ieee 754 minimumNumber over all four |
+| [`hmax_f32x4`](#hmax_f32x4) | horizontal maximum of f32x4 lanes, ieee 754 maximumNumber over all four |
 | [`hmin_i32x4`](#hmin_i32x4) | horizontal minimum of i32x4 lanes |
 | [`hmax_i32x4`](#hmax_i32x4) | horizontal maximum of i32x4 lanes |
 | [`hsum_i64x2`](#hsum_i64x2) | horizontal sum of i64x2 lanes (wrapping) |
@@ -94,12 +94,16 @@ horizontal sum of u32x4 lanes (wrapping)
 pub fun hmin_f32x4(v: f32x4) f32
 ```
 
-horizontal minimum of f32x4 lanes
+horizontal minimum of f32x4 lanes, ieee 754 minimumNumber over all four
+
+the answer does not depend on the order of the lanes: nans are passed over, and
+-0 is below +0. it is what folding with `std.simd.floats.minimum_number_f32x4`
+and then reducing gives.
 
 | Parameter | |
 | :--- | :--- |
 | `v` | input vector |
-| **returns** | the smallest lane |
+| **returns** | the smallest lane that is a number, a nan only when every lane is one |
 
 ### hmax_f32x4
 
@@ -107,12 +111,16 @@ horizontal minimum of f32x4 lanes
 pub fun hmax_f32x4(v: f32x4) f32
 ```
 
-horizontal maximum of f32x4 lanes
+horizontal maximum of f32x4 lanes, ieee 754 maximumNumber over all four
+
+the answer does not depend on the order of the lanes: nans are passed over, and
++0 is above -0. it is what folding with `std.simd.floats.maximum_number_f32x4`
+and then reducing gives.
 
 | Parameter | |
 | :--- | :--- |
 | `v` | input vector |
-| **returns** | the largest lane |
+| **returns** | the largest lane that is a number, a nan only when every lane is one |
 
 ### hmin_i32x4
 
@@ -176,7 +184,7 @@ pub fun dot_f32x4(a: f32x4, b: f32x4) f32
 
 dot product of two f32x4 vectors
 
-the multiply is a single lane-wise vector op (vectorized on a capable target);
+the multiply is a single lane-wise vector op (vectorized on a capable target).
 the horizontal sum folds the four products.
 
 | Parameter | |

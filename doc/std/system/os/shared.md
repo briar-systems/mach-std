@@ -15,6 +15,8 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`Waitable`](#waitable) | `rec` | a native object a wait can watch beside others: a descriptor polled for reading on posix, a handle a wait is signalled through on windows |
 | [`WatchNotice`](#watchnotice) | `rec` | one notice a watcher read |
 | [`IoQueue`](#ioqueue) | `rec` | native wait queue state owned by the portable completion runtime |
+| [`IoCompletion`](#iocompletion) | `rec` | one completion a poll collected |
+| [`SpawnStreams`](#spawnstreams) | `def` | the descriptors a spawned child takes as its standard streams, by stream: a non-negative one is installed there and -1 inherits the parent's stream |
 | [`ThreadBlock`](#threadblock) | `rec` | the per-thread block std installs for each thread it runs |
 | [`ExitRoutine`](#exitroutine) | `def` | a routine run on a thread as it ends, given the value it was armed with |
 | [`DirectoryEntry`](#directoryentry) | `rec` | the name is borrowed until the next cursor operation, including eof or failure |
@@ -25,19 +27,23 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`ProcessWaitError`](#processwaiterror) | `rec` | why a process wait or the release of a child's handle failed |
 | [`FileLimit`](#filelimit) | `rec` | the open-file limit |
 | [`MemoryLimit`](#memorylimit) | `rec` | the locked-memory limit in bytes |
-| [`WaitResult`](#waitresult) | `rec` | pid is positive for an observation, zero for no event or an error |
+| [`WaitResult`](#waitresult) | `rec` | what a wait for a child came to |
 | [`EnvironmentOf`](#environmentof) | `tag` | the environment a spawn or exec hands its child, its entries in units T |
 | [`Environment`](#environment) | `def` | the environment of a UTF-8 spawn, its entries in UTF-8 |
 | [`NativeEnvironment`](#nativeenvironment) | `def` | the environment of a native spawn, its entries in std.runtime.native units |
 
 | Functions | |
 | :--- | :--- |
+| [`timespec_after`](#timespec_after) | the point on a clock some nanoseconds past another |
+| [`timespec_left_ms`](#timespec_left_ms) | the whole milliseconds that cover the time left until a deadline |
 | [`io_wake_claim`](#io_wake_claim) | whether this request must post the native wake: only the first since the last harvest does |
 | [`io_wake_harvested`](#io_wake_harvested) | the posted wake was taken, or a claimed one could not be posted |
 | [`io_context_source`](#io_context_source) | the source id a registered readiness context carries |
 | [`io_source_context`](#io_source_context) | a readiness context for source from the source's own 48 low bits |
+| [`spawn_streams_lift`](#spawn_streams_lift) | move the sources an install would overwrite out of the standard streams, so the three installs that follow take what the caller named in any order |
 | [`posix_status`](#posix_status) | native producers identify their own continued encoding before decoding |
 | [`posix_temp_dir`](#posix_temp_dir) | the posix temp directory: $TMPDIR as getenv found it, else "/tmp", under getenv's truncation contract |
+| [`posix_name_compare`](#posix_name_compare) | the order of two variable names on a host that takes them as bytes: the first byte that differs decides, and a name sorts before one it prefixes |
 
 ---
 
@@ -50,6 +56,11 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | `WATCH_CHANGED` | `u32` | `1` | what a notice says: the watch's subject may differ from what was last read of it, the watch ended because what held it left, or the host dropped notices and every watch of the watcher may have changed |
 | `WATCH_GONE` | `u32` | `2` |  |
 | `WATCH_LOST` | `u32` | `3` |  |
+| `IO_EVENT_READ` | `u32` | `0x01` | what a completion reports, as bits |
+| `IO_EVENT_WRITE` | `u32` | `0x02` |  |
+| `IO_EVENT_ERROR` | `u32` | `0x04` |  |
+| `IO_EVENT_HANGUP` | `u32` | `0x08` |  |
+| `IO_EVENT_WAKE` | `u32` | `0x10` |  |
 | `IO_SOURCE_SHIFT` | `u64` | `48` | a registered readiness context carries its source id in the top 16 bits, the rest belongs to the source |
 | `PUBLICATION_CLAIMS` | `i64` | `1` | independently qualified cooperative publication capabilities |
 | `PUBLICATION_RETAIN_REPLACE` | `i64` | `2` |  |
@@ -167,6 +178,37 @@ native wait queue state owned by the portable completion runtime
 | `handle` | `usize` | the epoll or kqueue descriptor, or the completion port, which is also a Waitable ready while the queue holds anything its wait would take |
 | `wake_pending` | `usize` | 1 from the first wake request until a poll harvests the posted wake, so later requests in that window post nothing  wake_pending is a word because a signal handler can wake the queue, and word atomics take no lock on any target |
 
+### IoCompletion
+
+```mach
+pub rec IoCompletion {
+    context: u64;
+    events:  u32;
+    source:  u16;
+    status:  i64;
+    flags:   u64;
+}
+```
+
+one completion a poll collected
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `context` | `u64` | the value the registration carried, opaque to the OS, 0 for a wake. windows reports the address of the request's OVERLAPPED |
+| `events` | `u32` | the IO_EVENT_ bits |
+| `source` | `u16` | the id of the source that registered the context, 0 for a wake. it sits in the padding after events, so the record stays 32 bytes |
+| `status` | `i64` | 0, or a negative native code |
+| `flags` | `u64` | what the host adds, 0 where it adds nothing. windows reports the bytes the request transferred |
+
+### SpawnStreams
+
+```mach
+pub def SpawnStreams: [3]i32
+```
+
+the descriptors a spawned child takes as its standard streams, by stream: a
+non-negative one is installed there and -1 inherits the parent's stream
+
 ### ThreadBlock
 
 ```mach
@@ -266,6 +308,11 @@ pub rec DirectoryInitResult {
 
 initialization failure and failed duplicate cleanup remain independent
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `code` | `i64` | 0, or the negative code that stopped the initialization |
+| `cleanup_code` | `i64` | 0, or the negative code of a duplicate that would not close |
+
 ### ProcessStatus
 
 ```mach
@@ -314,9 +361,13 @@ pub rec FileLimit {
 }
 ```
 
-the open-file limit. soft is the limit in force, hard its ceiling for an
-unprivileged raise, and ceiling the highest soft value this process may set,
-which the implementation fills and a set ignores
+the open-file limit
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `soft` | `u64` | the limit in force |
+| `hard` | `u64` | its ceiling for an unprivileged raise |
+| `ceiling` | `u64` | the highest soft value this process may set, which the implementation fills and a set ignores |
 
 ### MemoryLimit
 
@@ -327,8 +378,12 @@ pub rec MemoryLimit {
 }
 ```
 
-the locked-memory limit in bytes. soft is the limit in force and hard its
-ceiling for an unprivileged raise
+the locked-memory limit in bytes
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `soft` | `u64` | the limit in force |
+| `hard` | `u64` | its ceiling for an unprivileged raise |
 
 ### WaitResult
 
@@ -339,7 +394,12 @@ pub rec WaitResult {
 }
 ```
 
-pid is positive for an observation, zero for no event or an error
+what a wait for a child came to
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `pid` | `i64` | the child observed, 0 for no event or an error |
+| `error` | `ProcessWaitError` | why nothing was observed |
 
 ### EnvironmentOf
 
@@ -376,6 +436,34 @@ on linux and darwin the units are bytes, so it is Environment itself
 
 ## Functions
 
+### timespec_after
+
+```mach
+pub fun timespec_after(from: Timespec, nsec: i64) Timespec
+```
+
+the point on a clock some nanoseconds past another
+
+| Parameter | |
+| :--- | :--- |
+| `from` | a point on the clock |
+| `nsec` | how far past it, 0 or more |
+| **returns** | the later point |
+
+### timespec_left_ms
+
+```mach
+pub fun timespec_left_ms(now: Timespec, deadline: Timespec) i32
+```
+
+the whole milliseconds that cover the time left until a deadline
+
+| Parameter | |
+| :--- | :--- |
+| `now` | the present on the deadline's clock |
+| `deadline` | the point waited for, less than 2^31 milliseconds away |
+| **returns** | the milliseconds, rounded up, 0 once the deadline is reached |
+
 ### io_wake_claim
 
 ```mach
@@ -387,6 +475,11 @@ last harvest does. a later request finds its work done by the collector that
 harvests the posted wake, because the collector clears the flag after taking
 the wake and before it looks for work
 
+| Parameter | |
+| :--- | :--- |
+| `queue` | the queue |
+| **returns** | true when the caller must post the wake |
+
 ### io_wake_harvested
 
 ```mach
@@ -394,6 +487,10 @@ pub fun io_wake_harvested(queue: *IoQueue)
 ```
 
 the posted wake was taken, or a claimed one could not be posted
+
+| Parameter | |
+| :--- | :--- |
+| `queue` | the queue |
 
 ### io_context_source
 
@@ -403,6 +500,11 @@ pub fun io_context_source(context: u64) u16
 
 the source id a registered readiness context carries
 
+| Parameter | |
+| :--- | :--- |
+| `context` | the context |
+| **returns** | the source id, 0 for the runtime's own |
+
 ### io_source_context
 
 ```mach
@@ -411,6 +513,30 @@ pub fun io_source_context(source: u16, low: u64) u64
 
 a readiness context for source from the source's own 48 low bits
 
+| Parameter | |
+| :--- | :--- |
+| `source` | the source id |
+| `low` | the source's own bits, the high 16 clear |
+| **returns** | the context |
+
+### spawn_streams_lift
+
+```mach
+pub fun spawn_streams_lift(streams: *SpawnStreams, lift: fun(i32) i64) i64
+```
+
+move the sources an install would overwrite out of the standard streams, so
+the three installs that follow take what the caller named in any order
+
+the child calls it before its first install, on descriptors of its own. the
+copies are left for the child to close with everything else it inherited
+
+| Parameter | |
+| :--- | :--- |
+| `streams` | the sources, each one below 3 that is not already its own stream replaced by a copy at 3 or above |
+| `lift` | copies a descriptor to one at 3 or above, or returns a negative code |
+| **returns** | 0, or the code of the copy that failed |
+
 ### posix_status
 
 ```mach
@@ -418,6 +544,12 @@ pub fun posix_status(raw: i32, continued: bool) ProcessStatus
 ```
 
 native producers identify their own continued encoding before decoding
+
+| Parameter | |
+| :--- | :--- |
+| `raw` | the wait status as the kernel gave it |
+| `continued` | the caller's native code for a continued child matched |
+| **returns** | the decoded status |
 
 ### posix_temp_dir
 
@@ -434,4 +566,23 @@ getenv's truncation contract
 | `buf` | destination buffer for the path |
 | `cap` | buffer capacity in bytes |
 | **returns** | full length of the path |
+
+### posix_name_compare
+
+```mach
+pub fun posix_name_compare(left: *u8, left_length: usize, right: *u8, right_length: usize, output: *i32, too_long: i64) i64
+```
+
+the order of two variable names on a host that takes them as bytes: the first
+byte that differs decides, and a name sorts before one it prefixes
+
+| Parameter | |
+| :--- | :--- |
+| `left` | the left name, not terminated |
+| `left_length` | its length in bytes, any pointer when zero |
+| `right` | the right name, not terminated |
+| `right_length` | its length in bytes, any pointer when zero |
+| `output` | -1, 0 or 1, written only on success |
+| `too_long` | the caller's native code for a length no object has |
+| **returns** | 0, or too_long |
 

@@ -6,7 +6,7 @@ environment variable access
 
 Source: [`src/process/env.mach`](../../../src/process/env.mach)
 
-Uses types from [`std.allocator`](../allocator.md).
+Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -16,6 +16,7 @@ Uses types from [`std.allocator`](../allocator.md).
 
 | Functions | |
 | :--- | :--- |
+| [`message`](#message) | a static description of a failed environment read |
 | [`compare_names`](#compare_names) | compare complete variable names in UTF-8, returning -1, 0, or 1 |
 | [`compare_names_native`](#compare_names_native) | compare complete variable names in native units as given, returning -1, 0, or 1, the one order every name comparison runs |
 | [`get`](#get) | read an environment variable into a buffer |
@@ -23,6 +24,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`value`](#value) | read an environment variable into a freshly allocated string |
 | [`current_dir`](#current_dir) | read the current working directory into a freshly allocated string |
 | [`executable_path`](#executable_path) | read the absolute path of the running executable into a freshly allocated string |
+| [`dir_message`](#dir_message) | a static description of a user folder that could not be found |
 | [`home_dir`](#home_dir) | the user's home folder |
 | [`config_dir`](#config_dir) | the user's configuration folder |
 | [`cache_dir`](#cache_dir) | the user's cache folder |
@@ -40,7 +42,7 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ```mach
 pub tag EnvError: u8 {
-    native: i64;
+    native: std.io.error.Error;
     alloc:  std.allocator.Error;
     changed;
     unavailable;
@@ -51,7 +53,7 @@ why an environment read failed
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `native` | `i64` | the platform refused the read; the negative errno |
+| `native` | `std.io.error.Error` | the platform refused the read |
 | `alloc` | `std.allocator.Error` | the owned copy could not be acquired |
 | `changed` |  | the variable changed between the probe and the exact read |
 | `unavailable` |  | there is no environment capture to list, before runtime init or when windows cannot read its block |
@@ -80,7 +82,8 @@ pub tag DirError: u8 {
     alloc:    std.allocator.Error;
     unset:    str;
     relative: str;
-    native:   i64;
+    native:   std.io.error.Error;
+    unsupported;
 }
 ```
 
@@ -92,9 +95,23 @@ why a user folder could not be found
 | `alloc` | `std.allocator.Error` | the joined path could not be acquired |
 | `unset` | `str` | the variable the host's rule ends at is unset or empty, by name |
 | `relative` | `str` | that variable holds a path that is not absolute, by name |
-| `native` | `i64` | the platform refused the query: a failed windows known folder query, or ENOTSUP on a host with no user folders |
+| `native` | `std.io.error.Error` | the platform refused a known folder query |
+| `unsupported` |  | the host has no user folders |
 
 ## Functions
+
+### message
+
+```mach
+pub fun message(e: EnvError) str
+```
+
+a static description of a failed environment read
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
 
 ### compare_names
 
@@ -108,6 +125,12 @@ each name is converted once into native units and compared by
 compare_names_native, so the two forms order every pair alike. a nil name is
 empty. on windows a name that is not UTF-8 or too long to convert, or a
 refused allocation, is the native error
+
+| Parameter | |
+| :--- | :--- |
+| `left` | the left name |
+| `right` | the right name |
+| **returns** | the order, or the native error |
 
 ### compare_names_native
 
@@ -198,7 +221,7 @@ pub fun current_dir(a: *std.allocator.Allocator) res[OwnedString, EnvError]
 read the current working directory into a freshly allocated string
 
 probes with a stack buffer and retries once with an exact allocation when
-the path is longer; a path that grew again between the reads is `changed`.
+the path is longer. a path that grew again between the reads is `changed`.
 
 | Parameter | |
 | :--- | :--- |
@@ -226,6 +249,21 @@ executable path and reports the native ENOTSUP
 | `a` | allocator for the result |
 | **returns** | the owned executable path, or the native or allocation failure |
 
+### dir_message
+
+```mach
+pub fun dir_message(e: DirError) str
+```
+
+a static description of a user folder that could not be found
+
+the variable an unset or relative case names is in its payload
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
+
 ### home_dir
 
 ```mach
@@ -236,7 +274,7 @@ the user's home folder
 
 linux and darwin read $HOME, and an unset or empty $HOME is reported, since
 std reads no user database without libc. windows asks for the known folder
-FOLDERID_Profile. wasi has no user folders and reports the native ENOTSUP
+FOLDERID_Profile. wasi has no user folders and reports unsupported
 
 | Parameter | |
 | :--- | :--- |
@@ -254,7 +292,7 @@ the user's configuration folder
 $XDG_CONFIG_HOME when it is set and absolute, on every host. otherwise the
 host's default: linux $HOME/.config, darwin $HOME/Library/Application
 Support, and windows the known folder FOLDERID_RoamingAppData. wasi has no
-user folders and reports the native ENOTSUP
+user folders and reports unsupported
 
 | Parameter | |
 | :--- | :--- |
@@ -271,8 +309,7 @@ the user's cache folder
 
 $XDG_CACHE_HOME when it is set and absolute, on every host. otherwise the
 host's default: linux $HOME/.cache, darwin $HOME/Library/Caches, and windows
-the known folder FOLDERID_LocalAppData. wasi has no user folders and reports
-the native ENOTSUP
+the known folder FOLDERID_LocalAppData. wasi has no user folders and reports unsupported
 
 | Parameter | |
 | :--- | :--- |
@@ -291,8 +328,7 @@ for data kept between runs that is not worth carrying to another machine,
 as logs and history. $XDG_STATE_HOME when it is set and absolute, on every
 host. otherwise the host's default: linux $HOME/.local/state, darwin
 $HOME/Library/Application Support, and windows the known folder
-FOLDERID_LocalAppData. wasi has no user folders and reports the native
-ENOTSUP
+FOLDERID_LocalAppData. wasi has no user folders and reports unsupported
 
 | Parameter | |
 | :--- | :--- |
@@ -314,7 +350,7 @@ user's temporary folder: darwin $TMPDIR, the per-user folder launchd gives
 each login, and windows %TMP%, else %TEMP%, in the order GetTempPath reads
 them. linux has no other such folder and reports unset naming
 XDG_RUNTIME_DIR, leaving the fallback, such as state_dir, to the caller.
-wasi has no user folders and reports the native ENOTSUP
+wasi has no user folders and reports unsupported
 
 | Parameter | |
 | :--- | :--- |
@@ -359,8 +395,13 @@ every native name are owned by the caller and released with environ_dnit
 ### environ_dnit
 
 ```mach
-pub fun environ_dnit(listed: *Vector[Listed])
+pub fun environ_dnit(listed: *Vector[Listed]) err[std.allocator.Error]
 ```
 
 release a listing environ returned: every entry, then the vector
+
+| Parameter | |
+| :--- | :--- |
+| `listed` | a listing environ returned |
+| **returns** | ok, or the first refusal the allocator reported, with the listing emptied either way |
 

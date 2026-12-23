@@ -26,10 +26,10 @@ Source: [`src/sync/once.mach`](../../../src/sync/once.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `PENDING` | `i64` | `0` |  |
-| `RUNNING` | `i64` | `1` |  |
-| `COMPLETE` | `i64` | `2` |  |
-| `FAILED` | `i64` | `3` |  |
+| `PENDING` | `u32` | `0` |  |
+| `RUNNING` | `u32` | `1` |  |
+| `COMPLETE` | `u32` | `2` |  |
+| `FAILED` | `u32` | `3` |  |
 
 ## Types
 
@@ -65,7 +65,7 @@ pub def Outcome: res[bool, InitError]
 
 ```mach
 pub rec Once {
-    state:   i64;
+    state:   u32;
     waiters: i64;
     error:   i64;
 }
@@ -75,7 +75,7 @@ an exactly-once gate, made with make
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `state` | `i64` | PENDING, RUNNING, COMPLETE or FAILED, changed atomically |
+| `state` | `u32` | PENDING, RUNNING, COMPLETE or FAILED, changed atomically |
 | `waiters` | `i64` | callers sleeping while another runs the initializer |
 | `error` | `i64` | the code the initializer refused with, valid once FAILED |
 

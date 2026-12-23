@@ -43,11 +43,12 @@ Uses types from [`std.system.os`](system/os.md), [`std.terminal.error`](terminal
 
 | Functions | |
 | :--- | :--- |
+| [`message`](#message) | a static description of a terminal failure |
 | [`control_failure`](#control_failure) | a native refusal on a mode or queue control call |
 | [`read_failure`](#read_failure) | a native refusal on a poll |
-| [`flush_input`](#flush_input) | drop whatever's sitting unread in the input queue, read-ahead bytes included |
+| [`flush_input`](#flush_input) | drop whatever's sitting unread in the input queue, read-ahead keys included |
 | [`poll_key`](#poll_key) | read one key without blocking |
-| [`poll_key_decoded`](#poll_key_decoded) | poll_key, which already decodes arrows on windows |
+| [`poll_key_decoded`](#poll_key_decoded) | poll_key, decoding an arrow escape into a special key |
 | [`wait_input`](#wait_input) | wait until input is ready to read, or the timeout passes |
 | [`wait_input_with`](#wait_input_with) | wait until input is ready to read, `wake` is ready, or the timeout passes, as wait_input waits |
 | [`read_input`](#read_input) | read the input bytes waiting without blocking |
@@ -55,6 +56,19 @@ Uses types from [`std.system.os`](system/os.md), [`std.terminal.error`](terminal
 ---
 
 ## Functions
+
+### message
+
+```mach
+pub fun message(e: std.terminal.error.TermError) str
+```
+
+a static description of a terminal failure
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
 
 ### control_failure
 
@@ -78,7 +92,7 @@ a native refusal on a poll
 pub fun flush_input() std.terminal.error.Operation
 ```
 
-drop whatever's sitting unread in the input queue, read-ahead bytes included
+drop whatever's sitting unread in the input queue, read-ahead keys included
 
 worth calling right before enable_raw / disable_raw so a burst of stale
 keystrokes from the old mode doesn't leak into the new one.
@@ -95,7 +109,7 @@ pub fun poll_key() std.terminal.error.Poll
 
 read one key without blocking
 
-a byte poll_key_decoded read ahead and did not consume comes first, then the
+a key poll_key_decoded read ahead and did not consume comes first, then the
 backend's own poll. requires raw mode (enable_raw).
 
 | Parameter | |
@@ -108,11 +122,19 @@ backend's own poll. requires raw mode (enable_raw).
 pub fun poll_key_decoded() std.terminal.error.Poll
 ```
 
-poll_key, which already decodes arrows on windows
+poll_key, decoding an arrow escape into a special key
+
+an arrow arrives as the 3-byte sequence ESC '[' 'A'..'D', which this consumes
+whole and returns as the matching special key. any other key, including a bare
+ESC and a special the backend reports itself, is returned as-is, and what was
+read ahead to rule out an arrow is delivered by the following polls.
+
+caveat: on a slow link the follow-up bytes could arrive a poll later than the
+ESC, which then reads as a bare ESC. requires raw mode.
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | some{key} -- a special arrow or an ordinary byte -- none when nothing was waiting, or the native read failure |
+| **returns** | some{key} -- a special arrow or an ordinary byte -- none when nothing was waiting, or the native failure of whichever read refused |
 
 ### wait_input
 
@@ -122,7 +144,7 @@ pub fun wait_input(timeout_ms: i64) std.terminal.error.Ready
 
 wait until input is ready to read, or the timeout passes
 
-bytes poll_key_decoded read ahead count as ready. a signal that interrupts
+keys poll_key_decoded read ahead count as ready. a signal that interrupts
 the wait reads as a timeout.
 
 | Parameter | |
@@ -154,9 +176,10 @@ pub fun read_input(buf: *u8, cap: usize) std.terminal.error.Transfer
 
 read the input bytes waiting without blocking
 
-bytes poll_key_decoded read ahead and did not consume come first. requires
-raw mode, and enable_raw_full for the keys to arrive as the bytes a terminal
-sends rather than as signals or flow control.
+bytes poll_key_decoded read ahead and did not consume come first, and a special
+key read ahead, which has no bytes, is dropped. requires raw mode, and
+enable_raw_full for the keys to arrive as the bytes a terminal sends rather
+than as signals or flow control.
 
 | Parameter | |
 | :--- | :--- |

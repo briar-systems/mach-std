@@ -12,15 +12,13 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | :--- | :--- | :--- |
 | [`Listener`](#listener) | `rec` | a bound TCP socket listening for connections |
 | [`Stream`](#stream) | `rec` | a connected TCP socket for reading and writing |
-| [`ListenOptions`](#listenoptions) | `rec` | how a listener is set up before it listens |
+| [`ListenOptions`](#listenoptions) | `rec` | how a listener is created and set up before it listens |
 
 | Functions | |
 | :--- | :--- |
 | [`listen`](#listen) | create a TCP listener bound to an endpoint |
-| [`listen_with_flags`](#listen_with_flags) | create a TCP listener bound to an endpoint with explicit creation flags |
-| [`listen_options`](#listen_options) | the options listen uses: SO_REUSEADDR, no SO_REUSEPORT |
-| [`listen_with`](#listen_with) | create a blocking TCP listener with explicit options |
-| [`listen_with_options`](#listen_with_options) | create a TCP listener with explicit options and creation flags |
+| [`listen_options`](#listen_options) | the options listen uses: a blocking socket, SO_REUSEADDR, no SO_REUSEPORT |
+| [`listen_with`](#listen_with) | create a TCP listener with explicit options |
 | [`accept`](#accept) | accept a new connection on a listener |
 | [`accept_with_flags`](#accept_with_flags) | accept a new connection on a listener with explicit creation flags |
 | [`accept_ep`](#accept_ep) | accept a new connection and populate the remote endpoint |
@@ -79,11 +77,11 @@ pub rec ListenOptions {
 }
 ```
 
-how a listener is set up before it listens
+how a listener is created and set up before it listens
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `bind` | `std.net.socket.BindOptions` | options applied between creation and bind |
+| `bind` | `std.net.socket.BindOptions` | creation flags and the options applied before the bind |
 | `backlog` | `i32` | maximum pending connection queue length |
 
 ## Functions
@@ -106,28 +104,13 @@ begins listening with the given backlog.
 | `backlog` | maximum pending connection queue length |
 | **returns** | the Listener, which the caller closes with listener_close, or the failure |
 
-### listen_with_flags
-
-```mach
-pub fun listen_with_flags(ep: std.net.ip.Endpoint, backlog: i32, flags: std.net.socket.Flags) res[Listener, std.io.error.Error]
-```
-
-create a TCP listener bound to an endpoint with explicit creation flags
-
-| Parameter | |
-| :--- | :--- |
-| `ep` | endpoint to bind to |
-| `backlog` | maximum pending connection queue length |
-| `flags` | socket creation flags |
-| **returns** | the Listener, or the failure |
-
 ### listen_options
 
 ```mach
 pub fun listen_options(backlog: i32) ListenOptions
 ```
 
-the options listen uses: SO_REUSEADDR, no SO_REUSEPORT
+the options listen uses: a blocking socket, SO_REUSEADDR, no SO_REUSEPORT
 
 | Parameter | |
 | :--- | :--- |
@@ -140,28 +123,13 @@ the options listen uses: SO_REUSEADDR, no SO_REUSEPORT
 pub fun listen_with(ep: std.net.ip.Endpoint, options: ListenOptions) res[Listener, std.io.error.Error]
 ```
 
-create a blocking TCP listener with explicit options
+create a TCP listener with explicit options
 
 | Parameter | |
 | :--- | :--- |
 | `ep` | endpoint to bind to |
-| `options` | bind options and backlog |
+| `options` | creation flags, bind options and backlog |
 | **returns** | the Listener, or the refusal. reuse_port where the target has no SO_REUSEPORT is UNSUPPORTED, and no socket is created |
-
-### listen_with_options
-
-```mach
-pub fun listen_with_options(ep: std.net.ip.Endpoint, options: ListenOptions, flags: std.net.socket.Flags) res[Listener, std.io.error.Error]
-```
-
-create a TCP listener with explicit options and creation flags
-
-| Parameter | |
-| :--- | :--- |
-| `ep` | endpoint to bind to |
-| `options` | bind options and backlog |
-| `flags` | socket creation flags |
-| **returns** | the Listener, or the refusal |
 
 ### accept
 

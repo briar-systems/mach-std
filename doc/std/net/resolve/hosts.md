@@ -15,7 +15,7 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 | Functions | |
 | :--- | :--- |
 | [`scan_line`](#scan_line) | fold one hosts line into the lookup |
-| [`collect`](#collect) | collect every hosts-file address for the lookup's hostname, in file order |
+| [`collect`](#collect) | collect every distinct hosts-file address for the lookup's hostname, in file order |
 
 ---
 
@@ -40,11 +40,13 @@ one in-progress hosts lookup accumulating matches in file order
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `hostname` | `str` | name to match, case-insensitively want_v4, want_v6:   family filter applied while collecting |
+| `hostname` | `str` | name to match, case-insensitively |
+| `want_v4` | `bool` | collect IPv4 addresses |
+| `want_v6` | `bool` | collect IPv6 addresses |
 | `addrs` | `*std.net.ip.Addr` | caller storage for matched addresses |
 | `capacity` | `usize` | slots in addrs |
-| `count` | `usize` | matches written so far |
-| `canonical` | `*u8` | first name of the first matching line, nul-terminated; empty until a line matches. nil to skip collection |
+| `count` | `usize` | distinct matches written so far |
+| `canonical` | `*u8` | first name of the first matching line, nul-terminated, and empty until a line matches. nil to skip collection |
 | `canonical_capacity` | `usize` | bytes available at canonical |
 
 ## Functions
@@ -57,19 +59,28 @@ pub fun scan_line(lookup: *Lookup, line: *u8)
 
 fold one hosts line into the lookup
 
+a line that does not name the host, or whose address is malformed, already
+held or of a family not wanted, adds nothing
+
+| Parameter | |
+| :--- | :--- |
+| `lookup` | the lookup |
+| `line` | the nul-terminated line |
+
 ### collect
 
 ```mach
 pub fun collect(lookup: *Lookup) res[usize, std.io.error.Error]
 ```
 
-collect every hosts-file address for the lookup's hostname, in file order
+collect every distinct hosts-file address for the lookup's hostname, in file order
 
-a missing hosts file is zero matches; a file that cannot be opened, read or
+a missing hosts file is zero matches. one that cannot be opened, read or
 closed is the failure, with the matches collected before it kept in
 lookup.addrs
 
 | Parameter | |
 | :--- | :--- |
+| `lookup` | the lookup, whose count and canonical name start over |
 | **returns** | number of addresses written to lookup.addrs, or the failure |
 

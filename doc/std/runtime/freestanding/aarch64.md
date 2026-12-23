@@ -18,6 +18,7 @@ Source: [`src/runtime/freestanding/aarch64.mach`](../../../../src/runtime/freest
 
 ```mach
 #[naked]
+#[noreturn]
 #[section(".start")]
 #[symbol("_start")]
 pub fun _start()

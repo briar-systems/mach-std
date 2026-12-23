@@ -18,7 +18,7 @@ this seam.
 
 Source: [`src/system/os/linux/hosted.mach`](../../../../../src/system/os/linux/hosted.mach)
 
-Uses types from [`std.system.os.shared`](../shared.md).
+Uses types from [`std.system.os.linux.handoff`](handoff.md), [`std.system.os.shared`](../shared.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -50,11 +50,7 @@ the platform's convention
 ### thread_spawn
 
 ```mach
-pub fun thread_spawn(
-    wipe: fun(), f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
-    owner: ptr, owner_size: usize, name: *u8,
-    stack_reserve: usize, stack_commit: usize, native: *usize,
-) i64
+pub fun thread_spawn(wipe: fun(), task: *std.system.os.linux.handoff.Task, stack_reserve: usize, stack_commit: usize, native: *usize) i64
 ```
 
 create a thread through the backend, or refuse with its answer
@@ -66,6 +62,10 @@ the host created
 | Parameter | |
 | :--- | :--- |
 | `wipe` | wipes the calling thread's thread-local block as the thread ends |
+| `task` | the work and its owner, copied |
+| `stack_reserve` | the usable stack in bytes, a multiple of the page size |
+| `stack_commit` | the bytes to commit up front, or 0 for the host's default |
+| `native` | receives the backend's handle |
 | **returns** | thread ID on success, or negative errno on failure |
 
 ### thread_join
@@ -76,6 +76,11 @@ pub fun thread_join(native: usize) i64
 
 wait for a thread thread_spawn made to end
 
+| Parameter | |
+| :--- | :--- |
+| `native` | the handle thread_spawn stored |
+| **returns** | 0, or the backend's negative errno |
+
 ### thread_detach
 
 ```mach
@@ -84,6 +89,11 @@ pub fun thread_detach(native: usize) i64
 
 give up the handle of a thread thread_spawn made
 
+| Parameter | |
+| :--- | :--- |
+| `native` | the handle thread_spawn stored |
+| **returns** | 0, or the backend's negative errno |
+
 ### thread_exit_arm
 
 ```mach
@@ -91,4 +101,10 @@ pub fun thread_exit_arm(f: std.system.os.shared.ExitRoutine, arg: ptr) i64
 ```
 
 run f(arg) when the calling thread, one the host created, ends
+
+| Parameter | |
+| :--- | :--- |
+| `f` | the routine to run |
+| `arg` | its argument |
+| **returns** | 0 once armed, or the backend's negative errno |
 

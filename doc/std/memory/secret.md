@@ -58,7 +58,7 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`deallocate_typed`](#deallocate_typed) | wipe and release a typed region without changing T's secrecy shape |
 | [`borrow_span`](#borrow_span) | resolve a span inside a live borrow |
 | [`borrow_acquire`](#borrow_acquire) | lend welded storage to a handle |
-| [`borrow_release`](#borrow_release) | return a borrow; the storage is neither wiped nor released, it was never owned |
+| [`borrow_release`](#borrow_release) | return a borrow |
 | [`borrow_size`](#borrow_size) | the span length of a live borrow, or zero |
 | [`borrow_data`](#borrow_data) | the welded storage of a live borrow, or nil |
 | [`borrow_wipe`](#borrow_wipe) | zero a span of a borrow |
@@ -105,7 +105,10 @@ the address into an integer the secrecy rules would refuse
 
 | Parameter | |
 | :--- | :--- |
+| `[T]` | the element type |
+| `data` | the pointer |
 | `alignment` | a power of two |
+| **returns** | true when it does |
 
 ### accept_unlocked
 
@@ -157,6 +160,7 @@ allocate a zero-initialized typed region without changing T's secrecy shape
 
 | Parameter | |
 | :--- | :--- |
+| `[T]` | the element type |
 | `count` | number of T values |
 | `out` | receives the aligned typed owner, nil for zero count, untouched on failure |
 | **returns** | ok, or the refusal: INVALID for a nil out or a zero-sized T, RANGE for a count whose geometry overflows, and otherwise as allocate |
@@ -171,6 +175,7 @@ wipe and release a typed region without changing T's secrecy shape
 
 | Parameter | |
 | :--- | :--- |
+| `[T]` | the element type |
 | `data` | allocation returned by allocate_typed[T] |
 | `count` | original element count |
 | **returns** | ok after the wipe and release. INVALID for a nil data or zero count (not both), a zero-sized T, an overflowing count, a misaligned data, or a header that does not match count, with nothing written and the caller still owning live, unwiped storage to release with the correct count. otherwise the native error, with every element wiped and the storage still owned by the caller |
@@ -188,6 +193,9 @@ borrow_data has
 
 | Parameter | |
 | :--- | :--- |
+| `borrow` | the handle |
+| `offset` | the span's first byte |
+| `len` | the span's length in bytes |
 | `data` | receives the span's first byte, untouched on failure |
 | `operation` | the operation an error names |
 | **returns** | ok, CLOSED for a handle that is not live, INVALID for a span outside the borrow |
@@ -213,10 +221,11 @@ lend welded storage to a handle
 pub fun borrow_release(borrow: Borrow) err[std.io.error.Error]
 ```
 
-return a borrow; the storage is neither wiped nor released, it was never owned
+return a borrow. the storage is neither wiped nor released, it was never owned
 
 | Parameter | |
 | :--- | :--- |
+| `borrow` | the handle |
 | **returns** | ok, or CLOSED for a handle that is not live |
 
 ### borrow_size
@@ -226,6 +235,11 @@ pub fun borrow_size(borrow: Borrow) usize
 ```
 
 the span length of a live borrow, or zero
+
+| Parameter | |
+| :--- | :--- |
+| `borrow` | the handle |
+| **returns** | the length in bytes, 0 for a handle that is not live |
 
 ### borrow_data
 
@@ -238,6 +252,11 @@ the welded storage of a live borrow, or nil
 the pointer stays valid until the owner closes the borrow, the same lifetime
 the positioned transfers rely on
 
+| Parameter | |
+| :--- | :--- |
+| `borrow` | the handle |
+| **returns** | the storage, nil for a handle that is not live |
+
 ### borrow_wipe
 
 ```mach
@@ -248,6 +267,9 @@ zero a span of a borrow
 
 | Parameter | |
 | :--- | :--- |
+| `borrow` | the handle |
+| `offset` | the span's first byte |
+| `len` | the span's length in bytes |
 | **returns** | ok, CLOSED for a dead handle, INVALID for a span outside the borrow |
 
 ### borrow_fill
@@ -260,7 +282,10 @@ copy welded bytes into a span of a borrow
 
 | Parameter | |
 | :--- | :--- |
+| `borrow` | the handle |
+| `offset` | the span's first byte |
 | `source` | welded storage the caller can read |
+| `len` | the span's length in bytes |
 | **returns** | ok, CLOSED, or INVALID for a span outside the borrow or a nil source |
 
 ### borrow_drain
@@ -273,7 +298,10 @@ copy welded bytes out of a span of a borrow
 
 | Parameter | |
 | :--- | :--- |
+| `borrow` | the handle |
+| `offset` | the span's first byte |
 | `destination` | welded storage the caller owns |
+| `len` | the span's length in bytes |
 | **returns** | ok, CLOSED, or INVALID for a span outside the borrow or a nil destination |
 
 ### borrow_copy
@@ -289,5 +317,10 @@ overlap-safe one
 
 | Parameter | |
 | :--- | :--- |
+| `destination` | the borrow written |
+| `destination_offset` | its span's first byte |
+| `source` | the borrow read |
+| `source_offset` | its span's first byte |
+| `len` | the bytes to copy |
 | **returns** | ok, CLOSED for a dead handle, INVALID for a span outside either borrow |
 

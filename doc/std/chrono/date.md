@@ -26,7 +26,8 @@ Source: [`src/chrono/date.mach`](../../../src/chrono/date.mach)
 | [`date_is_valid`](#date_is_valid) | report whether d names a day of the proleptic Gregorian calendar |
 | [`time_of_day_is_valid`](#time_of_day_is_valid) | report whether t is a reading of the clock |
 | [`local_datetime_is_valid`](#local_datetime_is_valid) | report whether ldt is a valid date and time of day, as the two are alone |
-| [`datetime_is_valid`](#datetime_is_valid) | report whether dt names an instant |
+| [`datetime_is_valid`](#datetime_is_valid) | report whether dt names an instant under an offset less than a day either way |
+| [`datetime_is_instant`](#datetime_is_instant) | report whether dt names an instant, however large its offset |
 | [`local_date`](#local_date) | the date of a local datetime |
 | [`local_time_of_day`](#local_time_of_day) | the time of day of a local datetime |
 | [`local_datetime`](#local_datetime) | join a date and a time of day into a local datetime |
@@ -215,18 +216,31 @@ report whether ldt is a valid date and time of day, as the two are alone
 pub fun datetime_is_valid(dt: Datetime) bool
 ```
 
-report whether dt names an instant
-
-the offset is less than a day either way, and 0 when it is unknown, and a
-second of 60 falls where a
-leap second can: the second after 23:59:59 UTC on the last day of a month,
-moved by the offset (RFC 3339, section 5.7). whether that month had one is
-the IERS's to announce, and is not checked
+report whether dt names an instant under an offset less than a day either way
 
 | Parameter | |
 | :--- | :--- |
 | `dt` | datetime to test |
-| **returns** | true if its fields, its offset and any leap second are valid |
+| **returns** | true if its offset is in range and datetime_is_instant accepts it |
+
+### datetime_is_instant
+
+```mach
+pub fun datetime_is_instant(dt: Datetime) bool
+```
+
+report whether dt names an instant, however large its offset
+
+an unknown offset is 0, and a second of 60 falls where a leap second can: the
+second after 23:59:59 UTC on the last day of a month, moved by the offset
+(RFC 3339, section 5.7). whether that month had one is the IERS's to
+announce, and is not checked. the caller bounds the offset by what its form
+can spell, as RFC 2822 reaches 99:59
+
+| Parameter | |
+| :--- | :--- |
+| `dt` | datetime to test |
+| **returns** | true if its fields, an unknown offset and any leap second are valid |
 
 ### local_date
 

@@ -117,7 +117,7 @@ a fixed stack's buffer stays with its caller
 | Parameter | |
 | :--- | :--- |
 | `s` | Stack to destroy |
-| **returns** | ok, or the system's negative code as `release` when the reservation was refused back |
+| **returns** | ok, or `release` when the system refused the reservation back |
 
 ### allocator
 

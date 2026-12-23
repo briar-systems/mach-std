@@ -16,8 +16,8 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 | :--- | :--- |
 | [`defaults`](#defaults) | reset config to the default policy with no nameservers or search domains |
 | [`search_domain`](#search_domain) | the search domain slot at index |
-| [`parse_line`](#parse_line) | fold one configuration line into config; comments and noise are skipped |
-| [`finish`](#finish) | a configuration with no reachable nameserver falls back to loopback, matching every mainstream resolver's behavior |
+| [`parse_line`](#parse_line) | fold one configuration line into config, skipping comments and noise |
+| [`finish`](#finish) | complete a parsed configuration |
 | [`load`](#load) | load the target resolver policy from /etc/resolv.conf |
 
 ---
@@ -26,10 +26,10 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `DNS_PORT` | `u16` | `53` |  |
-| `MAX_NAMESERVERS` | `usize` | `3` |  |
-| `MAX_SEARCH` | `usize` | `6` |  |
-| `MAX_NAME` | `usize` | `254` |  |
+| `DNS_PORT` | `u16` | `53` | the port nameservers are asked on |
+| `MAX_NAMESERVERS` | `usize` | `3` | the most nameservers a configuration keeps |
+| `MAX_SEARCH` | `usize` | `6` | the most search domains a configuration keeps |
+| `MAX_NAME` | `usize` | `254` | bytes in a search domain slot, its terminator included |
 
 ## Types
 
@@ -57,8 +57,8 @@ parsed resolver policy with glibc-compatible defaults and caps
 | `search` | `[1524]u8` | MAX_SEARCH nul-terminated slots of MAX_NAME bytes each |
 | `search_count` | `usize` | valid slots in search |
 | `ndots` | `u32` | dot threshold selecting literal-first lookup order |
-| `timeout_ms` | `u64` | per-request wait before the next server is tried, within the lookup's scope |
-| `attempts` | `u32` | full passes over the nameserver list |
+| `timeout_ms` | `u64` | per-request wait before the next server is tried, within the lookup's scope, 1000 to 60000 when read from a file |
+| `attempts` | `u32` | full passes over the nameserver list, 1 to 10 when read from a file |
 | `rotate` | `bool` | start each lookup at a different server |
 
 ## Functions
@@ -95,7 +95,12 @@ the search domain slot at index
 pub fun parse_line(config: *Config, line: *u8)
 ```
 
-fold one configuration line into config; comments and noise are skipped
+fold one configuration line into config, skipping comments and noise
+
+| Parameter | |
+| :--- | :--- |
+| `config` | the configuration to update |
+| `line` | the nul-terminated line |
 
 ### finish
 
@@ -103,8 +108,14 @@ fold one configuration line into config; comments and noise are skipped
 pub fun finish(config: *Config)
 ```
 
-a configuration with no reachable nameserver falls back to loopback,
-matching every mainstream resolver's behavior
+complete a parsed configuration
+
+one with no reachable nameserver falls back to loopback, matching every
+mainstream resolver's behavior
+
+| Parameter | |
+| :--- | :--- |
+| `config` | the configuration to complete |
 
 ### load
 
@@ -114,7 +125,8 @@ pub fun load(config: *Config) err[std.io.error.Error]
 
 load the target resolver policy from /etc/resolv.conf
 
-a missing file is the defaults; a file that cannot be opened, read or
-closed is the failure, with the defaults and whatever was parsed before
-the failure left in `config`.
+| Parameter | |
+| :--- | :--- |
+| `config` | receives the policy, the defaults and whatever was parsed before a failure included |
+| **returns** | ok, a missing file being the defaults, or the failure to open, read or close the file |
 

@@ -19,7 +19,8 @@ Source: [`src/memory.mach`](../../src/memory.mach)
 | [`copy`](#copy) | copy a block of memory from a source to a destination |
 | [`move`](#move) | copy a typed block of memory, correctly handling overlapping regions |
 | [`zero`](#zero) | zero out a block of memory for a number of elements of type T |
-| [`raw_equal`](#raw_equal) | compare two blocks of raw memory byte-wise |
+| [`raw_equal`](#raw_equal) | compare two blocks of raw memory for byte-wise equality |
+| [`raw_is_zero`](#raw_is_zero) | whether every byte of a block is zero |
 | [`equal`](#equal) | compare n typed elements at a and b for byte-wise equality |
 
 ---
@@ -34,6 +35,12 @@ pub fun range_valid(data: *u8, len: usize) bool
 
 validate a public byte range without forming an exclusive end
 
+| Parameter | |
+| :--- | :--- |
+| `data` | first byte of the range |
+| `len` | length of the range |
+| **returns** | true when the range is well formed |
+
 ### range_scaled
 
 ```mach
@@ -41,6 +48,13 @@ pub fun range_scaled(count: usize, item_size: usize, output: *usize) bool
 ```
 
 calculate a byte count without multiplication overflow
+
+| Parameter | |
+| :--- | :--- |
+| `count` | number of items |
+| `item_size` | bytes in each |
+| `output` | receives the byte count |
+| **returns** | false for a nil output or an overflowing product |
 
 ### ranges_overlap
 
@@ -51,6 +65,14 @@ pub fun ranges_overlap(first: *u8, first_len: usize, second: *u8,
 
 conservatively reject malformed ranges and compare inclusive ends
 
+| Parameter | |
+| :--- | :--- |
+| `first` | first byte of one range |
+| `first_len` | its length |
+| `second` | first byte of the other |
+| `second_len` | its length |
+| **returns** | true when they overlap or either is malformed |
+
 ### raw_fill
 
 ```mach
@@ -58,10 +80,6 @@ pub fun raw_fill(p: ptr, value: u8, size: usize)
 ```
 
 fill a block of raw memory with a byte value
-
-byte-fills a head prologue to word alignment, stores the value splatted
-across whole machine words through the aligned body, then byte-fills the
-tail. word size is derived from usize, so the path adapts to 32/64-bit.
 
 | Parameter | |
 | :--- | :--- |
@@ -187,16 +205,10 @@ and the rest through raw_zero.
 pub fun raw_equal(a: ptr, b: ptr, n: usize) bool
 ```
 
-compare two blocks of raw memory byte-wise
+compare two blocks of raw memory for byte-wise equality
 
-when a and b are co-aligned modulo the word size, a byte head reaches
-alignment, whole words are compared through the body, then a byte tail;
-mismatched alignment falls back to a plain byte loop. word size is derived
-from usize (32/64-bit adaptive).
-
-nil contract: n==0 is vacuously true regardless of pointer values.
-equal pointers (including nil==nil) are trivially true without dereference.
-if exactly one pointer is nil and n>0, the result is false.
+n of 0 is equal whatever the pointers, and so are equal pointers. neither is
+read. one nil pointer with n above 0 is unequal.
 
 | Parameter | |
 | :--- | :--- |
@@ -204,6 +216,23 @@ if exactly one pointer is nil and n>0, the result is false.
 | `b` | pointer to the second memory block |
 | `n` | number of bytes to compare |
 | **returns** | true if the first n bytes of a and b are identical |
+
+### raw_is_zero
+
+```mach
+pub fun raw_is_zero(p: ptr, n: usize) bool
+```
+
+whether every byte of a block is zero
+
+reads up to the first byte that is not. n of 0 is zero whatever the pointer,
+and a nil pointer with n above 0 is not.
+
+| Parameter | |
+| :--- | :--- |
+| `p` | pointer to the block |
+| `n` | number of bytes to check |
+| **returns** | true if the n bytes at p are all zero |
 
 ### equal
 
@@ -214,7 +243,8 @@ pub fun equal[T](a: *T, b: *T, n: usize) bool
 compare n typed elements at a and b for byte-wise equality
 
 delegates to raw_equal; see raw_equal for nil handling.
-returns false if the byte count would overflow usize.
+returns false if the byte count would overflow usize. elements of no bytes are
+equal, whatever the pointers.
 
 | Parameter | |
 | :--- | :--- |

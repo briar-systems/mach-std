@@ -58,6 +58,7 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 
 | Functions | |
 | :--- | :--- |
+| [`message`](#message) | a static description of a failed format |
 | [`write_bytes`](#write_bytes) | write raw bytes to a writer |
 | [`write_str`](#write_str) | write a null-terminated string to a writer |
 | [`write_byte`](#write_byte) | write a single byte to a writer |
@@ -188,6 +189,19 @@ pub def F64WriteGWork:  [WRITE_BIGNUMS * ieee.F64_LIMBS + (2 * ieee.F64_SIG_DIGI
 ```
 
 ## Functions
+
+### message
+
+```mach
+pub fun message(e: FormatError) str
+```
+
+a static description of a failed format
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
 
 ### write_bytes
 
@@ -787,7 +801,8 @@ the allocating counterpart to `format`/`vformat`: renders the same `{}` holes
 with identical type-directed dispatch and spec vocabulary, but returns a new
 str owned by `a` rather than writing to a Writer. the result is an exact-size,
 null-terminated allocation (str_len + 1 bytes), matching the std.types.string
-allocating constructors and released with text.string.str_free. formats
+allocating constructors and released with text.string.str_free. a NUL a `{:c}`
+hole wrote ends the str, and the allocation is cut to it. formats
 twice: a measuring pass over vformat sizes the buffer, then a filling pass
 renders into it, so no growth or trimming is needed. a format error is
 reported before any allocation.

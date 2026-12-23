@@ -35,11 +35,9 @@ Uses types from [`std.io.error`](../io/error.md).
 
 ```mach
 pub rec Error {
-    kind: std.io.error.Kind;
-    # the native code behind the failure, 0 when removal refused on its own
-    code:        i64;
-    containment: bool;
-    # first independent cleanup failure
+    kind:         std.io.error.Kind;
+    code:         i64;
+    containment:  bool;
     cleanup_code: i64;
 }
 ```
@@ -76,6 +74,11 @@ pub fun from_native(code: i64) Error
 
 the error for a native code a primitive returned
 
+| Parameter | |
+| :--- | :--- |
+| `code` | a negative native code |
+| **returns** | the error of its portable kind |
+
 ### contained
 
 ```mach
@@ -83,6 +86,10 @@ pub fun contained() Error
 ```
 
 the error for a component or depth removal will not walk
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the containment error |
 
 ### with_cleanup
 
@@ -92,6 +99,12 @@ pub fun with_cleanup(result: err[Error], code: i64) err[Error]
 
 keep the primary failure when releasing a cursor or descriptor also fails
 
+| Parameter | |
+| :--- | :--- |
+| `result` | what the operation came to |
+| `code` | the release's native code, negative when it failed |
+| **returns** | result when it failed, otherwise the release's failure if any |
+
 ### tree
 
 ```mach
@@ -99,6 +112,14 @@ pub fun tree(dirfd: usize, name: str, removed: *usize, max_depth: usize) err[Err
 ```
 
 count is usable only when the complete operation succeeds
+
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | the open directory that holds the entry |
+| `name` | the entry, a single component |
+| `removed` | receives how many entries went |
+| `max_depth` | levels of directory to walk, a deeper tree is refused |
+| **returns** | none on success, or the failure |
 
 ### tree_native
 
@@ -108,6 +129,14 @@ pub fun tree_native(dirfd: usize, name: *Unit, removed: *usize, max_depth: usize
 
 tree for an entry named in native units
 
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | the open directory that holds the entry |
+| `name` | the entry, a single component |
+| `removed` | receives how many entries went |
+| `max_depth` | levels of directory to walk, a deeper tree is refused |
+| **returns** | none on success, or the failure |
+
 ### private_tree
 
 ```mach
@@ -116,6 +145,14 @@ pub fun private_tree(dirfd: usize, name: str, removed: *usize, max_depth: usize)
 
 only for transaction-owned private trees under an exclusive cooperative root claim
 
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | the open directory that holds the entry |
+| `name` | the entry, a single component |
+| `removed` | receives how many entries went |
+| `max_depth` | levels of directory to walk, a deeper tree is refused |
+| **returns** | none on success, or the failure |
+
 ### private_tree_native
 
 ```mach
@@ -123,4 +160,12 @@ pub fun private_tree_native(dirfd: usize, name: *Unit, removed: *usize, max_dept
 ```
 
 private_tree for an entry named in native units
+
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | the open directory that holds the entry |
+| `name` | the entry, a single component |
+| `removed` | receives how many entries went |
+| `max_depth` | levels of directory to walk, a deeper tree is refused |
+| **returns** | none on success, or the failure |
 

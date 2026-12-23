@@ -37,8 +37,8 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 | [`push_completion_locked`](#push_completion_locked) | append a completion to those the current publish makes readable |
 | [`init`](#init) | initial is the size the backend starts at: the operation, completion and socket tables grow on demand |
 | [`acquire_locked`](#acquire_locked) | the socket record a submit joins, associated with the completion port once per opening when associate is set |
-| [`controlled_locked`](#controlled_locked) | a socket with a shutdown or close submitted takes no further requests |
-| [`admit`](#admit) | the socket record a request joins, or the refusal |
+| [`refusal_locked`](#refusal_locked) | the refusal a socket's shutdown or close gives a new request of kind |
+| [`admit`](#admit) | the socket record a request of kind joins, or the refusal |
 | [`submit_buffer`](#submit_buffer) | a read, readiness wait or write over one borrowed buffer |
 | [`submit_shutdown_write`](#submit_shutdown_write) | a shutdown waits for the socket's writes, and runs once none is left |
 | [`submit_close`](#submit_close) | a close aborts the socket's requests and completes once they have all left |
@@ -62,7 +62,8 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `INVALID_SOCKET` | `usize` | `(-1)::usize` |  |
+| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `false` | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
+| `INVALID_SOCKET` | `usize` | `(-1)::usize` | the resource value that names no socket |
 
 ## Types
 
@@ -280,6 +281,10 @@ only free operations are released, and a free operation owes no packet, so
 no overlapped address the kernel still holds moves. runs where a lock hold
 ends, never inside a publish, so the completions being filled stay put
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+
 ### unlock
 
 ```mach
@@ -289,6 +294,10 @@ pub fun unlock(backend: *Backend)
 every hold of backend.lock that may have freed something ends here, so what
 a drained peak grew goes back as soon as the lock is let go
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+
 ### claim_locked
 
 ```mach
@@ -297,6 +306,17 @@ pub fun claim_locked(backend: *Backend, sock: u32, kind: std.io.runtime.Kind, re
 
 a free operation joins the socket record sock in state
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `sock` | the socket record index |
+| `kind` | the operation kind |
+| `resource` | the native socket |
+| `context` | the caller's context, carried to the completion |
+| `state` | the state the operation starts in |
+| `token` | receives the operation's token |
+| **returns** | the operation, nil when the table cannot grow |
+
 ### release_locked
 
 ```mach
@@ -304,6 +324,11 @@ pub fun release_locked(backend: *Backend, operation: *Header)
 ```
 
 the operation leaves its own socket record, never one found by socket value
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `operation` | the operation to free |
 
 ### push_completion_locked
 
@@ -345,8 +370,14 @@ socket tables grow on demand
 
 | Parameter | |
 | :--- | :--- |
-| `a` | where the tables, the socket map and the completion batch come from; the backend keeps a copy, so a's context must outlive it |
+| `backend` | the backend to initialize |
+| `queue` | the runtime's queue, borrowed |
+| `a` | where the tables, the socket map and the completion batch come from. the backend keeps a copy, so a's context must outlive it |
+| `initial` | the records each table starts with |
+| `source_id` | the runtime's id for this driver, never 0 |
 | `operation_size` | bytes per operation record, which starts with a Header |
+| `hooks` | what the socket family brings |
+| **returns** | 0, or a negative native error |
 
 ### acquire_locked
 
@@ -361,21 +392,46 @@ belongs to a socket closed outside the driver, whose record the core drops.
 associating a socket that is still associated fails, so a handle wrapped
 twice from one live socket is refused rather than taken over
 
-### controlled_locked
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `associate` | attach the socket to the completion port |
+| `sock` | receives the socket record index |
+| **returns** | 0, STATUS_STALE, or a negative native error |
+
+### refusal_locked
 
 ```mach
-pub fun controlled_locked(backend: *Backend, sock: u32) bool
+pub fun refusal_locked(backend: *Backend, sock: u32, kind: std.io.runtime.Kind) i64
 ```
 
-a socket with a shutdown or close submitted takes no further requests
+the refusal a socket's shutdown or close gives a new request of kind
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `sock` | the socket record |
+| `kind` | the kind asking to join |
+| **returns** | 0 when the request may join, ENOTCONN once a close is submitted, or EPIPE for a write or a second shutdown after a shutdown |
 
 ### admit
 
 ```mach
-pub fun admit(backend: *Backend, resource: usize, opening: u64, sock: *u32) i64
+pub fun admit(backend: *Backend, resource: usize, opening: u64, kind: std.io.runtime.Kind, sock: *u32) i64
 ```
 
-the socket record a request joins, or the refusal. backend.lock stays held on success
+the socket record a request of kind joins, or the refusal. backend.lock stays held on success
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `kind` | the kind asking to join |
+| `sock` | receives the socket record index |
+| **returns** | 0 with the lock held, or the refusal with it released |
 
 ### submit_buffer
 
@@ -385,6 +441,18 @@ pub fun submit_buffer(backend: *Backend, resource: usize, opening: u64, buffer: 
 
 a read, readiness wait or write over one borrowed buffer
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `buffer` | the borrowed bytes |
+| `length` | bytes in buffer |
+| `context` | the caller's context, carried to the completion |
+| `kind` | READ, READABLE or WRITE |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
+
 ### submit_shutdown_write
 
 ```mach
@@ -392,6 +460,15 @@ pub fun submit_shutdown_write(backend: *Backend, resource: usize, opening: u64, 
 ```
 
 a shutdown waits for the socket's writes, and runs once none is left
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
 
 ### submit_close
 
@@ -402,6 +479,15 @@ pub fun submit_close(backend: *Backend, resource: usize, opening: u64, context: 
 a close aborts the socket's requests and completes once they have all left.
 the record is unmapped at once, so a reused socket value attaches fresh
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
+
 ### close_socket
 
 ```mach
@@ -410,6 +496,13 @@ pub fun close_socket(backend: *Backend, resource: usize, opening: u64) i64
 
 close a socket without a completion. its outstanding requests settle on the
 unmapped record, so a reused socket value attaches fresh
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| **returns** | 0, or a negative native error |
 
 ### detach
 
@@ -425,6 +518,10 @@ took under opening is not attached to its port
 
 | Parameter | |
 | :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `retire` | keep the record, retired under opening |
 | **returns** | 0, EBUSY while an operation is on the socket, STATUS_STALE for a handle this backend already knows to be stale, ENOMEM when a retired record cannot be kept, or the native refusal to leave the port, which leaves the socket as it was |
 
 ### adopt
@@ -439,6 +536,9 @@ attaches to the port with its first request
 
 | Parameter | |
 | :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
 | **returns** | 0, STATUS_STALE when this backend knows the value under a newer opening, or ENOMEM |
 
 ### cancel
@@ -456,6 +556,13 @@ landed: a read's bytes, a write's sent bytes, a batch's datagrams. a request
 the kernel never held is released at once and cancel returns 0. no finished
 completion is ever held back here, so finished is always none
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `token` | the operation token |
+| `finished` | always set to none |
+| **returns** | 0, CANCELLATION_PENDING, or a negative native error |
+
 ### cancelled
 
 ```mach
@@ -463,6 +570,11 @@ pub fun cancelled(operation: *Header) bool
 ```
 
 whether the driver cancelled the operation while its request was outstanding
+
+| Parameter | |
+| :--- | :--- |
+| `operation` | the operation |
+| **returns** | true when it was cancelled |
 
 ### settle_locked
 
@@ -474,6 +586,16 @@ publish the operation's result and release it. a cancelled operation reports
 STATUS_CANCELLED with the transfer that finished before the cancellation. the
 only socket it hands over is one an accept had already taken (#927)
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `operation` | the operation to publish |
+| `bytes` | bytes moved |
+| `items` | packets moved |
+| `resource` | the socket the completion reports |
+| `status` | 0, a negative native error or a STATUS_ value |
+| `end_of_stream` | a read saw the end of the stream |
+
 ### finish_locked
 
 ```mach
@@ -484,6 +606,13 @@ a request settled with status: an accept's socket is finished or closed, a
 readiness wait reads the queued byte count, and the rest report their bytes.
 an accept whose abort landed after it took a connection still finishes it, and
 its cancellation hands the socket over
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `operation` | the operation to publish |
+| `status` | the native result |
+| `bytes` | bytes moved |
 
 ### flush
 
@@ -531,6 +660,12 @@ pub fun poll(backend: *Backend, timeout_ms: i32) i64
 
 one thread owns poll and completion storage
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `timeout_ms` | how long to block, -1 for no limit |
+| **returns** | completions published, or a negative native error |
+
 ### completion
 
 ```mach
@@ -554,6 +689,11 @@ pub fun dnit(backend: *Backend) i64
 
 a cancelled operation keeps the backend busy until its packet is consumed
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| **returns** | 0, a negative native error with the backend untouched (EBUSY while an operation is live), or the first release the allocator refused, with the backend torn down and its queue nil |
+
 ### awaiting_cancellations
 
 ```mach
@@ -561,4 +701,9 @@ pub fun awaiting_cancellations(backend: *Backend) usize
 ```
 
 cancelled operations whose packet has not arrived yet
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| **returns** | the number of such operations |
 

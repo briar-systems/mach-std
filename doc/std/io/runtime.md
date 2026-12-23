@@ -10,15 +10,14 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.time`](../chron
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Kind`](#kind) | `def` |  |
+| [`Kind`](#kind) | `def` | what an operation does |
 | [`Token`](#token) | `rec` | names one submitted operation until its completion is dequeued |
 | [`Operation`](#operation) | `rec` | buffer is borrowed from successful submission until its completion is dequeued |
 | [`Completion`](#completion) | `rec` | a terminal result |
-| [`NativeEvent`](#nativeevent) | `rec` | one native completion, laid out as the platform's IoCompletion |
 | [`SourceToken`](#sourcetoken) | `rec` | names one registered source until it is released |
 | [`DispatchFun`](#dispatchfun) | `def` | offered each native event carrying the source's id, and every wake (context 0) |
-| [`CancelFun`](#cancelfun) | `def` |  |
-| [`ReleaseFun`](#releasefun) | `def` |  |
+| [`CancelFun`](#cancelfun) | `def` | cancels a source's operation |
+| [`ReleaseFun`](#releasefun) | `def` | settles what a source keeps for a completion the caller is taking |
 | [`WaitPlan`](#waitplan) | `rec` | wait is false when the driver must not poll: the runtime is closed or a caller woke it, and woken says which |
 | [`Runtime`](#runtime) | `rec` | one thread owns wait and dequeue, while submission and resolution may be concurrent |
 
@@ -83,9 +82,9 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.time`](../chron
 | `BIND` | `Kind` | `13` |  |
 | `LISTEN` | `Kind` | `14` |  |
 | `RESOLVE` | `Kind` | `15` |  |
-| `READABLE` | `Kind` | `16` | a stream is readable, at EOF, or failed; nothing is read and no buffer is held |
-| `CANCELLATION_PENDING` | `i64` | `1` |  |
-| `OPEN` | `u8` | `lifecycle.OPEN` |  |
+| `READABLE` | `Kind` | `16` | a stream is readable, at EOF, or failed |
+| `CANCELLATION_PENDING` | `i64` | `1` | a CancelFun has asked, and the native side reports the end of the operation later |
+| `OPEN` | `u8` | `lifecycle.OPEN` | lifecycle states, as std.io.lifecycle names them |
 | `CLOSING` | `u8` | `lifecycle.CLOSING` |  |
 | `CLOSED` | `u8` | `lifecycle.CLOSED` |  |
 
@@ -96,6 +95,8 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.time`](../chron
 ```mach
 pub def Kind: u8
 ```
+
+what an operation does
 
 ### Token
 
@@ -128,6 +129,15 @@ pub rec Operation {
 
 buffer is borrowed from successful submission until its completion is dequeued
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `Kind` | what to do |
+| `resource` | `usize` | native resource it acts on |
+| `buffer` | `*u8` | bytes it reads or writes, borrowed |
+| `length` | `usize` | length of buffer |
+| `offset` | `u64` | file offset, for file kinds |
+| `context` | `usize` | caller value the completion carries back |
+
 ### Completion
 
 ```mach
@@ -155,23 +165,18 @@ completion hands the caller a socket in resource: a successful accept or
 connect, or a cancelled accept that had already accepted, whose socket the
 caller owns and closes like any other
 
-### NativeEvent
-
-```mach
-pub rec NativeEvent {
-    context: u64;
-    events:  u32;
-    source:  u16;
-    status:  i64;
-    flags:   u64;
-}
-```
-
-one native completion, laid out as the platform's IoCompletion
-
 | Field | Type | |
 | :--- | :--- | :--- |
-| `source` | `u16` | the id of the source the event belongs to, 0 for a wake |
+| `token` | `Token` | the operation that ended |
+| `kind` | `Kind` | its kind |
+| `context` | `usize` | the operation's context |
+| `bytes` | `usize` | bytes transferred |
+| `items` | `usize` | datagrams a batch filled |
+| `resource` | `usize` | the native resource, or the socket handed over |
+| `opening` | `u64` | the handed over socket's opening, else zero |
+| `has_error` | `bool` | whether it ended in failure |
+| `error` | `std.io.error.Error` | the failure when has_error |
+| `end_of_stream` | `bool` | whether a read reached the end |
 
 ### SourceToken
 
@@ -203,14 +208,19 @@ offered each native event carrying the source's id, and every wake (context
 ### CancelFun
 
 ```mach
-pub def CancelFun:   fun(ptr, Token, std.io.error.Error) i64
+pub def CancelFun: fun(ptr, Token, std.io.error.Error) i64
 ```
+
+cancels a source's operation. 0, CANCELLATION_PENDING when it publishes the
+cancellation later, or a negative native code
 
 ### ReleaseFun
 
 ```mach
-pub def ReleaseFun:  fun(ptr, *Completion)
+pub def ReleaseFun: fun(ptr, *Completion)
 ```
+
+settles what a source keeps for a completion the caller is taking
 
 ### WaitPlan
 
@@ -224,6 +234,12 @@ pub rec WaitPlan {
 
 wait is false when the driver must not poll: the runtime is closed or a
 caller woke it, and woken says which
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `wait` | `bool` | whether the driver may poll |
+| `timeout_ms` | `i32` | the longest to wait, negative for no bound |
+| `woken` | `bool` | whether this answers a caller's wake |
 
 ### Runtime
 
@@ -242,7 +258,7 @@ pub rec Runtime {
     deadline_index: std.memory.table.Table;
     deadline_pool:  std.memory.table.Pool;
     deadline_live:  usize;
-    native_events:  *NativeEvent;
+    native_events:  *std.system.os.IoCompletion;
     initial:        usize;
     # its floor is the generation a slot of a regrown chunk starts from
     slot_pool:    std.memory.table.Pool;
@@ -280,6 +296,42 @@ pub rec Runtime {
 
 one thread owns wait and dequeue, while submission and resolution may be concurrent
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `queue` | `std.system.os.IoQueue` | the native queue waits block on |
+| `allocator` | `std.allocator.Allocator` | where every table's chunks come from |
+| `slots` | `std.memory.table.Table` | one per live operation |
+| `timers` | `std.memory.table.Table` | heap of armed timers |
+| `sources` | `std.memory.table.Table` | registered backends |
+| `source_routes` | `std.memory.table.Table` | a route per source id ever issued |
+| `deadlines` | `std.memory.table.Table` | one record per scope deadline in use |
+| `deadline_index` | `std.memory.table.Table` | open addressed on (owner, at) |
+| `deadline_pool` | `std.memory.table.Pool` | free deadline records |
+| `deadline_live` | `usize` | deadline records in use |
+| `native_events` | `*std.system.os.IoCompletion` | the harvest batch |
+| `initial` | `usize` | slots asked for at init |
+| `slot_pool` | `std.memory.table.Pool` | free slots |
+| `head` | `usize` | first queued completion |
+| `tail` | `usize` | last queued completion |
+| `count` | `usize` | queued completions |
+| `live` | `usize` | operations not yet dequeued |
+| `timer_count` | `usize` | armed timers |
+| `source_count` | `usize` | registered sources |
+| `source_slots` | `usize` | sources below this index are initialised |
+| `source_live` | `[table.DIRECTORY]usize` | registered sources per chunk of the source table |
+| `source_floor` | `u32` | the source counterpart of the slot pool's floor |
+| `route_pool` | `std.memory.table.Pool` | free source ids |
+| `collections_begun` | `u64` | native collections begun |
+| `collections_ended` | `u64` | native collections ended |
+| `unrouted` | `u64` | events whose source id matched no source |
+| `native_controls` | `usize` | native controllers holding the queue |
+| `lifecycle` | `std.io.lifecycle.Lifecycle` | open, closing or closed |
+| `destroyed` | `bool` | whether dnit ran |
+| `woken` | `bool` | a caller's wake not yet answered |
+| `lock` | `std.sync.mutex.Mutex` | guards everything here |
+| `native_lock` | `std.sync.mutex.Mutex` | serializes native control with destruction |
+| `control_lock` | `std.sync.mutex.Mutex` | held for a whole native control, so a waiter can yield to one |
+
 ## Functions
 
 ### aliases
@@ -305,6 +357,13 @@ partially torn-down or destroyed owner, reports overlap. an empty range owns
 no bytes and reports none. endpoints are inclusive: a one-byte range at
 usize::MAX is valid, and anything extending past it is malformed.
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime to check against |
+| `data` | first byte of the range |
+| `len` | length of the range |
+| **returns** | true when the range overlaps |
+
 ### capacity
 
 ```mach
@@ -313,6 +372,11 @@ pub fun capacity(runtime: *Runtime) usize
 
 the slot table is the runtime's current size, not a limit it was given
 the slots the runtime holds now, which grow with load and fall back after it
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime to inspect |
+| **returns** | the slot count, 0 for a nil or destroyed runtime |
 
 ### pins_capacity
 
@@ -456,6 +520,11 @@ source is released between the harvest of a native batch and the dispatch of
 that source's event. a count that keeps rising with no releases points at a
 backend reporting a wrong id
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime to inspect |
+| **returns** | the count, 0 for a nil runtime |
+
 ### submit
 
 ```mach
@@ -494,6 +563,13 @@ pub fun submit_scoped(runtime: *Runtime, scope: *std.sync.cancel.Scope, operatio
 prior cancellation is observed or the returned token is atomically scope-owned.
 a passed deadline refuses the submission with TIMEOUT
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `scope` | the scope that owns the operation |
+| `operation` | the operation, whose buffer is borrowed until its completion is dequeued |
+| **returns** | the operation's token, or the failure |
+
 ### submit_scoped_owned
 
 ```mach
@@ -524,6 +600,15 @@ pub fun complete(runtime: *Runtime, token: Token, bytes: usize, resource: usize,
 a byte completion. one that finishes after a cancellation claimed the
 operation is carried by the cancelled completion instead, and still succeeds
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
+| `bytes` | bytes transferred |
+| `resource` | the native resource the operation concerns |
+| `end_of_stream` | whether a read reached the end of its stream |
+| **returns** | nothing, or why the resolution was refused |
+
 ### complete_copy
 
 ```mach
@@ -532,6 +617,16 @@ pub fun complete_copy(runtime: *Runtime, token: Token, source: *u8, bytes: usize
 
 copy is atomic with terminal publication. after a cancellation claimed the
 operation the copy still lands and the cancelled completion reports it
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
+| `source` | the bytes to copy into the operation buffer |
+| `bytes` | how many bytes |
+| `resource` | the native resource the operation concerns |
+| `end_of_stream` | whether a read reached the end of its stream |
+| **returns** | nothing, or why the resolution was refused |
 
 ### complete_opened
 
@@ -548,8 +643,11 @@ CLOSED, and the caller of this keeps, and closes, the socket
 
 | Parameter | |
 | :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
 | `resource` | the native socket |
 | `opening` | the opening its handle was stamped with (std.io.handle) |
+| **returns** | nothing, or why the resolution was refused |
 
 ### complete_batch
 
@@ -560,6 +658,15 @@ pub fun complete_batch(runtime: *Runtime, token: Token, bytes: usize, items: usi
 batch completions report byte progress and completed item count separately,
 and after a cancellation claimed the operation both ride on its completion
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
+| `bytes` | bytes transferred |
+| `items` | items completed |
+| `resource` | the native resource the operation concerns |
+| **returns** | nothing, or why the resolution was refused |
+
 ### fail
 
 ```mach
@@ -569,6 +676,13 @@ pub fun fail(runtime: *Runtime, token: Token, failure: std.io.error.Error) err[s
 a failure after a cancellation claimed the operation is refused with CLOSED:
 the cancellation is reported in its place, with whatever transfer settled
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
+| `failure` | why the operation failed |
+| **returns** | nothing, or why the resolution was refused |
+
 ### complete_cancellation
 
 ```mach
@@ -576,6 +690,12 @@ pub fun complete_cancellation(runtime: *Runtime, token: Token) err[std.io.error.
 ```
 
 asynchronous sources publish only after target ownership has quiesced
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
+| **returns** | nothing, or why the resolution was refused |
 
 ### complete_cancellation_transfer
 
@@ -590,9 +710,12 @@ so the larger of the two is published, never their sum
 
 | Parameter | |
 | :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the operation's token |
 | `bytes` | bytes the request moved |
 | `items` | datagrams a batch filled |
 | `end_of_stream` | whether a read reached the end of its stream |
+| **returns** | nothing, or why the resolution was refused |
 
 ### submit_timer
 
@@ -602,6 +725,13 @@ pub fun submit_timer(runtime: *Runtime, deadline: std.chrono.time.Instant, conte
 
 deadlines are absolute monotonic instants and never expire early
 late delivery is limited only by native scheduling and runtime dequeue latency
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `deadline` | absolute monotonic instant to fire at |
+| `context` | caller value the completion carries back |
+| **returns** | the timer's token, or the failure |
 
 ### submit_timer_scoped
 
@@ -629,6 +759,12 @@ pub fun cancel_timer(runtime: *Runtime, token: Token) err[std.io.error.Error]
 
 expiry and cancellation race under one lock and publish one terminal result
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `token` | the timer's token |
+| **returns** | nothing, or CLOSED when the timer already resolved |
+
 ### poll
 
 ```mach
@@ -637,6 +773,13 @@ pub fun poll(runtime: *Runtime, output: *Completion, output_capacity: usize) res
 
 drains completions and expires due deadlines without entering the native wait
 a pending caller wake stays pending for the next wait or wait plan
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| `output` | receives completions |
+| `output_capacity` | how many fit in output |
+| **returns** | completions written, or the failure |
 
 ### prepare_wait
 
@@ -654,6 +797,7 @@ a caller's wake. a plan with wait unset must not be polled.
 
 | Parameter | |
 | :--- | :--- |
+| `runtime` | the runtime |
 | `timeout_ms` | relative bound on the driver's poll, -1 for unbounded |
 | **returns** | the plan, or the runtime's refusal |
 
@@ -700,7 +844,8 @@ pending wake.
 
 | Parameter | |
 | :--- | :--- |
-| `output` | completions are written here; the caller owns it and may reuse it after this call returns |
+| `runtime` | the runtime |
+| `output` | completions are written here. the caller owns it and may reuse it after this call returns |
 | `output_capacity` | the most completions one call writes |
 | `timeout_ms` | relative bound, 0 to collect without blocking, -1 for unbounded |
 | **returns** | the number of completions written, or the refusal |
@@ -714,6 +859,11 @@ pub fun wake(runtime: *Runtime) err[std.io.error.Error]
 ends a blocked wait early, or the next wait if none is blocked
 wakes coalesce: one wait answers every wake that came before its return
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| **returns** | nothing, or the failure |
+
 ### notify
 
 ```mach
@@ -723,6 +873,11 @@ pub fun notify(runtime: *Runtime) err[std.io.error.Error]
 makes a blocked wait collect every source again without ending it
 a source that queues completions off the native queue calls this, not wake
 
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime |
+| **returns** | nothing, or the failure |
+
 ### begin_close
 
 ```mach
@@ -730,6 +885,13 @@ pub fun begin_close(runtime: *Runtime, mode: std.io.lifecycle.Mode, cause: std.i
 ```
 
 close rejects new work and queues one terminal completion for every active operation
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime to close |
+| `mode` | graceful or abortive |
+| `cause` | why it is closing |
+| **returns** | what this call changed and the lifecycle state, or the failure |
 
 ### close
 
@@ -754,6 +916,11 @@ dnit is valid only after close completions have been dequeued: a runtime
 that is not closed or already destroyed is INVALID, one with live operations,
 queued completions, a native controller or a registered source is BUSY, and
 a refused dnit keeps every allocation
+
+| Parameter | |
+| :--- | :--- |
+| `runtime` | the runtime to destroy |
+| **returns** | nothing, INVALID or BUSY |
 
 ### pending
 

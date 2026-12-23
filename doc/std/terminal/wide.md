@@ -13,8 +13,9 @@ Source: [`src/terminal/wide.mach`](../../../src/terminal/wide.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`utf8_room`](#utf8_room) | the bytes to_utf8 may write for n units: three a unit, and one more when a carried high surrogate completes a four-byte pair with the first unit |
+| [`utf8_room`](#utf8_room) | the bytes to_utf8 may write for n units: three a unit, and three more for the U+FFFD of a carried high surrogate the first unit does not complete |
 | [`to_utf8`](#to_utf8) | convert utf-16 units to utf-8, carrying a trailing high surrogate |
+| [`utf8_tail`](#utf8_tail) | the bytes at the end of a buffer that begin a utf-8 sequence without finishing it, as a writer that splits a character between two calls leaves them |
 | [`from_utf8`](#from_utf8) | convert whole utf-8 sequences to utf-16 units until the bytes or the room run out |
 
 ---
@@ -27,8 +28,8 @@ Source: [`src/terminal/wide.mach`](../../../src/terminal/wide.mach)
 pub fun utf8_room(n: usize) usize
 ```
 
-the bytes to_utf8 may write for n units: three a unit, and one more when a
-carried high surrogate completes a four-byte pair with the first unit
+the bytes to_utf8 may write for n units: three a unit, and three more for the
+U+FFFD of a carried high surrogate the first unit does not complete
 
 | Parameter | |
 | :--- | :--- |
@@ -54,6 +55,22 @@ one the next call cannot complete becomes U+FFFD there.
 | `carry` | a high surrogate held from the call before, 0 for none, updated |
 | `out` | receives the bytes, utf8_room(n) long |
 | **returns** | the bytes written |
+
+### utf8_tail
+
+```mach
+pub fun utf8_tail(bytes: *u8, n: usize) usize
+```
+
+the bytes at the end of a buffer that begin a utf-8 sequence without finishing
+it, as a writer that splits a character between two calls leaves them. a
+malformed tail is not one
+
+| Parameter | |
+| :--- | :--- |
+| `bytes` | the utf-8 bytes |
+| `n` | how many |
+| **returns** | 0 to 3 |
 
 ### from_utf8
 

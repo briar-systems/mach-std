@@ -37,10 +37,12 @@ Source: [`src/net/ip.mach`](../../../src/net/ip.mach)
 | [`ipv4_parse`](#ipv4_parse) | parse a dotted-quad IPv4 address |
 | [`ipv6_parse`](#ipv6_parse) | parse an IPv6 address in colon-hexadecimal form |
 | [`addr_parse`](#addr_parse) | parse a borrowed address string without retaining or allocating it |
+| [`host_parse`](#host_parse) | parse a borrowed host string that spells an address, with any IPv6 zone |
 | [`endpoint_parse`](#endpoint_parse) | parse a borrowed endpoint string into a self-contained value |
 | [`ipv6_format`](#ipv6_format) | format an IPv6 address in its compressed lowercase form into a buffer |
 | [`addr_format`](#addr_format) | format an address into caller-owned storage without allocating |
 | [`endpoint_format`](#endpoint_format) | format an endpoint into caller-owned storage without allocating |
+| [`addr_equal`](#addr_equal) | compare two addresses |
 | [`addr_is_unspecified`](#addr_is_unspecified) | check for the unspecified address, 0.0.0.0 or :: |
 | [`addr_is_loopback`](#addr_is_loopback) | check for a loopback address, 127.0.0.0/8 or ::1 |
 | [`addr_is_multicast`](#addr_is_multicast) | check for a multicast address, 224.0.0.0/4 or ff00::/8 |
@@ -156,6 +158,10 @@ pub fun ipv4_any() IPv4
 
 return the unspecified IPv4 address (0.0.0.0)
 
+| Parameter | |
+| :--- | :--- |
+| **returns** | the address |
+
 ### ipv4_loopback
 
 ```mach
@@ -163,6 +169,10 @@ pub fun ipv4_loopback() IPv4
 ```
 
 return the IPv4 loopback address (127.0.0.1)
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the address |
 
 ### ipv4_to_u32
 
@@ -193,17 +203,20 @@ convert a network byte order u32 to an IPv4 address
 ### ipv4_format
 
 ```mach
-pub fun ipv4_format(ip: IPv4, buf: *u8, len: usize) usize
+pub fun ipv4_format(ip: IPv4, buf: *u8, cap: usize) usize
 ```
 
 format an IPv4 address as "a.b.c.d" into a buffer
+
+bytes past cap are counted but not written, and a terminator is written when
+it fits
 
 | Parameter | |
 | :--- | :--- |
 | `ip` | the IPv4 address |
 | `buf` | destination buffer |
-| `len` | buffer capacity in bytes |
-| **returns** | number of bytes written (not including null terminator) |
+| `cap` | buffer capacity in bytes |
+| **returns** | the length of the full text, not including the terminator |
 
 ### ipv6_any
 
@@ -213,6 +226,10 @@ pub fun ipv6_any() IPv6
 
 return the unspecified IPv6 address (::)
 
+| Parameter | |
+| :--- | :--- |
+| **returns** | the address |
+
 ### ipv6_loopback
 
 ```mach
@@ -220,6 +237,10 @@ pub fun ipv6_loopback() IPv6
 ```
 
 return the IPv6 loopback address (::1)
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the address |
 
 ### addr_v4
 
@@ -327,6 +348,11 @@ pub fun sockaddr_family(sa: *u8) i32
 
 the family a sockaddr buffer carries
 
+| Parameter | |
+| :--- | :--- |
+| `sa` | a buffer holding a sockaddr |
+| **returns** | the family in the target's numbering, such as os.AF_INET |
+
 ### to_sockaddr
 
 ```mach
@@ -393,6 +419,27 @@ pub fun addr_parse(text: str) res[Addr, ParseError]
 
 parse a borrowed address string without retaining or allocating it
 
+| Parameter | |
+| :--- | :--- |
+| `text` | the nul-terminated text, borrowed, with no zone (host_parse takes one) |
+| **returns** | the address of either family, or syntax |
+
+### host_parse
+
+```mach
+pub fun host_parse(text: str) res[Endpoint, ParseError]
+```
+
+parse a borrowed host string that spells an address, with any IPv6 zone
+
+the text is what a resolver takes as a numeric host: an address without
+brackets or a port. a zone is a numeric interface index, as in endpoint_parse
+
+| Parameter | |
+| :--- | :--- |
+| `text` | the nul-terminated text, borrowed |
+| **returns** | an endpoint with the address, the zone as its scope and port zero, or syntax for text that is not an address, zone for a zone that is not a numeric interface index |
+
 ### endpoint_parse
 
 ```mach
@@ -403,6 +450,11 @@ parse a borrowed endpoint string into a self-contained value
 
 IPv6 zones are numeric interface indices. named zones fail explicitly
 because resolving an interface name belongs to a target network interface API.
+
+| Parameter | |
+| :--- | :--- |
+| `text` | the nul-terminated text, borrowed, `a.b.c.d:port` or `[v6%zone]:port` |
+| **returns** | the endpoint, or why the text is not one |
 
 ### ipv6_format
 
@@ -430,6 +482,16 @@ pub fun addr_format(addr: Addr, buf: *u8, cap: usize) usize
 
 format an address into caller-owned storage without allocating
 
+bytes past cap are counted but not written, and a terminator is written when
+it fits
+
+| Parameter | |
+| :--- | :--- |
+| `addr` | the address |
+| `buf` | destination buffer |
+| `cap` | buffer capacity in bytes |
+| **returns** | the length of the full text, not including the terminator |
+
 ### endpoint_format
 
 ```mach
@@ -437,6 +499,32 @@ pub fun endpoint_format(ep: Endpoint, buf: *u8, cap: usize) usize
 ```
 
 format an endpoint into caller-owned storage without allocating
+
+the text is what endpoint_parse reads. bytes past cap are counted but not
+written, and a terminator is written when it fits
+
+| Parameter | |
+| :--- | :--- |
+| `ep` | the endpoint |
+| `buf` | destination buffer |
+| `cap` | buffer capacity in bytes |
+| **returns** | the length of the full text, not including the terminator |
+
+### addr_equal
+
+```mach
+pub fun addr_equal(a: Addr, b: Addr) bool
+```
+
+compare two addresses
+
+an IPv4 address never equals an IPv6 one, its IPv4-mapped form included
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first address |
+| `b` | second address |
+| **returns** | true when both are of one family with the same octets |
 
 ### addr_is_unspecified
 

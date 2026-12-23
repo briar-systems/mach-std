@@ -28,14 +28,17 @@ element is compared and hashed by the string it points at. a record field of
 type `str` is a pointer field and falls to `derive.check`'s refusal, which is
 the same rule `derive.eq` and `derive.hash` apply.
 
-THE HASH. a scalar is finalized with the murmur3 `fmix64` mixer; a string is
-folded sixteen bytes at a time by wyhash's wide multiply; a record folds each
-scalar field as one word in declaration order, so a nested record contributes
-exactly what a flattened one would. two values that are `eq` hash alike. the
-hash is not stable across std versions and is not a cryptographic one.
+THE HASH. a scalar is encoded as all of its 64-bit words, low end first, so an
+integer of up to 64 bits is one word and no bit of a wider one is dropped. one
+word is finalized with the murmur3 `fmix64` mixer and several are folded into
+it first; a string is folded sixteen bytes at a time by wyhash's wide
+multiply; a record folds each scalar field's words in declaration order, so a
+nested record contributes exactly what a flattened one would. two values that
+are `eq` hash alike. the hash is not stable across std versions and is not a
+cryptographic one.
 
-THE KEYED HASH. `hash_keyed` runs the same encoding, one little-endian word
-per scalar and a string's bytes, through SipHash-2-4 under a caller's key
+THE KEYED HASH. `hash_keyed` runs the same encoding, the little-endian words
+of each scalar and a string's bytes, through SipHash-2-4 under a caller's key
 (`std.crypto.hash.siphash`). it is for keys an untrusted peer can choose,
 where the unkeyed mixer lets the peer precompute collisions.
 

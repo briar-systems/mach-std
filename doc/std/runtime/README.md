@@ -15,7 +15,7 @@ The directory's root module is [`std.runtime`](../runtime.md).
 | [`stack`](stack.md) | the stack left on the calling thread |
 | [`uefi`](uefi.md) | uefi program entrypoint |
 | [`wasi`](wasi.md) | wasi program entrypoint |
-| [`windows`](windows.md) | windows program entrypoint, dispatched by architecture |
+| [`windows`](windows.md) | windows program entrypoint, one for every architecture |
 
 | Directory | |
 | :--- | :--- |
@@ -24,5 +24,5 @@ The directory's root module is [`std.runtime`](../runtime.md).
 | [`linux/`](linux/README.md) | linux program entrypoint, dispatched by architecture |
 | [`native/`](native/README.md) | the process arguments as the host passed them, before any conversion |
 | [`stack/`](stack/README.md) | the stack left on the calling thread |
-| [`windows/`](windows/README.md) | windows program entrypoint, dispatched by architecture |
+| [`windows/`](windows/README.md) | windows program entrypoint, one for every architecture |
 

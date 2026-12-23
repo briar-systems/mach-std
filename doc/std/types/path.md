@@ -10,7 +10,7 @@ existing paths (filename, extension) return pointers into the input and
 do not allocate.
 
 separator contract: parsing accepts any platform separator. on windows
-both '/' and '\\' separate components (matching the Win32 file APIs); on
+both '/' and '\\' separate components (matching the Win32 file APIs). on
 posix only '/' separates ('\\' is a legal filename byte). construction
 (join, separator) emits the platform-preferred separator, and stored
 paths are never normalized.
@@ -44,7 +44,8 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | :--- | :--- |
 | [`separator`](#separator) | platform path separator character, emitted by construction |
 | [`is_separator`](#is_separator) | check whether c separates path components on the target |
-| [`root`](#root) | borrow the indivisible root prefix without changing its spelling unanchored relative, empty and nil paths have zero length drive-relative paths expose their drive anchor and every view retains p separator-only paths expose one separator rather than an empty UNC share |
+| [`units_len`](#units_len) | count the units of a name before its terminator, for a caller that is itself generic over the unit |
+| [`root`](#root) | borrow the indivisible root prefix without changing its spelling |
 | [`has_separator`](#has_separator) | check whether p contains any path separator |
 | [`is_empty`](#is_empty) | check whether a path is empty or nil |
 | [`is_abs`](#is_abs) | check whether a path is absolute |
@@ -66,8 +67,9 @@ Uses types from [`std.allocator`](../allocator.md), [`std.types.view`](view.md).
 | [`native_is_empty`](#native_is_empty) | check whether a native name is nil or zero-length |
 | [`native_is_root`](#native_is_root) | check whether a native name is exactly a root unit, the rule is_root applies |
 | [`native_is_separator`](#native_is_separator) | check whether a native unit separates path components on the target |
-| [`native_root_len`](#native_root_len) | the length of root's prefix, in units |
+| [`native_root_len`](#native_root_len) | the length of a native name's root prefix, the rule root applies |
 | [`native_clone`](#native_clone) | duplicate a native name |
+| [`native_free`](#native_free) | release a native name one of these calls allocated, or a copy of its exact size |
 | [`unit_is_separator`](#unit_is_separator) | the separator rules for a caller that is itself generic over the unit |
 | [`unit_separator`](#unit_separator) | the platform-preferred separator in unit T, emitted by construction |
 | [`native_filename`](#native_filename) | return the final component of a native name, the rule filename applies |
@@ -137,12 +139,26 @@ pub fun is_separator(c: u8) bool
 
 check whether c separates path components on the target
 
-windows accepts both '/' and '\\'; posix treats only '/' as a separator.
+windows accepts both '/' and '\\'. posix treats only '/' as a separator.
 
 | Parameter | |
 | :--- | :--- |
 | `c` | byte to test |
 | **returns** | true when c is a separator |
+
+### units_len
+
+```mach
+pub fun units_len[T](p: *T) usize
+```
+
+count the units of a name before its terminator, for a caller that is itself
+generic over the unit
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the nul-terminated name, not nil |
+| **returns** | the length in units |
 
 ### root
 
@@ -151,9 +167,15 @@ pub fun root(p: Path) std.types.view.View
 ```
 
 borrow the indivisible root prefix without changing its spelling
-unanchored relative, empty and nil paths have zero length
-drive-relative paths expose their drive anchor and every view retains p
-separator-only paths expose one separator rather than an empty UNC share
+
+unanchored relative, empty and nil paths have zero length. drive-relative
+paths expose their drive anchor, and separator-only paths expose one
+separator rather than an empty UNC share
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the path, or nil |
+| **returns** | a view into p |
 
 ### has_separator
 
@@ -165,6 +187,7 @@ check whether p contains any path separator
 
 | Parameter | |
 | :--- | :--- |
+| `p` | the path, or nil |
 | **returns** | true when at least one byte of p separates components |
 
 ### is_empty
@@ -177,6 +200,7 @@ check whether a path is empty or nil
 
 | Parameter | |
 | :--- | :--- |
+| `p` | the path, or nil |
 | **returns** | true if the path is nil or zero-length |
 
 ### is_abs
@@ -196,6 +220,7 @@ drive's current directory, so neither is absolute there.
 
 | Parameter | |
 | :--- | :--- |
+| `p` | the path, or nil |
 | **returns** | true when p is absolute |
 
 ### posix_is_abs
@@ -211,6 +236,7 @@ while it is read elsewhere. is_abs is this on posix targets
 
 | Parameter | |
 | :--- | :--- |
+| `p` | the path, or nil |
 | **returns** | true when p begins with '/' |
 
 ### windows_is_abs
@@ -227,6 +253,7 @@ this on windows targets
 
 | Parameter | |
 | :--- | :--- |
+| `p` | the path, or nil |
 | **returns** | true when p is a drive root or UNC root path |
 
 ### is_root
@@ -242,6 +269,7 @@ root followed by any trailing separators.
 
 | Parameter | |
 | :--- | :--- |
+| `p` | the path, or nil |
 | **returns** | true when p is exactly a root unit |
 
 ### seg_count
@@ -289,8 +317,9 @@ pub fun extension(p: Path) str
 
 return the file extension without the leading dot
 
-returns a pointer into p (no allocation). returns nil if there is no
-extension (no dot, or dot is first char of filename).
+the extension follows the last dot that has a byte other than a dot somewhere
+before it. returns a pointer into p (no allocation), or nil when no dot does,
+as in a dotless name, ".hidden" or ".."
 
 | Parameter | |
 | :--- | :--- |
@@ -305,7 +334,8 @@ pub fun stem(a: *std.allocator.Allocator, p: Path) res[Path, std.allocator.Error
 
 return the filename without its extension
 
-"foo/bar.txt" gives "bar", "foo/.hidden" gives ".hidden", "foo/bar" gives "bar"
+"foo/bar.txt" gives "bar", "foo/.hidden" gives ".hidden", "foo/bar" gives
+"bar", and ".." gives ".."
 
 | Parameter | |
 | :--- | :--- |
@@ -405,12 +435,12 @@ THE ROOT IS PRESERVED, NEVER CLIMBED THROUGH. `root_len` knows the windows roots
 a drive `C:\` and a UNC `\\server\share`, and a leading separator is taken as the
 root everywhere else (a POSIX `/`), so a `..` that would escape one is dropped,
 the way every real path resolver behaves. A RELATIVE path keeps its leading `..`
-segments, because there is nothing above it to cancel them against yet;
+segments, because there is nothing above it to cancel them against yet.
 `../a/../b` cleans to `../b`, not `b`.
 
 SEPARATORS COME OUT NATIVE, and go in either way on windows. `is_separator` accepts
 both `/` and `\` there, which is what lets a compiler-produced forward-slash
-spelling and an editor's backslash one meet; the output uses `separator()` so the
+spelling and an editor's backslash one meet. the output uses `separator()` so the
 result is one canonical spelling rather than whichever the caller happened to pass.
 
 EMBEDDED NUL IS NOT REPRESENTABLE. `Path` is a null-terminated `str`, so a path ends
@@ -534,7 +564,12 @@ check whether a native unit separates path components on the target
 pub fun native_root_len(p: *Unit) usize
 ```
 
-the length of root's prefix, in units
+the length of a native name's root prefix, the rule root applies
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the native name, or nil |
+| **returns** | the length in units |
 
 ### native_clone
 
@@ -550,6 +585,20 @@ duplicate a native name
 | `p` | the native name to copy (nil returns nil) |
 | **returns** | the owned copy, or the allocator's refusal (invalid for a nil allocator) |
 
+### native_free
+
+```mach
+pub fun native_free(a: *std.allocator.Allocator, p: *Unit) err[std.allocator.Error]
+```
+
+release a native name one of these calls allocated, or a copy of its exact size
+
+| Parameter | |
+| :--- | :--- |
+| `a` | the allocator that owns the name |
+| `p` | the native name (nil is ok) |
+| **returns** | ok, or the allocator's refusal |
+
 ### unit_is_separator
 
 ```mach
@@ -557,6 +606,11 @@ pub fun unit_is_separator[T](c: T) bool
 ```
 
 the separator rules for a caller that is itself generic over the unit
+
+| Parameter | |
+| :--- | :--- |
+| `c` | the unit to test |
+| **returns** | true when c is a separator |
 
 ### unit_separator
 

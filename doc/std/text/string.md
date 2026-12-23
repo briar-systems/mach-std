@@ -4,10 +4,9 @@
 
 owned null-terminated string helpers over the allocator
 
-these helpers allocate, copy, and free null-terminated `str` buffers using a
-caller-supplied allocator. they live above `std.types.string` (which operates
-on borrowed views and does not own storage) because they depend on
-`std.allocator`, which itself builds on `std.types.string`.
+these helpers copy text into a null-terminated `str` on a caller-supplied
+allocator, and str_free releases it. std.types.string holds the operations on
+borrowed text, the forms that build a new string from it, and `OwnedString`.
 
 Source: [`src/text/string.mach`](../../../src/text/string.mach)
 
@@ -32,8 +31,8 @@ allocate an owned, null-terminated copy of `s`
 | Parameter | |
 | :--- | :--- |
 | `a` | allocator backing the copy |
-| `s` | borrowed null-terminated string to copy |
-| **returns** | an owned copy (freed via str_free), or the allocator's refusal |
+| `s` | borrowed null-terminated string to copy, nil copying as empty |
+| **returns** | an owned copy (freed via str_free), or the allocator's refusal, `invalid` for a nil allocator |
 
 ### str_dup_range
 
@@ -44,13 +43,17 @@ pub fun str_dup_range(a: *Allocator, source: str, offset: usize, len: usize) res
 allocate an owned, null-terminated copy of `len` bytes of
 `source` starting at `offset`.
 
+nothing is checked against the source, which needs no terminator and may hold
+NULs: the caller guarantees offset + len readable bytes at source.
+std.types.string.str_copy_slice is the form that checks a terminated string.
+
 | Parameter | |
 | :--- | :--- |
 | `a` | allocator backing the copy |
-| `source` | borrowed string to slice from |
+| `source` | bytes to copy from, may be nil only when offset and len are 0 |
 | `offset` | starting byte offset into source |
 | `len` | number of bytes to copy |
-| **returns** | an owned copy (freed via str_free), or the allocator's refusal |
+| **returns** | an owned copy (freed via str_free while it holds no NUL), `overflow` when len leaves no room for the terminator, or the allocator's refusal, `invalid` for a nil allocator |
 
 ### str_free
 
@@ -61,7 +64,7 @@ pub fun str_free(a: *Allocator, s: str) err[Error]
 release a string previously returned by str_dup / str_dup_range
 
 the allocation extent is `str_len + 1`, which is the extent every producer
-of a plain owned `str` in std reserves; a string whose extent differs is an
+of a plain owned `str` in std reserves. a string whose extent differs is an
 `OwnedString` (std.types.string) and is released through its own record.
 
 | Parameter | |

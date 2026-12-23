@@ -28,6 +28,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 
 | Functions | |
 | :--- | :--- |
+| [`message`](#message) | a static description of a failed read |
 | [`native_failure`](#native_failure) | a native failure as a read error |
 | [`advance`](#advance) | add the bytes delivered by earlier calls to the error's progress |
 | [`read`](#read) | read up to len bytes into buf |
@@ -102,6 +103,19 @@ generic read interface
 | `fn_read` | `ReadFun` | read callback (ctx, buf, len) -> res[usize, ReadError] |
 
 ## Functions
+
+### message
+
+```mach
+pub fun message(e: ReadError) str
+```
+
+a static description of a failed read
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
 
 ### native_failure
 

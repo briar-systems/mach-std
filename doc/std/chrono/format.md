@@ -194,7 +194,8 @@ RFC 3339 section 5.6 permits) and then either an offset or none. a space
 joins them only when a partial-time's hour and colon follow it, so a date
 followed by a space and other text is a date. a T or t commits to a time.
 Z, z and +00:00 are UTC, and -00:00 is UTC with the local offset unknown
-(RFC 3339 section 4.3), read as offset 0 with offset_unknown set. fraction digits past the ninth are read and dropped, never rounded.
+(RFC 3339 section 4.3), read as offset 0 with offset_unknown set. fraction
+digits past the ninth are read and dropped, never rounded.
 every field is checked against its range (date_is_valid,
 time_of_day_is_valid, datetime_is_valid), so a value is refused, never
 normalized.
@@ -221,7 +222,7 @@ output: Fri, 13 Feb 2009 23:31:30 +0000, with -0000 for an unknown offset
 | `dt` | datetime to format |
 | `buf` | output buffer (at least 32 bytes) |
 | `len` | buffer length |
-| **returns** | bytes written (excluding null terminator), 0 if buffer too small, the year is outside [0, 9999], the offset's hours do not fit two digits, the offset is not a whole number of minutes, or the date or the time of day is not valid |
+| **returns** | bytes written (excluding null terminator), 0 if buffer too small, the year is outside [0, 9999], the offset's hours do not fit two digits, the offset is not a whole number of minutes, or dt names no instant (datetime_is_instant) |
 
 ### unix_sec
 

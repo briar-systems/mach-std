@@ -34,6 +34,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`extend`](#extend) | append a copy of every element of a slice |
 | [`items`](#items) | borrow the elements as a slice |
 | [`spare`](#spare) | borrow the unused capacity past the last element as a slice |
+| [`extend_zero`](#extend_zero) | append count zeroed elements |
 | [`commit`](#commit) | take the first count slots of the spare capacity in as elements |
 | [`shrink`](#shrink) | release the capacity past the last element |
 
@@ -369,6 +370,24 @@ shrink or insert.
 | Parameter | |
 | :--- | :--- |
 | **returns** | a slice over the slots between the length and the capacity |
+
+### extend_zero
+
+```mach
+pub fun extend_zero[T](vec: *Vector[T], count: usize) res[usize, std.allocator.Error]
+```
+
+append count zeroed elements
+
+into a vector that owns no storage yet they come zeroed from the allocator, so
+over one that knows which memory is already zero, storage never written is
+never touched. a refused growth leaves the vector as it was.
+
+| Parameter | |
+| :--- | :--- |
+| `vec` | vector to grow |
+| `count` | number of zeroed elements to append |
+| **returns** | the new length, or the allocator's refusal |
 
 ### commit
 
