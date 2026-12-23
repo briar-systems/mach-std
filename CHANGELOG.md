@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.1.0] - 2026-12-23
+
+### Added
+
+- `std.collections.ordered_map.OrderedMap[K, V]` is a map that keeps its entries in the order they were added, in one list. `items` walks them, `find` gives an entry's position, `truncate` drops the newest and `swap_remove` removes one by moving the last into its place (#1357).
+- `std.collections.index.Index` finds positions in a list you keep yourself, by hash. It never sees the keys, so they can live anywhere, and several entries may share one. Use it where an `OrderedMap` does not fit (#1357).
+
+### Fixed
+
+- `std.memory.table` and `std.memory.buffers` build again for a freestanding target. Both were refused for a page allocator that only their tests use (#1364).
+- `std.net.local` and `std.runtime.windows`, on a target that cannot have them, are refused with the one diagnostic that says what they need (#1364).
+
 ## [11.0.2] - 2026-12-23
 
 ### Fixed
