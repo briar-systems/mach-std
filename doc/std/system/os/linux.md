@@ -286,6 +286,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `SOCKADDR_IN6_SIZE` | `val` | [`std.system.os.linux.shared.SOCKADDR_IN6_SIZE`](linux/shared.md#constants) |  |
 | `SOCKADDR_STORAGE_SIZE` | `val` | [`std.system.os.linux.shared.SOCKADDR_STORAGE_SIZE`](linux/shared.md#constants) |  |
 | `sock_send` | `fun` | [`std.system.os.linux.shared.sock_send`](linux/shared.md#sock_send) | send data on a connected socket, without SIGPIPE |
+| `sock_send_file` | `fun` | [`std.system.os.linux.shared.sock_send_file`](linux/shared.md#sock_send_file) | send part of a file on a connected socket, without SIGPIPE and without reading or moving the file's own offset |
 | `sock_recv` | `fun` | [`std.system.os.linux.shared.sock_recv`](linux/shared.md#sock_recv) | receive data from a connected socket |
 | `IoVector` | `rec` | [`std.system.os.shared.IoVector`](shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
 | `sock_write_vector` | `fun` | [`std.system.os.linux.shared.sock_write_vector`](linux/shared.md#sock_write_vector) | write several buffers to a socket in one call, without SIGPIPE |

@@ -163,6 +163,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`watch_drop`](#watch_drop) | end a watch, whose slot its caller may then release |
 | [`watch_read`](#watch_read) | read the notices waiting, without waiting for one |
 | [`sock_send`](#sock_send) | send bytes on a connected socket through write |
+| [`sock_send_file`](#sock_send_file) | send part of a file on a connected socket without reading or moving the file's own offset |
 | [`sock_recv`](#sock_recv) | raw native read semantics do not safely discard ancillary descriptor rights |
 | [`local_stream_recv`](#local_stream_recv) | exclusively borrow the receive queue through peek and consume, including all aliases |
 | [`sock_write_vector`](#sock_write_vector) | write a gather list to a socket |
@@ -2707,6 +2708,24 @@ socket sock_create and sock_accept made
 | `buf` | source bytes |
 | `len` | bytes to send |
 | **returns** | bytes sent, or negative errno |
+
+### sock_send_file
+
+```mach
+pub fun sock_send_file(fd: usize, file: i32, offset: u64, len: usize) i64
+```
+
+send part of a file on a connected socket without reading or moving the
+file's own offset. SIGPIPE is off on every socket sock_create and sock_accept
+made
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | socket fd |
+| `file` | the open file |
+| `offset` | where in the file to start, at most the largest i64 |
+| `len` | bytes to send |
+| **returns** | bytes sent, 0 when the file ends at or before offset, ENOTSUP for a file or socket that cannot be sent this way, or negative errno |
 
 ### sock_recv
 

@@ -204,6 +204,7 @@ registered with its first operation
 | `submit_read` | `fun` | [`std.net.async.readiness.submit_read`](readiness.md#submit_read) | queue a read into a borrowed buffer |
 | `submit_readable` | `fun` | [`std.net.async.readiness.submit_readable`](readiness.md#submit_readable) | wait for the stream to be readable without a buffer: the completion reports end_of_stream at orderly EOF, and nothing is read |
 | `submit_write` | `fun` | [`std.net.async.readiness.submit_write`](readiness.md#submit_write) | queue a write from a borrowed buffer |
+| `submit_send_file` | `fun` | [`std.net.async.readiness.submit_send_file`](readiness.md#submit_send_file) | queue a send of part of a file |
 | `submit_shutdown_write` | `fun` | [`std.net.async.readiness.submit_shutdown_write`](readiness.md#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
 | `submit_close` | `fun` | [`std.net.async.readiness.submit_close`](readiness.md#submit_close) | queue a close, which cancels every queued operation and closes the native socket |
 | `cancel` | `fun` | [`std.net.async.readiness.cancel`](readiness.md#cancel) | cancel an operation |

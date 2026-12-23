@@ -47,6 +47,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait for the stream to be readable without a buffer: the completion reports end_of_stream at orderly EOF, and nothing is read |
 | [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | queue a send of part of a file |
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
 | [`begin_close_locked`](#begin_close_locked) | start a close: every queued operation finishes cancelled, writes and a queued shutdown included, and the close runs when the resource is next driven |
 | [`submit_close`](#submit_close) | queue a close, which cancels every queued operation and closes the native socket |
@@ -76,15 +77,19 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 
 ```mach
 pub rec Operation {
-    state:          u8;
-    generation:     u32;
-    index:          u32;
-    completion:     std.net.async.types.NativeCompletion;
-    kind:           std.io.runtime.Kind;
-    resource:       usize;
-    context:        u64;
-    buffer:         *u8;
-    length:         usize;
+    state:      u8;
+    generation: u32;
+    index:      u32;
+    completion: std.net.async.types.NativeCompletion;
+    kind:       std.io.runtime.Kind;
+    resource:   usize;
+    context:    u64;
+    buffer:     *u8;
+    length:     usize;
+    # a write that sends length bytes of file from offset, and has no buffer
+    from_file:      bool;
+    file:           i32;
+    offset:         u64;
     sequence:       u64;
     previous:       u32;
     next:           u32;
@@ -631,6 +636,26 @@ queue a write from a borrowed buffer
 | `context` | the caller's context, carried to the completion |
 | `token` | receives the operation's token |
 | **returns** | 0 once queued, or a negative native error or STATUS_STALE. EPIPE after a write shutdown |
+
+### submit_send_file
+
+```mach
+pub fun submit_send_file(backend: *Backend, native: usize, opening: u64, file: i32, offset: u64, length: usize, context: u64, token: *std.net.async.types.Token) i64
+```
+
+queue a send of part of a file
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `native` | the native socket |
+| `opening` | the handle's opening |
+| `file` | the open file, borrowed until the operation completes |
+| `offset` | where in the file to start, at most the largest i64 |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
 
 ### submit_shutdown_write
 

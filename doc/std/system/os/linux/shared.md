@@ -193,6 +193,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sock_send`](#sock_send) | send data on a connected socket, without SIGPIPE |
 | [`sock_recv`](#sock_recv) | receive data from a connected socket |
 | [`sock_peek_readable`](#sock_peek_readable) | peek at a stream socket without consuming or blocking |
+| [`sock_send_file`](#sock_send_file) | send part of a file on a connected socket, without SIGPIPE and without reading or moving the file's own offset |
 | [`sock_write_vector`](#sock_write_vector) | write several buffers to a socket in one call, without SIGPIPE |
 | [`sock_send_message`](#sock_send_message) | send buffers with an optional address and control records, without SIGPIPE |
 | [`sock_receive_message`](#sock_receive_message) | receive into buffers along with the sender's address and control records |
@@ -3196,6 +3197,27 @@ peek at a stream socket without consuming or blocking
 | :--- | :--- |
 | `fd` | socket fd |
 | **returns** | 1 when a byte is readable, 0 at orderly end of stream, EAGAIN when nothing is ready yet, or the socket's negative errno |
+
+### sock_send_file
+
+```mach
+pub fun sock_send_file(fd: usize, file: i32, offset: u64, len: usize) i64
+```
+
+send part of a file on a connected socket, without SIGPIPE and without
+reading or moving the file's own offset
+
+retries automatically on EINTR. sendfile takes no MSG_NOSIGNAL, so the signal
+a closed connection raises is blocked for the call and taken back after it,
+together with one this thread had already held pending.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | socket fd |
+| `file` | the open file |
+| `offset` | where in the file to start, at most the largest i64 |
+| `len` | number of bytes to send, a larger count than one call takes is a short send |
+| **returns** | bytes sent, 0 when the file ends at or before offset, ENOTSUP for a file that cannot be sent this way, or negative errno |
 
 ### sock_write_vector
 

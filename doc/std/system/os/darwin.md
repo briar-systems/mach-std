@@ -267,6 +267,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `SOCKADDR_IN6_SIZE` | `val` | [`std.system.os.darwin.shared.SOCKADDR_IN6_SIZE`](darwin/shared.md#constants) |  |
 | `SOCKADDR_STORAGE_SIZE` | `val` | [`std.system.os.darwin.shared.SOCKADDR_STORAGE_SIZE`](darwin/shared.md#constants) |  |
 | `sock_send` | `fun` | [`std.system.os.darwin.shared.sock_send`](darwin/shared.md#sock_send) | send bytes on a connected socket through write |
+| `sock_send_file` | `fun` | [`std.system.os.darwin.shared.sock_send_file`](darwin/shared.md#sock_send_file) | send part of a file on a connected socket without reading or moving the file's own offset |
 | `sock_recv` | `fun` | [`std.system.os.darwin.shared.sock_recv`](darwin/shared.md#sock_recv) | raw native read semantics do not safely discard ancillary descriptor rights |
 | `local_stream_recv` | `fun` | [`std.system.os.darwin.shared.local_stream_recv`](darwin/shared.md#local_stream_recv) | exclusively borrow the receive queue through peek and consume, including all aliases |
 | `IoVector` | `rec` | [`std.system.os.shared.IoVector`](shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
