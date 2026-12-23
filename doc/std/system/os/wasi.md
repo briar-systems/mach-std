@@ -170,6 +170,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_detached`](wasi/preview1.md#spawn_redirected_in_detached) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_foreground`](wasi/preview1.md#spawn_redirected_in_foreground) | the preview cannot start processes, so this always fails |
 | `spawn_command_line` | `fun` | [`std.system.os.wasi.preview1.spawn_command_line`](wasi/preview1.md#spawn_command_line) | the preview cannot start processes, so this always fails |
+| `spawn_command_line_with` | `fun` | [`std.system.os.wasi.preview1.spawn_command_line_with`](wasi/preview1.md#spawn_command_line_with) | the preview cannot start processes, so this always fails |
 | `getpid` | `fun` | [`std.system.os.wasi.preview1.getpid`](wasi/preview1.md#getpid) | the preview runs one process and knows no other |
 | `ignore_sigpipe` | `fun` | [`std.system.os.wasi.preview1.ignore_sigpipe`](wasi/preview1.md#ignore_sigpipe) | the preview delivers no signals, so there is nothing to ignore |
 | `SignalAction` | `rec` | [`std.system.os.wasi.preview1.SignalAction`](wasi/preview1.md#signalaction) | a signal's disposition, which wasi has none of |

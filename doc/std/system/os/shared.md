@@ -31,6 +31,7 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`EnvironmentOf`](#environmentof) | `tag` | the environment a spawn or exec hands its child, its entries in units T |
 | [`Environment`](#environment) | `def` | the environment of a UTF-8 spawn, its entries in UTF-8 |
 | [`NativeEnvironment`](#nativeenvironment) | `def` | the environment of a native spawn, its entries in std.runtime.native units |
+| [`SpawnPlacement`](#spawnplacement) | `tag` | where a spawn puts its child |
 
 | Functions | |
 | :--- | :--- |
@@ -433,6 +434,26 @@ pub def NativeEnvironment: EnvironmentOf[Unit]
 
 the environment of a native spawn, its entries in std.runtime.native units.
 on linux and darwin the units are bytes, so it is Environment itself
+
+### SpawnPlacement
+
+```mach
+pub tag SpawnPlacement: u8 {
+    plain;
+    grouped;
+    detached;
+    foreground;
+}
+```
+
+where a spawn puts its child
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `plain` |  | in this process's group, with its terminal |
+| `grouped` |  | leading a new group, a process group on linux and darwin and a job object on windows |
+| `detached` |  | leading a new group, with no terminal |
+| `foreground` |  | leading a new group that has this process's terminal, which every group has on windows, so there it is grouped |
 
 ## Functions
 

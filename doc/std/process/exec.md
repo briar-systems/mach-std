@@ -16,7 +16,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.duration`](../c
 | [`Error`](#error) | `tag` | why a process operation failed |
 | [`Reaped`](#reaped) | `rec` | a child reaped by wait_any |
 | [`Output`](#output) | `rec` | result of running a child process and collecting its stdout |
-| [`SpawnOptions`](#spawnoptions) | `rec` | how spawn_with_options starts a child, spawn_options giving the defaults |
+| [`SpawnOptions`](#spawnoptions) | `rec` | how spawn_with_options and spawn_shell_with_options start a child, spawn_options giving the defaults |
 | [`NativeSpawnOptions`](#nativespawnoptions) | `rec` | how spawn_native_with_options starts a child: SpawnOptions with the working directory in native units |
 | [`ExitWatch`](#exitwatch) | `rec` | a child's end watched on a wait queue: the queue's wait returns once the child ends, with no polling, alongside whatever else the queue watches (the process's events, std.process.events.queue, wake it too) |
 | [`Supervised`](#supervised) | `rec` | how a supervised child ended |
@@ -29,6 +29,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.duration`](../c
 | [`run_native`](#run_native) | spawn a process from native units and wait for it to exit (see spawn_native) |
 | [`run_shell`](#run_shell) | run a command through the host command interpreter, from `cwd` |
 | [`spawn_shell`](#spawn_shell) | start a command through the host command interpreter, from `cwd` |
+| [`spawn_shell_with_options`](#spawn_shell_with_options) | start a command through the host command interpreter without waiting, as `options` describes |
 | [`output`](#output-1) | run a process and collect its complete standard output |
 | [`output_native`](#output_native) | run a process from native units and collect its stdout, as output does (see spawn_native) |
 | [`spawn_options`](#spawn_options) | the options of a plain spawn: this process's directory, every stream inherited, and this process's group and terminal |
@@ -209,7 +210,8 @@ pub rec SpawnOptions {
 }
 ```
 
-how spawn_with_options starts a child, spawn_options giving the defaults
+how spawn_with_options and spawn_shell_with_options start a child,
+spawn_options giving the defaults
 
 the working directory is applied in the child after the fork and before the
 exec, so this process's own directory is never disturbed and two spawns into
@@ -400,7 +402,7 @@ untouched and the directory never enters the command line.
 | Parameter | |
 | :--- | :--- |
 | `command` | the command line to run |
-| `cwd` | working directory for the child, or nil to inherit |
+| `cwd` | working directory for the child, or nil or empty to inherit |
 | `envp` | the child's environment, given entries or inherited |
 | **returns** | exit status, or an error retaining an unreaped child |
 
@@ -417,9 +419,31 @@ the same interpreter and conventions as run_shell, without waiting
 | Parameter | |
 | :--- | :--- |
 | `command` | the command line to run |
-| `cwd` | working directory for the child, or nil to inherit |
+| `cwd` | working directory for the child, or nil or empty to inherit |
 | `envp` | the child's environment, given entries or inherited |
 | **returns** | the running child, or the refusal |
+
+### spawn_shell_with_options
+
+```mach
+pub fun spawn_shell_with_options(command: str, envp: std.system.os.Environment, options: SpawnOptions) res[Child, Error]
+```
+
+start a command through the host command interpreter without waiting, as
+`options` describes
+
+the same interpreter and conventions as run_shell, and the options and their
+refusals of spawn_with_options. redirect the streams here to have the command's
+output in a file or a pipe, or give it no input. the interpreter usually runs
+the command as a child of its own, so to stop both, spawn it grouped and use
+terminate_group or kill_group: terminate_child ends only the interpreter.
+
+| Parameter | |
+| :--- | :--- |
+| `command` | the command line to run |
+| `envp` | the child's environment, given entries or inherited |
+| `options` | directory, stream redirections, grouping, detachment and terminal (see SpawnOptions) |
+| **returns** | the running interpreter, whose pgid names the group when grouped, detached or foreground, or the refusal |
 
 ### output
 
@@ -481,7 +505,8 @@ pub fun spawn_with_options(pathname: str, argv: **u8, envp: std.system.os.Enviro
 start a process without waiting, as `options` describes
 
 every spawn of this module that takes UTF-8 arguments is this one with some
-options set, apart from the windows spawn_shell, which builds its own line.
+options set. a command for the shell goes to spawn_shell_with_options, since
+the windows shell does not read its line as an argument array.
 
 | Parameter | |
 | :--- | :--- |

@@ -23,6 +23,7 @@ Source: [`src/system/os/windows/spawn.mach`](../../../../../src/system/os/window
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed in its own new job object with no console |
 | [`spawn_redirected_in_detached_native`](#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
 | [`spawn_command_line`](#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
+| [`spawn_command_line_with`](#spawn_command_line_with) | spawn a program from a verbatim native command line, with redirected streams and a placement |
 | [`terminal_reclaim`](#terminal_reclaim) | every group shares the console on windows, so there is nothing to take back |
 
 ---
@@ -327,16 +328,10 @@ pub fun spawn_command_line(application: *u8, command_line: *u8, envp: Environmen
 
 spawn a program from a verbatim native command line, inheriting the streams
 
-the argv spawn cannot express it, because cmd.exe does not read the CRT
-quoting that spawn produces. std.process.exec uses it only to start the
-shell, and never for an ordinary argv spawn
-
 the argv spawns encode their arguments with the CRT convention. a program
 that parses its command line another way, such as cmd.exe, needs the line
 exactly as it will read it, and this is the only spawn that passes one
-through untouched. application is the resolved executable, so no PATH or
-current-directory search happens. each string and environment entry is
-converted to UTF-16 once, as the argv spawns convert theirs
+through untouched (see spawn_command_line_with)
 
 | Parameter | |
 | :--- | :--- |
@@ -344,6 +339,33 @@ converted to UTF-16 once, as the argv spawns convert theirs
 | `command_line` | the complete native command line, program name included |
 | `envp` | the child's environment, given entries or inherited |
 | `cwd` | working directory for the child, or nil to inherit |
+| **returns** | child PID on success, or a negative native code |
+
+### spawn_command_line_with
+
+```mach
+pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+spawn a program from a verbatim native command line, with redirected streams
+and a placement
+
+application is the resolved executable, so no PATH or current-directory
+search happens. each string and environment entry is converted to UTF-16 once,
+as the argv spawns convert theirs, and the rest is their shared tail, so the
+streams and the placement behave as in spawn_redirected_in and its siblings.
+std.process.exec starts the shell with it, and never an ordinary argv spawn
+
+| Parameter | |
+| :--- | :--- |
+| `application` | path to the executable |
+| `command_line` | the complete native command line, program name included |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
+| `placement` | whether the child leads its own job object, and has a console |
 | **returns** | child PID on success, or a negative native code |
 
 ### terminal_reclaim
