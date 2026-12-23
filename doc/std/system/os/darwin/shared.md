@@ -93,7 +93,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`terminate_group`](#terminate_group) | signal every process in a group without reaping any of them |
 | [`kill_group`](#kill_group) | forcefully stop every process in a group without reaping any of them |
 | [`probe_group`](#probe_group) | whether any process is left in a group, without signalling it |
-| [`process_watch`](#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends: a one-shot EVFILT_PROC NOTE_EXIT filter |
+| [`process_watch`](#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends and can be reaped: a one-shot EVFILT_PROC NOTE_EXIT filter |
 | [`process_unwatch`](#process_unwatch) | release a watch process_watch made, whether or not it fired |
 | [`spawn`](#spawn) | create a child process running the given program |
 | [`spawn_grouped`](#spawn_grouped) | create a child process running the given program, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
@@ -1568,14 +1568,15 @@ pub fun process_watch(queue: *std.system.os.shared.IoQueue, pid: i64, context: u
 ```
 
 make the end of the child `pid` a readiness event on `queue`, so the queue's
-wait returns once the child ends: a one-shot EVFILT_PROC NOTE_EXIT filter
+wait returns once the child ends and can be reaped: a one-shot EVFILT_PROC
+NOTE_EXIT filter
 
 | Parameter | |
 | :--- | :--- |
 | `queue` | the queue whose wait the child's end returns |
 | `pid` | the child to watch |
 | `context` | the nonzero context the event carries |
-| **returns** | the watch, which process_unwatch releases, or negative errno (ESRCH when the child has already ended) |
+| **returns** | the watch, which process_unwatch releases, or negative errno (ESRCH when the child has already ended, and can be reaped) |
 
 ### process_unwatch
 

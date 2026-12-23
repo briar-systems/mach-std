@@ -158,7 +158,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `terminate_group` | `fun` | [`std.system.os.darwin.shared.terminate_group`](darwin/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.darwin.shared.kill_group`](darwin/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.darwin.shared.probe_group`](darwin/shared.md#probe_group) | whether any process is left in a group, without signalling it |
-| `process_watch` | `fun` | [`std.system.os.darwin.shared.process_watch`](darwin/shared.md#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends: a one-shot EVFILT_PROC NOTE_EXIT filter |
+| `process_watch` | `fun` | [`std.system.os.darwin.shared.process_watch`](darwin/shared.md#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends and can be reaped: a one-shot EVFILT_PROC NOTE_EXIT filter |
 | `process_unwatch` | `fun` | [`std.system.os.darwin.shared.process_unwatch`](darwin/shared.md#process_unwatch) | release a watch process_watch made, whether or not it fired |
 | `spawn` | `fun` | [`std.system.os.darwin.shared.spawn`](darwin/shared.md#spawn) | create a child process running the given program |
 | `spawn_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_grouped`](darwin/shared.md#spawn_grouped) | create a child process running the given program, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
