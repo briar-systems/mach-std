@@ -76,8 +76,11 @@ pub fun dnit(bs: *Bitset) err[std.allocator.Error]
 
 free the backing word array
 
+a refused release leaves the set as it was, still owning its words.
+
 | Parameter | |
 | :--- | :--- |
+| `bs` | the set, nil for no-op |
 | **returns** | ok when the words were released (or there were none), or the refusal |
 
 ### set
@@ -90,6 +93,7 @@ set the bit at the given index
 
 | Parameter | |
 | :--- | :--- |
+| `bs` | the set |
 | `idx` | bit index |
 
 ### clear
@@ -102,6 +106,7 @@ clear the bit at the given index
 
 | Parameter | |
 | :--- | :--- |
+| `bs` | the set |
 | `idx` | bit index |
 
 ### get
@@ -114,6 +119,7 @@ test the bit at the given index
 
 | Parameter | |
 | :--- | :--- |
+| `bs` | the set |
 | `idx` | bit index |
 | **returns** | true if the bit is set, false if cleared or out of range |
 
@@ -127,6 +133,7 @@ flip the bit at the given index
 
 | Parameter | |
 | :--- | :--- |
+| `bs` | the set |
 | `idx` | bit index |
 
 ### count
@@ -139,6 +146,7 @@ count the number of set bits
 
 | Parameter | |
 | :--- | :--- |
+| `bs` | the set |
 | **returns** | population count |
 
 ### clear_all
@@ -149,6 +157,10 @@ pub fun clear_all(bs: *Bitset)
 
 clear all bits to zero
 
+| Parameter | |
+| :--- | :--- |
+| `bs` | the set |
+
 ### set_all
 
 ```mach
@@ -156,4 +168,8 @@ pub fun set_all(bs: *Bitset)
 ```
 
 set all bits to one, masking the trailing word
+
+| Parameter | |
+| :--- | :--- |
+| `bs` | the set |
 

@@ -15,6 +15,7 @@ use std.sync.mutex;
 use std.system.capability;
 
 $if (capability.HAS_PAGES) {
+    use std.allocator.page;
     use std.system.os;
 }
 
@@ -29,7 +30,6 @@ $if ($mach.build.arch == $mach.arch.wasm32) {
 $if (capability.HAS_PAGES && capability.HAS_THREADS) {
     #[testing]
     use std.allocator.fixed;
-    use std.allocator.page;
     #[testing]
     use std.allocator.testing;
 }
@@ -43,7 +43,7 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 # PAGE_FLOOR on a target with no pages, and `least` is never above `most`.
 #
 # fn_release(ctx, span, size) returns a span obtained earlier, at the size it
-# was granted, 0 on success or a negative backend native code. it is nil for a
+# was granted, or says why the span was refused. it is nil for a
 # source that cannot return memory; the core then retains every span for reuse
 # and never calls it. a source that `cuts` also takes a granted span back in
 # pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own, and
@@ -61,7 +61,7 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 pub rec Source {
     ctx:        ptr;
     fn_obtain:  fun(ptr, usize, usize) opt[Grant];
-    fn_release: fun(ptr, ptr, usize) i64;
+    fn_release: fun(ptr, ptr, usize) err[A.Error];
     fn_grow:    fun(ptr, ptr, usize, usize, usize) opt[Grant];
     stale:      bool;
     cuts:       bool;
@@ -82,8 +82,10 @@ pub val CLASS_COUNT: usize = 32;
 # largest request served from a size class
 pub val MAX_SMALL: usize = 8192;
 
-# span size for size-class spans, and the address granularity of every span
-pub val SPAN_SIZE:  usize = 65536;
+# span size for size-class spans
+pub val SPAN_SIZE: usize = 65536;
+
+# the address granularity of every span
 pub val SPAN_ALIGN: usize = 65536;
 
 # default bytes of retained spans a heap keeps whatever its recent demand
@@ -112,8 +114,8 @@ $or {
     val SPAN_MAGIC: usize = 0x48454150;
 }
 
-# status returned for a pointer this heap did not hand out
-val EINVAL: i64 = -22;
+# mixed into a free block's address to make its mark
+val FREE_MARK: u64 = 0x9e3779b97f4a7c15;
 
 val CLASS_SIZE: [32]usize = [32]usize{
     16, 32, 48, 64, 80, 96, 112, 128,
@@ -167,7 +169,8 @@ fun on_block(c: usize, n: usize) bool {
 # cap:     block count for a class span, payload bytes for a large span
 # used:    blocks handed out and not yet back on `free`, those on `remote` among them
 # bump:    offset past the last block ever carved
-# free:    head of the intrusive free list of returned blocks
+# free:    head of the intrusive free list of returned blocks, each linked
+#          through its first word and marked free (free_mark)
 # zeroed:  the region past `bump` is still as the source delivered it
 # next:    next span in whichever list holds it
 # prev:    previous span in whichever list holds it
@@ -217,7 +220,7 @@ rec Span {
 # every field is the holding thread's alone, apart from the counts, which the
 # heap's statistics read. the heap's own record (`Heap.shared`) is held by
 # whoever holds the heap's lock, or by the one owner `allocator_owned` serves
-# ---
+#
 # a record is never unmapped, so a thread that read a span's holder just as the
 # span changed hands may still mark the record it read. a mark is only a hint
 # ---
@@ -407,6 +410,7 @@ fun granularity(size: usize) usize {
     ret size & (0 - size);
 }
 
+# bytes a span's header takes, up to where its first block may start
 fun span_header_size() usize {
     ret align_up($size_of(Span), 64);
 }
@@ -423,6 +427,7 @@ fun span_of(p: ptr) *Span {
     ret ((p::usize) & ~(SPAN_ALIGN - 1))::*Span;
 }
 
+# put span s at the head of a list
 fun list_push(head: **Span, s: *Span) {
     s.prev = nil;
     s.next = @head;
@@ -430,6 +435,7 @@ fun list_push(head: **Span, s: *Span) {
     @head = s;
 }
 
+# take span s off the list it is on
 fun list_remove(head: **Span, s: *Span) {
     if (s.prev != nil) { s.prev.next = s.next; }
     or                 { @head = s.next; }
@@ -448,6 +454,7 @@ rec Queue {
     tail: *Span;
 }
 
+# put span s at the head of queue q, as the one retained last
 fun queue_push(q: *Queue, s: *Span) {
     s.prev = nil;
     s.next = q.head;
@@ -456,6 +463,7 @@ fun queue_push(q: *Queue, s: *Span) {
     q.head = s;
 }
 
+# take span s off queue q
 fun queue_remove(q: *Queue, s: *Span) {
     queue_close(q, s.prev, s.next);
     s.next = nil;
@@ -478,11 +486,13 @@ fun ranks_before(a: *Span, b: *Span) bool {
     ret a.size < b.size || (a.size == b.size && a.retired > b.retired);
 }
 
+# the height of subtree t, 0 when empty
 fun tree_height(t: *Span) usize {
     if (t == nil) { ret 0; }
     ret t.height;
 }
 
+# set the height of span t from its two sides
 fun tree_fix(t: *Span) {
     val l: usize = tree_height(t.left);
     val r: usize = tree_height(t.right);
@@ -490,6 +500,7 @@ fun tree_fix(t: *Span) {
     or         { t.height = r + 1; }
 }
 
+# subtree t with its right side raised to the root
 fun tree_rotate_left(t: *Span) *Span {
     val r: *Span = t.right;
     t.right = r.left;
@@ -499,6 +510,7 @@ fun tree_rotate_left(t: *Span) *Span {
     ret r;
 }
 
+# subtree t with its left side raised to the root
 fun tree_rotate_right(t: *Span) *Span {
     val l: *Span = t.left;
     t.left  = l.right;
@@ -603,6 +615,7 @@ fun core_lock(h: *Heap, l: *Local) {
     if (l != ?h.shared) { mutex.lock(?h.lock); }
 }
 
+# release the lock core_lock took
 fun core_unlock(h: *Heap, l: *Local) {
     if (l != ?h.shared) { mutex.unlock(?h.lock); }
 }
@@ -653,24 +666,24 @@ fun obtain(h: *Heap, least: usize, most: usize) *Span {
 }
 
 # hand a span back to the source, or keep it when the source cannot reclaim
-fun release(h: *Heap, s: *Span) i64 {
-    if (h.src.fn_release == nil) { ret 0; }
+fun release(h: *Heap, s: *Span) err[A.Error] {
+    if (h.src.fn_release == nil) { ret err[A.Error].ok{}; }
 
     # a source may write over the header once it holds the span
     val size:  usize = s.size;
     val below: *Span = s.below;
     val above: *Span = s.above;
     s.magic = 0;
-    val code: i64 = h.src.fn_release(h.src.ctx, s::ptr, s.grant);
-    if (code != 0) {
+    val released: err[A.Error] = h.src.fn_release(h.src.ctx, s::ptr, s.grant);
+    if (sel released.err) {
         s.magic = SPAN_MAGIC;
-        ret code;
+        ret released;
     }
 
     if (below != nil) { below.above = nil; }
     if (above != nil) { above.below = nil; }
     h.mapped = h.mapped - size;
-    ret 0;
+    ret released;
 }
 
 # whether the heap maps more than its recent demand and retains more than its budget
@@ -681,10 +694,11 @@ fun over(h: *Heap) bool {
 # release retained span s off queue q, false when the source refuses it, which
 # leaves it where it was
 fun shed_one(h: *Heap, q: *Queue, s: *Span) bool {
-    val size: usize = s.size;
-    val prev: *Span = s.prev;
-    val next: *Span = s.next;
-    if (release(h, s) != 0) { ret false; }
+    val size:     usize        = s.size;
+    val prev:     *Span        = s.prev;
+    val next:     *Span        = s.next;
+    val released: err[A.Error] = release(h, s);
+    if (sel released.err) { ret false; }
     queue_close(q, prev, next);
     h.held = h.held - size;
     ret true;
@@ -979,11 +993,31 @@ fun local_fill(l: *Local, c: usize, s: *Span) {
     list_push(?l.full[c], s);
 }
 
+# a block taken from a span
+# ---
+# address: its first byte, nil when no span could serve it
+# zeroed:  it still holds the zeros its source delivered
 rec Block {
     address: ptr;
     zeroed:  bool;
 }
 
+# where block p of a class span keeps its free mark: past the link in its first
+# word, in the bytes 8 to 16 the smallest class has on every target
+#[inline("always")]
+fun mark_at(p: ptr) *u64 {
+    ret (p::usize + 8)::*u64;
+}
+
+# what block p holds at mark_at while it is free and never while it is live,
+# but for a program that stores that very value there. it is the block's own
+# address, mixed, so bytes copied from another free block never read as one
+#[inline("always")]
+fun free_mark(p: ptr) u64 {
+    ret p::usize::u64 ^ FREE_MARK;
+}
+
+# take a block of class c from span s, which record l holds and which has one
 #[inline("always")]
 fun take_block(l: *Local, c: usize, s: *Span) Block {
     s.used     = s.used + 1;
@@ -991,15 +1025,23 @@ fun take_block(l: *Local, c: usize, s: *Span) Block {
 
     val p: ptr = s.free;
     if (p != nil) {
-        s.free = (@(p::*usize))::ptr;
+        s.free      = (@(p::*usize))::ptr;
+        @mark_at(p) = 0;
         ret Block{address: p, zeroed: false};
     }
 
-    val bump: usize = s.bump;
+    val bump:   usize = s.bump;
+    val fresh:  ptr   = (s::usize + bump)::ptr;
+    val zeroed: bool  = s.zeroed != 0;
     s.bump = bump + CLASS_SIZE[c];
-    ret Block{address: (s::usize + bump)::ptr, zeroed: s.zeroed != 0};
+
+    # a region that served blocks before may hold a mark one of them left here
+    if (!zeroed) { @mark_at(fresh) = 0; }
+    ret Block{address: fresh, zeroed: zeroed};
 }
 
+# take a block of class c when record l has no span with one, or when it is
+# the span's last
 #[cold]
 fun take_transition(h: *Heap, l: *Local, c: usize) Block {
     var s: *Span = l.partial[c];
@@ -1013,6 +1055,7 @@ fun take_transition(h: *Heap, l: *Local, c: usize) Block {
     ret block;
 }
 
+# take a block of class c through record l, nil when no span can be had
 #[inline("always")]
 fun local_take(h: *Heap, l: *Local, c: usize) Block {
     val s: *Span = l.partial[c];
@@ -1037,23 +1080,27 @@ fun local_emptied(h: *Heap, l: *Local, c: usize, s: *Span) {
     core_unlock(h, l);
 }
 
+# put checked block p of class c back on span s, which record l holds
 #[inline("always")]
 fun give_block(l: *Local, c: usize, s: *Span, p: ptr) {
+    @mark_at(p)  = free_mark(p);
     @(p::*usize) = s.free::usize;
     s.free       = p;
     s.used       = s.used - 1;
     l.given[c]   = l.given[c] + 1;
 }
 
+# put a checked block back on a full span, which is partial from here on, or on
+# one it empties
 #[cold]
-fun give_transition(h: *Heap, l: *Local, c: usize, s: *Span, p: ptr) i64 {
+fun give_transition(h: *Heap, l: *Local, c: usize, s: *Span, p: ptr) {
     if (s.used == s.cap) {
         list_remove(?l.full[c], s);
         list_push(?l.partial[c], s);
     }
 
     give_block(l, c, s, p);
-    if (s.used != 0) { ret 0; }
+    if (s.used != 0) { ret; }
 
     # keep the only span in place when this class repeatedly empties
     if (s.prev == nil && s.next == nil && (l.empty == s || local_empty(l) == nil)) {
@@ -1061,19 +1108,19 @@ fun give_transition(h: *Heap, l: *Local, c: usize, s: *Span, p: ptr) i64 {
         l.empty  = s;
     }
     or { local_emptied(h, l, c, s); }
-    ret 0;
 }
 
+# release p to span s, which record l holds, or refuse a p that is no live block
 #[inline("always")]
-fun local_give(h: *Heap, l: *Local, s: *Span, p: ptr, size: usize) i64 {
-    if (check_small(s, p, size, true) != 0) { ret EINVAL; }
+fun local_give(h: *Heap, l: *Local, s: *Span, p: ptr, size: usize) err[A.Error] {
+    if (!live_small(s, p, size, true)) { ret err[A.Error].err{A.Error.invalid{}}; }
 
     val c: usize = s.class;
     if (s.used > 1 && s.used < s.cap) {
         give_block(l, c, s, p);
-        ret 0;
     }
-    ret give_transition(h, l, c, s, p);
+    or { give_transition(h, l, c, s, p); }
+    ret err[A.Error].ok{};
 }
 
 # record l's empty span, or nil when it has none or the one it named hands out
@@ -1100,6 +1147,7 @@ fun listed(l: *Local, s: *Span) bool {
 fun remote_give(l: *Local, s: *Span, p: ptr) {
     val c:    usize = s.class;
     var head: usize = atomic.load_word(?s.remote);
+    @mark_at(p) = free_mark(p);
     for {
         if ((head & 1) != 0)                             { @(p::*usize) = 0; }
         or                                               { @(p::*usize) = head; }
@@ -1307,18 +1355,25 @@ fun find_span(h: *Heap, p: ptr, align: usize) *Span {
     ret s;
 }
 
-# 0 when p starts a live block of large span s that `size` bytes fit, else EINVAL
-fun check_large(s: *Span, p: ptr, size: usize) i64 {
-    if ((s::usize + s.data)::ptr != p) { ret EINVAL; }
-    if (size > s.cap)                  { ret EINVAL; }
-    ret 0;
+# whether p starts the live block of large span s and `size` bytes fit it. a
+# retained span keeps its header, and only its count says the block is gone
+fun live_large(s: *Span, p: ptr, size: usize) bool {
+    ret s.used != 0 && (s::usize + s.data)::ptr == p && size <= s.cap;
 }
 
-# 0 when p starts a block class span s carved that `size` bytes fit, else
-# EINVAL. a span another thread holds is read atomically, and only to refuse a
-# pointer the heap never handed out, which is detection and not a guarantee
+# whether p starts a live block of class span s and `size` bytes fit it
+#
+# a span another thread holds is read atomically, and only to refuse a pointer
+# the heap never handed out or took back already. that is detection and not a
+# guarantee: a program that writes to a block it released may write over the mark
+# ---
+# s:    the span p's address masks down to, never a large one
+# p:    the pointer to check
+# size: the bytes the caller says the block holds
+# held: the calling thread's record holds s, so its counts are read plainly
+# ret:  true for a live block
 #[inline("always")]
-fun check_small(s: *Span, p: ptr, size: usize, held: bool) i64 {
+fun live_small(s: *Span, p: ptr, size: usize, held: bool) bool {
     val c:    usize = s.class;
     val off:  usize = p::usize - s::usize;
     var bump: usize = 0;
@@ -1334,22 +1389,24 @@ fun check_small(s: *Span, p: ptr, size: usize, held: bool) i64 {
 
     # offsets below the first block wrap past the carved range
     val offset: usize = off - s.data;
-    if (offset >= bump - s.data) { ret EINVAL; }
-    if (!on_block(c, offset))    { ret EINVAL; }
-    if (size > CLASS_SIZE[c])    { ret EINVAL; }
-    if (used == 0)               { ret EINVAL; }
-    ret 0;
+    if (offset >= bump - s.data) { ret false; }
+    if (!on_block(c, offset))    { ret false; }
+    if (size > CLASS_SIZE[c])    { ret false; }
+    if (used == 0)               { ret false; }
+
+    # p is inside the carved region from here on, so its mark can be read
+    ret @mark_at(p) != free_mark(p);
 }
 
 # release p of class span s through record l
 #[inline("always")]
-fun free_small(h: *Heap, l: *Local, s: *Span, p: ptr, size: usize) i64 {
+fun free_small(h: *Heap, l: *Local, s: *Span, p: ptr, size: usize) err[A.Error] {
     if (atomic.load_word(?s.local) == l::usize) {
         ret local_give(h, l, s, p, size);
     }
-    if (check_small(s, p, size, false) != 0) { ret EINVAL; }
+    if (!live_small(s, p, size, false)) { ret err[A.Error].err{A.Error.invalid{}}; }
     remote_give(l, s, p);
-    ret 0;
+    ret err[A.Error].ok{};
 }
 
 # take a block of class c for `size` bytes at `align` through record l
@@ -1363,20 +1420,19 @@ fun take(h: *Heap, l: *Local, c: usize, size: usize, align: usize) Block {
 }
 
 # release p through record l
-fun free_block(h: *Heap, l: *Local, p: ptr, size: usize, align: usize) i64 {
-    if (p == nil) { ret 0; }
+fun free_block(h: *Heap, l: *Local, p: ptr, size: usize, align: usize) err[A.Error] {
+    if (p == nil) { ret err[A.Error].ok{}; }
     if (align < SPAN_ALIGN) {
         val s: *Span = find_span(h, p, align);
-        if (s == nil)               { ret EINVAL; }
+        if (s == nil)               { ret err[A.Error].err{A.Error.invalid{}}; }
         if (s.class != CLASS_LARGE) { ret free_small(h, l, s, p, size); }
     }
     core_lock(h, l);
     fin { core_unlock(h, l); }
     val s: *Span = find_span(h, p, align);
-    if (s == nil)                     { ret EINVAL; }
-    if (check_large(s, p, size) != 0) { ret EINVAL; }
+    if (s == nil || !live_large(s, p, size)) { ret err[A.Error].err{A.Error.invalid{}}; }
     give_back_large(h, s);
-    ret 0;
+    ret err[A.Error].ok{};
 }
 
 # the calling thread's record that holds span s, or nil when another record or
@@ -1424,6 +1480,8 @@ fun small_class(h: *Heap, size: usize) usize {
     ret h.idx_mid[(size - 1) >> 7]::usize;
 }
 
+# allocate for `allocator`: a small request of a thread that used this heap last
+# is served here, and every other goes on to allocate_full
 fun do_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
     $if (LOCALS) {
         if (size - 1 < MAX_SMALL && align <= MIN_ALIGN && ctx != nil && thread.locals_ready()) {
@@ -1437,6 +1495,7 @@ fun do_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
     ret allocate_full(ctx, size, align);
 }
 
+# allocate through the calling thread's record, or under the lock
 #[inline("never")]
 fun allocate_full(ctx: ptr, size: usize, align: usize) opt[ptr] {
     if (ctx == nil) { ret opt[ptr].none{}; }
@@ -1452,6 +1511,7 @@ fun allocate_full(ctx: ptr, size: usize, align: usize) opt[ptr] {
     ret took(take(h, ?h.shared, c, size, align));
 }
 
+# allocate for `allocator_owned`, through the heap's own record and without the lock
 fun owned_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
     if (size - 1 < MAX_SMALL && align <= MIN_ALIGN && ctx != nil) {
         val h: *Heap = ctx::*Heap;
@@ -1468,6 +1528,28 @@ fun owned_allocate_full(ctx: ptr, size: usize, align: usize) opt[ptr] {
     ret took(take(h, ?h.shared, class_of(h, size, align), size, align));
 }
 
+# allocate zeroed for `allocator`, as zallocate_raw does
+fun do_zallocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    val res_zeroed: res[ptr, A.Error] = zallocate_raw(ctx::*Heap, size, align);
+    if (sel res_zeroed.err) { ret opt[ptr].none{}; }
+    ret opt[ptr].some{res_zeroed.ok};
+}
+
+# allocate zeroed for `allocator_owned`, without the lock
+fun owned_zallocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    if (ctx == nil) { ret opt[ptr].none{}; }
+    if (size == 0)  { ret opt[ptr].some{nil}; }
+    val h: *Heap = ctx::*Heap;
+    ret took(cleared(take(h, ?h.shared, class_of(h, size, align), size, align), size));
+}
+
+# `block` with its first `size` bytes zero, written only when it does not still
+# hold the zeros its source delivered
+fun cleared(block: Block, size: usize) Block {
+    if (block.address != nil && !block.zeroed) { memory.raw_zero(block.address, size); }
+    ret Block{address: block.address, zeroed: true};
+}
+
 # a block, or the refusal of a request nothing could serve
 #[inline("always")]
 fun took(block: Block) opt[ptr] {
@@ -1476,7 +1558,9 @@ fun took(block: Block) opt[ptr] {
     ret opt[ptr].some{p};
 }
 
-fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+# release for `allocator` a block of a span the calling thread's record holds, or
+# go on to deallocate_full
+fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
     $if (LOCALS) {
         if (align < SPAN_ALIGN && p != nil && thread.locals_ready()) {
             # a span this thread's record of the heap holds names the thread's
@@ -1491,14 +1575,15 @@ fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
     ret deallocate_full(ctx, p, size, align);
 }
 
+# release a block through the calling thread's record, or under the lock
 #[inline("never")]
-fun deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
-    if (ctx == nil) { ret EINVAL; }
-    if (p == nil)   { ret 0; }
+fun deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
+    if (ctx == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+    if (p == nil)   { ret err[A.Error].ok{}; }
     val h: *Heap = ctx::*Heap;
     if (align < SPAN_ALIGN) {
         val s: *Span = find_span(h, p, align);
-        if (s == nil) { ret EINVAL; }
+        if (s == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
         if (s.class != CLASS_LARGE) {
             # a span the caller's own record holds needs no lookup of the record
             val own: *Local = held_here(s);
@@ -1514,7 +1599,7 @@ fun deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
     ret free_block(h, ?h.shared, p, size, align);
 }
 
-fun owned_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+fun owned_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
     if (align < SPAN_ALIGN && p != nil && ctx != nil) {
         val h: *Heap = ctx::*Heap;
         val s: *Span = span_of(p);
@@ -1526,8 +1611,8 @@ fun owned_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
 }
 
 #[inline("never")]
-fun owned_deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
-    if (ctx == nil) { ret EINVAL; }
+fun owned_deallocate_full(ctx: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
+    if (ctx == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
     val h: *Heap = ctx::*Heap;
     ret free_block(h, ?h.shared, p, size, align);
 }
@@ -1562,7 +1647,7 @@ fun resize(h: *Heap, l: *Local, p: ptr, old_size: usize, new_size: usize, align:
         if (s == nil) { ret opt[ptr].none{}; }
         if (s.class != CLASS_LARGE) {
             val held: bool = atomic.load_word(?s.local) == l::usize;
-            if (check_small(s, p, old_size, held) != 0) { ret opt[ptr].none{}; }
+            if (!live_small(s, p, old_size, held)) { ret opt[ptr].none{}; }
             class = s.class;
             room  = CLASS_SIZE[class];
         }
@@ -1572,7 +1657,7 @@ fun resize(h: *Heap, l: *Local, p: ptr, old_size: usize, new_size: usize, align:
         val s:     *Span = find_span(h, p, align);
         var ok:    bool  = s != nil;
         var grown: *Span = nil;
-        if (ok)                                                                 { ok = check_large(s, p, old_size) == 0; }
+        if (ok)                                                                 { ok = live_large(s, p, old_size); }
         if (ok)                                                                 { room = s.cap; }
         if (ok && new_size > room && want == CLASS_LARGE && align < SPAN_ALIGN) { grown = grow_large(h, s, new_size); }
         core_unlock(h, l);
@@ -1640,6 +1725,8 @@ fun local_retire(h: *Heap, k: *Local) {
     }
 }
 
+# let go of every span on a record's list for class c: one with live blocks
+# joins the orphans, an empty one is retired. under the lock
 fun orphan_all(h: *Heap, head: **Span, c: usize) {
     var s: *Span = @head;
     for (s != nil) {
@@ -1849,6 +1936,7 @@ pub fun allocator(a: *A.Allocator, h: *Heap) err[A.Error] {
     a.fn_reallocate = do_reallocate;
     a.fn_deallocate = do_deallocate;
     a.retains       = false;
+    a.fn_zallocate  = do_zallocate;
 
     ret err[A.Error].ok{};
 }
@@ -1868,6 +1956,7 @@ pub fun allocator_owned(a: *A.Allocator, h: *Heap) err[A.Error] {
     a.fn_reallocate = owned_reallocate;
     a.fn_deallocate = owned_deallocate;
     a.retains       = false;
+    a.fn_zallocate  = owned_zallocate;
 
     ret err[A.Error].ok{};
 }
@@ -1880,7 +1969,7 @@ pub fun allocator_owned(a: *A.Allocator, h: *Heap) err[A.Error] {
 # heap meanwhile.
 # ---
 # h:   Heap to destroy
-# ret: ok, or the first negative backend native code as `release`
+# ret: ok, or the first refusal of the source
 pub fun dnit(h: *Heap) err[A.Error] {
     if (h == nil) { ret err[A.Error].ok{}; }
 
@@ -1891,7 +1980,7 @@ pub fun dnit(h: *Heap) err[A.Error] {
     }
     mutex.lock(?h.lock);
 
-    var first: i64 = 0;
+    var first: err[A.Error] = err[A.Error].ok{};
     first = local_drain(h, ?h.shared, first);
     var k: *Local = h.locals;
     for (k != nil) {
@@ -1934,8 +2023,7 @@ pub fun dnit(h: *Heap) err[A.Error] {
         mutex.unlock(?bind_lock);
     }
 
-    if (first != 0) { ret err[A.Error].err{A.Error.release{first}}; }
-    ret err[A.Error].ok{};
+    ret first;
 }
 
 # release retained spans past the budget and restart the demand from what is in use
@@ -1954,14 +2042,14 @@ pub fun trim(h: *Heap) {
 }
 
 # release every span record k holds and fold its counts into the heap's
-fun local_drain(h: *Heap, k: *Local, first: i64) i64 {
-    var kept: i64 = first;
+fun local_drain(h: *Heap, k: *Local, first: err[A.Error]) err[A.Error] {
+    var kept: err[A.Error] = first;
     # an empty span on a class list goes with that list
     val e: *Span = k.empty;
     k.empty = nil;
     if (e != nil && !listed(k, e)) {
-        val code: i64 = release(h, e);
-        if (code != 0 && kept == 0) { kept = code; }
+        val released: err[A.Error] = release(h, e);
+        kept = A.first_refusal(kept, released);
     }
     var c: usize = 0;
     for (c < CLASS_COUNT) {
@@ -1976,15 +2064,15 @@ fun local_drain(h: *Heap, k: *Local, first: i64) i64 {
     ret kept;
 }
 
-# release every span on a list, keeping the first failing status
-fun drain(h: *Heap, head: **Span, first: i64) i64 {
-    var kept: i64   = first;
-    var s:    *Span = @head;
+# release every span on a list, keeping the first refusal
+fun drain(h: *Heap, head: **Span, first: err[A.Error]) err[A.Error] {
+    var kept: err[A.Error] = first;
+    var s:    *Span        = @head;
     for (s != nil) {
-        val next: *Span = s.next;
-        val code: i64   = release(h, s);
-        if (code != 0 && kept == 0) { kept = code; }
-        s = next;
+        val next:     *Span        = s.next;
+        val released: err[A.Error] = release(h, s);
+        kept = A.first_refusal(kept, released);
+        s    = next;
     }
     @head = nil;
     ret kept;
@@ -2019,8 +2107,7 @@ pub fun zallocate_raw(h: *Heap, size: usize, align: usize) res[ptr, A.Error] {
     }
 
     if (block.address == nil) { ret res[ptr, A.Error].err{A.Error.exhausted{}}; }
-    if (!block.zeroed)        { memory.raw_zero(block.address, size); }
-    ret res[ptr, A.Error].ok{block.address};
+    ret res[ptr, A.Error].ok{cleared(block, size).address};
 }
 
 # the counts every record and the heap hold, of blocks handed out and released
@@ -2047,6 +2134,9 @@ fun class_counts(h: *Heap, taken: *[32]usize, given: *[32]usize) {
 # bytes in live blocks, counted as the class size or payload capacity charged
 # for each one rather than the size requested. while other threads use the heap
 # it is a snapshot that may be off by what they move meanwhile
+# ---
+# h:   Heap to read
+# ret: the bytes
 pub fun live_bytes(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
@@ -2064,6 +2154,9 @@ pub fun live_bytes(h: *Heap) usize {
 
 # bytes of the spans obtained from the source and not yet returned, each
 # counted at the size the heap asked for, never at a larger grant
+# ---
+# h:   Heap to read
+# ret: the bytes
 pub fun mapped_bytes(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
@@ -2071,6 +2164,9 @@ pub fun mapped_bytes(h: *Heap) usize {
 }
 
 # high water mark of mapped_bytes over the heap's life
+# ---
+# h:   Heap to read
+# ret: the bytes
 pub fun peak_mapped_bytes(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
@@ -2078,6 +2174,9 @@ pub fun peak_mapped_bytes(h: *Heap) usize {
 }
 
 # live block count, a snapshot as live_bytes is
+# ---
+# h:   Heap to read
+# ret: the count
 pub fun live_blocks(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
@@ -2094,6 +2193,9 @@ pub fun live_blocks(h: *Heap) usize {
 }
 
 # blocks handed out over the heap's life, never decremented
+# ---
+# h:   Heap to read
+# ret: the count
 pub fun allocated_blocks(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
@@ -2111,6 +2213,9 @@ pub fun allocated_blocks(h: *Heap) usize {
 
 # bytes handed out over the heap's life, counted as the class size or payload
 # capacity charged for each block as live_bytes counts it, never decremented
+# ---
+# h:   Heap to read
+# ret: the bytes
 pub fun allocated_bytes(h: *Heap) usize {
     mutex.lock(?h.lock);
     fin { mutex.unlock(?h.lock); }
@@ -2375,15 +2480,16 @@ fun check_class(h: *Heap, head: *Span, c: usize, local: usize, kind: u8, live: *
 }
 
 # whether a chain of blocks through their first word holds exactly `want` block
-# starts inside span s's carved region
+# starts inside span s's carved region, every one of them marked free
 fun check_chain(s: *Span, head: usize, want: usize, data: usize, class_size: usize) bool {
     var seen:  usize = 0;
     var block: usize = head;
     for (block != 0) {
         if (seen >= want) { ret false; }
         val off: usize = block - s::usize;
-        if (off < data || off >= s.bump)    { ret false; }
-        if ((off - data) % class_size != 0) { ret false; }
+        if (off < data || off >= s.bump)                   { ret false; }
+        if ((off - data) % class_size != 0)                { ret false; }
+        if (@mark_at(block::ptr) != free_mark(block::ptr)) { ret false; }
         seen  = seen + 1;
         block = @(block::*usize);
     }
@@ -2437,13 +2543,14 @@ $if (capability.HAS_PAGES) {
         }
     }
 
-    fun native_release(ctx: ptr, span: ptr, size: usize) i64 {
+    # unmap a span native_source obtained, or a piece of one
+    fun native_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
         $if ($mach.build.sys == $mach.sys.windows) {
             val back: usize = @((span::usize - 8)::*usize);
-            ret os.deallocate((span::usize - back)::ptr, size + SPAN_ALIGN);
+            ret page.release((span::usize - back)::ptr, size + SPAN_ALIGN);
         }
         $or {
-            ret os.deallocate(span, size);
+            ret page.release(span, size);
         }
     }
 
@@ -2503,10 +2610,10 @@ $if ($mach.build.arch == $mach.arch.wasm32) {
         ret opt[Grant].some{Grant{base: base, size: size}};
     }
 
-    # the pages back to the memory's keeping, refused as EINVAL off a page
-    fun linear_release(ctx: ptr, span: ptr, size: usize) i64 {
-        if (!linear.deallocate(span, size)) { ret EINVAL; }
-        ret 0;
+    # the pages back to the memory's keeping, `invalid` off a page
+    fun linear_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
+        if (!linear.deallocate(span, size)) { ret err[A.Error].err{A.Error.invalid{}}; }
+        ret err[A.Error].ok{};
     }
 
     # grow a span in place, since linear memory never moves a byte
@@ -2544,6 +2651,7 @@ pub fun allocator_source(s: *Source, backing: *A.Allocator) {
     if (A.reclaims(backing)) { s.fn_release = backed_release; }
 }
 
+# a zeroed span of `least` bytes from the backing allocator
 fun backed_obtain(ctx: ptr, least: usize, most: usize) opt[Grant] {
     val a:                *A.Allocator      = ctx::*A.Allocator;
     val res_allocate_raw: res[ptr, A.Error] = A.allocate_raw(a, least, SPAN_ALIGN);
@@ -2554,14 +2662,9 @@ fun backed_obtain(ctx: ptr, least: usize, most: usize) opt[Grant] {
     ret opt[Grant].some{Grant{base: res_allocate_raw.ok, size: least}};
 }
 
-fun backed_release(ctx: ptr, span: ptr, size: usize) i64 {
-    val a:        *A.Allocator = ctx::*A.Allocator;
-    val err_gone: err[A.Error] = A.deallocate_raw(a, span, size, SPAN_ALIGN);
-    if (sel err_gone.err) {
-        if (sel err_gone.err.release) { ret err_gone.err.release; }
-        ret EINVAL;
-    }
-    ret 0;
+# give a span back to the backing allocator
+fun backed_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
+    ret A.deallocate_raw(ctx::*A.Allocator, span, size, SPAN_ALIGN);
 }
 
 # the state of a region source: the part of the region not yet handed out
@@ -2706,20 +2809,20 @@ pub fun pool_init(p: *Pool, src: *Source, budget: usize) err[A.Error] {
 # must be torn down first
 # ---
 # p:   Pool to tear down
-# ret: ok, or the first status the source refused a span with
+# ret: ok, or the first refusal of the source
 pub fun pool_dnit(p: *Pool) err[A.Error] {
     if (p == nil) { ret err[A.Error].ok{}; }
 
     mutex.lock(?p.lock);
     fin { mutex.unlock(?p.lock); }
 
-    var first: i64   = 0;
-    var s:     *Held = p.oldest;
+    var first: err[A.Error] = err[A.Error].ok{};
+    var s:     *Held        = p.oldest;
     for (s != nil) {
         val newer: *Held = s.newer;
         if (p.src.fn_release != nil) {
-            val code: i64 = p.src.fn_release(p.src.ctx, s::ptr, s.size);
-            if (code != 0 && first == 0) { first = code; }
+            val released: err[A.Error] = p.src.fn_release(p.src.ctx, s::ptr, s.size);
+            first = A.first_refusal(first, released);
         }
         s = newer;
     }
@@ -2732,8 +2835,7 @@ pub fun pool_dnit(p: *Pool) err[A.Error] {
     p.oldest = nil;
     p.held   = 0;
 
-    if (first != 0) { ret err[A.Error].err{A.Error.release{first}}; }
-    ret err[A.Error].ok{};
+    ret first;
 }
 
 # fill in a Source that draws spans from a pool and gives them back to it
@@ -2858,11 +2960,11 @@ fun pool_cut(p: *Pool, last: usize, least: usize, most: usize) *Held {
     ret best;
 }
 
-fun pooled_release(ctx: ptr, span: ptr, size: usize) i64 {
+fun pooled_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
     val p:        *Pool = ctx::*Pool;
     val reclaims: bool  = p.src.fn_release != nil;
     if (pool_bin(size) == POOL_BINS || (reclaims && size > p.budget)) {
-        if (!reclaims) { ret 0; }
+        if (!reclaims) { ret err[A.Error].ok{}; }
         ret p.src.fn_release(p.src.ctx, span, size);
     }
 
@@ -2882,15 +2984,16 @@ fun pooled_release(ctx: ptr, span: ptr, size: usize) i64 {
 
     # a span the source refuses stays held
     for (gone != nil) {
-        val next: *Held = gone.next;
-        if (p.src.fn_release(p.src.ctx, gone::ptr, gone.size) != 0) {
+        val next:     *Held        = gone.next;
+        val released: err[A.Error] = p.src.fn_release(p.src.ctx, gone::ptr, gone.size);
+        if (sel released.err) {
             mutex.lock(?p.lock);
             held_link(p, gone, gone.size);
             mutex.unlock(?p.lock);
         }
         gone = next;
     }
-    ret 0;
+    ret err[A.Error].ok{};
 }
 
 $if (capability.HAS_PAGES && capability.HAS_THREADS) {
@@ -2935,9 +3038,9 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
     }
 
     #[testing]
-    fun weak_release(ctx: ptr, span: ptr, size: usize) i64 {
+    fun weak_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
         val back: usize = @((span::usize - 8)::*usize);
-        ret os.deallocate((span::usize - back)::ptr, size + 2 * SPAN_ALIGN);
+        ret page.release((span::usize - back)::ptr, size + 2 * SPAN_ALIGN);
     }
 
     # one member's source and whatever it stands on
@@ -3355,9 +3458,8 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 
         # another heap's block sits in a span this heap does not own
         val err_foreign: err[A.Error] = A.deallocate_raw(aa, res_theirs.ok, 64, 8);
-        if (!sel err_foreign.err)              { ret 5; }
-        if (!sel err_foreign.err.release)      { ret 6; }
-        if (err_foreign.err.release != EINVAL) { ret 7; }
+        if (!sel err_foreign.err)         { ret 5; }
+        if (!sel err_foreign.err.invalid) { ret 6; }
 
         # an address inside a block of this heap is not a block of this heap
         val err_interior: err[A.Error] =
@@ -3388,6 +3490,106 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 
     test heap__a_pointer_it_never_handed_out_is_refused {
         ret each(case_foreign_pointer_refused);
+    }
+
+    # a second free of one size, whichever record frees it: `a` allocates and
+    # frees through the thread's record where it has one, and `other` through the
+    # heap's own, which reaches a span the thread's record holds from outside
+    #[testing]
+    fun second_free_refused(h: *Heap, a: *A.Allocator, other: *A.Allocator, size: usize) i32 {
+        val res_p: res[ptr, A.Error] = A.allocate_raw(a, size, 16);
+        val res_q: res[ptr, A.Error] = A.allocate_raw(a, size, 16);
+        if (sel res_p.err) { ret 2; }
+        if (sel res_q.err) { ret 2; }
+        paint(res_p.ok, size, 5);
+        paint(res_q.ok, size, 9);
+
+        # freed by its holder, then again by either record, and never resized
+        val err_p_gone: err[A.Error] = A.deallocate_raw(a, res_p.ok, size, 16);
+        if (sel err_p_gone.err) { ret 3; }
+        val err_p_twice: err[A.Error] = A.deallocate_raw(a, res_p.ok, size, 16);
+        if (!sel err_p_twice.err) { ret 4; }
+        val err_p_thrice: err[A.Error] = A.deallocate_raw(other, res_p.ok, size, 16);
+        if (!sel err_p_thrice.err) { ret 5; }
+        val res_p_grown: res[ptr, A.Error] = A.reallocate_raw(a, res_p.ok, size, size * 2, 16);
+        if (sel res_p_grown.ok) { ret 6; }
+
+        # freed from outside the span's record, then again by either
+        val err_q_gone: err[A.Error] = A.deallocate_raw(other, res_q.ok, size, 16);
+        if (sel err_q_gone.err) { ret 7; }
+        val err_q_twice: err[A.Error] = A.deallocate_raw(other, res_q.ok, size, 16);
+        if (!sel err_q_twice.err) { ret 8; }
+        val err_q_thrice: err[A.Error] = A.deallocate_raw(a, res_q.ok, size, 16);
+        if (!sel err_q_thrice.err) { ret 9; }
+
+        if (!check(h))           { ret 10; }
+        if (live_blocks(h) != 0) { ret 11; }
+
+        # the storage goes to two live blocks, never to both, and either is freed
+        # though it was never written to
+        val res_r: res[ptr, A.Error] = A.allocate_raw(a, size, 16);
+        val res_s: res[ptr, A.Error] = A.allocate_raw(a, size, 16);
+        if (sel res_r.err)        { ret 12; }
+        if (sel res_s.err)        { ret 12; }
+        if (res_r.ok == res_s.ok) { ret 13; }
+        val err_r_gone: err[A.Error] = A.deallocate_raw(a, res_r.ok, size, 16);
+        if (sel err_r_gone.err) { ret 14; }
+        val err_s_gone: err[A.Error] = A.deallocate_raw(a, res_s.ok, size, 16);
+        if (sel err_s_gone.err)  { ret 15; }
+        if (!check(h))           { ret 16; }
+        if (live_blocks(h) != 0) { ret 17; }
+        ret 0;
+    }
+
+    #[testing]
+    fun case_second_free_refused(h: *Heap, a: *A.Allocator) i32 {
+        var other:     A.Allocator;
+        val err_other: err[A.Error] = allocator_owned(?other, h);
+        if (sel err_other.err) { ret 2; }
+
+        val sizes: [5]usize = [5]usize{8, 64, 8192, 100000, 300000};
+        var i:     usize    = 0;
+        for (i < 5) {
+            val code: i32 = second_free_refused(h, a, ?other, sizes[i]);
+            if (code != 0) { ret code + (i * 20)::i32; }
+            i = i + 1;
+        }
+        ret 0;
+    }
+
+    test heap__a_second_free_of_a_block_is_refused {
+        ret each(case_second_free_refused);
+    }
+
+    # a span whose blocks were freed and marked serves another class next, whose
+    # blocks start where some of the old ones did and are freed unwritten
+    #[testing]
+    fun case_mark_left_behind(h: *Heap, a: *A.Allocator) i32 {
+        var held: [64]ptr;
+        val from: [2]usize = [2]usize{16, 64};
+        var pass: usize    = 0;
+        for (pass < 2) {
+            var i: usize = 0;
+            for (i < 64) {
+                val res_got: res[ptr, A.Error] = A.allocate_raw(a, from[pass], 16);
+                if (sel res_got.err) { ret 2; }
+                held[i] = res_got.ok;
+                i       = i + 1;
+            }
+            i = 0;
+            for (i < 64) {
+                val err_gone: err[A.Error] = A.deallocate_raw(a, held[i], from[pass], 16);
+                if (sel err_gone.err) { ret 3; }
+                i = i + 1;
+            }
+            pass = pass + 1;
+        }
+        if (!check(h)) { ret 4; }
+        ret 0;
+    }
+
+    test heap__a_mark_an_earlier_block_left_refuses_no_free {
+        ret each(case_mark_left_behind);
     }
 
     #[testing]
@@ -3454,9 +3656,21 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
             i = i + 1;
         }
 
+        paint(res_again.ok, 300, 0x5A);
         val err_last: err[A.Error] = A.deallocate_raw(a, res_again.ok, 300, 8);
         if (sel err_last.err) { ret 8; }
-        if (!check(h))        { ret 9; }
+
+        # and so it is through the allocator the heap makes
+        val res_typed: res[*u8, A.Error] = A.zallocate[u8](a, 300);
+        if (sel res_typed.err) { ret 10; }
+        i = 0;
+        for (i < 300) {
+            if (res_typed.ok[i] != 0) { ret 11; }
+            i = i + 1;
+        }
+        val err_typed: err[A.Error] = A.deallocate[u8](a, res_typed.ok, 300);
+        if (sel err_typed.err) { ret 12; }
+        if (!check(h))         { ret 9; }
         ret 0;
     }
 
@@ -3968,10 +4182,10 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
     }
 
     #[testing]
-    fun skewed_release(ctx: ptr, span: ptr, size: usize) i64 {
+    fun skewed_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
         val k: *Skewed = ctx::*Skewed;
         k.released = span;
-        ret 0;
+        ret err[A.Error].ok{};
     }
 
     test heap__a_span_off_the_span_align_grid_is_handed_back_and_refused {
@@ -4119,6 +4333,13 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         ret 0;
     }
 
+    # whether a source took a span back
+    #[testing]
+    fun pool_took(s: *Source, base: ptr, size: usize) bool {
+        val released: err[A.Error] = s.fn_release(s.ctx, base, size);
+        ret sel released.ok;
+    }
+
     # a span given back to a pool is held at its size and granted whole to the next
     # request whose range takes it, the smallest that fits. a span given back past
     # the budget sends the spans held longest back to the source, and a pooled span
@@ -4142,10 +4363,10 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         if (sel opt_wide.none)         { ret 3; }
         if (opt_wide.some.size != two) { ret 3; }
         val opt_narrow: opt[Grant] = ps.fn_obtain(ps.ctx, one, one);
-        if (sel opt_narrow.none)                                                             { ret 3; }
-        if (opt_narrow.some.size != one)                                                     { ret 3; }
-        if (ps.fn_release(ps.ctx, opt_wide.some.base, two) != 0 || pool.held != two)         { ret 4; }
-        if (ps.fn_release(ps.ctx, opt_narrow.some.base, one) != 0 || pool.held != one + two) { ret 4; }
+        if (sel opt_narrow.none)                                                  { ret 3; }
+        if (opt_narrow.some.size != one)                                          { ret 3; }
+        if (!pool_took(?ps, opt_wide.some.base, two) || pool.held != two)         { ret 4; }
+        if (!pool_took(?ps, opt_narrow.some.base, one) || pool.held != one + two) { ret 4; }
 
         # the narrow span is under the range and the wide one in it, granted at its size
         val opt_ranged: opt[Grant] = ps.fn_obtain(ps.ctx, one + PAGE_FLOOR, two);
@@ -4160,13 +4381,13 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
 
         # the second wide span given back passes the budget, so the narrow span and
         # the first wide one, held longest, go back to the source
-        if (ps.fn_release(ps.ctx, opt_ranged.some.base, two) != 0 || pool.held != one + two) { ret 7; }
-        if (ps.fn_release(ps.ctx, opt_fresh.some.base, two) != 0 || pool.held != two)        { ret 8; }
+        if (!pool_took(?ps, opt_ranged.some.base, two) || pool.held != one + two) { ret 7; }
+        if (!pool_took(?ps, opt_fresh.some.base, two) || pool.held != two)        { ret 8; }
         val opt_again: opt[Grant] = ps.fn_obtain(ps.ctx, two, two);
         if (sel opt_again.none)                                           { ret 9; }
         if (opt_again.some.base != opt_fresh.some.base || pool.held != 0) { ret 9; }
         paint(opt_again.some.base, two, 0x5A);
-        if (ps.fn_release(ps.ctx, opt_again.some.base, two) != 0) { ret 10; }
+        if (!pool_took(?ps, opt_again.some.base, two)) { ret 10; }
 
         # a block that spares one host page takes the painted one,
         # and uses only what it asked for

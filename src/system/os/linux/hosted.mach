@@ -13,8 +13,10 @@
 # this seam.
 
 use std.sync.atomic;
+use std.types.bool.bool;
 use std.types.size.usize;
 
+use std.system.os.linux.handoff;
 use std.system.os.linux.shared;
 use os_shared: std.system.os.shared;
 
@@ -38,7 +40,8 @@ fun backend_spawn(entry: Entry, arg: *u8, stack_reserve: usize, stack_commit: us
 
 # wait for a thread backend_spawn started to end, and release it
 # ---
-# ret: 0, or a negative errno with the thread still joinable
+# handle: what backend_spawn stored
+# ret:    0, or a negative errno with the thread still joinable
 #[weak("std_thread_backend_join")]
 fun backend_join(handle: usize) i64 {
     ret shared.ENOTSUP;
@@ -46,7 +49,8 @@ fun backend_join(handle: usize) i64 {
 
 # give up the handle of a thread backend_spawn started, which releases itself
 # ---
-# ret: 0, or a negative errno with the thread still joinable
+# handle: what backend_spawn stored
+# ret:    0, or a negative errno with the thread still joinable
 #[weak("std_thread_backend_detach")]
 fun backend_detach(handle: usize) i64 {
     ret shared.ENOTSUP;
@@ -64,56 +68,43 @@ fun backend_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
 }
 
 # what the host thread reads at start, in a page of its own that it releases
+# ---
+# task:      the work and its owner
+# gate:      the words both sides wait on
+# wipe:      wipes the calling thread's thread-local block as the thread ends
+# thread_id: receives the thread's kernel id before it stops at the gate
 rec Start {
-    wipe:             fun();
-    fn_addr:          usize;
-    arg_addr:         usize;
-    state_addr:       usize;
-    reclaimable_addr: usize;
-    owner_base:       usize;
-    owner_size:       usize;
-    name_addr:        usize;
-    setup:            i64;
-    run:              i64;
-    setup_error:      i64;
-    thread_id:        i64;
+    task:      handoff.Task;
+    gate:      handoff.Gate;
+    wipe:      fun();
+    thread_id: i64;
 }
 
 val START_SIZE: usize = 4096;
 
-# the routine every backend thread runs: the parent-gated setup, then the body
+# the routine every backend thread runs
+# ---
+# arg: the start page thread_spawn filled
+# ret: nil
 fun thread_main(arg: *u8) *u8 {
     val start: *Start = arg::*Start;
-    start.setup_error = shared.thread_set_name(start.name_addr::*u8);
-    start.thread_id   = shared.thread_current_id();
-    atomic.store(?start.setup, 1);
-    shared.thread_wake(?start.setup);
-    for (atomic.load(?start.run) == 0) { shared.thread_wait(?start.run, 0); }
+    start.thread_id = shared.thread_current_id();
+    val admitted: bool = handoff.gate_pass(?start.gate, start.task.name);
 
-    val wipe:        fun() = start.wipe;
-    val fn_addr:     usize = start.fn_addr;
-    val arg_addr:    usize = start.arg_addr;
-    val state:       *i64  = start.state_addr::*i64;
-    val reclaimable: *i64  = start.reclaimable_addr::*i64;
-    val owner_base:  usize = start.owner_base;
-    val owner_size:  usize = start.owner_size;
-    val run:         i64   = atomic.load(?start.run);
+    # the page goes before the task runs, which may be for the life of the process
+    val task: handoff.Task = start.task;
+    val wipe: fun()        = start.wipe;
     shared.deallocate(arg::ptr, START_SIZE);
 
-    if (run > 0) {
-        val fn_ptr: fun(*u8) = fn_addr::fun(*u8);
-        fn_ptr(arg_addr::*u8);
-    }
+    val detached: bool = admitted && handoff.task_run(?task);
     wipe();
 
-    var expected: i64 = 0;
-    if (run < 0 || atomic.cas(state, ?expected, 1)) {
-        atomic.store(reclaimable, 1);
-        shared.thread_wake(reclaimable);
+    if (detached) {
+        shared.deallocate(task.owner, task.owner_size);
+        ret nil;
     }
-    or {
-        shared.deallocate(owner_base::ptr, owner_size);
-    }
+    atomic.store_u32(task.reclaimable, 1);
+    shared.thread_wake(task.reclaimable);
     ret nil;
 }
 
@@ -123,64 +114,60 @@ fun thread_main(arg: *u8) *u8 {
 # thread gets no std block, so its stack bounds are unknown, as on any thread
 # the host created
 # ---
-# wipe: wipes the calling thread's thread-local block as the thread ends
-# ret:  thread ID on success, or negative errno on failure
-pub fun thread_spawn(
-    wipe: fun(), f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
-    owner: ptr, owner_size: usize, name: *u8,
-    stack_reserve: usize, stack_commit: usize, native: *usize,
-) i64 {
-    val start_mem: ptr = shared.allocate(START_SIZE);
-    if (start_mem == nil) { ret shared.ENOMEM; }
-    val start: *Start = start_mem::usize::*Start;
-    start.wipe             = wipe;
-    start.fn_addr          = f::usize;
-    start.arg_addr         = arg::usize;
-    start.state_addr       = state::usize;
-    start.reclaimable_addr = reclaimable::usize;
-    start.owner_base       = owner::usize;
-    start.owner_size       = owner_size;
-    start.name_addr        = name::usize;
-    start.setup            = 0;
-    start.run              = 0;
-    start.setup_error      = 0;
-    start.thread_id        = 0;
+# wipe:          wipes the calling thread's thread-local block as the thread ends
+# task:          the work and its owner, copied
+# stack_reserve: the usable stack in bytes, a multiple of the page size
+# stack_commit:  the bytes to commit up front, or 0 for the host's default
+# native:        receives the backend's handle
+# ret:           thread ID on success, or negative errno on failure
+pub fun thread_spawn(wipe: fun(), task: *handoff.Task, stack_reserve: usize, stack_commit: usize, native: *usize) i64 {
+    val page: ptr = shared.allocate(START_SIZE);
+    if (page == nil) { ret shared.ENOMEM; }
+    val start: *Start = page::*Start;
+    @start = Start{task: @task, wipe: wipe};
 
     var handle:  usize = 0;
-    val started: i64   = backend_spawn(thread_main, start_mem::*u8, stack_reserve, stack_commit, ?handle);
+    val started: i64   = backend_spawn(thread_main, page::*u8, stack_reserve, stack_commit, ?handle);
     if (started < 0) {
-        shared.deallocate(start_mem, START_SIZE);
+        shared.deallocate(page, START_SIZE);
         ret started;
     }
 
-    for (atomic.load(?start.setup) == 0) { shared.thread_wait(?start.setup, 0); }
-    val setup_error: i64 = start.setup_error;
+    val setup_error: i64 = handoff.gate_settle(?start.gate);
     if (setup_error < 0) {
-        atomic.store(?start.run, -1);
-        shared.thread_wake(?start.run);
         val joined: i64 = backend_join(handle);
         if (joined < 0) { ret joined; }
         ret setup_error;
     }
 
+    # the thread releases the page once the gate opens
     val thread_id: i64 = start.thread_id;
     @native = handle;
-    atomic.store(?start.run, 1);
-    shared.thread_wake(?start.run);
+    handoff.gate_open(?start.gate);
     ret thread_id;
 }
 
 # wait for a thread thread_spawn made to end
+# ---
+# native: the handle thread_spawn stored
+# ret:    0, or the backend's negative errno
 pub fun thread_join(native: usize) i64 {
     ret backend_join(native);
 }
 
 # give up the handle of a thread thread_spawn made
+# ---
+# native: the handle thread_spawn stored
+# ret:    0, or the backend's negative errno
 pub fun thread_detach(native: usize) i64 {
     ret backend_detach(native);
 }
 
 # run f(arg) when the calling thread, one the host created, ends
+# ---
+# f:   the routine to run
+# arg: its argument
+# ret: 0 once armed, or the backend's negative errno
 pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
     ret backend_arm(f, arg);
 }

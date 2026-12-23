@@ -1,0 +1,489 @@
+# transfers on an open descriptor, its file pointer, its advisory lock and
+# flushing it to disk
+
+use os_shared: std.system.os.shared;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use std.system.os.windows.descriptor.DIR_SCAN_START;
+use std.system.os.windows.descriptor.FdEntry;
+use std.system.os.windows.descriptor.fd_entry;
+use std.system.os.windows.descriptor.get_handle;
+use std.system.os.windows.descriptor.handle_lock;
+use std.system.os.windows.descriptor.handle_unlock;
+use std.system.os.windows.errors.EAGAIN;
+use std.system.os.windows.errors.EBADF;
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.ENOTSUP;
+use std.system.os.windows.errors.EPIPE;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.ntstatus_error;
+use std.system.os.windows.errors.win32_error;
+use std.system.os.windows.open.reopen_directory;
+use std.system.os.windows.win32.BY_HANDLE_FILE_INFORMATION;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.ERROR_LOCK_VIOLATION;
+use std.system.os.windows.win32.ERROR_SHARING_VIOLATION;
+use std.system.os.windows.win32.FILE_ATTRIBUTE_DIRECTORY;
+use std.system.os.windows.win32.GENERIC_WRITE;
+use std.system.os.windows.win32.GetFileInformationByHandle;
+use std.system.os.windows.win32.GetLastError;
+use std.system.os.windows.win32.GetVolumeInformationByHandleW;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+use std.system.os.windows.win32.IO_STATUS_BLOCK;
+use std.system.os.windows.win32.OVERLAPPED;
+use std.system.os.windows.win32.ntdll_procedure;
+
+#[testing]
+use std.system.os.windows.errors.ECANCELED;
+#[testing]
+use std.system.os.windows.win32.ERROR_INVALID_HANDLE;
+
+# the NTSTATUS of a read at or past the end
+val STATUS_END_OF_FILE: i32 = 0xc0000011::u32::i32;
+
+# SetFilePointerEx move methods
+val FILE_BEGIN:   u32 = 0;
+val FILE_CURRENT: u32 = 1;
+val FILE_END:     u32 = 2;
+
+# lseek whence
+pub val SEEK_SET: i32 = 0;
+val     SEEK_CUR: i32 = 1;
+val     SEEK_END: i32 = 2;
+
+# read from a handle
+#[library("kernel32")]
+pub ext fun ReadFile(p0: isize, p1: *u8, p2: u32, p3: *u32, p4: ptr) i32;
+#[library("kernel32")]
+ext fun WriteFile(p0: isize, p1: *u8, p2: u32, p3: *u32, p4: ptr) i32;
+#[library("kernel32")]
+ext fun FlushFileBuffers(p0: isize) i32;
+
+#[library("kernel32")]
+ext fun LockFileEx(p0: isize, p1: u32, p2: u32, p3: u32, p4: u32, p5: ptr) i32;
+#[library("kernel32")]
+ext fun UnlockFileEx(p0: isize, p1: u32, p2: u32, p3: u32, p4: ptr) i32;
+#[library("kernel32")]
+ext fun SetFilePointerEx(p0: isize, p1: i64, p2: *i64, p3: u32) i32;
+
+# NtReadFile
+#[convention("platform")]
+def NtReadFileFun: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32;
+
+# NtWriteFile
+#[convention("platform")]
+def NtWriteFileFun: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32;
+
+# advisory whole-file lock operations, passed to lock_fd
+pub val LOCK_SH: i32 = 1;
+pub val LOCK_EX: i32 = 2;
+pub val LOCK_NB: i32 = 4;
+pub val LOCK_UN: i32 = 8;
+
+# LockFileEx flags
+val LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x00000001;
+val LOCKFILE_EXCLUSIVE_LOCK:   u32 = 0x00000002;
+
+# pin a descriptor's handle and file pointer around one positioned transfer:
+# the entry lock serializes position changes and `positioned_end` restores the
+# pointer the transfer moved. the secret OS boundary shares this discipline
+# for its welded transfers
+# ---
+# fd:     the open descriptor
+# handle: receives the native handle
+# saved:  receives the position to restore
+# ret:    0, or a negative native code
+pub fun positioned_begin(fd: i32, handle: *isize, saved: *i64) i64 {
+    if (handle == nil || saved == nil) { ret EINVAL; }
+    if (!handle_lock(fd))              { ret EBADF; }
+    val pinned: isize = get_handle(fd);
+    if (pinned == INVALID_HANDLE_VALUE) {
+        handle_unlock(fd);
+        ret EBADF;
+    }
+    var saved_offset: i64 = 0;
+    if (SetFilePointerEx(pinned, 0, ?saved_offset, FILE_CURRENT) == 0) {
+        val position_error: i64 = last_error();
+        handle_unlock(fd);
+        ret position_error;
+    }
+    @handle = pinned;
+    @saved  = saved_offset;
+    ret 0;
+}
+
+# restore the file pointer positioned_begin saved and release the entry lock
+# ---
+# fd:     the descriptor positioned_begin pinned
+# handle: the handle it gave
+# saved:  the offset it gave
+# ret:    0, or the native code of a failed restore
+pub fun positioned_end(fd: i32, handle: isize, saved: i64) i64 {
+    var restored_offset: i64 = 0;
+    val restored:        i32 = SetFilePointerEx(handle, saved, ?restored_offset, FILE_BEGIN);
+    var restore_error:   i64 = 0;
+    if (restored == 0) { restore_error = last_error(); }
+    handle_unlock(fd);
+    ret restore_error;
+}
+
+# the count one file transfer takes, capped so a larger request is a short transfer
+# ---
+# count: requested byte count
+# ret:   count clamped to what a native transfer accepts
+fun file_count(count: usize) u32 {
+    var capped: u32 = 0xffffffff;
+    if (count < 0xffffffff) { capped = count::u32; }
+    ret capped;
+}
+
+# read at an offset without moving the descriptor's file pointer
+# ---
+# fd:     an open descriptor
+# buffer: receives the bytes
+# count:  the most bytes to read, a larger count a short read of 0xffffffff
+# offset: the byte offset, at most the largest i64
+# ret:    bytes read, 0 at end of file, or a negative native code
+pub fun read_at(fd: i32, buffer: *u8, count: usize, offset: u64) i64 {
+    if ((buffer == nil && count != 0) || offset > 0x7fffffffffffffff) { ret EINVAL; }
+    var handle:       isize = INVALID_HANDLE_VALUE;
+    var saved_offset: i64   = 0;
+    val begun:        i64   = positioned_begin(fd, ?handle, ?saved_offset);
+    if (begun < 0) { ret begun; }
+    val procedure: ptr = ntdll_procedure("NtReadFile");
+    if (procedure == nil) {
+        positioned_end(fd, handle, saved_offset);
+        ret ENOTSUP;
+    }
+    val read_file:     NtReadFileFun = procedure::usize::NtReadFileFun;
+    var status_block:  IO_STATUS_BLOCK;
+    var byte_offset:   i64           = offset::i64;
+    val status:        i32           = read_file(handle, 0, nil, nil, ?status_block, buffer, file_count(count), ?byte_offset, nil);
+    val restore_error: i64           = positioned_end(fd, handle, saved_offset);
+    if (status < 0 && status != STATUS_END_OF_FILE) { ret ntstatus_error(status); }
+    if (restore_error < 0)                          { ret restore_error; }
+    if (status == STATUS_END_OF_FILE)               { ret 0; }
+    ret status_block.information::i64;
+}
+
+# write at an offset without moving the descriptor's file pointer
+# ---
+# fd:     an open descriptor
+# buffer: the bytes
+# count:  the most bytes to write, at most 0xffffffff
+# offset: the byte offset, at most the largest i64
+# ret:    bytes written, or a negative native code
+pub fun write_at(fd: i32, buffer: *u8, count: usize, offset: u64) i64 {
+    if ((buffer == nil && count != 0) || offset > 0x7fffffffffffffff) { ret EINVAL; }
+    var handle:       isize = INVALID_HANDLE_VALUE;
+    var saved_offset: i64   = 0;
+    val begun:        i64   = positioned_begin(fd, ?handle, ?saved_offset);
+    if (begun < 0) { ret begun; }
+    val procedure: ptr = ntdll_procedure("NtWriteFile");
+    if (procedure == nil) {
+        positioned_end(fd, handle, saved_offset);
+        ret ENOTSUP;
+    }
+    val write_file:    NtWriteFileFun = procedure::usize::NtWriteFileFun;
+    var status_block:  IO_STATUS_BLOCK;
+    var byte_offset:   i64            = offset::i64;
+    val status:        i32            = write_file(handle, 0, nil, nil, ?status_block, buffer, file_count(count), ?byte_offset, nil);
+    val restore_error: i64            = positioned_end(fd, handle, saved_offset);
+    if (status < 0)        { ret ntstatus_error(status); }
+    if (restore_error < 0) { ret restore_error; }
+    ret status_block.information::i64;
+}
+
+# read up to count bytes at the file pointer
+# ---
+# fd:    the open descriptor
+# buf:   receives the bytes
+# count: bytes to read at most
+# ret:   bytes read, zero at end of file or from a pipe whose writers all
+#        closed, or a negative native code
+pub fun read(fd: i32, buf: *u8, count: usize) i64 {
+    if (!handle_lock(fd)) { ret EBADF; }
+    val h: isize = get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        handle_unlock(fd);
+        ret EBADF;
+    }
+    var bytes_read: u32 = 0;
+    val ok:         i32 = ReadFile(h, buf, file_count(count), ?bytes_read, nil);
+    if (ok == 0) {
+        val e: i64 = last_error();
+        handle_unlock(fd);
+        # an anonymous pipe with all write ends closed reports a broken
+        # pipe on read. that is end-of-file under posix read semantics
+        if (e == EPIPE) {
+            ret 0;
+        }
+        ret e;
+    }
+    handle_unlock(fd);
+    ret bytes_read::i64;
+}
+
+# write up to count bytes at the file pointer
+# ---
+# fd:    the open descriptor
+# buf:   the bytes
+# count: bytes to write at most
+# ret:   bytes written, EPIPE when a pipe's reader has closed, or another
+#        negative native code
+pub fun write(fd: i32, buf: *u8, count: usize) i64 {
+    if (!handle_lock(fd)) { ret EBADF; }
+    val h: isize = get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        handle_unlock(fd);
+        ret EBADF;
+    }
+    # an all-ones offset makes the kernel write at end of file, atomically per call
+    var at_end:   OVERLAPPED = OVERLAPPED{internal: 0, internal_high: 0, offset: 0xffffffff, offset_high: 0xffffffff, event: 0};
+    var position: ptr        = nil;
+    if (fd_entry(fd).append) { position = (?at_end)::ptr; }
+    var bytes_written: u32 = 0;
+    val ok:            i32 = WriteFile(h, buf, file_count(count), ?bytes_written, position);
+    if (ok == 0) {
+        val failed: i64 = last_error();
+        handle_unlock(fd);
+        ret failed;
+    }
+    handle_unlock(fd);
+    ret bytes_written::i64;
+}
+
+# the stack buffer write_vector joins its pieces in
+val GATHER_STAGE: usize = 512;
+
+# write several buffers in order: windows has no gather write for consoles and
+# pipes, so the pieces are joined in a stack buffer and each full buffer is one
+# write, a long piece taking as many as it fills
+# ---
+# fd:      file descriptor
+# vectors: the buffers, in order
+# count:   number of buffers
+# ret:     bytes written, which stop at the first short or refused write, or
+#          the negative native code when nothing was written
+pub fun write_vector(fd: i32, vectors: *os_shared.IoVector, count: usize) i64 {
+    var stage:  [GATHER_STAGE]u8;
+    var staged: usize = 0;
+    var total:  i64   = 0;
+    var i:      usize = 0;
+    for (i < count) {
+        var at: usize = 0;
+        for (at < vectors[i].length) {
+            stage[staged] = vectors[i].data[at];
+            staged        = staged + 1;
+            at            = at + 1;
+            if (staged == GATHER_STAGE) {
+                val written: i64 = write(fd, ?stage[0], staged);
+                if (written != staged) { ret gathered(total, written); }
+                total  = total + written;
+                staged = 0;
+            }
+        }
+        i = i + 1;
+    }
+    if (staged == 0) { ret total; }
+    ret gathered(total, write(fd, ?stage[0], staged));
+}
+
+# what write_vector reports once a write ends it: the bytes so far, or the
+# write's refusal when nothing was written
+fun gathered(total: i64, written: i64) i64 {
+    if (written >= 0) { ret total + written; }
+    if (total > 0)    { ret total; }
+    ret written;
+}
+
+# lock_fd: take, convert or release a whole-file lock on an open descriptor
+#
+# windows has no flock, so the lock is a LockFileEx byte-range lock over the
+# whole 64-bit range, which gives the same whole-file exclusion. the lock is
+# owned by the file HANDLE, and windows releases every lock a handle holds when
+# the handle closes, including the implicit close a terminating process performs.
+# a holder that crashes therefore leaves no lock behind, matching the unix
+# guarantee this call exists to provide.
+#
+# the lock is mandatory here where flock's is advisory: under a shared lock no
+# handle writes the file, not even this one, and under an exclusive one no other
+# handle reads or writes it.
+#
+# windows would stack a second lock on the first and has no conversion, so the
+# descriptor remembers its mode. asking for the mode it holds does nothing, and
+# asking for the other one releases the lock and takes it anew, as flock does,
+# so a conversion that fails leaves the descriptor with none.
+#
+# unlike unix, a windows DIRECTORY handle cannot be locked. a caller that wants
+# to exclude writers from a directory must lock a regular file inside it.
+# ---
+# fd:  open descriptor to lock, which must refer to a regular file
+# op:  LOCK_SH, LOCK_EX or LOCK_UN, optionally combined with LOCK_NB
+# ret: 0 on success, or negative errno. EAGAIN when LOCK_NB was set and
+#      another holder has the lock
+pub fun lock_fd(fd: i32, op: i32) i64 {
+    val mode: i32 = op & ~LOCK_NB;
+    if (mode != LOCK_SH && mode != LOCK_EX && mode != LOCK_UN) { ret EINVAL; }
+    val h: isize = get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) { ret EBADF; }
+
+    val entry: *FdEntry = fd_entry(fd);
+    if (entry.locked == mode) { ret 0; }
+    var ov: OVERLAPPED;
+    if (entry.locked != 0) {
+        if (UnlockFileEx(h, 0, 0xFFFFFFFF, 0xFFFFFFFF, (?ov)::ptr) == 0) { ret last_error(); }
+        entry.locked = 0;
+    }
+    if (mode == LOCK_UN) { ret 0; }
+
+    var flags: u32 = 0;
+    if (mode == LOCK_EX)     { flags = flags | LOCKFILE_EXCLUSIVE_LOCK; }
+    if ((op & LOCK_NB) != 0) { flags = flags | LOCKFILE_FAIL_IMMEDIATELY; }
+    if (LockFileEx(h, flags, 0, 0xFFFFFFFF, 0xFFFFFFFF, (?ov)::ptr) == 0) {
+        val e: u32 = GetLastError();
+        # a contended non-blocking lock reports one of these two rather than a
+        # dedicated "would block" code. both mean another holder has the range.
+        if (e == ERROR_LOCK_VIOLATION || e == ERROR_SHARING_VIOLATION) { ret EAGAIN; }
+        ret win32_error(e);
+    }
+    entry.locked = mode;
+    ret 0;
+}
+
+# close the handle a directory was flushed through and report the first failure
+# ---
+# handle:  the handle to close
+# flushed: the outcome of the flush
+# ret:     0, or the negative code of the flush or else the close
+pub fun finish_directory_sync(handle: isize, flushed: i64) i64 {
+    var closed: i64 = 0;
+    if (CloseHandle(handle) == 0) { closed = last_error(); }
+    if (flushed < 0)              { ret flushed; }
+    ret closed;
+}
+
+# flush a directory through a handle this call consumes
+# ---
+# handle: the writable directory handle
+# ret:    0, or a negative code
+pub fun flush_owned_directory(handle: isize) i64 {
+    var flushed: i64 = 0;
+    if (FlushFileBuffers(handle) == 0) { flushed = last_error(); }
+    ret finish_directory_sync(handle, flushed);
+}
+
+fun sync_directory(handle: isize, filesystem: *u16) i64 {
+    # ms-fsa 2.1.5.7 footnote 80 guarantees directory persistence only on ntfs
+    if (filesystem[0] != 'N'::u16 || filesystem[1] != 'T'::u16
+        || filesystem[2] != 'F'::u16 || filesystem[3] != 'S'::u16
+        || filesystem[4] != 0) { ret ENOTSUP; }
+    var writable: isize = INVALID_HANDLE_VALUE;
+    val reopened: i64   = reopen_directory(handle, GENERIC_WRITE, ?writable);
+    if (reopened < 0) { ret reopened; }
+    ret flush_owned_directory(writable);
+}
+
+fun sync_directory_handle(handle: isize) i64 {
+    var filesystem: [261]u16;
+    if (GetVolumeInformationByHandleW(handle, nil, 0, nil, nil, nil, ?filesystem[0], 261) == 0) {
+        ret last_error();
+    }
+    ret sync_directory(handle, ?filesystem[0]);
+}
+
+fun sync_handle(handle: isize) i64 {
+    var info: BY_HANDLE_FILE_INFORMATION;
+    if (GetFileInformationByHandle(handle, (?info)::*u8) == 0) { ret last_error(); }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        ret sync_directory_handle(handle);
+    }
+    if (FlushFileBuffers(handle) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# flush file data or ntfs directory metadata through the pinned object
+# other windows filesystems cannot certify directory persistence and return enotsup
+# ---
+# fd:  the open descriptor
+# ret: 0, or a negative native code
+pub fun sync_fd(fd: i32) i64 {
+    if (!handle_lock(fd)) { ret EBADF; }
+    val handle: isize = get_handle(fd);
+    var synced: i64   = EBADF;
+    if (handle != INVALID_HANDLE_VALUE) { synced = sync_handle(handle); }
+    handle_unlock(fd);
+    ret synced;
+}
+
+# move a descriptor's file pointer, or rewind a directory's listing
+# ---
+# fd:     the open descriptor
+# offset: the byte offset, relative to whence. a directory takes only 0
+# whence: SEEK_SET, SEEK_CUR or SEEK_END. a directory takes only SEEK_SET
+# ret:    the resulting offset, 0 for a directory, or a negative native code
+pub fun seek(fd: i32, offset: i64, whence: i32) i64 {
+    if (!handle_lock(fd)) { ret EBADF; }
+    val entry: *FdEntry = fd_entry(fd);
+    val h:     isize    = get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        handle_unlock(fd);
+        ret EBADF;
+    }
+    var info: BY_HANDLE_FILE_INFORMATION;
+    if (GetFileInformationByHandle(h, (?info)::*u8) == 0) {
+        val stat_error: i64 = last_error();
+        handle_unlock(fd);
+        ret stat_error;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if (offset != 0 || whence != SEEK_SET) {
+            handle_unlock(fd);
+            ret EINVAL;
+        }
+        entry.directory_state = DIR_SCAN_START;
+        handle_unlock(fd);
+        ret 0;
+    }
+    var method: u32 = FILE_BEGIN;
+    if (whence == SEEK_CUR) {
+        method = FILE_CURRENT;
+    }
+    or (whence == SEEK_END) {
+        method = FILE_END;
+    }
+    var new_pos: i64 = 0;
+    if (SetFilePointerEx(h, offset, ?new_pos, method) == 0) {
+        val seek_error: i64 = last_error();
+        handle_unlock(fd);
+        ret seek_error;
+    }
+    handle_unlock(fd);
+    ret new_pos;
+}
+
+test sync_fd__refuses_unsupported_filesystems_and_keeps_native_failures {
+    if (sync_fd(-1) != EBADF || sync_fd(0x7fffffff) != EBADF)                             { ret 1; }
+    if (sync_handle(INVALID_HANDLE_VALUE) != win32_error(ERROR_INVALID_HANDLE))           { ret 2; }
+    if (sync_directory_handle(INVALID_HANDLE_VALUE) != win32_error(ERROR_INVALID_HANDLE)) { ret 3; }
+    var filesystem: [6]u16;
+    filesystem[0] = 'N'::u16;
+    filesystem[1] = 'T'::u16;
+    filesystem[2] = 'F'::u16;
+    filesystem[3] = 'S'::u16;
+    filesystem[4] = 0;
+    filesystem[5] = 0;
+    if (sync_directory(INVALID_HANDLE_VALUE, ?filesystem[0]) != win32_error(ERROR_INVALID_HANDLE)) { ret 4; }
+    var i: usize = 0;
+    for (i < 5) {
+        val saved: u16 = filesystem[i];
+        filesystem[i] = 'X'::u16;
+        if (sync_directory(INVALID_HANDLE_VALUE, ?filesystem[0]) != ENOTSUP) { ret 5; }
+        filesystem[i] = saved;
+        i             = i + 1;
+    }
+    if (finish_directory_sync(0, 0) != win32_error(ERROR_INVALID_HANDLE)) { ret 6; }
+    if (finish_directory_sync(0, ECANCELED) != ECANCELED)                 { ret 7; }
+    ret 0;
+}

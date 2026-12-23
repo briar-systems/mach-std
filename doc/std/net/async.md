@@ -24,7 +24,7 @@ accept took, which the caller owns (accepted)
 
 Source: [`src/net/async.mach`](../../../src/net/async.mach)
 
-Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lifecycle.md), [`std.io.runtime`](../io/runtime.md), [`std.memory.table`](../memory/table.md), [`std.net.async.types`](async/types.md), [`std.net.ip`](ip.md), [`std.net.socket`](socket.md), [`std.net.tcp`](tcp.md), [`std.net.udp`](udp.md), [`std.sync.cancel`](../sync/cancel.md), [`std.sync.mutex`](../sync/mutex.md), [`std.system.os`](../system/os.md).
+Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lifecycle.md), [`std.io.runtime`](../io/runtime.md), [`std.net.async.core`](async/core.md), [`std.net.async.types`](async/types.md), [`std.net.ip`](ip.md), [`std.net.socket`](socket.md), [`std.net.tcp`](tcp.md), [`std.net.udp`](udp.md), [`std.sync.cancel`](../sync/cancel.md), [`std.system.os`](../system/os.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -36,28 +36,28 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 | [`aliases`](#aliases) | whether a byte range overlaps the driver, its platform backend or its borrowed runtime |
 | [`init`](#init) | the driver starts at the runtime's initial size and grows with it |
 | [`listen`](#listen) | a nonblocking listener for this driver's runtime |
-| [`bind_datagram`](#bind_datagram) | a nonblocking datagram socket bound to an endpoint |
 | [`listen_with`](#listen_with) | a nonblocking listener with explicit options, for this driver's runtime |
+| [`bind_datagram`](#bind_datagram) | a nonblocking datagram socket bound to an endpoint |
 | [`bind_datagram_with`](#bind_datagram_with) | a nonblocking datagram socket bound with explicit options |
 | [`create_datagram`](#create_datagram) | an unbound nonblocking datagram socket |
 | [`stream`](#stream) | the stream an accept or connect completion hands over |
 | [`accepted`](#accepted) | the stream an accept completion hands over, whether it succeeded or was cancelled after its socket was already accepted |
-| [`submit_accept`](#submit_accept) | the socket is closed through this driver once submitted (module header) |
-| [`submit_connect`](#submit_connect) | the socket is closed through this driver once submitted (module header) |
-| [`submit_read`](#submit_read) | the socket is closed through this driver once submitted (module header) |
+| [`submit_accept`](#submit_accept) | queue an accept on a listener |
+| [`submit_connect`](#submit_connect) | create a stream socket and queue its connect |
+| [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait until the stream is readable, at orderly end of stream, or failed, without holding a buffer |
-| [`submit_write`](#submit_write) | cancelling a write does not unsend it |
-| [`submit_write_vector`](#submit_write_vector) | the socket is closed through this driver once submitted (module header) |
+| [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
+| [`submit_write_vector`](#submit_write_vector) | queue a gathering write |
 | [`submit_receive_batch`](#submit_receive_batch) | receive up to count datagrams into packets |
-| [`submit_send_batch`](#submit_send_batch) | the socket is closed through this driver once submitted (module header) |
-| [`submit_shutdown_write`](#submit_shutdown_write) | the socket is closed through this driver once submitted (module header) |
+| [`submit_send_batch`](#submit_send_batch) | queue a batch of datagram sends |
+| [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
 | [`submit_stream_close`](#submit_stream_close) | close a stream the driver knows about |
 | [`submit_datagram_close`](#submit_datagram_close) | close a datagram socket the driver knows about |
 | [`submit_listener_close`](#submit_listener_close) | close a listener the driver knows about |
 | [`detach`](#detach) | take a stream this driver accepted or connected out of it, so another driver, on this thread or another, can adopt it |
 | [`adopt`](#adopt) | register a detached stream with this driver |
 | [`awaiting_cancellations`](#awaiting_cancellations) | operations cancelled on this driver whose native request has not yet reported back |
-| [`wait`](#wait) | one thread owns wait; submission may run concurrently returns 0 only on timeout, a caller's io.runtime.wake, or a closed runtime |
+| [`wait`](#wait) | one thread owns wait, and submission may run concurrently returns 0 only on timeout, a caller's io.runtime.wake, or a closed runtime |
 | [`dnit`](#dnit) | tear down an idle driver: retire its runtime source, destroy its backend and free its slot table |
 
 ---
@@ -68,22 +68,15 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](../io/error
 
 ```mach
 pub rec Driver {
-    runtime: *std.io.runtime.Runtime;
-    source:  std.io.runtime.SourceToken;
-    backend: impl.Backend;
-    # where every table's chunks come from
-    allocator: std.allocator.Allocator;
-    # indexed by runtime token index, and the runtime's generations tell
-    # every token apart, so a slot needs no generation floor of its own
-    slots: std.memory.table.Table;
-    # active slots per chunk of the slot table
-    slot_live:         [table.DIRECTORY]usize;
-    backend_destroyed: bool;
-    lock:              std.sync.mutex.Mutex;
+    core: std.net.async.core.Core;
 }
 ```
 
 the driver borrows one io runtime and never creates a second native queue
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `core` | `std.net.async.core.Core` | the runtime source, the backend and the operations in flight |
 
 ### Detached
 
@@ -97,6 +90,10 @@ an accepted or connected stream taken out of its driver by detach, owning the
 socket and nothing of any driver. adopt hands it to a driver, and one never
 adopted is closed with tcp.stream_close
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `stream` | `std.net.tcp.Stream` | the stream, whose handle adopt or tcp.stream_close clears |
+
 ## Functions
 
 ### aliases
@@ -108,6 +105,13 @@ pub fun aliases(driver: *Driver, data: *u8, len: usize) bool
 whether a byte range overlaps the driver, its platform backend or its
 borrowed runtime. the contract is std.io.runtime.aliases's
 
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `data` | start of the range |
+| `len` | bytes in the range |
+| **returns** | true on overlap |
+
 ### init
 
 ```mach
@@ -115,6 +119,12 @@ pub fun init(driver: *Driver, runtime: *std.io.runtime.Runtime) err[std.io.error
 ```
 
 the driver starts at the runtime's initial size and grows with it
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver to initialise |
+| `runtime` | the runtime that dispatches it, which must outlive it |
+| **returns** | ok, or the failure |
 
 ### listen
 
@@ -130,6 +140,20 @@ a nonblocking listener for this driver's runtime
 | `backlog` | pending connections the system may queue |
 | **returns** | the listener, or the refusal |
 
+### listen_with
+
+```mach
+pub fun listen_with(endpoint: std.net.ip.Endpoint, options: std.net.tcp.ListenOptions) res[std.net.tcp.Listener, std.io.error.Error]
+```
+
+a nonblocking listener with explicit options, for this driver's runtime
+
+| Parameter | |
+| :--- | :--- |
+| `endpoint` | endpoint to bind to |
+| `options` | bind options (reuse_port for one listener per thread where std.system.capability.REUSE_PORT_BALANCES holds) and backlog. the listener is nonblocking whatever its flags ask |
+| **returns** | the listener, or the refusal |
+
 ### bind_datagram
 
 ```mach
@@ -143,20 +167,6 @@ a nonblocking datagram socket bound to an endpoint
 | `endpoint` | endpoint to bind to |
 | **returns** | the socket, or the refusal |
 
-### listen_with
-
-```mach
-pub fun listen_with(endpoint: std.net.ip.Endpoint, options: std.net.tcp.ListenOptions) res[std.net.tcp.Listener, std.io.error.Error]
-```
-
-a nonblocking listener with explicit options, for this driver's runtime
-
-| Parameter | |
-| :--- | :--- |
-| `endpoint` | endpoint to bind to |
-| `options` | bind options (reuse_port for one listener per thread where std.system.capability.REUSE_PORT_BALANCES holds) and backlog |
-| **returns** | the listener, or the refusal |
-
 ### bind_datagram_with
 
 ```mach
@@ -168,7 +178,7 @@ a nonblocking datagram socket bound with explicit options
 | Parameter | |
 | :--- | :--- |
 | `endpoint` | endpoint to bind to |
-| `options` | options applied between creation and bind |
+| `options` | creation flags and the options applied before the bind. the socket is nonblocking whatever its flags ask |
 | **returns** | the socket, or the refusal |
 
 ### create_datagram
@@ -230,7 +240,18 @@ pub fun submit_accept(
 ) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue an accept on a listener
+
 the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `listener` | the listening socket |
+| `peer` | receives the peer endpoint, borrowed until completion, or nil |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_connect
 
@@ -243,13 +264,25 @@ pub fun submit_connect(
 ) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+create a stream socket and queue its connect
+
 the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `endpoint` | the peer to connect to |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_read
 
 ```mach
 pub fun submit_read(driver: *Driver, scope: *std.sync.cancel.Scope, stream: *std.net.tcp.Stream, buffer: *u8, length: usize, context: usize) res[std.io.runtime.Token, std.io.error.Error]
 ```
+
+queue a read into a borrowed buffer
 
 the socket is closed through this driver once submitted (module header)
 
@@ -259,6 +292,16 @@ took before the cancellation took effect. those bytes are in buffer and
 belong to the stream: the peer considers them delivered and no later read
 returns them, so a caller that cancels a read consumes bytes from the
 cancelled completion like any other read's
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `buffer` | where the bytes go, borrowed until completion |
+| `length` | the buffer size in bytes |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_readable
 
@@ -291,10 +334,22 @@ the socket is closed through this driver once submitted (module header)
 pub fun submit_write(driver: *Driver, scope: *std.sync.cancel.Scope, stream: *std.net.tcp.Stream, buffer: *u8, length: usize, context: usize) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue a write from a borrowed buffer
+
 cancelling a write does not unsend it. a cancelled write completes with
 has_error set and reports in bytes what it sent before the cancellation took
 effect, so the stream continues after exactly those bytes
 the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `buffer` | the bytes to send, borrowed until completion |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_write_vector
 
@@ -309,7 +364,19 @@ pub fun submit_write_vector(
 ) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue a gathering write
+
 the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `vectors` | the buffers to send, borrowed until completion |
+| `count` | entries in vectors |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_receive_batch
 
@@ -339,7 +406,19 @@ batch to fill, so its items are between 1 and count
 pub fun submit_send_batch(driver: *Driver, scope: *std.sync.cancel.Scope, socket: *std.net.udp.Socket, packets: *std.net.async.types.Packet, count: usize, context: usize) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue a batch of datagram sends
+
 the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `socket` | the datagram socket |
+| `packets` | the datagrams to send, borrowed until completion |
+| `count` | entries in packets |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_shutdown_write
 
@@ -347,7 +426,17 @@ the socket is closed through this driver once submitted (module header)
 pub fun submit_shutdown_write(driver: *Driver, scope: *std.sync.cancel.Scope, stream: *std.net.tcp.Stream, context: usize) res[std.io.runtime.Token, std.io.error.Error]
 ```
 
+queue a shutdown of the write side, behind the writes already queued
+
 the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_stream_close
 
@@ -365,9 +454,19 @@ close a stream the driver knows about
 
 a tracked stream is closed here or with submit_shutdown_write, not with
 tcp.stream_close, so the backend unregisters it. a graceful close shuts the
-write side down, and an abortive close cancels pending reads and closes it
+write side down behind the queued writes. an abortive close cancels every
+pending operation, writes and a pending shutdown included, and closes it
 a direct close is detected on next use and never hands the stream's state to
 the socket that reuses its value (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream, its handle invalidated once an abortive close is taken |
+| `mode` | GRACEFUL or ABORTIVE |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_datagram_close
 
@@ -378,9 +477,17 @@ pub fun submit_datagram_close(driver: *Driver, scope: *std.sync.cancel.Scope, so
 close a datagram socket the driver knows about
 
 a tracked socket is closed here, not with udp.socket_close, so the backend
-unregisters it. every receive still pending on it completes cancelled
+unregisters it. every operation still pending on it completes cancelled
 a direct close is detected on next use and never hands the socket's state to
 the socket that reuses its value (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `socket` | the socket, its handle invalidated once the close is taken |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
 
 ### submit_listener_close
 
@@ -457,6 +564,11 @@ refusing with a nonzero count is waiting for the kernel, which a caller
 settles by continuing to wait. always 0 on linux and darwin, which cancel
 synchronously
 
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| **returns** | the number of such operations |
+
 ### wait
 
 ```mach
@@ -468,8 +580,16 @@ pub fun wait(
 ) res[usize, std.io.error.Error]
 ```
 
-one thread owns wait; submission may run concurrently
+one thread owns wait, and submission may run concurrently
 returns 0 only on timeout, a caller's io.runtime.wake, or a closed runtime
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `output` | receives completions |
+| `output_capacity` | entries output holds |
+| `timeout_ms` | how long to block, -1 for no limit |
+| **returns** | completions written, or the failure |
 
 ### dnit
 

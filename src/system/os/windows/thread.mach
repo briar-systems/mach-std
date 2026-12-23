@@ -1,0 +1,640 @@
+# threads: the TLS block, exit routines, stack bounds, creation, priority and
+# wait-on-address
+
+use std.crypto.ct;
+use std.sync.atomic;
+use os_shared: std.system.os.shared;
+use std.types.bool.bool;
+use std.types.bool.true;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use std.system.os.windows.clock.CLOCK_MONOTONIC;
+use std.system.os.windows.clock.clock_gettime;
+use std.system.os.windows.clock.timespec;
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.ETIMEDOUT;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.win32_error;
+use std.system.os.windows.memory.allocate;
+use std.system.os.windows.memory.deallocate;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.GetCurrentThread;
+use std.system.os.windows.win32.GetLastError;
+use std.system.os.windows.win32.INFINITE;
+use std.system.os.windows.win32.LocalFree;
+use std.system.os.windows.win32.WAIT_OBJECT_0;
+use std.system.os.windows.win32.WaitForSingleObject;
+use std.system.os.windows.win32.WaitOnAddress;
+use std.system.os.windows.win32.WakeByAddressSingle;
+
+#[testing]
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+
+# the Win32 code a timed out wait leaves
+val ERROR_TIMEOUT: u32 = 1460;
+
+# the CreateThread flag that makes the stack size a reservation
+val STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x00010000;
+
+#[library("kernel32")]
+ext fun GetModuleHandleExW(p0: u32, p1: ptr, p2: *isize) i32;
+
+# create a thread of this process
+#[library("kernel32")]
+pub ext fun CreateThread(p0: ptr, p1: usize, p2: usize, p3: ptr, p4: u32, p5: *u32) isize;
+
+# a CreateThread start routine whose exit code std reads elsewhere
+#[convention("platform")]
+def ThreadRoutine: fun(ptr);
+
+#[library("kernel32")]
+ext fun SetThreadDescription(p0: isize, p1: *u16) i32;
+#[library("kernel32")]
+ext fun GetThreadDescription(p0: isize, p1: **u16) i32;
+
+#[library("kernel32")]
+ext fun SetThreadPriority(p0: isize, p1: i32) i32;
+#[library("kernel32")]
+ext fun GetThreadPriority(p0: isize) i32;
+#[library("kernel32")]
+ext fun GetCurrentThreadId() u32;
+
+#[library("kernel32")]
+ext fun TlsAlloc() u32;
+#[library("kernel32")]
+ext fun TlsSetValue(index: u32, value: ptr) i32;
+#[library("kernel32")]
+ext fun FlsAlloc(callback: os_shared.ExitRoutine) u32;
+#[library("kernel32")]
+ext fun FlsSetValue(index: u32, value: ptr) i32;
+
+#[library("synch")]
+ext fun WakeByAddressAll(p0: ptr);
+
+# the thread priorities the levels map to, and GetThreadPriority's refusal
+val WIN_PRIORITY_NORMAL:       i32 = 0;
+val WIN_PRIORITY_BELOW_NORMAL: i32 = -1;
+val WIN_PRIORITY_ERROR_RETURN: i32 = 0x7fffffff;
+
+# the calling thread's priority level
+#
+# a thread priority below normal reads as background, anything else as normal
+# ---
+# ret: THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND, or the native refusal
+pub fun thread_priority() i64 {
+    val got: i32 = GetThreadPriority(GetCurrentThread());
+    if (got == WIN_PRIORITY_ERROR_RETURN) { ret last_error(); }
+    if (got < WIN_PRIORITY_NORMAL)        { ret os_shared.THREAD_PRIORITY_BACKGROUND::i64; }
+    ret os_shared.THREAD_PRIORITY_NORMAL::i64;
+}
+
+# move the calling thread to a priority level by its thread priority
+#
+# a thread already at the level is left as it is. background is below normal,
+# normal is normal
+# ---
+# level: THREAD_PRIORITY_NORMAL or THREAD_PRIORITY_BACKGROUND
+# ret:   0, EINVAL for another level, or the native refusal
+pub fun set_thread_priority(level: u8) i64 {
+    var native: i32 = WIN_PRIORITY_NORMAL;
+    if (level == os_shared.THREAD_PRIORITY_BACKGROUND) { native = WIN_PRIORITY_BELOW_NORMAL; }
+    or (level != os_shared.THREAD_PRIORITY_NORMAL)     { ret EINVAL; }
+    val current: i64 = thread_priority();
+    if (current < 0)                                        { ret current; }
+    if (current == level::i64)                              { ret 0; }
+    if (SetThreadPriority(GetCurrentThread(), native) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# TLS index limits and the TEB's slots
+val TLS_OUT_OF_INDEXES:      u32   = 0xFFFFFFFF;
+val TLS_MINIMUM_AVAILABLE:   usize = 64;
+val TEB_TLS_SLOTS:           usize = 0x1480;
+val TEB_TLS_EXPANSION_SLOTS: usize = 0x1780;
+
+# the thread block
+#
+# std's block rides one TLS index. TlsSetValue installs it and the read goes
+# straight to the TEB's slots at their public winternl.h offsets: TlsGetValue
+# would clear the thread's last error on every read. the index is allocated
+# once, by the runtime before main or by the first spawn.
+
+# 0 = untouched, 1 = one thread is allocating the index, 2 = ready, 3 = refused
+var block_index_state: i64 = 0;
+var block_index:       u32 = 0;
+var block_index_error: i64 = 0;
+
+# allocate std's TLS index exactly once, whoever gets there first
+# ---
+# ret: 0 once the index exists, or TlsAlloc's refusal
+fun ensure_block_index() i64 {
+    val state: i64 = atomic.load(?block_index_state);
+    if (state == 2) { ret 0; }
+    if (state == 3) { ret block_index_error; }
+    var expected: i64 = 0;
+    if (atomic.cas(?block_index_state, ?expected, 1)) {
+        val index: u32 = TlsAlloc();
+        if (index == TLS_OUT_OF_INDEXES) {
+            block_index_error = last_error();
+            atomic.store(?block_index_state, 3);
+            ret block_index_error;
+        }
+        block_index = index;
+        atomic.store(?block_index_state, 2);
+        ret 0;
+    }
+    for (atomic.load(?block_index_state) == 1) { atomic.spin_hint(); }
+    if (atomic.load(?block_index_state) == 3) { ret block_index_error; }
+    ret 0;
+}
+
+# install block as the calling thread's
+# ---
+# block: the block, which must outlive the thread
+# ret:   0, or the refusal of TlsAlloc or TlsSetValue
+pub fun thread_block_enter(block: *os_shared.ThreadBlock) i64 {
+    val index_error: i64 = ensure_block_index();
+    if (index_error < 0) { ret index_error; }
+    block.self_addr  = block::usize;
+    block.stack_low  = 0;
+    block.stack_high = 0;
+    if (TlsSetValue(block_index, block::ptr) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# forget the calling thread's block before the frame holding it returns
+fun thread_block_leave() {
+    if (atomic.load(?block_index_state) == 2) { TlsSetValue(block_index, nil); }
+}
+
+# the fiber-local index whose callback runs the routine a thread was armed with:
+# 0 = untouched, 1 = one thread is allocating it, 2 = ready, 3 = refused
+var exit_index_state: i64 = 0;
+var exit_index:       u32 = 0;
+var exit_index_error: i64 = 0;
+
+# run f(arg) when the calling thread ends, through a fiber-local callback
+#
+# the index is allocated once, with the f of the first call as its callback, so
+# every call in a process passes the same routine. windows runs it as the thread
+# exits, and not for threads ExitProcess ends
+# ---
+# f:   the routine
+# arg: what it is called with
+# ret: 0 once armed, or the refusal of FlsAlloc or FlsSetValue
+pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
+    val state: i64 = atomic.load(?exit_index_state);
+    if (state != 2) {
+        if (state == 3) { ret exit_index_error; }
+        var expected: i64 = 0;
+        if (atomic.cas(?exit_index_state, ?expected, 1)) {
+            val index: u32 = FlsAlloc(f);
+            if (index == TLS_OUT_OF_INDEXES) {
+                exit_index_error = last_error();
+                atomic.store(?exit_index_state, 3);
+                ret exit_index_error;
+            }
+            exit_index = index;
+            atomic.store(?exit_index_state, 2);
+        }
+        for (atomic.load(?exit_index_state) == 1) { atomic.spin_hint(); }
+        if (atomic.load(?exit_index_state) == 3) { ret exit_index_error; }
+    }
+    if (FlsSetValue(exit_index, arg) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# the calling thread's TEB, without a system call
+fun teb_address() usize {
+    var teb: usize = 0;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        asm x86-64 {
+            mov rax, qword gs:[0x30]
+            mov {teb}, rax
+        }
+    }
+    $or ($mach.build.arch == $mach.arch.aarch64) {
+        # arm64 windows keeps the TEB in the platform register x18
+        asm armv8-a {
+            str x18, {teb}
+        }
+    }
+    ret teb;
+}
+
+# the calling thread's block, read from its TEB without a system call
+# ---
+# ret: the block, or nil on a thread nothing installed one on
+pub fun thread_block() *os_shared.ThreadBlock {
+    if (atomic.load(?block_index_state) != 2) { ret nil; }
+    val teb:   usize = teb_address();
+    val index: usize = block_index::usize;
+    var slot:  usize = teb + TEB_TLS_SLOTS + index * 8;
+    if (index >= TLS_MINIMUM_AVAILABLE) {
+        val expansion: usize = @((teb + TEB_TLS_EXPANSION_SLOTS)::*usize);
+        if (expansion == 0) { ret nil; }
+        slot = expansion + (index - TLS_MINIMUM_AVAILABLE) * 8;
+    }
+    val block: usize = @(slot::*usize);
+    ret block::*os_shared.ThreadBlock;
+}
+
+# TEB offsets of the stack's bounds
+val TEB_STACK_BASE:         usize = 0x08;
+val TEB_DEALLOCATION_STACK: usize = 0x1478;
+
+# the calling thread's stack bounds, read from its TEB without a system call
+#
+# StackBase is the top of the stack and DeallocationStack the base of its
+# reserve, which the stack commits down toward as it grows, so the bounds hold
+# for every thread whoever created it. the block records none
+# ---
+# low:  receives the lowest address of the stack
+# high: receives the address past its top
+# ret:  true, every thread has a TEB
+pub fun stack_bounds(low: *usize, high: *usize) bool {
+    val teb: usize = teb_address();
+    @high = @((teb + TEB_STACK_BASE)::*usize);
+    @low  = @((teb + TEB_DEALLOCATION_STACK)::*usize);
+    ret true;
+}
+
+# finding this image and its TLS directory
+val GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32   = 0x2;
+val GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS:       u32   = 0x4;
+val PE_SIGNATURE:                                 u32   = 0x4550;
+val PE32_PLUS:                                    u16   = 0x20b;
+val PE_TLS_DIRECTORY:                             usize = 9;
+val TEB_THREAD_LOCAL_STORAGE_POINTER:             usize = 0x58;
+
+# the thread-local block the loader gave the calling thread for the image std
+# is linked into, and its size
+#
+# the loader sets each thread's block up from the image's template when the
+# thread starts and frees it at thread exit without wiping it. the image's TLS
+# directory names the template, its zero fill and the index cell, and the
+# TEB's ThreadLocalStoragePointer holds the block at that index
+# ---
+# size: receives the block's size
+# ret:  the block, or 0 where the image has no thread-locals
+fun thread_tls_block(size: *usize) usize {
+    val anchor: fun() = thread_exit_wipe;
+    var module: isize = 0;
+    val flags:  u32   = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (GetModuleHandleExW(flags, anchor::usize::ptr, ?module) == 0) { ret 0; }
+    val base: usize = module::usize;
+    val nt:   usize = base + (@((base + 0x3c)::*u32))::usize;
+    if (@(nt::*u32) != PE_SIGNATURE) { ret 0; }
+    val optional: usize = nt + 24;
+    if (@(optional::*u16) != PE32_PLUS) { ret 0; }
+    val entry: usize = optional + 112 + PE_TLS_DIRECTORY * 8;
+    val rva:   u32   = @(entry::*u32);
+    if (rva == 0) { ret 0; }
+    val directory: usize = base + rva::usize;
+    val start:     usize = @(directory::*usize);
+    val end:       usize = @((directory + 8)::*usize);
+    val index:     usize = (@((@((directory + 16)::*usize))::*u32))::usize;
+    val fill:      usize = (@((directory + 32)::*u32))::usize;
+    val teb:       usize = teb_address();
+    val slots:     usize = @((teb + TEB_THREAD_LOCAL_STORAGE_POINTER)::*usize);
+    if (slots == 0) { ret 0; }
+    @size = end - start + fill;
+    ret @((slots + index * 8)::*usize);
+}
+
+# wipe the calling thread's thread-local block as the thread ends
+#
+# thread-locals may hold secrets, so the whole block is zeroed with stores no
+# pass removes. nothing may read a thread-local after this
+pub fun thread_exit_wipe() {
+    var size:  usize = 0;
+    val block: usize = thread_tls_block(?size);
+    if (block != 0) { ct.zeroize_plain(block::*u8, size); }
+}
+
+rec ThreadStart {
+    fn_addr:          usize;
+    arg_addr:         usize;
+    state_addr:       usize;
+    reclaimable_addr: usize;
+    owner_base:       usize;
+    owner_size:       usize;
+    run:              i64;
+}
+
+# the bytes a thread's start record is allocated with
+val THREAD_START_SIZE: usize = 4096;
+
+#[convention("platform")]
+fun thread_trampoline(arg: ptr) {
+    # the spawning thread allocated the index, so only an out-of-memory
+    # expansion slot refuses this, and the thread then reads as blockless
+    var block: os_shared.ThreadBlock;
+    thread_block_enter(?block);
+    val start: *ThreadStart = arg::usize::*ThreadStart;
+    for (atomic.load(?start.run) == 0) {
+        atomic.spin_hint();
+    }
+
+    val fn_addr:          usize = start.fn_addr;
+    val arg_addr:         usize = start.arg_addr;
+    val state_addr:       usize = start.state_addr;
+    val reclaimable_addr: usize = start.reclaimable_addr;
+    val owner_base:       usize = start.owner_base;
+    val owner_size:       usize = start.owner_size;
+    val run:              i64   = atomic.load(?start.run);
+    deallocate(start::ptr, THREAD_START_SIZE);
+
+    if (run < 0) {
+        thread_exit_wipe();
+        thread_block_leave();
+        atomic.store_u32(reclaimable_addr::*u32, 1);
+        ret;
+    }
+
+    val fn_ptr: fun(*u8) = fn_addr::fun(*u8);
+    fn_ptr(arg_addr::*u8);
+    thread_exit_wipe();
+    thread_block_leave();
+
+    val state:    *i64 = state_addr::*i64;
+    var expected: i64  = 0;
+    if (atomic.cas(state, ?expected, 1)) {
+        atomic.store_u32(reclaimable_addr::*u32, 1);
+    }
+    or {
+        deallocate(owner_base::ptr, owner_size);
+    }
+}
+
+fun set_thread_name(handle: isize, name: *u8) i64 {
+    if (@name == 0) { ret 0; }
+    var wide: [16]u16;
+    var i:    usize = 0;
+    for (i < 15 && name[i] != 0) {
+        wide[i] = name[i]::u16;
+        i       = i + 1;
+    }
+    wide[i] = 0;
+    val rc: i32 = SetThreadDescription(handle, ?wide[0]);
+    if (rc < 0) { ret rc::i64; }
+    ret 0;
+}
+
+fun abort_thread_start(handle: isize, start: *ThreadStart, failure: i64) i64 {
+    atomic.store(?start.run, -1);
+    if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0) {
+        val wait_error: i64 = last_error();
+        CloseHandle(handle);
+        ret wait_error;
+    }
+    if (CloseHandle(handle) == 0) { ret last_error(); }
+    ret failure;
+}
+
+fun abort_thread_prepare(start_mem: ptr, failure: i64) i64 {
+    val deallocate_error: i64 = deallocate(start_mem, THREAD_START_SIZE);
+    if (deallocate_error < 0) { ret deallocate_error; }
+    ret failure;
+}
+
+# create a thread with a retained native handle
+# ---
+# f:             the function the thread runs
+# arg:           its argument
+# state:         the join state, 0 at the start. the thread sets it to 1 as it
+#                ends, or frees owner when a detach changed it first
+# reclaimable:   set to 1 once a thread that was not detached has left its
+#                storage
+# owner:         the thread's record
+# owner_size:    the record's size
+# name:          its diagnostic name, empty for none
+# stack_reserve: the stack's address space in bytes
+# stack_commit:  0, any other value is refused
+# native:        receives the native thread
+# ret:           the thread's id, or a negative native code
+pub fun thread_spawn(
+    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *u32,
+    owner: ptr, owner_size: usize, name: *u8,
+    stack_reserve: usize, stack_commit: usize, native: *usize,
+) i64 {
+    if (stack_commit != 0) { ret -95; }
+    val index_error: i64 = ensure_block_index();
+    if (index_error < 0) { ret index_error; }
+
+    val start_mem: ptr = allocate(THREAD_START_SIZE);
+    if (start_mem == nil) { ret -12; }
+    val start: *ThreadStart = start_mem::usize::*ThreadStart;
+    start.fn_addr          = f::usize;
+    start.arg_addr         = arg::usize;
+    start.state_addr       = state::usize;
+    start.reclaimable_addr = reclaimable::usize;
+    start.owner_base       = owner::usize;
+    start.owner_size       = owner_size;
+    start.run              = 0;
+
+    var tid:   u32           = 0;
+    val tramp: ThreadRoutine = thread_trampoline;
+    val h:     isize         = CreateThread(
+        nil,
+        stack_reserve,
+        tramp::usize,
+        start_mem,
+        STACK_SIZE_PARAM_IS_A_RESERVATION,
+        ?tid,
+    );
+    if (h == 0) {
+        val r: i64 = last_error();
+        ret abort_thread_prepare(start_mem, r);
+    }
+
+    val name_error: i64 = set_thread_name(h, name);
+    if (name_error < 0) {
+        ret abort_thread_start(h, start, name_error);
+    }
+
+    @native = h::usize;
+    atomic.store(?start.run, 1);
+    ret tid::i64;
+}
+
+# wait for a thread thread_spawn made to end and close its handle
+# ---
+# native:      the handle thread_spawn wrote
+# reclaimable: unused here
+# ret:         0, or a negative native code
+pub fun thread_join(native: usize, reclaimable: *u32) i64 {
+    val h: isize = native::isize;
+    if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0) { ret last_error(); }
+    if (CloseHandle(h) == 0)                               { ret last_error(); }
+    ret 0;
+}
+
+# close a spawned thread's handle and let it run on unjoined
+# ---
+# native: the thread handle
+# ret:    0, or a negative native code
+pub fun thread_detach(native: usize) i64 {
+    if (CloseHandle(native::isize) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# the calling thread's id
+# ---
+# ret: the id
+pub fun thread_current_id() i64 {
+    ret GetCurrentThreadId()::i64;
+}
+
+# the calling thread's description, which must be ASCII
+# ---
+# name: destination for the nul-terminated name
+# cap:  its capacity in bytes, terminator included
+# ret:  the name's length, -22 when cap is 0 or too small or the name is not
+#       ASCII, or the negative HRESULT of a failed query
+pub fun thread_current_name(name: *u8, cap: usize) i64 {
+    if (cap == 0) { ret -22; }
+    var wide: *u16 = nil;
+    val rc:   i32  = GetThreadDescription(GetCurrentThread(), ?wide);
+    if (rc < 0) { ret rc::i64; }
+
+    var n: usize = 0;
+    for (n < cap && wide[n] != 0) {
+        if (wide[n] > 127) {
+            LocalFree(wide::ptr);
+            ret -22;
+        }
+        name[n] = wide[n]::u8;
+        n       = n + 1;
+    }
+    if (n == cap) {
+        LocalFree(wide::ptr);
+        ret -22;
+    }
+    name[n] = 0;
+    LocalFree(wide::ptr);
+    ret n::i64;
+}
+
+test thread_start__injected_failures_release_resources {
+    val failed_start_mem: ptr = allocate(THREAD_START_SIZE);
+    if (failed_start_mem == nil) { ret 1; }
+    val injected: i64 = -125;
+    if (abort_thread_prepare(failed_start_mem, injected) != injected) { ret 1; }
+
+    var state:       i64 = 0;
+    var reclaimable: u32 = 0;
+    val owner:       ptr = allocate(4096);
+    if (owner == nil) { ret 1; }
+    val start_mem: ptr = allocate(THREAD_START_SIZE);
+    if (start_mem == nil) {
+        deallocate(owner, 4096);
+        ret 1;
+    }
+
+    val start: *ThreadStart = start_mem::usize::*ThreadStart;
+    start.fn_addr          = 1;
+    start.arg_addr         = 0;
+    start.state_addr       = (?state)::usize;
+    start.reclaimable_addr = (?reclaimable)::usize;
+    start.owner_base       = owner::usize;
+    start.owner_size       = 4096;
+    start.run              = 0;
+
+    var tid:    u32           = 0;
+    val tramp:  ThreadRoutine = thread_trampoline;
+    val handle: isize         = CreateThread(nil, 65536, tramp::usize, start_mem, 0, ?tid);
+    if (handle == 0) {
+        deallocate(start_mem, THREAD_START_SIZE);
+        deallocate(owner, 4096);
+        ret 1;
+    }
+
+    val native_error: i64 = set_thread_name(INVALID_HANDLE_VALUE, "name-failure");
+    val abort_error:  i64 = abort_thread_start(handle, start, native_error);
+    if (native_error >= 0 || abort_error != native_error) {
+        deallocate(owner, 4096);
+        ret 1;
+    }
+    deallocate(owner, 4096);
+    if (atomic.load_u32(?reclaimable) != 1) { ret 1; }
+    ret 0;
+}
+
+# block until the value at addr changes from expected
+#
+# wraps WaitOnAddress. returns at once if *addr does not equal expected.
+# spurious wakeups are possible.
+# ---
+# addr:     pointer to the futex word
+# expected: value to compare against
+# ret:      0 after a wake or a mismatch, or negative errno
+pub fun thread_wait(addr: *u32, expected: u32) i64 {
+    var cmp: u32 = expected;
+    val ok:  i32 = WaitOnAddress(addr::ptr, (?cmp)::ptr, $size_of(u32), INFINITE);
+    if (ok == 0) {
+        ret last_error();
+    }
+    ret 0;
+}
+
+fun deadline_timeout_ms(deadline: *os_shared.Timespec, now: timespec) u32 {
+    var sec:  i64 = deadline.sec - now.tv_sec;
+    var nsec: i64 = deadline.nsec - now.tv_nsec;
+    if (nsec < 0) {
+        sec  = sec - 1;
+        nsec = nsec + 1000000000;
+    }
+    if (sec < 0 || (sec == 0 && nsec == 0)) { ret 0; }
+    if (sec > 4294966)                      { ret INFINITE - 1; }
+    var millis: i64 = sec * 1000;
+    if (nsec > 0)                { millis = millis + (nsec + 999999) / 1000000; }
+    if (millis >= INFINITE::i64) { ret INFINITE - 1; }
+    ret millis::u32;
+}
+
+# block until the word changes or an absolute monotonic deadline is reached
+# ---
+# addr:     the word to wait on
+# expected: the value it is waited on to leave
+# deadline: when to give up, on the monotonic clock
+# ret:      0 after a wake or a mismatch, ETIMEDOUT at the deadline, or a
+#           negative native code
+pub fun thread_wait_until(addr: *u32, expected: u32, deadline: *os_shared.Timespec) i64 {
+    if (deadline == nil || deadline.sec < 0 || deadline.nsec < 0 || deadline.nsec >= 1000000000) { ret EINVAL; }
+    for (atomic.load_u32(addr) == expected) {
+        var now:          timespec;
+        val clock_result: i64 = clock_gettime(CLOCK_MONOTONIC, ?now);
+        if (clock_result < 0) { ret clock_result; }
+        val timeout: u32 = deadline_timeout_ms(deadline, now);
+        if (timeout == 0) { ret ETIMEDOUT; }
+        var cmp: u32 = expected;
+        if (WaitOnAddress(addr::ptr, (?cmp)::ptr, $size_of(u32), timeout) == 0) {
+            val code: u32 = GetLastError();
+            if (code != ERROR_TIMEOUT) { ret win32_error(code); }
+        }
+        or {
+            ret 0;
+        }
+    }
+    ret 0;
+}
+
+# wake one thread blocked on WaitOnAddress at addr
+# ---
+# addr: pointer to the futex word
+# ret:  0 (always succeeds)
+pub fun thread_wake(addr: *u32) i64 {
+    WakeByAddressSingle(addr::ptr);
+    ret 0;
+}
+
+# wake every thread blocked on WaitOnAddress at addr
+# ---
+# addr: pointer to the futex word
+# ret:  0 (always succeeds)
+pub fun thread_wake_all(addr: *u32) i64 {
+    WakeByAddressAll(addr::ptr);
+    ret 0;
+}

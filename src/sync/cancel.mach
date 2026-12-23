@@ -3,10 +3,18 @@
 # threading model
 # each scope's lock guards its state, its registrations and its children's
 # sibling links. attach and unregister take only their scope's lock, and
-# make_child and dnit take the parent's (dnit then the scope's own).
+# make_child, dnit and dnit_wait take the parent's (the last two then the
+# scope's own).
 # a cancel walks the subtree top-down, holding a parent's lock while it visits
 # that parent's children. locks are only ever taken parent before child.
-# finish and reason take no lock.
+# finish, registration_wait and reason take no lock.
+#
+# reclaiming storage
+# a cancel that claimed a registration reads it until its hooks have returned,
+# and holds the scope the registration was attached to until then. unregister
+# never waits for that and dnit answers busy, so both are safe in a callback or
+# under a lock a callback takes. registration_wait and dnit_wait block until the
+# cancel is done, so neither may be called there.
 #
 # a shared scope serializes attach and unregister across every thread using
 # it, and a shared parent serializes make_child and dnit. servers should
@@ -49,8 +57,9 @@ pub tag Reason: u8 { active; cancelled; timed_out; destroyed; invalid; }
 # invalid:   nil operands, a deadline outside the target range, a scope
 #            parented to itself, or a scope that was never made
 # destroyed: the scope (or the parent) has already been destroyed
-# busy:      destruction refused while children, registrations, waiters,
-#            running callbacks or in-flight callers remain
+# busy:      a scope refused destruction while children, registrations, waiters,
+#            its own running callbacks or in-flight callers remain, or a
+#            registration refused a wait while a scope still lists it
 pub tag StateError: u8 { invalid; destroyed; busy; }
 
 # the effective absolute monotonic deadline of a scope
@@ -62,20 +71,27 @@ pub rec Deadline {
     owner: *Scope;
 }
 
+# a hook run on the cancelling thread, with the context it was attached with
+# and why the scope ended
 pub def CancelFun: fun(ptr, Reason);
 
-pub def Transition:    res[bool, StateError];
-pub def Operation:     err[StateError];
+# whether a call made the change it names, or why it was refused
+pub def Transition: res[bool, StateError];
+
+# nothing on success, or why the call was refused
+pub def Operation: err[StateError];
+
+# a scope's effective deadline, none without one, or why it cannot be read
 pub def DeadlineQuery: res[opt[Deadline], StateError];
 
-val ACTIVE:    i64 = 0;
-val CANCELLED: i64 = 1;
-val TIMED_OUT: i64 = 2;
-val DESTROYED: i64 = 3;
+val ACTIVE:    u32 = 0;
+val CANCELLED: u32 = 1;
+val TIMED_OUT: u32 = 2;
+val DESTROYED: u32 = 3;
 #[testing]
-val INVALID:   i64 = 4;
+val INVALID:   u32 = 4;
 
-fun reason_of(state: i64) Reason {
+fun reason_of(state: u32) Reason {
     if (state == ACTIVE)    { ret Reason.active{}; }
     if (state == CANCELLED) { ret Reason.cancelled{}; }
     if (state == TIMED_OUT) { ret Reason.timed_out{}; }
@@ -84,7 +100,7 @@ fun reason_of(state: i64) Reason {
 }
 
 #[testing]
-fun state_of(reason: Reason) i64 {
+fun state_of(reason: Reason) u32 {
     if (sel reason.active)    { ret ACTIVE; }
     if (sel reason.cancelled) { ret CANCELLED; }
     if (sel reason.timed_out) { ret TIMED_OUT; }
@@ -92,20 +108,30 @@ fun state_of(reason: Reason) i64 {
     ret INVALID;
 }
 
-val REG_UNUSED:    i64 = 0;
-val REG_ACTIVE:    i64 = 1;
-val REG_CANCELLED: i64 = 2;
-val REG_COMPLETED: i64 = 3;
-val REG_CLAIMING:  i64 = 4;
-val REG_DETACHING: i64 = 5;
-val GATE_CLOSED:   i64 = -1;
+val REG_UNUSED:    u32 = 0;
+val REG_ACTIVE:    u32 = 1;
+val REG_CANCELLED: u32 = 2;
+val REG_COMPLETED: u32 = 3;
+val REG_CLAIMING:  u32 = 4;
+val REG_DETACHING: u32 = 5;
+val REG_AWAITED:   u32 = 6;
+
+# a scope's gate counts what still uses it. a sleeping dnit_wait adds
+# GATE_AWAITED, far above any count, and a destroyed scope holds GATE_CLOSED
+val GATE_IDLE:    u32 = 0;
+val GATE_AWAITED: u32 = 1 << 31;
+val GATE_CLOSED:  u32 = 0xffffffff;
 
 # a caller-owned slot that ties a cancellation callback to a scope
 #
 # prepare it with registration_make, then attach it. the fields are internal.
+#
+# the storage may be reclaimed or attached again once unregister returned true
+# or registration_wait returned ok. with a completion hook, the hook's own
+# finish says the same.
 # ---
 # root:       root of the scope it is attached to, nil while unattached
-# scope:      scope it is listed on, nil while unattached or once claimed
+# scope:      scope it is attached to, nil while unattached or once its callback runs
 # prev:       previous registration on the scope's list
 # next:       next registration on the scope's list, or on a cancel's claim list
 # callback:   hook run when the scope is cancelled or times out
@@ -121,14 +147,14 @@ pub rec Registration {
     callback:   CancelFun;
     completion: CancelFun;
     context:    ptr;
-    reason:     i64;
-    state:      i64;
+    reason:     u32;
+    state:      u32;
 }
 
 # a caller-owned node in a cancellation tree, fixed in memory once made
 #
-# prepare it with make_root or make_child and release it with dnit. the fields
-# are internal.
+# prepare it with make_root or make_child and release it with dnit or
+# dnit_wait. the fields are internal.
 # ---
 # root:               root of the tree, the scope itself for a root
 # parent:             parent scope, nil for a root
@@ -140,8 +166,9 @@ pub rec Registration {
 # deadline_owner:     scope that declared the effective deadline
 # state:              active, cancelled, timed out or destroyed, changed atomically
 # waiters:            threads blocked in wait on this scope
-# gate:               in-flight callers, or GATE_CLOSED once destroyed
-# callback_count:     claimed callbacks still running, kept on the root
+# gate:               in-flight callers plus registrations of this scope a cancel
+#                     claimed and has not finished with, plus GATE_AWAITED while
+#                     dnit_wait sleeps on it, or GATE_CLOSED once destroyed
 # lock:               guards state, registrations and the children's sibling links
 pub rec Scope {
     root:               *Scope;
@@ -152,10 +179,9 @@ pub rec Scope {
     first_registration: *Registration;
     deadline:           opt[time.Instant];
     deadline_owner:     *Scope;
-    state:              i64;
-    waiters:            i64;
-    gate:               i64;
-    callback_count:     i64;
+    state:              u32;
+    waiters:            u32;
+    gate:               u32;
     lock:               mutex.Mutex;
 }
 
@@ -184,27 +210,57 @@ pub fun make_root(scope: *Scope, deadline: opt[time.Instant]) Operation {
     scope.deadline           = deadline;
     scope.deadline_owner     = nil;
     if (sel deadline.some) { scope.deadline_owner = scope; }
-    scope.state          = ACTIVE;
-    scope.waiters        = 0;
-    scope.gate           = 0;
-    scope.callback_count = 0;
-    scope.lock           = mutex.make();
+    scope.state   = ACTIVE;
+    scope.waiters = 0;
+    scope.gate    = GATE_IDLE;
+    scope.lock    = mutex.make();
     ret Operation.ok{};
 }
 
+# count one more use of a scope, which keeps it from being destroyed
+# ---
+# scope: scope to use, may be nil
+# ret:   false for a nil or destroyed scope
 fun scope_enter(scope: *Scope) bool {
     if (scope == nil) { ret false; }
     for (true) {
-        val current: i64 = atomic.load(?scope.gate);
+        val current: u32 = atomic.load_u32(?scope.gate);
         if (current == GATE_CLOSED) { ret false; }
-        var expected: i64 = current;
-        if (atomic.cas(?scope.gate, ?expected, current + 1)) { ret true; }
+        var expected: u32 = current;
+        if (atomic.cas_u32(?scope.gate, ?expected, current + 1)) { ret true; }
     }
     ret false;
 }
 
+# end one counted use of a scope
+#
+# the scope may be destroyed and reclaimed as soon as the count drops, so past
+# that only the gate's address is used
 fun scope_leave(scope: *Scope) {
-    atomic.fetch_sub(?scope.gate, 1);
+    val gate:   *u32 = ?scope.gate;
+    val before: u32  = atomic.fetch_sub_u32(gate, 1);
+    if (before == GATE_AWAITED + 1) { os.thread_wake(gate); }
+}
+
+# keep a scope from being destroyed until release
+#
+# for a caller that found the scope through something only a lock pins, and
+# calls into it after dropping that lock. while held, dnit answers busy and
+# dnit_wait waits
+# ---
+# scope: live scope to hold
+# ret:   ok once held, invalid for nil, destroyed once the scope is gone
+pub fun retain(scope: *Scope) Operation {
+    if (scope == nil)        { ret Operation.err{StateError.invalid{}}; }
+    if (!scope_enter(scope)) { ret Operation.err{StateError.destroyed{}}; }
+    ret Operation.ok{};
+}
+
+# end one retain. the scope may be destroyed by its owner as soon as this runs
+# ---
+# scope: scope a retain answered ok for, once for each
+pub fun release(scope: *Scope) {
+    scope_leave(scope);
 }
 
 # child deadlines inherit the earliest absolute monotonic ancestor deadline
@@ -222,7 +278,7 @@ pub fun make_child(scope: *Scope, parent: *Scope, deadline: opt[time.Instant]) O
     if (scope == nil || parent == nil || scope == parent || !valid_deadline(deadline)) { ret Operation.err{StateError.invalid{}}; }
     if (!scope_enter(parent))                                                          { ret Operation.err{StateError.destroyed{}}; }
     mutex.lock(?parent.lock);
-    if (atomic.load(?parent.state) == DESTROYED) {
+    if (atomic.load_u32(?parent.state) == DESTROYED) {
         mutex.unlock(?parent.lock);
         scope_leave(parent);
         ret Operation.err{StateError.destroyed{}};
@@ -247,11 +303,11 @@ pub fun make_child(scope: *Scope, parent: *Scope, deadline: opt[time.Instant]) O
     or (sel deadline.some) {
         scope.deadline_owner = scope;
     }
-    scope.state          = atomic.load(?parent.state);
-    scope.waiters        = 0;
-    scope.gate           = 0;
-    scope.callback_count = 0;
-    scope.lock           = mutex.make();
+    scope.state   = atomic.load_u32(?parent.state);
+    scope.waiters = 0;
+    scope.gate    = GATE_IDLE;
+    scope.lock    = mutex.make();
+
     if (parent.first_child != nil) { parent.first_child.prev_sibling = scope; }
     parent.first_child = scope;
     mutex.unlock(?parent.lock);
@@ -291,20 +347,20 @@ fun registration_remove(registration: *Registration) {
 fun attach_internal(scope: *Scope, registration: *Registration, callback: CancelFun, completion: CancelFun, context: ptr) Reason {
     if (scope == nil || registration == nil || callback::usize == 0) { ret Reason.invalid{}; }
     if (!scope_enter(scope))                                         { ret Reason.destroyed{}; }
-    val registration_state: i64 = atomic.load(?registration.state);
+    val registration_state: u32 = atomic.load_u32(?registration.state);
     if (registration_state != REG_UNUSED && registration_state != REG_COMPLETED) {
         scope_leave(scope);
         ret Reason.invalid{};
     }
-    var expected: i64 = registration_state;
-    if (!atomic.cas(?registration.state, ?expected, REG_CLAIMING)) {
+    var expected: u32 = registration_state;
+    if (!atomic.cas_u32(?registration.state, ?expected, REG_CLAIMING)) {
         scope_leave(scope);
         ret Reason.invalid{};
     }
     mutex.lock(?scope.lock);
-    val state: i64 = atomic.load(?scope.state);
+    val state: u32 = atomic.load_u32(?scope.state);
     if (state != ACTIVE) {
-        atomic.store(?registration.state, registration_state);
+        atomic.store_u32(?registration.state, registration_state);
         mutex.unlock(?scope.lock);
         scope_leave(scope);
         ret reason_of(state);
@@ -318,7 +374,7 @@ fun attach_internal(scope: *Scope, registration: *Registration, callback: Cancel
     registration.completion = completion;
     registration.context    = context;
     registration.reason     = ACTIVE;
-    atomic.store(?registration.state, REG_ACTIVE);
+    atomic.store_u32(?registration.state, REG_ACTIVE);
     scope.first_registration = registration;
     mutex.unlock(?scope.lock);
     scope_leave(scope);
@@ -359,20 +415,43 @@ pub fun attach_with_completion(scope: *Scope, registration: *Registration, callb
 #               nil
 pub fun finish(registration: *Registration) Transition {
     if (registration == nil) { ret Transition.err{StateError.invalid{}}; }
-    var expected: i64 = REG_CANCELLED;
-    ret Transition.ok{atomic.cas(?registration.state, ?expected, REG_COMPLETED)};
+    ret Transition.ok{registration_complete(registration)};
+}
+
+# end a claim on a registration and wake a registration_wait that sleeps on it
+#
+# the storage belongs to the caller again as soon as the state changes, so past
+# that only the state's address is used
+# ---
+# registration: registration to complete
+# ret:          false when no cancel held it
+fun registration_complete(registration: *Registration) bool {
+    val state:    *u32 = ?registration.state;
+    var expected: u32  = REG_CANCELLED;
+    if (atomic.cas_u32(state, ?expected, REG_COMPLETED)) { ret true; }
+    if (expected != REG_AWAITED)                         { ret false; }
+
+    # only the completing side leaves the awaited state
+    atomic.store_u32(state, REG_COMPLETED);
+    os.thread_wake(state);
+    ret true;
 }
 
 # completion wins only while the registration remains owned by its scope
+#
+# this never waits. on false a cancel may still run the callback and read the
+# registration and its context, so neither may be reclaimed until
+# registration_wait returns ok or, where there is one, the completion hook has
+# called finish
 # ---
 # registration: registration to detach from its scope
 # ret:          true when this call detached the registration, false when
-#               cancellation already claimed it (the completion hook owns it),
-#               invalid for nil
+#               cancellation already claimed it or it was not attached, invalid
+#               for nil
 pub fun unregister(registration: *Registration) Transition {
     if (registration == nil) { ret Transition.err{StateError.invalid{}}; }
-    var expected: i64 = REG_ACTIVE;
-    if (!atomic.cas(?registration.state, ?expected, REG_DETACHING)) { ret Transition.ok{false}; }
+    var expected: u32 = REG_ACTIVE;
+    if (!atomic.cas_u32(?registration.state, ?expected, REG_DETACHING)) { ret Transition.ok{false}; }
     # a detaching registration stays listed, which keeps its scope alive
     val scope: *Scope = registration.scope;
     mutex.lock(?scope.lock);
@@ -380,34 +459,64 @@ pub fun unregister(registration: *Registration) Transition {
     registration.scope  = nil;
     registration.root   = nil;
     registration.reason = ACTIVE;
-    atomic.store(?registration.state, REG_COMPLETED);
+    atomic.store_u32(?registration.state, REG_COMPLETED);
     mutex.unlock(?scope.lock);
     ret Transition.ok{true};
 }
 
-fun wake_scope(scope: *Scope) {
-    val waiters: i64 = atomic.load(?scope.waiters);
-    var i:       i64 = 0;
-    for (i < waiters) {
-        os.thread_wake(?scope.state);
-        i = i + 1;
+# block until no cancel holds a registration
+#
+# after an unregister that answered false, this returns once the claiming cancel
+# has run every hook and will not touch the registration or its context again.
+# one thread waits on a registration at a time. a hook of the same registration,
+# or a caller holding a lock such a hook takes, must not call it, since the hook
+# could then never return
+# ---
+# registration: registration to wait for
+# ret:          ok once the storage may be reclaimed or attached again, busy while
+#               a scope still lists it (unregister it first), invalid for nil
+pub fun registration_wait(registration: *Registration) Operation {
+    if (registration == nil) { ret Operation.err{StateError.invalid{}}; }
+    for {
+        var state: u32 = atomic.load_u32(?registration.state);
+        if (state == REG_UNUSED || state == REG_COMPLETED)  { ret Operation.ok{}; }
+        if (state != REG_CANCELLED && state != REG_AWAITED) { ret Operation.err{StateError.busy{}}; }
+
+        # say that someone sleeps, so the canceller wakes it. a claim that ended
+        # meanwhile fails the exchange and the next pass returns
+        if (state == REG_AWAITED || atomic.cas_u32(?registration.state, ?state, REG_AWAITED)) {
+            os.thread_wait(?registration.state, REG_AWAITED);
+        }
     }
 }
 
-fun mark_scope_locked(current: *Scope, reason: i64, callbacks: **Registration) {
-    if (atomic.load(?current.state) != ACTIVE) { ret; }
-    atomic.store(?current.state, reason);
+fun wake_scope(scope: *Scope) {
+    if (atomic.load_u32(?scope.waiters) > 0) { os.thread_wake_all(?scope.state); }
+}
+
+# move one locked scope out of active and claim its registrations
+#
+# each claim counts as a use of the scope, which transition ends once the
+# registration's hooks have returned. a registration being unregistered stays
+# listed for its unregister to remove
+# ---
+# current:   locked scope to mark
+# reason:    state to move it to
+# callbacks: head of the claim list, which the claimed registrations join
+fun mark_scope_locked(current: *Scope, reason: u32, callbacks: **Registration) {
+    if (atomic.load_u32(?current.state) != ACTIVE) { ret; }
+    atomic.store_u32(?current.state, reason);
     wake_scope(current);
-    var claimed:      i64           = 0;
+
+    var claimed:      u32           = 0;
     var registration: *Registration = current.first_registration;
     current.first_registration = nil;
     for (registration != nil) {
         val next:     *Registration = registration.next;
-        var expected: i64           = REG_ACTIVE;
-        if (atomic.cas(?registration.state, ?expected, REG_CANCELLED)) {
+        var expected: u32           = REG_ACTIVE;
+        if (atomic.cas_u32(?registration.state, ?expected, REG_CANCELLED)) {
             registration.prev   = nil;
             registration.next   = @callbacks;
-            registration.scope  = nil;
             registration.reason = reason;
             @callbacks          = registration;
             claimed             = claimed + 1;
@@ -420,14 +529,15 @@ fun mark_scope_locked(current: *Scope, reason: i64, callbacks: **Registration) {
         }
         registration = next;
     }
+
     # counted before the lock drops so destroy never sees an unlisted claim uncounted
-    atomic.fetch_add(?current.root.callback_count, claimed);
+    atomic.fetch_add_u32(?current.gate, claimed);
 }
 
 # entered holding scope's lock, returns having released it
 # locks are taken parent before child, and a sibling link is read under its
 # parent's lock, which the walk holds while it visits that parent's children
-fun mark_tree_locked(scope: *Scope, reason: i64, callbacks: **Registration) {
+fun mark_tree_locked(scope: *Scope, reason: u32, callbacks: **Registration) {
     var current: *Scope = scope;
     for (true) {
         mark_scope_locked(current, reason, callbacks);
@@ -459,42 +569,43 @@ fun mark_tree_locked(scope: *Scope, reason: i64, callbacks: **Registration) {
     }
 }
 
-# ret: true when this call moved the scope out of active, false when it was
-#      already cancelled or timed out, destroyed once the scope is gone
-fun transition(scope: *Scope, reason: i64) Transition {
+# move a scope and its subtree out of active, then run the claimed callbacks
+# ---
+# scope:  scope to move
+# reason: state to move it to
+# ret:    true when this call moved the scope out of active, false when it was
+#         already cancelled or timed out, destroyed once the scope is gone
+fun transition(scope: *Scope, reason: u32) Transition {
     if (scope == nil)        { ret Transition.err{StateError.invalid{}}; }
     if (!scope_enter(scope)) { ret Transition.err{StateError.destroyed{}}; }
-    val root:      *Scope        = scope.root;
     var callbacks: *Registration = nil;
     mutex.lock(?scope.lock);
-    if (atomic.load(?scope.state) != ACTIVE) {
+    if (atomic.load_u32(?scope.state) != ACTIVE) {
         mutex.unlock(?scope.lock);
         scope_leave(scope);
         ret Transition.ok{false};
     }
     mark_tree_locked(scope, reason, ?callbacks);
 
-    var ran:          i64           = 0;
+    # the storage is the caller's again once completed, so every field is read first
     var registration: *Registration = callbacks;
     for (registration != nil) {
+        val owner:           *Scope        = registration.scope;
         val next:            *Registration = registration.next;
         val callback:        CancelFun     = registration.callback;
         val completion:      CancelFun     = registration.completion;
         val context:         ptr           = registration.context;
         val callback_reason: Reason        = reason_of(registration.reason);
-        registration.root = nil;
+        registration.root  = nil;
+        registration.scope = nil;
+
         callback(context, callback_reason);
-        if (completion::usize == 0) {
-            var expected: i64 = REG_CANCELLED;
-            atomic.cas(?registration.state, ?expected, REG_COMPLETED);
-        }
-        or {
-            completion(context, callback_reason);
-        }
-        ran          = ran + 1;
+        if (completion::usize == 0) { registration_complete(registration); }
+        or                          { completion(context, callback_reason); }
+
+        scope_leave(owner);
         registration = next;
     }
-    atomic.fetch_sub(?root.callback_count, ran);
 
     scope_leave(scope);
     ret Transition.ok{true};
@@ -565,7 +676,7 @@ pub fun get_deadline(scope: *Scope) DeadlineQuery {
 # ret:   the scope's reason, destroyed for nil or a destroyed scope
 pub fun reason(scope: *Scope) Reason {
     if (scope == nil || !scope_enter(scope)) { ret Reason.destroyed{}; }
-    val state: i64 = atomic.load(?scope.state);
+    val state: u32 = atomic.load_u32(?scope.state);
     scope_leave(scope);
     ret reason_of(state);
 }
@@ -577,14 +688,14 @@ pub fun reason(scope: *Scope) Reason {
 pub fun wait(scope: *Scope) Reason {
     if (scope == nil || !scope_enter(scope)) { ret Reason.destroyed{}; }
     for (true) {
-        val observed: i64 = atomic.load(?scope.state);
+        val observed: u32 = atomic.load_u32(?scope.state);
         if (observed != ACTIVE) {
             scope_leave(scope);
             ret reason_of(observed);
         }
-        atomic.fetch_add(?scope.waiters, 1);
-        if (atomic.load(?scope.state) == ACTIVE) { os.thread_wait(?scope.state, ACTIVE); }
-        atomic.fetch_sub(?scope.waiters, 1);
+        atomic.fetch_add_u32(?scope.waiters, 1);
+        if (atomic.load_u32(?scope.state) == ACTIVE) { os.thread_wait(?scope.state, ACTIVE); }
+        atomic.fetch_sub_u32(?scope.waiters, 1);
     }
     ret Reason.destroyed{};
 }
@@ -595,9 +706,16 @@ pub fun wait(scope: *Scope) Reason {
 # ret:   waiter count, 0 for nil or a destroyed scope
 pub fun waiter_count(scope: *Scope) i64 {
     if (scope == nil || !scope_enter(scope)) { ret 0; }
-    val count: i64 = atomic.load(?scope.waiters);
+    val count: u32 = atomic.load_u32(?scope.waiters);
     scope_leave(scope);
-    ret count;
+    ret count::i64;
+}
+
+# lock a scope for destruction: its parent's lock, which guards the sibling
+# links, then its own
+fun lock_family(scope: *Scope) {
+    if (scope.parent != nil) { mutex.lock(?scope.parent.lock); }
+    mutex.lock(?scope.lock);
 }
 
 fun unlock_family(scope: *Scope) {
@@ -605,42 +723,93 @@ fun unlock_family(scope: *Scope) {
     if (scope.parent != nil) { mutex.unlock(?scope.parent.lock); }
 }
 
-# destruction rejects children, live registrations, waiters, and callbacks
+# destroy a scope nothing uses and unlink it from its parent
 # ---
-# ret: ok once the scope is destroyed, invalid for a nil or never-made scope,
-#      destroyed when it already was, busy while children, registrations,
-#      waiters, running callbacks or in-flight callers remain
+# scope: scope whose family is locked, with no children or registrations
+# idle:  the value its gate holds when nothing uses it
+# ret:   false, with nothing changed, while something still does
+fun close_locked(scope: *Scope, idle: u32) bool {
+    var expected: u32 = idle;
+    if (!atomic.cas_u32(?scope.gate, ?expected, GATE_CLOSED)) { ret false; }
+
+    if (scope.parent != nil) {
+        if (scope.prev_sibling != nil) { scope.prev_sibling.next_sibling = scope.next_sibling; }
+        or                             { scope.parent.first_child = scope.next_sibling; }
+        if (scope.next_sibling != nil) { scope.next_sibling.prev_sibling = scope.prev_sibling; }
+    }
+    atomic.store_u32(?scope.state, DESTROYED);
+    ret true;
+}
+
+# destroy a scope, refusing while anything still uses it
+#
+# this never waits. a call that only just returned on another thread can still
+# count for a moment, a cancel of this scope above all, so an owner that has
+# ended every use but may race a cancel calls dnit_wait
+# ---
+# scope: scope to destroy
+# ret:   ok once the scope is destroyed, invalid for a nil or never-made scope,
+#        destroyed when it already was, busy while children, registrations,
+#        waiters, its own running callbacks or in-flight callers remain, with
+#        the scope unchanged and still linked in its parent
 pub fun dnit(scope: *Scope) Operation {
     if (scope == nil || scope.root == nil) { ret Operation.err{StateError.invalid{}}; }
-    # the parent's lock guards the sibling links, taken before the scope's own
-    val parent: *Scope = scope.parent;
-    if (parent != nil) { mutex.lock(?parent.lock); }
-    mutex.lock(?scope.lock);
-    if (atomic.load(?scope.state) == DESTROYED) {
+
+    lock_family(scope);
+    if (atomic.load_u32(?scope.state) == DESTROYED) {
         unlock_family(scope);
         ret Operation.err{StateError.destroyed{}};
     }
-    if (scope.first_child != nil || scope.first_registration != nil || atomic.load(?scope.waiters) != 0 || atomic.load(?scope.root.callback_count) != 0) {
+    if (scope.first_child != nil || scope.first_registration != nil || !close_locked(scope, GATE_IDLE)) {
         unlock_family(scope);
         ret Operation.err{StateError.busy{}};
     }
-    var expected: i64 = 0;
-    if (!atomic.cas(?scope.gate, ?expected, GATE_CLOSED)) {
-        unlock_family(scope);
-        ret Operation.err{StateError.busy{}};
-    }
-    if (parent != nil) {
-        if (scope.prev_sibling != nil) {
-            scope.prev_sibling.next_sibling = scope.next_sibling;
-        }
-        or {
-            parent.first_child = scope.next_sibling;
-        }
-        if (scope.next_sibling != nil) { scope.next_sibling.prev_sibling = scope.prev_sibling; }
-    }
-    atomic.store(?scope.state, DESTROYED);
     unlock_family(scope);
     ret Operation.ok{};
+}
+
+# destroy a scope once the calls and callbacks that still use it have returned
+#
+# the owner destroys the scope's children and unregisters its registrations
+# first, and no thread starts another call on it. this then waits for every
+# callback a cancel claimed from the scope and every call in flight on it. a
+# blocked `wait` is such a call, so a scope that is still active and waited on is
+# cancelled first. a callback of the scope, or a caller holding a lock such a
+# callback takes, must not call it, since the callback could then never return
+# ---
+# scope: scope to destroy
+# ret:   ok once the scope is destroyed, invalid for a nil or never-made scope,
+#        destroyed when it already was, busy while children or registrations
+#        remain, with the scope unchanged and still linked in its parent
+pub fun dnit_wait(scope: *Scope) Operation {
+    if (scope == nil || scope.root == nil) { ret Operation.err{StateError.invalid{}}; }
+
+    var idle: u32 = GATE_IDLE;
+    for {
+        lock_family(scope);
+        if (atomic.load_u32(?scope.state) == DESTROYED) {
+            unlock_family(scope);
+            ret Operation.err{StateError.destroyed{}};
+        }
+        if (scope.first_child != nil || scope.first_registration != nil) {
+            atomic.fetch_sub_u32(?scope.gate, idle);
+            unlock_family(scope);
+            ret Operation.err{StateError.busy{}};
+        }
+        if (close_locked(scope, idle)) {
+            unlock_family(scope);
+            ret Operation.ok{};
+        }
+
+        # announce the sleep, so the use that ends last wakes it
+        if (idle == GATE_IDLE) {
+            atomic.fetch_add_u32(?scope.gate, GATE_AWAITED);
+            idle = GATE_AWAITED;
+        }
+        val observed: u32 = atomic.load_u32(?scope.gate);
+        unlock_family(scope);
+        if (observed != idle) { os.thread_wait(?scope.gate, observed); }
+    }
 }
 
 #[testing]
@@ -671,15 +840,15 @@ fun is_timed_out(r: Reason) bool {
 
 #[testing]
 rec Callback {
-    count:  *i64;
-    reason: *i64;
+    count:  *u32;
+    reason: *u32;
 }
 
 #[testing]
 fun on_cancel(context: ptr, why: Reason) {
     val callback: *Callback = context::*Callback;
-    atomic.fetch_add(callback.count, 1);
-    atomic.store(callback.reason, state_of(why));
+    atomic.fetch_add_u32(callback.count, 1);
+    atomic.store_u32(callback.reason, state_of(why));
 }
 
 test cancel_scope__parent_cancellation_reaches_every_descendant_once {
@@ -689,8 +858,8 @@ test cancel_scope__parent_cancellation_reaches_every_descendant_once {
     if (!made(make_root(?root, opt[time.Instant].none{})))                { ret 1; }
     if (!made(make_child(?child, ?root, opt[time.Instant].none{})))       { ret 1; }
     if (!made(make_child(?grandchild, ?child, opt[time.Instant].none{}))) { ret 1; }
-    var counts:        [3]i64;
-    var reasons:       [3]i64;
+    var counts:        [3]u32;
+    var reasons:       [3]u32;
     var callbacks:     [3]Callback;
     var registrations: [3]Registration;
     callbacks[0] = Callback{count: ?counts[0], reason: ?reasons[0]};
@@ -705,7 +874,7 @@ test cancel_scope__parent_cancellation_reaches_every_descendant_once {
     if (!changed(cancel(?root)) || changed(cancel(?root)))                                   { ret 1; }
     var i: usize = 0;
     for (i < 3) {
-        if (atomic.load(?counts[i]) != 1 || atomic.load(?reasons[i]) != CANCELLED || changed(unregister(?registrations[i]))) { ret 1; }
+        if (atomic.load_u32(?counts[i]) != 1 || atomic.load_u32(?reasons[i]) != CANCELLED || changed(unregister(?registrations[i]))) { ret 1; }
         i = i + 1;
     }
     if (made(dnit(?root)) || made(dnit(?child)))                               { ret 1; }
@@ -725,8 +894,8 @@ test cancel_scope__refusals_name_their_cause {
     if (!sel err_never_made.err)                            { ret 5; }
     if (!sel err_never_made.err.invalid)                    { ret 6; }
     if (!made(make_root(?scope, opt[time.Instant].none{}))) { ret 7; }
-    var count:        i64      = 0;
-    var why:          i64      = ACTIVE;
+    var count:        u32      = 0;
+    var why:          u32      = ACTIVE;
     var callback:     Callback = Callback{count: ?count, reason: ?why};
     var registration: Registration;
     registration_make(?registration);
@@ -794,16 +963,16 @@ test cancel_scope__active_registrations_cannot_be_attached_twice {
     var root:  Scope;
     var other: Scope;
     if (!made(make_root(?root, opt[time.Instant].none{})) || !made(make_root(?other, opt[time.Instant].none{}))) { ret 1; }
-    var count:        i64      = 0;
-    var why:          i64      = ACTIVE;
+    var count:        u32      = 0;
+    var why:          u32      = ACTIVE;
     var callback:     Callback = Callback{count: ?count, reason: ?why};
     var registration: Registration;
     registration_make(?registration);
-    if (!is_active(attach(?root, ?registration, on_cancel, (?callback)::ptr)))                 { ret 1; }
-    if (!is_invalid(attach(?root, ?registration, on_cancel, (?callback)::ptr)))                { ret 1; }
-    if (!is_invalid(attach(?other, ?registration, on_cancel, (?callback)::ptr)))               { ret 1; }
-    if (!changed(cancel(?root)) || atomic.load(?count) != 1 || atomic.load(?why) != CANCELLED) { ret 1; }
-    if (!made(dnit(?root)) || !made(dnit(?other)))                                             { ret 1; }
+    if (!is_active(attach(?root, ?registration, on_cancel, (?callback)::ptr)))                         { ret 1; }
+    if (!is_invalid(attach(?root, ?registration, on_cancel, (?callback)::ptr)))                        { ret 1; }
+    if (!is_invalid(attach(?other, ?registration, on_cancel, (?callback)::ptr)))                       { ret 1; }
+    if (!changed(cancel(?root)) || atomic.load_u32(?count) != 1 || atomic.load_u32(?why) != CANCELLED) { ret 1; }
+    if (!made(dnit(?root)) || !made(dnit(?other)))                                                     { ret 1; }
     ret 0;
 }
 
@@ -812,81 +981,81 @@ rec AttachRaceContext {
     scope:        *Scope;
     registration: *Registration;
     callback:     *Callback;
-    ready:        *i64;
-    go:           *i64;
-    result:       *i64;
+    ready:        *u32;
+    go:           *u32;
+    result:       *u32;
 }
 
 #[testing]
 fun attach_race_worker(arg: *u8) {
     val context: *AttachRaceContext = arg::*AttachRaceContext;
-    atomic.fetch_add(context.ready, 1);
-    for (atomic.load(context.go) == 0) { atomic.spin_hint(); }
+    atomic.fetch_add_u32(context.ready, 1);
+    for (atomic.load_u32(context.go) == 0) { atomic.spin_hint(); }
     val attached: Reason = attach(context.scope, context.registration, on_cancel, context.callback::ptr);
-    atomic.store(context.result, state_of(attached));
+    atomic.store_u32(context.result, state_of(attached));
 }
 
 #[testing]
 rec UnregisterRaceContext {
     registration: *Registration;
-    ready:        *i64;
-    go:           *i64;
-    result:       *i64;
+    ready:        *u32;
+    go:           *u32;
+    result:       *u32;
 }
 
 #[testing]
 fun unregister_race_worker(arg: *u8) {
     val context: *UnregisterRaceContext = arg::*UnregisterRaceContext;
-    atomic.store(context.ready, 1);
-    for (atomic.load(context.go) == 0) { atomic.spin_hint(); }
-    var result: i64 = 0;
+    atomic.store_u32(context.ready, 1);
+    for (atomic.load_u32(context.go) == 0) { atomic.spin_hint(); }
+    var result: u32 = 0;
     if (changed(unregister(context.registration))) { result = 1; }
-    atomic.store(context.result, result);
+    atomic.store_u32(context.result, result);
 }
 
 #[testing]
 rec CallbackBlockContext {
-    count:   *i64;
-    reason:  *i64;
-    started: *i64;
-    release: *i64;
+    count:   *u32;
+    reason:  *u32;
+    started: *u32;
+    release: *u32;
 }
 
 #[testing]
 fun blocking_callback(context: ptr, why: Reason) {
     val block: *CallbackBlockContext = context::*CallbackBlockContext;
-    atomic.store(block.started, 1);
-    for (atomic.load(block.release) == 0) { atomic.spin_hint(); }
-    atomic.fetch_add(block.count, 1);
-    atomic.store(block.reason, state_of(why));
+    atomic.store_u32(block.started, 1);
+    for (atomic.load_u32(block.release) == 0) { atomic.spin_hint(); }
+    atomic.fetch_add_u32(block.count, 1);
+    atomic.store_u32(block.reason, state_of(why));
 }
 
 #[testing]
 rec CancelRaceContext {
     scope:  *Scope;
-    result: *i64;
+    result: *u32;
 }
 
 #[testing]
 fun cancel_race_worker(arg: *u8) {
     val context: *CancelRaceContext = arg::*CancelRaceContext;
-    var result:  i64                = 0;
+    var result:  u32                = 0;
     if (changed(cancel(context.scope))) { result = 1; }
-    atomic.store(context.result, result);
+    atomic.store_u32(context.result, result);
 }
 
 test cancel_scope__concurrent_roots_cannot_claim_one_registration {
     var first:  Scope;
     var second: Scope;
     if (!made(make_root(?first, opt[time.Instant].none{})) || !made(make_root(?second, opt[time.Instant].none{}))) { ret 1; }
-    var count:        i64      = 0;
-    var why:          i64      = ACTIVE;
+    var count:        u32      = 0;
+    var why:          u32      = ACTIVE;
     var callback:     Callback = Callback{count: ?count, reason: ?why};
     var registration: Registration;
     registration_make(?registration);
-    var ready:    i64 = 0;
-    var go:       i64 = 0;
-    var results:  [2]i64;
+    var ready:    u32 = 0;
+    var go:       u32 = 0;
+    var results:  [2]u32;
     var contexts: [2]AttachRaceContext;
     contexts[0] = AttachRaceContext{scope: ?first, registration: ?registration, callback: ?callback, ready: ?ready, go: ?go, result: ?results[0]};
     contexts[1] = AttachRaceContext{scope: ?second, registration: ?registration, callback: ?callback, ready: ?ready, go: ?go, result: ?results[1]};
@@ -894,16 +1063,31 @@ test cancel_scope__concurrent_roots_cannot_claim_one_registration {
     thread.spawn_with(attach_race_worker, (?contexts[0])::*u8, ?workers[0]);
     thread.spawn_with(attach_race_worker, (?contexts[1])::*u8, ?workers[1]);
     if (workers[0].tid < 0 || workers[1].tid < 0) { ret 1; }
-    for (atomic.load(?ready) != 2) { atomic.spin_hint(); }
-    atomic.store(?go, 1);
+    for (atomic.load_u32(?ready) != 2) { atomic.spin_hint(); }
+    atomic.store_u32(?go, 1);
     thread.join(?workers[0]);
     thread.join(?workers[1]);
-    val first_result:  i64 = atomic.load(?results[0]);
-    val second_result: i64 = atomic.load(?results[1]);
+    val first_result:  u32 = atomic.load_u32(?results[0]);
+    val second_result: u32 = atomic.load_u32(?results[1]);
     if (!((first_result == ACTIVE && second_result == INVALID) || (first_result == INVALID && second_result == ACTIVE))) { ret 1; }
     cancel(?first);
     cancel(?second);
-    if (atomic.load(?count) != 1 || !made(dnit(?first)) || !made(dnit(?second))) { ret 1; }
+    if (atomic.load_u32(?count) != 1 || !made(dnit(?first)) || !made(dnit(?second))) { ret 1; }
+    ret 0;
+}
+
+test retain__holds_a_scope_against_destruction_until_released {
+    var scope: Scope;
+    if (!made(make_root(?scope, opt[time.Instant].none{}))) { ret 1; }
+    if (!made(retain(?scope)))                              { ret 2; }
+    val res_held: Operation = dnit(?scope);
+    if (sel res_held.ok)        { ret 3; }
+    if (!sel res_held.err.busy) { ret 4; }
+    release(?scope);
+    if (!made(dnit(?scope))) { ret 5; }
+    val res_gone: Operation = retain(?scope);
+    if (sel res_gone.ok)             { ret 6; }
+    if (!sel res_gone.err.destroyed) { ret 7; }
     ret 0;
 }
 
@@ -912,27 +1096,27 @@ test cancel_scope__unregister_pins_scope_lifetime_until_removal {
     for (round < 256) {
         var scope: Scope;
         if (!made(make_root(?scope, opt[time.Instant].none{}))) { ret 1; }
-        var count:        i64      = 0;
-        var why:          i64      = ACTIVE;
+        var count:        u32      = 0;
+        var why:          u32      = ACTIVE;
         var callback:     Callback = Callback{count: ?count, reason: ?why};
         var registration: Registration;
         registration_make(?registration);
         if (!is_active(attach(?scope, ?registration, on_cancel, (?callback)::ptr))) { ret 1; }
-        var ready:   i64                   = 0;
-        var go:      i64                   = 0;
-        var result:  i64                   = -1;
+        var ready:   u32                   = 0;
+        var go:      u32                   = 0;
+        var result:  u32                   = 0;
         var context: UnregisterRaceContext = UnregisterRaceContext{registration: ?registration, ready: ?ready, go: ?go, result: ?result};
         var worker:  thread.Thread;
         thread.spawn_with(unregister_race_worker, (?context)::*u8, ?worker);
         if (worker.tid < 0) { ret 1; }
-        for (atomic.load(?ready) == 0) { atomic.spin_hint(); }
-        atomic.store(?go, 1);
+        for (atomic.load_u32(?ready) == 0) { atomic.spin_hint(); }
+        atomic.store_u32(?go, 1);
         if (!changed(cancel(?scope))) { ret 1; }
         val destroyed: bool = made(dnit(?scope));
         thread.join(?worker);
-        val unregistered: bool = atomic.load(?result) == 1;
-        if (!destroyed && !made(dnit(?scope)))                                                                                             { ret 1; }
-        if ((unregistered && atomic.load(?count) != 0) || (!unregistered && (atomic.load(?count) != 1 || atomic.load(?why) != CANCELLED))) { ret 1; }
+        val unregistered: bool = atomic.load_u32(?result) == 1;
+        if (!destroyed && !made(dnit(?scope)))                                                                                                         { ret 1; }
+        if ((unregistered && atomic.load_u32(?count) != 0) || (!unregistered && (atomic.load_u32(?count) != 1 || atomic.load_u32(?why) != CANCELLED))) { ret 1; }
         round = round + 1;
     }
     ret 0;
@@ -942,26 +1126,179 @@ test cancel_scope__registration_reuse_waits_for_callback_return {
     var first:  Scope;
     var second: Scope;
     if (!made(make_root(?first, opt[time.Instant].none{})) || !made(make_root(?second, opt[time.Instant].none{}))) { ret 1; }
-    var count:        i64                  = 0;
-    var why:          i64                  = ACTIVE;
-    var started:      i64                  = 0;
-    var release:      i64                  = 0;
+    var count:        u32                  = 0;
+    var why:          u32                  = ACTIVE;
+    var started:      u32                  = 0;
+    var release:      u32                  = 0;
     var block:        CallbackBlockContext = CallbackBlockContext{count: ?count, reason: ?why, started: ?started, release: ?release};
     var registration: Registration;
     registration_make(?registration);
     if (!is_active(attach(?first, ?registration, blocking_callback, (?block)::ptr))) { ret 1; }
-    var cancel_result: i64               = 0;
+    var cancel_result: u32               = 0;
     var context:       CancelRaceContext = CancelRaceContext{scope: ?first, result: ?cancel_result};
     var worker:        thread.Thread;
     thread.spawn_with(cancel_race_worker, (?context)::*u8, ?worker);
     if (worker.tid < 0) { ret 1; }
-    for (atomic.load(?started) == 0) { atomic.spin_hint(); }
+    for (atomic.load_u32(?started) == 0) { atomic.spin_hint(); }
     if (!is_invalid(attach(?second, ?registration, blocking_callback, (?block)::ptr))) { ret 1; }
-    atomic.store(?release, 1);
+    atomic.store_u32(?release, 1);
     thread.join(?worker);
-    if (atomic.load(?cancel_result) != 1 || atomic.load(?count) != 1 || atomic.load(?why) != CANCELLED)       { ret 1; }
-    if (!is_active(attach(?second, ?registration, blocking_callback, (?block)::ptr)))                         { ret 1; }
-    if (!changed(cancel(?second)) || atomic.load(?count) != 2 || !made(dnit(?first)) || !made(dnit(?second))) { ret 1; }
+    if (atomic.load_u32(?cancel_result) != 1 || atomic.load_u32(?count) != 1 || atomic.load_u32(?why) != CANCELLED) { ret 1; }
+    if (!is_active(attach(?second, ?registration, blocking_callback, (?block)::ptr)))                               { ret 1; }
+    if (!changed(cancel(?second)) || atomic.load_u32(?count) != 2 || !made(dnit(?first)) || !made(dnit(?second)))   { ret 1; }
+    ret 0;
+}
+
+# a callback that stays in the canceller for a while after it started
+#[testing]
+rec SlowCallbackContext {
+    started:  u32;
+    finished: u32;
+}
+
+#[testing]
+fun slow_callback(context: ptr, why: Reason) {
+    val slow: *SlowCallbackContext = context::*SlowCallbackContext;
+    atomic.store_u32(?slow.started, 1);
+    os.sleep(20000000);
+    atomic.store_u32(?slow.finished, 1);
+}
+
+test registration_wait__returns_once_the_callback_has {
+    var registration: Registration;
+    val err_nil:      Operation = registration_wait(nil);
+    if (!sel err_nil.err)         { ret 1; }
+    if (!sel err_nil.err.invalid) { ret 2; }
+    registration_make(?registration);
+    if (!made(registration_wait(?registration))) { ret 3; }
+
+    var scope: Scope;
+    var slow:  SlowCallbackContext;
+    if (!made(make_root(?scope, opt[time.Instant].none{})))                     { ret 4; }
+    if (!is_active(attach(?scope, ?registration, slow_callback, (?slow)::ptr))) { ret 5; }
+    val err_listed: Operation = registration_wait(?registration);
+    if (!sel err_listed.err)      { ret 6; }
+    if (!sel err_listed.err.busy) { ret 7; }
+
+    var cancel_result: u32               = 0;
+    var context:       CancelRaceContext = CancelRaceContext{scope: ?scope, result: ?cancel_result};
+    var worker:        thread.Thread;
+    thread.spawn_with(cancel_race_worker, (?context)::*u8, ?worker);
+    if (worker.tid < 0) { ret 8; }
+    for (atomic.load_u32(?slow.started) == 0) { atomic.spin_hint(); }
+    val detached: bool = changed(unregister(?registration));
+    val waited:   bool = made(registration_wait(?registration));
+    val finished: u32  = atomic.load_u32(?slow.finished);
+    # the storage is this frame's again, so a canceller still reading it would fault
+    registration = Registration{};
+    thread.join(?worker);
+    if (detached)            { ret 9; }
+    if (!waited)             { ret 10; }
+    if (finished != 1)       { ret 11; }
+    if (!made(dnit(?scope))) { ret 12; }
+    ret 0;
+}
+
+#[testing]
+rec SiblingDnitContext {
+    own:           *Scope;
+    sibling:       *Scope;
+    own_busy:      bool;
+    sibling_freed: bool;
+}
+
+#[testing]
+fun dnit_from_callback(context: ptr, why: Reason) {
+    val scopes:  *SiblingDnitContext = context::*SiblingDnitContext;
+    val err_own: Operation           = dnit(scopes.own);
+    if (sel err_own.err) { scopes.own_busy = sel err_own.err.busy; }
+    scopes.sibling_freed = made(dnit(scopes.sibling));
+}
+
+test dnit__a_running_callback_holds_its_own_scope_and_no_other {
+    var root:    Scope;
+    var own:     Scope;
+    var sibling: Scope;
+    if (!made(make_root(?root, opt[time.Instant].none{})))            { ret 1; }
+    if (!made(make_child(?own, ?root, opt[time.Instant].none{})))     { ret 2; }
+    if (!made(make_child(?sibling, ?root, opt[time.Instant].none{}))) { ret 3; }
+    var scopes:       SiblingDnitContext = SiblingDnitContext{own: ?own, sibling: ?sibling, own_busy: false, sibling_freed: false};
+    var registration: Registration;
+    registration_make(?registration);
+    if (!is_active(attach(?own, ?registration, dnit_from_callback, (?scopes)::ptr))) { ret 4; }
+    if (!changed(cancel(?own)))                                                      { ret 5; }
+    if (!scopes.own_busy)                                                            { ret 6; }
+    if (!scopes.sibling_freed)                                                       { ret 7; }
+    if (!made(dnit(?own)) || !made(dnit(?root)))                                     { ret 8; }
+    ret 0;
+}
+
+test dnit_wait__refuses_what_waiting_cannot_end {
+    var root:     Scope;
+    var child:    Scope;
+    val err_none: Operation = dnit_wait(?root);
+    if (!sel err_none.err)                                          { ret 1; }
+    if (!sel err_none.err.invalid)                                  { ret 2; }
+    if (!made(make_root(?root, opt[time.Instant].none{})))          { ret 3; }
+    if (!made(make_child(?child, ?root, opt[time.Instant].none{}))) { ret 4; }
+    val err_child: Operation = dnit_wait(?root);
+    if (!sel err_child.err)      { ret 5; }
+    if (!sel err_child.err.busy) { ret 6; }
+
+    var registration: Registration;
+    registration_make(?registration);
+    if (!is_active(attach(?child, ?registration, ignore_cancel, nil))) { ret 7; }
+    val err_listed: Operation = dnit_wait(?child);
+    if (!sel err_listed.err)                 { ret 8; }
+    if (!sel err_listed.err.busy)            { ret 9; }
+    if (!changed(unregister(?registration))) { ret 10; }
+
+    if (!made(dnit_wait(?child)) || !made(dnit_wait(?root))) { ret 11; }
+    val err_again: Operation = dnit_wait(?root);
+    if (!sel err_again.err)           { ret 12; }
+    if (!sel err_again.err.destroyed) { ret 13; }
+    ret 0;
+}
+
+# a canceller on another thread, whose callback this frame outlives only
+# because dnit_wait waits for it and for the cancel call itself
+test dnit_wait__outlasts_a_cancel_of_the_scope_or_of_its_parent {
+    var round: usize = 0;
+    for (round < 256) {
+        var root:  Scope;
+        var child: Scope;
+        if (!made(make_root(?root, opt[time.Instant].none{})))          { ret 1; }
+        if (!made(make_child(?child, ?root, opt[time.Instant].none{}))) { ret 2; }
+        var started:      u32                  = 0;
+        var release:      u32                  = 0;
+        var count:        u32                  = 0;
+        var why:          u32                  = ACTIVE;
+        var block:        CallbackBlockContext = CallbackBlockContext{count: ?count, reason: ?why, started: ?started, release: ?release};
+        var registration: Registration;
+        registration_make(?registration);
+        if (!is_active(attach(?child, ?registration, blocking_callback, (?block)::ptr))) { ret 3; }
+
+        var cancel_result: u32               = 0;
+        var context:       CancelRaceContext = CancelRaceContext{scope: ?child, result: ?cancel_result};
+        if (round % 2 == 1) { context.scope = ?root; }
+        var worker: thread.Thread;
+        thread.spawn_with(cancel_race_worker, (?context)::*u8, ?worker);
+        if (worker.tid < 0) { ret 4; }
+        for (atomic.load_u32(?started) == 0) { atomic.spin_hint(); }
+        val refused: bool = !made(dnit(?child));
+        atomic.store_u32(?release, 1);
+        val destroyed: bool = made(dnit_wait(?child));
+        val ran:       u32  = atomic.load_u32(?count);
+        val unlinked:  bool = root.first_child == nil;
+        thread.join(?worker);
+        if (!refused)                             { ret 5; }
+        if (!destroyed)                           { ret 6; }
+        if (ran != 1)                             { ret 7; }
+        if (!unlinked)                            { ret 8; }
+        if (atomic.load_u32(?cancel_result) != 1) { ret 9; }
+        if (!made(dnit(?root)))                   { ret 10; }
+        round = round + 1;
+    }
     ret 0;
 }
 
@@ -982,13 +1319,13 @@ test cancel_scope__inherited_monotonic_deadlines_preserve_the_first_reason {
 #[testing]
 rec WaitContext {
     scope:  *Scope;
-    result: *i64;
+    result: *u32;
 }
 
 #[testing]
 fun wait_worker(arg: *u8) {
     val context: *WaitContext = arg::*WaitContext;
-    atomic.store(context.result, state_of(wait(context.scope)));
+    atomic.store_u32(context.result, state_of(wait(context.scope)));
 }
 
 test cancel_scope__native_broadcast_loses_no_waiters_under_stress {
@@ -996,7 +1333,7 @@ test cancel_scope__native_broadcast_loses_no_waiters_under_stress {
     for (round < 16) {
         var scope: Scope;
         if (!made(make_root(?scope, opt[time.Instant].none{}))) { ret 1; }
-        var results:  [4]i64;
+        var results:  [4]u32;
         var contexts: [4]WaitContext;
         var workers:  [4]thread.Thread;
         var i:        usize = 0;
@@ -1012,7 +1349,7 @@ test cancel_scope__native_broadcast_loses_no_waiters_under_stress {
         i = 0;
         for (i < 4) {
             thread.join(?workers[i]);
-            if (atomic.load(?results[i]) != CANCELLED) { ret 1; }
+            if (atomic.load_u32(?results[i]) != CANCELLED) { ret 1; }
             i = i + 1;
         }
         if (waiter_count(?scope) != 0 || !made(dnit(?scope))) { ret 1; }
@@ -1025,9 +1362,9 @@ test cancel_scope__native_broadcast_loses_no_waiters_under_stress {
 rec ChildChurnContext {
     scope:  *Scope;
     rounds: usize;
-    go:     *i64;
-    done:   *i64;
-    result: *i64;
+    go:     *u32;
+    done:   *u32;
+    result: *u32;
 }
 
 #[testing]
@@ -1036,10 +1373,10 @@ fun ignore_cancel(context: ptr, why: Reason) {}
 #[testing]
 fun child_churn_worker(arg: *u8) {
     val context: *ChildChurnContext = arg::*ChildChurnContext;
-    for (atomic.load(context.go) == 0) { atomic.spin_hint(); }
+    for (atomic.load_u32(context.go) == 0) { atomic.spin_hint(); }
     var registration: Registration;
     registration_make(?registration);
-    var result: i64   = 0;
+    var result: u32   = 0;
     var i:      usize = 0;
     for (i < context.rounds) {
         val attached: Reason = attach(context.scope, ?registration, ignore_cancel, nil);
@@ -1049,14 +1386,13 @@ fun child_churn_worker(arg: *u8) {
         }
         or (!changed(unregister(?registration))) {
             # the cancel owns the registration until it completes it
-            if (atomic.load(?registration.state) == REG_ACTIVE) { result = 1; }
-            for (atomic.load(?registration.state) != REG_COMPLETED) { atomic.spin_hint(); }
+            if (!made(registration_wait(?registration))) { result = 1; }
             i = context.rounds;
         }
         i = i + 1;
     }
-    atomic.store(context.result, result);
-    atomic.store(context.done, 1);
+    atomic.store_u32(context.result, result);
+    atomic.store_u32(context.done, 1);
 }
 
 test cancel_scope__a_root_cancel_reaches_every_child_under_concurrent_churn {
@@ -1065,21 +1401,21 @@ test cancel_scope__a_root_cancel_reaches_every_child_under_concurrent_churn {
         var root:     Scope;
         var children: [8]Scope;
         if (!made(make_root(?root, opt[time.Instant].none{}))) { ret 1; }
-        var go:       i64   = 0;
-        var dones:    [8]i64;
-        var results:  [8]i64;
+        var go:       u32   = 0;
+        var dones:    [8]u32;
+        var results:  [8]u32;
         var contexts: [8]ChildChurnContext;
         var workers:  [8]thread.Thread;
         var i:        usize = 0;
         for (i < 8) {
             if (!made(make_child(?children[i], ?root, opt[time.Instant].none{}))) { ret 2; }
             dones[i]    = 0;
-            results[i]  = -1;
+            results[i]  = 1;
             contexts[i] = ChildChurnContext{scope: ?children[i], rounds: 100000000, go: ?go, done: ?dones[i], result: ?results[i]};
             thread.spawn_with(child_churn_worker, (?contexts[i])::*u8, ?workers[i]);
             if (workers[i].tid < 0) {
                 # the spawned workers borrow this frame, so stop them first
-                atomic.store(?go, 1);
+                atomic.store_u32(?go, 1);
                 cancel(?root);
                 var j: usize = 0;
                 for (j < i) {
@@ -1090,13 +1426,13 @@ test cancel_scope__a_root_cancel_reaches_every_child_under_concurrent_churn {
             }
             i = i + 1;
         }
-        atomic.store(?go, 1);
+        atomic.store_u32(?go, 1);
         if (!changed(cancel(?root))) { ret 4; }
         i = 0;
         for (i < 8) {
             thread.join(?workers[i]);
-            if (atomic.load(?results[i]) != 0)   { ret 5; }
-            if (is_active(reason(?children[i]))) { ret 6; }
+            if (atomic.load_u32(?results[i]) != 0) { ret 5; }
+            if (is_active(reason(?children[i])))   { ret 6; }
             i = i + 1;
         }
         i = 0;

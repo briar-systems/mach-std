@@ -2,12 +2,17 @@
 
 # std.types.view
 
-a length-counted view over a sub-range of a larger buffer, and the searches over byte spans
+a length-counted view over a sub-range of a larger buffer, its comparisons, and the searches over byte spans
 
 a View borrows the bytes it points into and owns nothing: constructing and
 comparing never allocate or mutate. it names text that ends mid-buffer,
 where a null-terminated str cannot exist without copying (a span of source
 text, the head of a dotted path, a literal with its quotes stripped).
+std.types.string.str_view makes one of a whole str.
+
+comparisons go by unsigned byte, not by letter case or locale. the forms
+ending in _str take a null-terminated string and read it only up to the first
+byte that differs, so no length is counted first.
 
 the span_ searches take a pointer, the offset to start at and the span's
 length, so a scan resumes past its last hit without a new view, and the
@@ -26,7 +31,11 @@ Source: [`src/types/view.mach`](../../../src/types/view.mach)
 | Functions | |
 | :--- | :--- |
 | [`view`](#view-1) | construct a View over `len` chars starting at `data` |
-| [`view_eq_str`](#view_eq_str) | compare a view against a null-terminated string for byte equality |
+| [`view_eq`](#view_eq) | whether two views cover the same bytes |
+| [`view_eq_str`](#view_eq_str) | whether a view covers exactly the bytes of a null-terminated string |
+| [`view_compare`](#view_compare) | order two views by their bytes, as str_compare orders strings |
+| [`view_starts_with`](#view_starts_with) | whether a view begins with the bytes of another |
+| [`view_starts_with_str`](#view_starts_with_str) | whether a view begins with a null-terminated string |
 | [`view_index_char`](#view_index_char) | find the first occurrence of a character within the view |
 | [`view_last_index_char`](#view_last_index_char) | find the last occurrence of a character within the view |
 | [`view_contains_char`](#view_contains_char) | check whether the view contains a character |
@@ -75,19 +84,78 @@ construct a View over `len` chars starting at `data`
 | `len` | number of characters |
 | **returns** | the view |
 
+### view_eq
+
+```mach
+pub fun view_eq(a: View, b: View) bool
+```
+
+whether two views cover the same bytes
+
+| Parameter | |
+| :--- | :--- |
+| `a` | the one view |
+| `b` | the other view |
+| **returns** | true iff both have the same length and every byte matches |
+
 ### view_eq_str
 
 ```mach
 pub fun view_eq_str(v: View, s: *char) bool
 ```
 
-compare a view against a null-terminated string for byte equality
+whether a view covers exactly the bytes of a null-terminated string
 
 | Parameter | |
 | :--- | :--- |
 | `v` | the view |
-| `s` | null-terminated string to compare against |
+| `s` | the string to compare against, nil reading as the empty one |
 | **returns** | true iff `s` has exactly `v.len` bytes and every byte matches |
+
+### view_compare
+
+```mach
+pub fun view_compare(a: View, b: View) i64
+```
+
+order two views by their bytes, as str_compare orders strings
+
+the first byte that differs decides, and a view that is the head of the other
+orders before it
+
+| Parameter | |
+| :--- | :--- |
+| `a` | the one view |
+| `b` | the other view |
+| **returns** | -1 if a orders before b, 0 if they are equal, 1 if a orders after b |
+
+### view_starts_with
+
+```mach
+pub fun view_starts_with(v: View, prefix: View) bool
+```
+
+whether a view begins with the bytes of another
+
+| Parameter | |
+| :--- | :--- |
+| `v` | the view |
+| `prefix` | the view it may begin with |
+| **returns** | true iff `v` is at least as long and its head matches, so always for an empty prefix |
+
+### view_starts_with_str
+
+```mach
+pub fun view_starts_with_str(v: View, prefix: *char) bool
+```
+
+whether a view begins with a null-terminated string
+
+| Parameter | |
+| :--- | :--- |
+| `v` | the view |
+| `prefix` | the string it may begin with, nil reading as the empty one |
+| **returns** | true iff `v` is at least as long and its head matches, so always for an empty prefix |
 
 ### view_index_char
 

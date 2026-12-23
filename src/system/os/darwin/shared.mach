@@ -1,12 +1,11 @@
-# code shared across all darwin ISA implementations
+# every darwin OS primitive, for every architecture
 #
 # contains types, constants and every OS primitive, each a call into
 # libSystem (std.system.os.darwin.libsystem): no darwin primitive issues a
-# trap, because apple promises none. arch-specific modules provide only
-# pipe.
+# trap, because apple promises none.
 
 use std.crypto.ct;
-use io_error: std.io.error;
+use std.memory;
 use std.sync.atomic;
 use cpu_features_: std.system.cpu.features;
 use identities:    std.system.file_identity;
@@ -35,8 +34,9 @@ val SIGABRT: i32   = 6;
 val SIGKILL: i32   = 9;
 val SIGTERM: i32   = 15;
 val SIGPIPE: i32   = 13;
+val SIGTTOU: u32   = 22;
+val SIG_DFL: usize = 0;
 val SIG_IGN: usize = 1;
-val SIG_ERR: usize = (-1)::isize::usize;
 
 # fcntl commands
 pub val F_GETFD: i32 = 1;
@@ -103,6 +103,9 @@ pub rec stat_t {
 }
 
 # time specification with seconds and nanoseconds
+# ---
+# tv_sec:  whole seconds
+# tv_nsec: nanoseconds, below one second
 pub rec timespec {
     tv_sec:  i64;
     tv_nsec: i64;
@@ -144,6 +147,9 @@ pub val O_NOFOLLOW:  i32 = 0x00000100;
 pub val AT_FDCWD:            i32 = -2;
 pub val AT_SYMLINK_NOFOLLOW: i32 = 0x0020;
 pub val AT_REMOVEDIR:        i32 = 0x0080;
+
+# the access mode that asks whether a file may be executed or a directory searched
+pub val X_OK: i32 = 1;
 
 # advisory whole-file lock operations, passed to lock_fd
 pub val LOCK_SH: i32 = 1;
@@ -221,7 +227,7 @@ pub fun terminate(code: i64) {
 
 # abort the process immediately with exit code 255
 #
-# the process-wide SIGABRT is what a debugger or crash reporter sees; if it
+# the process-wide SIGABRT is what a debugger or crash reporter sees. if it
 # is ignored or handled, the exit below still ends the process.
 #[cold]
 #[noreturn]
@@ -336,6 +342,12 @@ pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64 {
 }
 
 # darwin has no mremap, allocate new, copy, free old
+# ---
+# p:        the region
+# old_size: its size in bytes
+# new_size: the size it is to have
+# ret:      the new region, nil with p left as it was when there is no memory, or
+#           nil with p freed for a new_size of 0
 pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr {
     if (p == nil) {
         ret allocate(new_size);
@@ -352,29 +364,31 @@ pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr {
     if (new_size < copy_size) {
         copy_size = new_size;
     }
-    var i: usize = 0;
-    for (i < copy_size) {
-        @(new_p::usize + i)::*u8 = @(p::usize + i)::*u8;
-        i                        = i + 1;
-    }
+    memory.raw_copy(new_p, p, copy_size);
     deallocate(p, old_size);
     ret new_p;
 }
 
 $if ($mach.build.arch == $mach.arch.aarch64) {
     # the size of a page, 16 KiB on apple silicon
+    # ---
+    # ret: the size in bytes
     pub fun page_size() usize {
         ret 16384;
     }
 }
 $or ($mach.build.arch == $mach.arch.x86_64) {
     # the size of a page, 4 KiB on intel
+    # ---
+    # ret: the size in bytes
     pub fun page_size() usize {
         ret 4096;
     }
 }
 
 # the alignment map_file requires of an offset, the page size
+# ---
+# ret: the alignment in bytes
 pub fun map_alignment() usize {
     ret page_size();
 }
@@ -482,16 +496,15 @@ pub fun advise(p: ptr, size: usize, advice: u32) i64 {
 # offset: byte offset into the file, a multiple of map_alignment()
 # size:   bytes to map
 # prot:   PROT_* bits
-# ret:    the mapping, or nil when size is 0, offset is above i64 range or mmap
-#         fails
-pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32) ptr {
-    if (size == 0) {
-        ret nil;
-    }
-    if (offset > 0x7fffffffffffffff) { ret nil; }
+# out:    the mapping, written only on success
+# ret:    0 on success, or negative errno, EINVAL for a size of 0 or an offset
+#         above i64 range
+pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32, out: *ptr) i64 {
+    if (size == 0 || offset > 0x7fffffffffffffff) { ret EINVAL; }
     val mapped: ptr = ls.mmap(nil, size, prot::i32, MAP_SHARED, fd, offset::i64);
-    if (mapped::usize == (-1)::isize::usize) { ret nil; }
-    ret mapped;
+    if (mapped::usize == (-1)::isize::usize) { ret ls.fail_errno(); }
+    @out = mapped;
+    ret 0;
 }
 
 # flush a shared file mapping to its file and wait for the write
@@ -514,6 +527,8 @@ pub var _envp: usize = 0;
 # pointer to the environment captured by the runtime at program
 # start (null-terminated array of "NAME=value" strings). nil before
 # runtime init.
+# ---
+# ret: the array, or nil
 pub fun environ() **u8 {
     ret _envp::**u8;
 }
@@ -537,7 +552,7 @@ fun exec_environment(envp: Environment) **u8 {
 # contract - a count/descriptor on success, a NEGATIVE errno on failure - from
 # libSystem's (-1 plus a thread-local errno). errno is read only after the
 # return value has already reported failure, because a successful call does not
-# clear it; see std.system.os.darwin.libsystem.
+# clear it. see std.system.os.darwin.libsystem.
 
 # read bytes from a descriptor
 #
@@ -604,6 +619,12 @@ pub fun write_vector(fd: i32, vectors: *IoVector, count: usize) i64 {
 }
 
 # positioned file access does not mutate the descriptor offset
+# ---
+# fd:     the open descriptor
+# buf:    receives the bytes
+# count:  bytes to read at most
+# offset: where in the file to read
+# ret:    bytes read, 0 at the end, or a negative native code
 pub fun read_at(fd: i32, buf: *u8, count: usize, offset: u64) i64 {
     if (offset > 0x7fffffffffffffff) { ret EINVAL; }
     var retries: usize = 0;
@@ -647,23 +668,35 @@ pub fun write_at(fd: i32, buf: *u8, count: usize, offset: u64) i64 {
 # interchangeable spellings of one call: apple arm64 passes the whole variadic
 # tail on the stack, so the no-O_CREAT form genuinely passes nothing rather
 # than passing an ignored register.
+# the descriptor is opened close-on-exec (see set_inheritable), except one that
+# takes a standard stream's number (see keep_stream).
 # ---
 # dirfd: directory descriptor the path resolves against, or AT_FDCWD
 # path:  null-terminated path
 # flags: O_* flags
-# mode:  permission bits for a created file; ignored without O_CREAT
+# mode:  permission bits for a created file. ignored without O_CREAT
 # ret:   the new descriptor, or negative errno
 pub fun open(dirfd: i32, path: *u8, flags: i32, mode: i32) i64 {
-    var retries: usize = 0;
+    val native_flags: i32   = flags | O_CLOEXEC;
+    var retries:      usize = 0;
     for (retries < EINTR_MAX_RETRIES) {
         var res: i32 = 0;
         if ((flags & O_CREAT) != 0) {
-            res = ls.openat(dirfd, path, flags, mode::u32);
+            res = ls.openat(dirfd, path, native_flags, mode::u32);
         }
         or {
-            res = ls.openat(dirfd, path, flags);
+            res = ls.openat(dirfd, path, native_flags);
         }
-        if (res >= 0) { ret res::i64; }
+        if (res >= 0) {
+            if ((flags & O_CLOEXEC) != 0) { ret res::i64; }
+
+            val kept: i64 = keep_stream(res);
+            if (kept < 0) {
+                close(res);
+                ret kept;
+            }
+            ret res::i64;
+        }
         val e: i64 = ls.fail_errno();
         if (e != EINTR) { ret e; }
         retries = retries + 1;
@@ -676,12 +709,18 @@ pub fun open(dirfd: i32, path: *u8, flags: i32, mode: i32) i64 {
 # a failed close does NOT mean the descriptor is still open: darwin has already
 # released it by the time an error is reported. callers must not retry, and
 # none do - the return exists to surface a deferred write error.
+# ---
+# fd:  the open descriptor
+# ret: 0, or a negative native code
 pub fun close(fd: i32) i64 {
     if (ls.close(fd) < 0) { ret ls.fail_errno(); }
     ret 0;
 }
 
 # flush an open file's data and metadata to its backing storage
+# ---
+# fd:  the open descriptor
+# ret: 0, or a negative native code
 pub fun sync_fd(fd: i32) i64 {
     if (ls.fsync(fd) < 0) { ret ls.fail_errno(); }
     ret 0;
@@ -761,6 +800,10 @@ pub fun publication_capabilities(fd: i32) i64 {
 }
 
 # observational ids do not retain an object after this call
+# ---
+# fd:  the open descriptor
+# out: receives the result
+# ret: 0, or a negative native code
 pub fun file_identity(fd: i32, out: *identities.Identity) i64 {
     if (out == nil) { ret EINVAL; }
     var st:     stat_t;
@@ -771,6 +814,12 @@ pub fun file_identity(fd: i32, out: *identities.Identity) i64 {
 }
 
 # o_evtonly retains identity without data i/o after explicit read authorization
+# ---
+# dirfd:  the directory descriptor that resolves the name
+# path:   the name
+# access: what the retained descriptor may be used for
+# out:    receives the result
+# ret:    the descriptor, for the caller to close, or a negative native code
 pub fun retain_identity_at(dirfd: i32, path: *u8, access: identities.Access, out: *identities.Identity) i64 {
     if (dirfd == AT_FDCWD || path == nil || out == nil || access > identities.READ_AUTHORIZED) { ret EINVAL; }
     if (access == identities.METADATA_ONLY)                                                    { ret ENOTSUP; }
@@ -826,7 +875,7 @@ pub fun stat_path(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64 {
 
 # read the type/permission bits from a filled stat buffer as a 32-bit word
 #
-# st_mode is 16-bit in the darwin stat64 ABI (mode_t is __uint16_t); widen it
+# st_mode is 16-bit in the darwin stat64 ABI (mode_t is __uint16_t). widen it
 # so portable callers read the mode uniformly with the 32-bit platforms.
 # ---
 # st:  pointer to a filled stat_t
@@ -858,11 +907,23 @@ pub fun unlink(dirfd: i32, path: *u8, flags: i32) i64 {
     ret 0;
 }
 
+# unlink, for a rooted entry whose attributes may protect it: no attribute
+# protects an entry here, so it is unlink with the working directory refused
+# ---
+# dirfd: an open directory, never AT_FDCWD
+# path:  null-terminated path below it
+# flags: AT_REMOVEDIR to remove a directory
+# ret:   0, EINVAL for AT_FDCWD, or a negative native code
+pub fun unlink_force(dirfd: i32, path: *u8, flags: i32) i64 {
+    if (dirfd == AT_FDCWD) { ret EINVAL; }
+    ret unlink(dirfd, path, flags);
+}
+
 # flock: take or release an advisory whole-file lock on an open descriptor
 #
 # the lock lives on the open file description, not on the directory entry, so
 # darwin drops it when the last descriptor referring to that description is
-# closed -- including the implicit close every exiting process performs, however
+# closed, including the implicit close every exiting process performs, however
 # it exits. a holder that crashes therefore leaves no lock behind, which is what
 # makes a live holder distinguishable from a dead one's residue.
 #
@@ -872,7 +933,7 @@ pub fun unlink(dirfd: i32, path: *u8, flags: i32) i64 {
 # ---
 # fd:  open descriptor to lock, which may refer to a directory
 # op:  LOCK_SH, LOCK_EX or LOCK_UN, optionally combined with LOCK_NB
-# ret: 0 on success, or negative errno; EAGAIN when LOCK_NB was set and
+# ret: 0 on success, or negative errno. EAGAIN when LOCK_NB was set and
 #      another holder has the lock
 pub fun lock_fd(fd: i32, op: i32) i64 {
     if (ls.flock(fd, op) < 0) { ret ls.fail_errno(); }
@@ -904,6 +965,27 @@ pub fun symlink(target: *u8, linkpath: *u8) i64 {
     ret 0;
 }
 
+# read the target a symbolic link holds, as it was stored and not resolved
+#
+# the target is copied with its terminator. one that does not fit is ERANGE and
+# leaves the buffer unspecified
+# ---
+# path: path of the link
+# buf:  destination buffer
+# size: buffer capacity in bytes, including room for the terminator
+# ret:  length of the target, excluding the terminator, or negative errno, EINVAL
+#       when path names no symbolic link
+pub fun read_link(path: *u8, buf: *u8, size: usize) i64 {
+    if (size == 0) { ret ERANGE; }
+    val length: isize = ls.readlink(path, buf, size);
+    if (length < 0) { ret ls.fail_errno(); }
+
+    # the kernel truncates without saying so, so a full buffer may hold only a part
+    if (length::usize >= size) { ret ERANGE; }
+    buf[length::usize] = 0;
+    ret length::i64;
+}
+
 # create a directory relative to a directory
 # ---
 # dirfd: directory descriptor, or AT_FDCWD
@@ -915,13 +997,26 @@ pub fun make_dir(dirfd: i32, path: *u8, mode: i32) i64 {
     ret 0;
 }
 
-# fd and its aliases lend exclusive enumeration and seek access until close
+# start enumerating a directory from its first entry, whatever the descriptor's
+# position, so entries made since it was opened are listed too
+# ---
+# out: the cursor, zeroed or one directory_dnit closed
+# fd:  an open directory descriptor. it and its aliases lend their enumeration
+#      and seek access to the cursor until directory_dnit
+# ret: a zero code, or EINVAL for a cursor in use, ENOTDIR or a native code
 pub fun directory_init(out: *DirectoryCursor, fd: i32) DirectoryInitResult {
     if (out == nil || (out.address != 0 && (out.address != out::usize || out.active))) {
         ret DirectoryInitResult{code: EINVAL};
     }
     out.address = out::usize;
     out.active  = false;
+    var st:      stat_t;
+    val checked: i64 = stat(fd, ?st);
+    if (checked < 0)                          { ret DirectoryInitResult{code: checked}; }
+    if ((stat_mode(?st) & S_IFMT) != S_IFDIR) { ret DirectoryInitResult{code: ENOTDIR}; }
+    # fdopendir takes the descriptor's position as the stream's start
+    val rewound: i64 = seek(fd, 0, os_shared.SEEK_SET);
+    if (rewound < 0) { ret DirectoryInitResult{code: rewound}; }
     val duplicate: i32 = ls.fcntl(fd, ls.F_DUPFD_CLOEXEC, 0::i32);
     if (duplicate == -1) { ret DirectoryInitResult{code: ls.fail_errno()}; }
     val stream: ls.DirectoryStream = ls.fdopendir(duplicate);
@@ -986,7 +1081,21 @@ pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64 {
     ret 1;
 }
 
+# the name the last directory_next refused, of which this system has none, since
+# its names are bytes
+# ---
+# cursor: a cursor directory_init made active
+# out:    left as it was
+# ret:    0, or EINVAL for an inactive or moved cursor
+pub fun directory_refused_native(cursor: *DirectoryCursor, out: *os_shared.NativeEntry) i64 {
+    if (cursor == nil || out == nil || cursor.address != cursor::usize || !cursor.active) { ret EINVAL; }
+    ret 0;
+}
+
 # closedir consumes its stream even when the underlying close fails
+# ---
+# cursor: the cursor
+# ret:    0, or a negative native code
 pub fun directory_dnit(cursor: *DirectoryCursor) i64 {
     if (cursor == nil || cursor.address != cursor::usize) { ret EINVAL; }
     if (!cursor.active)                                   { ret 0; }
@@ -1016,7 +1125,10 @@ pub fun access(dirfd: i32, path: *u8, mode: i32, flags: i32) i64 {
 # number that a caller may legitimately compare against. testing for the
 # documented sentinel rather than for a sign keeps that distinction.
 # ---
-# ret: the resulting absolute offset, or negative errno
+# fd:     the descriptor
+# offset: the distance to move, from the point whence names
+# whence: SEEK_SET, SEEK_CUR or SEEK_END
+# ret:    the resulting absolute offset, or negative errno
 pub fun seek(fd: i32, offset: i64, whence: i32) i64 {
     val res: i64 = ls.lseek(fd, offset, whence);
     if (res == -1) { ret ls.fail_errno(); }
@@ -1031,6 +1143,7 @@ pub fun seek(fd: i32, offset: i64, whence: i32) i64 {
 # different bytes at the callee's stack slot. the two forms are kept distinct
 # everywhere fcntl is called.
 # ---
+# fd:  the descriptor
 # ret: the flag word, or negative errno
 pub fun fd_flags(fd: i32) i64 {
     val r: i32 = ls.fcntl(fd, F_GETFD);
@@ -1042,16 +1155,60 @@ pub fun fd_flags(fd: i32) i64 {
 #
 # F_SETFD is a three-argument fcntl: exactly one int rides the variadic tail.
 # ---
-# ret: 0 on success, or negative errno
+# fd:    the descriptor
+# flags: the flag word, FD_CLOEXEC or 0
+# ret:   0 on success, or negative errno
 pub fun set_fd_flags(fd: i32, flags: i32) i64 {
     if (ls.fcntl(fd, F_SETFD, flags) < 0) { ret ls.fail_errno(); }
     ret 0;
+}
+
+# create a unidirectional pipe, both ends close-on-exec (see set_inheritable)
+# unless an end takes a standard stream's number (see keep_stream)
+#
+# darwin has no pipe2, so the flag is set after the pipe exists and a fork on
+# another thread in between keeps the ends.
+# ---
+# fds: pointer to two i32s. fds[0] = read end, fds[1] = write end
+# ret: 0 on success, or negative errno with nothing left open
+pub fun pipe(fds: *i32) i64 {
+    if (ls.pipe(fds) < 0) { ret ls.fail_errno(); }
+
+    var status: i64 = 0;
+    if (fds[0] > STDERR_FD)                { status = set_inheritable(fds[0], false); }
+    if (status == 0 && fds[1] > STDERR_FD) { status = set_inheritable(fds[1], false); }
+    if (status < 0) {
+        close(fds[0]);
+        close(fds[1]);
+    }
+    ret status;
+}
+
+# a descriptor that takes a standard stream's number is that stream, so it stays
+# open across exec, as for a program that reopens a stream it closed
+# ---
+# fd:  a descriptor just opened close-on-exec
+# ret: 0, or negative errno
+fun keep_stream(fd: i32) i64 {
+    if (fd > STDERR_FD) { ret 0; }
+    ret set_inheritable(fd, true);
+}
+
+# choose whether a descriptor stays open across exec
+# ---
+# fd:          the descriptor
+# inheritable: true to keep it across exec, false to close it there
+# ret:         0 on success, or negative errno
+pub fun set_inheritable(fd: i32, inheritable: bool) i64 {
+    if (inheritable) { ret set_fd_flags(fd, 0); }
+    ret set_fd_flags(fd, FD_CLOEXEC);
 }
 
 # read a descriptor's file-status flags (access mode, O_APPEND, O_NONBLOCK)
 #
 # F_GETFL, like F_GETFD, takes no third argument.
 # ---
+# fd:  the descriptor
 # ret: the status flag word, or negative errno
 pub fun file_flags(fd: i32) i64 {
     val r: i32 = ls.fcntl(fd, F_GETFL);
@@ -1061,7 +1218,9 @@ pub fun file_flags(fd: i32) i64 {
 
 # set a descriptor's file-status flags
 # ---
-# ret: 0 on success, or negative errno
+# fd:    the descriptor
+# flags: the status flag word, which replaces the one it has
+# ret:   0 on success, or negative errno
 pub fun set_file_flags(fd: i32, flags: i32) i64 {
     if (ls.fcntl(fd, F_SETFL, flags) < 0) { ret ls.fail_errno(); }
     ret 0;
@@ -1069,7 +1228,7 @@ pub fun set_file_flags(fd: i32, flags: i32) i64 {
 
 # process
 #
-# every primitive here is a libSystem call; see the process section of
+# every primitive here is a libSystem call. see the process section of
 # std.system.os.darwin.libsystem for why `fork` in particular had to be, and
 # for what the child may call before it execs.
 
@@ -1093,9 +1252,12 @@ pub fun vfork() i64 {
     ret fork();
 }
 
-# replace the calling process image; returns only on failure
+# replace the calling process image. returns only on failure
 # ---
-# ret: negative errno
+# pathname: the nul-terminated path of the executable
+# argv:     the nil-terminated arguments, the program's name first
+# envp:     the environment the program starts with, given entries or inherited
+# ret:      negative errno
 pub fun exec(pathname: *u8, argv: **u8, envp: Environment) i64 {
     val environment: **u8 = exec_environment(envp);
     if (environment == nil) { ret EINVAL; }
@@ -1118,6 +1280,12 @@ fun decode_process_status(raw: i32) os_shared.ProcessStatus {
 }
 
 # failures and no-event results leave the caller's status unchanged
+# ---
+# pid:     the child, or -1 for any
+# status:  receives the child's status
+# options: WNOHANG and the other wait flags
+# rusage:  receives the resource usage, or nil
+# ret:     the child and its error, or neither when there is no event
 pub fun wait(pid: i64, status: *os_shared.ProcessStatus, options: i32, rusage: *u8) os_shared.WaitResult {
     var raw:     i32   = 0;
     var retries: usize = 0;
@@ -1195,6 +1363,47 @@ pub fun getsid(pid: i64) i64 {
     ret session::i64;
 }
 
+# hand the controlling terminal from one process group to another
+#
+# only the group that has it gives it, so a background process never takes the
+# terminal from whatever is using it. the caller is in the background once its
+# group is not the one with the terminal, and the terminal would stop it for the
+# change unless it blocks SIGTTOU
+# ---
+# from: the group that must have the terminal now
+# to:   the group to give it to
+# ret:  0, also where there is no terminal or another group has it, or negative errno
+fun terminal_pass(from: i64, to: i64) i64 {
+    val tty: i64 = open(AT_FDCWD, "/dev/tty", O_RDWR | O_CLOEXEC, 0);
+    if (tty == ENXIO || tty == ENOENT) { ret 0; }
+    if (tty < 0)                       { ret tty; }
+    fin { close(tty::i32); }
+
+    # a group that has ended has the terminal no more, and the number the system gives
+    # then is no group's
+    val holder: i32 = ls.tcgetpgrp(tty::i32);
+    if (holder < 0)                                               { ret ls.fail_errno(); }
+    if (holder::i64 != from && probe_group(holder::i64) != ESRCH) { ret 0; }
+
+    val stopping: u32 = 1 << (SIGTTOU - 1);
+    var before:   u32 = 0;
+    if (ls.sigprocmask(ls.SIG_BLOCK, ?stopping, ?before) != 0) { ret ls.fail_errno(); }
+    var passed: i64 = 0;
+    if (ls.tcsetpgrp(tty::i32, to::i32) != 0) { passed = ls.fail_errno(); }
+    ls.sigprocmask(ls.SIG_SETMASK, ?before, nil);
+    ret passed;
+}
+
+# take the terminal back from a group spawn_redirected_in_foreground gave it to,
+# whether or not anything is left of the group
+# ---
+# group: the child's group
+# ret:   0, also when the group does not have the terminal, or negative errno
+pub fun terminal_reclaim(group: i64) i64 {
+    if (group <= 0) { ret EINVAL; }
+    ret terminal_pass(group, getpgid(0));
+}
+
 # signal every process in a group without reaping any of them
 #
 # unlike terminate_child, there is no waitid ownership probe first: a process
@@ -1202,7 +1411,7 @@ pub fun getsid(pid: i64) i64 {
 # the only available primitive. surviving members stay individually waitable
 # through wait/wait_any exactly as before.
 # ---
-# pgid: process group ID (must be > 0; a negated pgid targets the whole group)
+# pgid: process group ID (must be > 0, as a negated pgid targets the whole group)
 # ret:  0 on success, or negative errno
 pub fun terminate_group(pgid: i64) i64 {
     if (pgid <= 0) { ret EINVAL; }
@@ -1239,9 +1448,11 @@ pub fun probe_group(pgid: i64) i64 {
 # make the end of the child `pid` a readiness event on `queue`, so the queue's
 # wait returns once the child ends: a one-shot EVFILT_PROC NOTE_EXIT filter
 # ---
+# queue:   the queue whose wait the child's end returns
+# pid:     the child to watch
 # context: the nonzero context the event carries
-# ret:     the watch, which process_unwatch releases, or negative errno (ESRCH
-#          when the child has already ended)
+# ret:     the watch, which process_unwatch releases, or negative errno (ESRCH when the
+#          child has already ended)
 pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 {
     if (queue == nil || pid <= 0 || context == 0) { ret EINVAL; }
     var change: ls.Kevent;
@@ -1252,7 +1463,9 @@ pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 {
 
 # release a watch process_watch made, whether or not it fired
 # ---
-# ret: 0, or the negative errno
+# queue: the queue process_watch was given
+# watch: the watch it returned
+# ret:   0, or the negative errno
 pub fun process_unwatch(queue: *os_shared.IoQueue, watch: i64) i64 {
     if (queue == nil || watch <= 0) { ret EINVAL; }
     ret io_queue_delete_filter(queue, watch::usize, EVFILT_PROC);
@@ -1280,24 +1493,31 @@ fwd os_shared.PROCESS_CONTINUED;
 # close every file descriptor >= 3 in the caller
 #
 # used by the child between fork and exec to avoid leaking parent FDs
-# (pipes, sockets, etc.); darwin has no close_range, so it walks up to
-# the open-file limit. limits beyond i32 range (e.g. RLIM_INFINITY)
-# fall back to OPEN_MAX (10240) instead of wrapping negative.
-fun close_inherited_fds() {
-    var limit:  ls.ResourceLimit;
-    var max_fd: i32 = 1024;
-    if (ls.getrlimit(ls.RLIMIT_NOFILE, ?limit) == 0 && limit.current > 0) {
-        if (limit.current <= 2147483647) {
-            max_fd = limit.current::i32;
+# (pipes, sockets, etc.). darwin has no close_range, so it lists the open
+# descriptors, which finds those above a lowered soft limit too. the list is a
+# fixed stack buffer, so a full one is closed and listed again
+# ---
+# ret: 0, or a negative errno when the descriptors cannot be listed
+fun close_inherited_fds() i64 {
+    var listed: [256]ls.ProcFdInfo;
+    val size:   i32 = $size_of([256]ls.ProcFdInfo)::i32;
+    val pid:    i32 = ls.getpid();
+    for {
+        # no descriptor open at all reads as 0 bytes too, told apart by errno
+        ls.clear_errno();
+        val bytes: i32 = ls.proc_pidinfo(pid, ls.PROC_PIDLISTFDS, 0, (?listed[0])::ptr, size);
+        if (bytes <= 0) {
+            if (ls.errno() != 0) { ret ls.fail_errno(); }
+            ret 0;
         }
-        or {
-            max_fd = 10240;
+
+        val count: usize = bytes::usize / $size_of(ls.ProcFdInfo);
+        var i:     usize = 0;
+        for (i < count) {
+            if (listed[i].fd >= 3) { ls.close(listed[i].fd); }
+            i = i + 1;
         }
-    }
-    var fd: i32 = 3;
-    for (fd < max_fd) {
-        ls.close(fd);
-        fd = fd + 1;
+        if (bytes < size) { ret 0; }
     }
 }
 
@@ -1320,7 +1540,7 @@ pub fun spawn(pathname: *u8, argv: **u8, envp: Environment) i64 {
 # pathname: path to executable
 # argv:     null-terminated argument array
 # envp:     the child's environment, given entries or inherited
-# ret:      child PID on success, or negative errno; the child's pgid equals its pid
+# ret:      child PID on success, or negative errno. the child's pgid equals its pid
 pub fun spawn_grouped(pathname: *u8, argv: **u8, envp: Environment) i64 {
     ret spawn_redirected_grouped(pathname, argv, envp, -1, -1, -1);
 }
@@ -1342,7 +1562,7 @@ pub fun spawn_in(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8) i64 {
 # forks, duplicates each non-negative descriptor onto the matching
 # standard stream (-1 inherits the parent's stream), closes inherited
 # descriptors >= 3 (including both ends of a capture pipe), and execs.
-# the parent keeps ownership of the passed descriptors; pairing one with
+# the parent keeps ownership of the passed descriptors. pairing one with
 # a pipe end lets the parent stream the child's stdio. the child exits
 # 126 when a redirect fails and 127 when exec fails.
 # ---
@@ -1367,7 +1587,7 @@ pub fun spawn_redirected(pathname: *u8, argv: **u8, envp: Environment, stdin_fd:
 # stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
 # stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
 # stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
-# ret:       child PID on success, or negative errno; the child's pgid equals its pid
+# ret:       child PID on success, or negative errno. the child's pgid equals its pid
 pub fun spawn_redirected_grouped(pathname: *u8, argv: **u8, envp: Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_redirected_in_grouped(pathname, argv, envp, nil, stdin_fd, stdout_fd, stderr_fd);
 }
@@ -1408,7 +1628,7 @@ pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: Environment, cwd: *
 # stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
 # stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
 # stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
-# ret:       child PID on success, or negative errno; the child's pgid equals its pid
+# ret:       child PID on success, or negative errno. the child's pgid equals its pid
 pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_GROUPED);
 }
@@ -1429,17 +1649,39 @@ pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: Environment
 # stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
 # stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
 # stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
-# ret:       child PID on success, or negative errno; the child's sid and pgid equal its pid
+# ret:       child PID on success, or negative errno. the child's sid and pgid equal its pid
 pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_DETACHED);
 }
 
+# spawn a child as spawn_redirected_in_grouped does, with its group given the
+# terminal this process's group has
+#
+# the child takes the terminal itself before its exec, so it never reads as a
+# background process and is never stopped for it. a process with no controlling
+# terminal, or one whose own group is in the background, has none to give, and the
+# child is then merely grouped. terminal_reclaim takes the terminal back
+# ---
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       working directory for the child, or nil to inherit
+# stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
+# stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
+# stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
+# ret:       child PID on success, or negative errno. the child's pgid equals its pid
+pub fun spawn_redirected_in_foreground(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_FOREGROUND);
+}
+
 # how a spawn places its child: in this process's group and session, as the
-# leader of a new group, or as the leader of a new session with no
-# controlling terminal (which also leads its own group)
-val SPAWN_PLAIN:    i32 = 0;
-val SPAWN_GROUPED:  i32 = 1;
-val SPAWN_DETACHED: i32 = 2;
+# leader of a new group, as the leader of a new session with no controlling
+# terminal (which also leads its own group), or as the leader of a new group that
+# has this group's terminal
+val SPAWN_PLAIN:      i32 = 0;
+val SPAWN_GROUPED:    i32 = 1;
+val SPAWN_DETACHED:   i32 = 2;
+val SPAWN_FOREGROUND: i32 = 3;
 
 # pipe records are complete before child readiness is observable
 fun group_handshake(fd: i32, status: *i64, sending: bool) i64 {
@@ -1480,6 +1722,13 @@ fun spawn_redirect(fd: i32, target: i32) i64 {
     ret 0;
 }
 
+# copies fd to a descriptor the standard streams do not use
+fun spawn_lift(fd: i32) i64 {
+    val copy: i32 = ls.fcntl(fd, ls.F_DUPFD_CLOEXEC, 3::i32);
+    if (copy < 0) { ret ls.fail_errno(); }
+    ret copy::i64;
+}
+
 # fork, redirect, change directory and exec, shared by every spawn form
 #
 # a grouped or detached mode makes the child the leader of a new process group
@@ -1511,20 +1760,27 @@ fun spawn_redirected_in_impl(pathname: *u8, argv: **u8, envp: Environment, cwd: 
     }
     if (pid == 0) {
         if (mode != SPAWN_PLAIN) {
-            var status: i64 = close(ready[0]);
-            if (status >= 0 && mode == SPAWN_GROUPED)                     { status = setpgid(0, 0); }
-            if (status >= 0 && mode == SPAWN_DETACHED && ls.setsid() < 0) { status = ls.fail_errno(); }
+            var status:       i64 = close(ready[0]);
+            val parent_group: i64 = getpgid(0);
+            if (status >= 0 && (mode == SPAWN_GROUPED || mode == SPAWN_FOREGROUND)) { status = setpgid(0, 0); }
+            if (status >= 0 && mode == SPAWN_DETACHED && ls.setsid() < 0)           { status = ls.fail_errno(); }
+            if (status >= 0 && mode == SPAWN_FOREGROUND)                            { status = terminal_pass(parent_group, getpid()); }
             val sent:   i64 = group_handshake(ready[1], ?status, true);
             val closed: i64 = close(ready[1]);
             if (status < 0 || sent < 0 || closed < 0) { ls._exit(126); }
         }
-        if (spawn_redirect(stdin_fd, STDIN_FD) < 0)   { ls._exit(126); }
-        if (spawn_redirect(stdout_fd, STDOUT_FD) < 0) { ls._exit(126); }
-        if (spawn_redirect(stderr_fd, STDERR_FD) < 0) { ls._exit(126); }
-        close_inherited_fds();
+
+        var streams: os_shared.SpawnStreams = [3]i32{stdin_fd, stdout_fd, stderr_fd};
+        if (os_shared.spawn_streams_lift(?streams, spawn_lift) < 0) { ls._exit(126); }
+        if (spawn_redirect(streams[0], STDIN_FD) < 0)               { ls._exit(126); }
+        if (spawn_redirect(streams[1], STDOUT_FD) < 0)              { ls._exit(126); }
+        if (spawn_redirect(streams[2], STDERR_FD) < 0)              { ls._exit(126); }
+        if (close_inherited_fds() < 0)                              { ls._exit(126); }
+
         # the fork gave the child its own filesystem context, so this chdir
         # cannot move the parent's cwd.
-        if (cwd != nil && ls.chdir(cwd) < 0) { ls._exit(126); }
+        if (cwd != nil && ls.chdir(cwd) < 0)                                    { ls._exit(126); }
+        if (atomic.load(?sigpipe_ignored) != 0 && sigpipe_dispose(SIG_DFL) < 0) { ls._exit(126); }
         exec(pathname, argv, Environment.given{environment});
         ls._exit(127);
     }
@@ -1612,29 +1868,115 @@ pub fun locked_memory_limit(out: *os_shared.MemoryLimit) i64 {
     ret 0;
 }
 
+# restart the call a handled signal interrupted
+val SA_RESTART: usize = 2;
+
+# one signal's whole disposition, in libSystem's layout
+# ---
+# words: struct sigaction: the handler, then a 32-bit mask and 32-bit flags
+pub rec SignalAction {
+    words: [2]usize;
+}
+
+# set the process's disposition of a signal
+# ---
+# signal:   the signal number
+# handler:  SIG_DFL, SIG_IGN or the address of a platform-convention fun(i32)
+# blocked:  the signals held back while the handler runs, bit n - 1 for signal n
+# restart:  a call the signal interrupts starts over
+# previous: receives the disposition replaced, nil to discard it
+# ret:      0, or a negative errno with the disposition unchanged
+pub fun signal_install(signal: i32, handler: usize, blocked: u64, restart: bool, previous: *SignalAction) i64 {
+    var action: SignalAction;
+    action.words[0] = handler;
+    action.words[1] = blocked::usize & 0xffffffff;
+    if (restart)                                                       { action.words[1] = action.words[1] | (SA_RESTART << 32); }
+    if (ls.sigaction(signal, ?action.words[0], previous::*usize) != 0) { ret ls.fail_errno(); }
+    ret 0;
+}
+
+# put back a disposition signal_install returned
+# ---
+# signal:   the signal number
+# previous: the disposition to set
+# ret:      0, or a negative errno
+pub fun signal_restore(signal: i32, previous: *SignalAction) i64 {
+    if (ls.sigaction(signal, ?previous.words[0], nil) != 0) { ret ls.fail_errno(); }
+    ret 0;
+}
+
+# whether the process ignores a signal, as one a parent started ignoring it does
+# ---
+# signal: the signal number
+# ret:    1 when it is ignored, 0 when it is not, or a negative errno
+pub fun signal_ignored(signal: i32) i64 {
+    var current: SignalAction;
+    if (ls.sigaction(signal, nil, ?current.words[0]) != 0) { ret ls.fail_errno(); }
+    if (current.words[0] == SIG_IGN)                       { ret 1; }
+    ret 0;
+}
+
+# darwin has no console events
+# ---
+# handler: unused
+# ret:     always ENOTSUP
+pub fun console_watch(handler: usize) i64 {
+    ret ENOTSUP;
+}
+
+# darwin has no console events
+# ---
+# handler: unused
+# ret:     always ENOTSUP
+pub fun console_unwatch(handler: usize) i64 {
+    ret ENOTSUP;
+}
+
+# send the calling thread a signal
+# ---
+# signal: the signal number
+# ret:    0, or a negative errno
+#[testing]
+pub fun signal_raise(signal: i32) i64 {
+    if (ls.raise(signal) != 0) { ret ls.fail_errno(); }
+    ret 0;
+}
+
+# whether ignore_sigpipe is what made this process ignore SIGPIPE, 0 when the
+# process already did, as one started by a program that ignores it does. an
+# ignored signal stays ignored across execve, so a spawned child reads this to
+# undo what was done here and to keep what was inherited
+var sigpipe_ignored: i64 = 0;
+
+# give SIGPIPE a disposition in the calling process
+# ---
+# handler: SIG_DFL or SIG_IGN
+# ret:     0 on success, or negative errno
+fun sigpipe_dispose(handler: usize) i64 {
+    ret signal_install(SIGPIPE, handler, 0, false, nil);
+}
+
 # ignore SIGPIPE for this process
 #
-# signal(3) installs the disposition through public libSystem. it is
-# process-wide, so subsequent writes from every thread return EPIPE when their
-# pipe has no reader instead of terminating the process.
+# the disposition is process-wide, so subsequent writes from every thread
+# return EPIPE when their pipe has no reader instead of terminating the process.
+# a child a spawn function starts gets the default back, unless this process
+# was itself started ignoring the signal. exec leaves it ignored.
 # ---
 # ret: 0 on success, or negative errno
 pub fun ignore_sigpipe() i64 {
-    if (ls.signal(SIGPIPE, SIG_IGN) == SIG_ERR) { ret ls.fail_errno(); }
-    ret 0;
+    val ignored: i64 = signal_ignored(SIGPIPE);
+    if (ignored < 0) { ret ignored; }
+
+    # recorded first, so no child is spawned between the two without it
+    if (ignored == 0) { atomic.store(?sigpipe_ignored, 1); }
+    ret sigpipe_dispose(SIG_IGN);
 }
 
 # suspend execution for the given number of nanoseconds
 #
-# uses nanosleep(3). the previous note here - "darwin has no nanosleep
-# syscall" - was true of the trap table and false of libSystem, so this went
-# through `select` with a timeout and lost the sub-microsecond resolution to
-# `timeval` on the way.
-#
 # a signal that cuts the sleep short leaves the unslept remainder in `rem`, and
-# the retry resumes with THAT rather than restarting the full interval, so an
-# interrupted sleep still ends at about the requested time instead of
-# stretching towards double it.
+# the sleep goes on for that, so it neither ends early nor starts over
 # ---
 # nsec: nanoseconds to sleep
 pub fun sleep(nsec: i64) {
@@ -1644,20 +1986,16 @@ pub fun sleep(nsec: i64) {
     req.tv_nsec = nsec % 1000000000;
 
     var rem: timespec;
-    rem.tv_sec  = 0;
-    rem.tv_nsec = 0;
-
-    var retries: usize = 0;
-    for (retries < EINTR_MAX_RETRIES) {
-        if (ls.nanosleep((?req)::usize::*u8, (?rem)::usize::*u8) == 0) { ret; }
-        if (ls.fail_errno() != EINTR)                                  { ret; }
-        req     = rem;
-        retries = retries + 1;
+    for (ls.nanosleep((?req)::usize::*u8, (?rem)::usize::*u8) != 0) {
+        if (ls.fail_errno() != EINTR) { ret; }
+        req = rem;
     }
 }
 
 # the currently active processor count
 # reads hw.activecpu, with a minimum of one if the query fails
+# ---
+# ret: the count, at least 1
 pub fun cpu_count() i64 {
     var ncpu:   i32   = 0;
     var len:    usize = $size_of(i32);
@@ -1721,7 +2059,10 @@ pub fun cpu_dit() i64 {
 # darwin has no hard CPU affinity: THREAD_AFFINITY_POLICY is a scheduling hint
 # over tags, not a CPU set, so neither affinity primitive is offered
 # ---
-# ret: ENOTSUP
+# words:     ignored
+# capacity:  ignored
+# out_count: ignored
+# ret:       ENOTSUP
 pub fun thread_affinity(words: *u64, capacity: usize, out_count: *usize) i64 {
     if (out_count != nil) { @out_count = 0; }
     ret ENOTSUP;
@@ -1729,7 +2070,9 @@ pub fun thread_affinity(words: *u64, capacity: usize, out_count: *usize) i64 {
 
 # darwin has no hard CPU affinity, so a thread cannot be pinned
 # ---
-# ret: ENOTSUP
+# words: ignored
+# count: ignored
+# ret:   ENOTSUP
 pub fun set_thread_affinity(words: *u64, count: usize) i64 {
     ret ENOTSUP;
 }
@@ -1990,7 +2333,54 @@ pub fun temp_dir(buf: *u8, cap: usize) i64 {
     ret os_shared.posix_temp_dir(getenv("TMPDIR", buf, cap), buf, cap);
 }
 
+# compare complete variable names, byte by byte
+# ---
+# left:   one name, nil for an empty one
+# right:  the other
+# output: -1, 0 or 1 as left sorts before, with or after right
+# ret:    0, always
+pub fun environment_name_compare(left: *u8, right: *u8, output: *i32) i64 {
+    ret environment_name_compare_native(left, str_len(left), right, str_len(right), output);
+}
+
+# environment_name_compare for names given by length, a name's bytes being its
+# native units
+# ---
+# left:         the left name, not terminated
+# left_length:  its length in bytes, any pointer when zero
+# right:        the right name, not terminated
+# right_length: its length in bytes, any pointer when zero
+# output:       -1, 0 or 1, written only on success
+# ret:          0, or E2BIG for a length past the isize maximum
+pub fun environment_name_compare_native(left: *u8, left_length: usize, right: *u8, right_length: usize, output: *i32) i64 {
+    ret os_shared.posix_name_compare(left, left_length, right, right_length, output, E2BIG);
+}
+
+# this host registers no folders by id, so naming one always fails
+# ---
+# id:   unused
+# buf:  unused
+# size: unused
+# ret:  ENOTSUP
+pub fun known_folder(id: ptr, buf: *u8, size: usize) i64 {
+    ret ENOTSUP;
+}
+
+# a program takes an argument array here and no command line, so this always fails
+# ---
+# application:  unused
+# command_line: unused
+# envp:         unused
+# cwd:          unused
+# ret:          ENOTSUP
+pub fun spawn_command_line(application: *u8, command_line: *u8, envp: Environment, cwd: *u8) i64 {
+    ret ENOTSUP;
+}
+
 # make a test process's own directory under temp_dir
+# ---
+# scratch: receives the directory's path
+# ret:     0, or negative errno
 #[testing]
 pub fun scratch_make(scratch: *os_shared.Scratch) i64 {
     ret os_shared.scratch_create(scratch, os_shared.ScratchHost{
@@ -2122,7 +2512,8 @@ fun ensure_block_key() i64 {
 
 # install block as the calling thread's
 # ---
-# ret: 0, or the negated refusal of pthread_key_create or pthread_setspecific
+# block: the block to install, kept valid while it is installed
+# ret:   0, or the negated refusal of pthread_key_create or pthread_setspecific
 pub fun thread_block_enter(block: *os_shared.ThreadBlock) i64 {
     val key_error: i64 = ensure_block_key();
     if (key_error < 0) { ret key_error; }
@@ -2159,6 +2550,8 @@ var exit_key_error: i64   = 0;
 # exits, before its thread-local storage is torn down or after, in no stated
 # order, so f reaches its state through arg alone
 # ---
+# f:   the routine to run
+# arg: the value it is given
 # ret: 0 once armed, or the negated refusal of pthread_key_create or pthread_setspecific
 pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
     val state: i64 = atomic.load(?exit_key_state);
@@ -2195,7 +2588,9 @@ fun thread_stack_live(low: *usize, high: *usize) {
 # the calling thread's stack bounds, recorded in its block when it was
 # installed, or asked of libpthread on a thread std did not create
 # ---
-# ret: true, libpthread knows every thread's stack
+# low:  receives the lowest address, written only when known
+# high: receives the highest address plus one, written only when known
+# ret:  true, libpthread knows every thread's stack
 pub fun stack_bounds(low: *usize, high: *usize) bool {
     val block: *os_shared.ThreadBlock = thread_block();
     if (block != nil && block.stack_high != 0) {
@@ -2277,6 +2672,11 @@ pub fun thread_exit_wipe() {
     if (block != 0) { ct.zeroize_plain(block::*u8, size); }
 }
 
+# the creator's answer to a thread whose setup is done, 0 until it is given: run the
+# function, or end without it
+val START_ADMITTED: u32 = 1;
+val START_REFUSED:  u32 = 2;
+
 # what thread_spawn hands a new thread, in a page thread_spawn allocates and
 # the thread frees once it has read it
 rec ThreadStart {
@@ -2287,8 +2687,8 @@ rec ThreadStart {
     owner_base:       usize;
     owner_size:       usize;
     name_addr:        usize;
-    run:              i64;
-    setup:            i64;
+    run:              u32;
+    setup:            u32;
     setup_error:      i64;
     diagnostic_id:    i64;
 }
@@ -2315,7 +2715,7 @@ fun abort_thread_prepare(start_mem: ptr, attr: *u8, failure: i64) i64 {
 # ---
 # ret: pthread_join's negated error, otherwise failure
 fun abort_thread_start(thread: usize, start: *ThreadStart, failure: i64) i64 {
-    atomic.store(?start.run, -1);
+    atomic.store_u32(?start.run, START_REFUSED);
     thread_wake(?start.run);
     val join_error: i32 = ls.pthread_join(thread, nil);
     if (join_error != 0) { ret -(join_error::i64); }
@@ -2340,10 +2740,10 @@ fun thread_entry(arg: ptr) usize {
     }
     start.diagnostic_id = diagnostic_id::i64;
     start.setup_error   = setup_error;
-    atomic.store(?start.setup, 1);
+    atomic.store_u32(?start.setup, 1);
     thread_wake(?start.setup);
 
-    for (atomic.load(?start.run) == 0) {
+    for (atomic.load_u32(?start.run) == 0) {
         thread_wait(?start.run, 0);
     }
 
@@ -2353,14 +2753,14 @@ fun thread_entry(arg: ptr) usize {
     val reclaimable_addr: usize = start.reclaimable_addr;
     val owner_base:       usize = start.owner_base;
     val owner_size:       usize = start.owner_size;
-    val run:              i64   = atomic.load(?start.run);
+    val run:              u32   = atomic.load_u32(?start.run);
     deallocate(start::ptr, THREAD_START_SIZE);
 
-    if (run < 0) {
+    if (run == START_REFUSED) {
         thread_exit_wipe();
         thread_block_leave();
-        atomic.store(reclaimable_addr::*i64, 1);
-        thread_wake(reclaimable_addr::*i64);
+        atomic.store_u32(reclaimable_addr::*u32, 1);
+        thread_wake(reclaimable_addr::*u32);
         ret 0;
     }
 
@@ -2372,8 +2772,8 @@ fun thread_entry(arg: ptr) usize {
     val state:    *i64 = state_addr::*i64;
     var expected: i64  = 0;
     if (atomic.cas(state, ?expected, 1)) {
-        atomic.store(reclaimable_addr::*i64, 1);
-        thread_wake(reclaimable_addr::*i64);
+        atomic.store_u32(reclaimable_addr::*u32, 1);
+        thread_wake(reclaimable_addr::*u32);
     }
     or {
         deallocate(owner_base::ptr, owner_size);
@@ -2382,8 +2782,22 @@ fun thread_entry(arg: ptr) usize {
 }
 
 # create a joinable pthread and release it only through join or detach
+# ---
+# f:             the function the thread runs
+# arg:           its argument
+# state:         the join state, 0 at the start. the thread sets it to 1 as it
+#                ends, or frees owner when a detach changed it first
+# reclaimable:   set to 1 once a thread that was not detached has left its
+#                storage
+# owner:         the thread's record
+# owner_size:    the record's size
+# name:          its diagnostic name, empty for none
+# stack_reserve: the stack's address space in bytes
+# stack_commit:  0, any other value is refused
+# native:        receives the native thread
+# ret:           the thread's id, or a negative native code
 pub fun thread_spawn(
-    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
+    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *u32,
     owner: ptr, owner_size: usize, name: *u8,
     stack_reserve: usize, stack_commit: usize, native: *usize,
 ) i64 {
@@ -2422,7 +2836,7 @@ pub fun thread_spawn(
     }
     ls.pthread_attr_destroy(attr_ptr);
 
-    for (atomic.load(?start.setup) == 0) {
+    for (atomic.load_u32(?start.setup) == 0) {
         thread_wait(?start.setup, 0);
     }
     if (start.setup_error < 0) {
@@ -2432,7 +2846,7 @@ pub fun thread_spawn(
 
     val diagnostic_id: i64 = start.diagnostic_id;
     @native = thread;
-    atomic.store(?start.run, 1);
+    atomic.store_u32(?start.run, START_ADMITTED);
     thread_wake(?start.run);
     ret diagnostic_id;
 }
@@ -2442,7 +2856,7 @@ pub fun thread_spawn(
 # native:      the handle thread_spawn stored
 # reclaimable: unused, the join is itself the teardown barrier
 # ret:         0, or pthread_join's negated error
-pub fun thread_join(native: usize, reclaimable: *i64) i64 {
+pub fun thread_join(native: usize, reclaimable: *u32) i64 {
     val rc: i32 = ls.pthread_join(native, nil);
     if (rc != 0) { ret -(rc::i64); }
     ret 0;
@@ -2484,7 +2898,7 @@ pub fun thread_current_name(name: *u8, cap: usize) i64 {
 
 test thread_start__native_setup_failure_aborts_before_user_entry {
     var state:       i64 = 0;
-    var reclaimable: i64 = 0;
+    var reclaimable: u32 = 0;
     val owner:       ptr = allocate(4096);
     if (owner == nil) { ret 1; }
     val start_mem: ptr = allocate(THREAD_START_SIZE);
@@ -2524,27 +2938,28 @@ test thread_start__native_setup_failure_aborts_before_user_entry {
         deallocate(owner, 4096);
         ret 1;
     }
-    for (atomic.load(?start.setup) == 0) { thread_wait(?start.setup, 0); }
+    for (atomic.load_u32(?start.setup) == 0) { thread_wait(?start.setup, 0); }
 
     val setup_rc:    i32 = ls.pthread_threadid_np(0, nil);
     val setup_error: i64 = -(setup_rc::i64);
     val abort_error: i64 = abort_thread_start(native, start, setup_error);
     deallocate(owner, 4096);
-    if (setup_rc == 0 || abort_error != setup_error || atomic.load(?reclaimable) != 1) { ret 1; }
+    if (setup_rc == 0 || abort_error != setup_error || atomic.load_u32(?reclaimable) != 1) { ret 1; }
     ret 0;
 }
 
 # block until the value at addr changes from expected
 #
-# returns immediately if *addr does not equal expected. spurious wakeups are
+# returns at once if *addr does not equal expected, all 64 bits compared where
+# linux compares the low 32 (OS-CONTRACT.md, threads). spurious wakeups are
 # possible and are expected: bucket sharing means a wake for a different
 # address can land here (see the bucket-table note above), so every caller must
 # re-test its own condition in a loop.
 # ---
 # addr:     pointer to the futex word
 # expected: value to compare against
-# ret:      0 on wake, or negative errno
-pub fun thread_wait(addr: *i64, expected: i64) i64 {
+# ret:      0 after a wake or a mismatch, or negative errno
+pub fun thread_wait(addr: *u32, expected: u32) i64 {
     ensure_wait_tables();
     val b: usize = wait_bucket(addr::usize);
     val m: *u8   = (?wait_mutexes[b * PTHREAD_MUTEX_WORDS])::*u8;
@@ -2557,7 +2972,7 @@ pub fun thread_wait(addr: *i64, expected: i64) i64 {
     # that mutex atomically. thread_wake cannot broadcast without holding it,
     # so no wake fits between this load and the sleep.
     var wr: i32 = 0;
-    if (atomic.load(addr) == expected) {
+    if (atomic.load_u32(addr) == expected) {
         wr = ls.pthread_cond_wait(c, m);
     }
 
@@ -2568,7 +2983,13 @@ pub fun thread_wait(addr: *i64, expected: i64) i64 {
 }
 
 # block until the word changes or an absolute monotonic deadline is reached
-pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timespec) i64 {
+# ---
+# addr:     the word to wait on
+# expected: the value it is waited on to leave
+# deadline: when to give up, on the monotonic clock
+# ret:      0 after a wake or a mismatch, ETIMEDOUT at the deadline, or a
+#           negative native code
+pub fun thread_wait_until(addr: *u32, expected: u32, deadline: *os_shared.Timespec) i64 {
     if (deadline == nil || deadline.sec < 0 || deadline.nsec < 0 || deadline.nsec >= 1000000000) { ret EINVAL; }
     ensure_wait_tables();
     val b: usize = wait_bucket(addr::usize);
@@ -2579,7 +3000,7 @@ pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timesp
     if (rc != 0) { ret -(rc::i64); }
 
     var wr: i32 = 0;
-    if (atomic.load(addr) == expected) {
+    if (atomic.load_u32(addr) == expected) {
         var now:          timespec;
         val clock_result: i64 = clock_gettime(CLOCK_MONOTONIC, ?now);
         if (clock_result < 0) {
@@ -2615,7 +3036,7 @@ pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timesp
 # ---
 # addr: pointer to the futex word
 # ret:  0 on success, or negative errno
-pub fun thread_wake(addr: *i64) i64 {
+pub fun thread_wake(addr: *u32) i64 {
     ensure_wait_tables();
     val b: usize = wait_bucket(addr::usize);
     val m: *u8   = (?wait_mutexes[b * PTHREAD_MUTEX_WORDS])::*u8;
@@ -2631,24 +3052,22 @@ pub fun thread_wake(addr: *i64) i64 {
     ret 0;
 }
 
+# wake every thread blocked in thread_wait on addr, which thread_wake already does
+# ---
+# addr: pointer to the futex word
+# ret:  0 on success, or negative errno
+pub fun thread_wake_all(addr: *u32) i64 {
+    ret thread_wake(addr);
+}
+
 # completion wait queue
 
-pub val IO_EVENT_READ:   u32 = 0x01;
-pub val IO_EVENT_WRITE:  u32 = 0x02;
-pub val IO_EVENT_ERROR:  u32 = 0x04;
-pub val IO_EVENT_HANGUP: u32 = 0x08;
-pub val IO_EVENT_WAKE:   u32 = 0x10;
-
-# context is opaque to the OS and zero is reserved for the runtime wake source
-# source: the id of the source that registered the context, 0 for a wake. it
-#         sits in the padding after events, so the record stays 32 bytes
-pub rec IoCompletion {
-    context: u64;
-    events:  u32;
-    source:  u16;
-    status:  i64;
-    flags:   u64;
-}
+fwd os_shared.IO_EVENT_READ;
+fwd os_shared.IO_EVENT_WRITE;
+fwd os_shared.IO_EVENT_ERROR;
+fwd os_shared.IO_EVENT_HANGUP;
+fwd os_shared.IO_EVENT_WAKE;
+fwd os_shared.IoCompletion;
 
 val EVFILT_READ:  i16 = -1;
 val EVFILT_WRITE: i16 = -2;
@@ -2750,7 +3169,15 @@ pub fun duplicate_to(from: usize, to: usize) i64 {
 
 # arms again a registration the caller made with io_queue_watch. kqueue's
 # EV_ADD updates an existing filter, and the kernel drops every filter when the
-# descriptor closes, so re-arming and registering are the same change
+# descriptor closes, so re-arming and registering are the same change. whether
+# the descriptor still names the socket it registered is the caller's to know:
+# nothing here reports that another one took its value
+# ---
+# queue:    the queue
+# resource: the descriptor
+# context:  the nonzero value its completions carry, 0 is EINVAL
+# events:   IO_EVENT_READ, IO_EVENT_WRITE or both, neither is EINVAL
+# ret:      0, or negative errno
 pub fun io_queue_rearm(queue: *os_shared.IoQueue, resource: usize, context: u64, events: u32) i64 {
     ret io_queue_watch(queue, resource, context, events);
 }
@@ -2785,10 +3212,26 @@ pub fun io_queue_unwatch(queue: *os_shared.IoQueue, resource: usize) i64 {
     ret write_result;
 }
 
+# one kevent call that collects without changing a filter
+# ---
+# ret: the events written, 0 on timeout, or -1 with errno set
+fun kevent_wait(queue: *os_shared.IoQueue, completions: *IoCompletion, capacity: usize, timeout_ms: i32) i32 {
+    var timeout:     os_shared.Timespec;
+    var timeout_ptr: *os_shared.Timespec = nil;
+    if (timeout_ms >= 0) {
+        timeout.sec  = (timeout_ms / 1000)::i64;
+        timeout.nsec = ((timeout_ms % 1000) * 1000000)::i64;
+        timeout_ptr  = ?timeout;
+    }
+    ret ls.kevent(queue.handle::i32, nil, 0, completions::*ls.Kevent, capacity::i32, timeout_ptr);
+}
+
 # collect ready completions, waiting up to timeout_ms
 #
-# completions is also the native kevent buffer, and each record is rewritten in
-# place. a wake reports IO_EVENT_WAKE with source 0
+# a signal does not end the wait: it goes on for the time left, and a handler
+# that wakes the queue ends it through that wake. completions is also the native
+# kevent buffer, and each record is rewritten in place. a wake reports
+# IO_EVENT_WAKE with source 0
 # ---
 # queue:       the queue
 # completions: receives the completions
@@ -2797,16 +3240,25 @@ pub fun io_queue_unwatch(queue: *os_shared.IoQueue, resource: usize) i64 {
 # ret:         completions filled, 0 on timeout, or negative errno
 pub fun io_queue_poll(queue: *os_shared.IoQueue, completions: *IoCompletion, capacity: usize, timeout_ms: i32) i64 {
     if (queue == nil || completions == nil || capacity == 0 || capacity > 0x7fffffff) { ret EINVAL; }
-    var timeout:     os_shared.Timespec;
-    var timeout_ptr: *os_shared.Timespec = nil;
-    if (timeout_ms >= 0) {
-        timeout.sec  = (timeout_ms / 1000)::i64;
-        timeout.nsec = ((timeout_ms % 1000) * 1000000)::i64;
-        timeout_ptr  = ?timeout;
+
+    var now:      os_shared.Timespec;
+    var deadline: os_shared.Timespec;
+    if (timeout_ms > 0) {
+        clock_gettime(CLOCK_MONOTONIC, (?now)::*timespec);
+        deadline = os_shared.timespec_after(now, timeout_ms::i64 * 1000000);
     }
-    val result: i32 = ls.kevent(queue.handle::i32, nil, 0, completions::*ls.Kevent, capacity::i32, timeout_ptr);
-    if (result == -1) { ret ls.fail_errno(); }
-    if (result == 0)  { ret 0; }
+    var left:   i32 = timeout_ms;
+    var result: i32 = kevent_wait(queue, completions, capacity, left);
+    for (result == -1) {
+        val error: i64 = ls.fail_errno();
+        if (error != EINTR) { ret error; }
+        if (timeout_ms > 0) {
+            clock_gettime(CLOCK_MONOTONIC, (?now)::*timespec);
+            left = os_shared.timespec_left_ms(now, deadline);
+        }
+        result = kevent_wait(queue, completions, capacity, left);
+    }
+    if (result == 0) { ret 0; }
 
     var remaining: usize = result::usize;
     for (remaining > 0) {
@@ -2826,9 +3278,10 @@ pub fun io_queue_poll(queue: *os_shared.IoQueue, completions: *IoCompletion, cap
             os_shared.io_wake_harvested(queue);
         }
         or {
-            if (filter == EVFILT_READ)        { events = events | IO_EVENT_READ; }
-            if (filter == EVFILT_WRITE)       { events = events | IO_EVENT_WRITE; }
-            if ((native_flags & EV_EOF) != 0) { events = events | IO_EVENT_HANGUP; }
+            if (filter == EVFILT_READ)  { events = events | IO_EVENT_READ; }
+            if (filter == EVFILT_WRITE) { events = events | IO_EVENT_WRITE; }
+            # on the read filter it is only the peer that finished sending
+            if ((native_flags & EV_EOF) != 0 && filter != EVFILT_READ) { events = events | IO_EVENT_HANGUP; }
             if ((native_flags & EV_ERROR) != 0) {
                 events = events | IO_EVENT_ERROR;
                 if (data > 0) { status = -data; }
@@ -2989,7 +3442,8 @@ fun watch_release(slot: *WatchSlot) {
 
 # close a watcher, ending every watch added to it. a watcher already closed is 0
 # ---
-# ret: 0, EINVAL for nil, or negative errno
+# port: the watcher to close, or nil
+# ret:  0, EINVAL for nil, or negative errno
 pub fun watch_close(port: *WatchPort) i64 {
     if (port == nil) { ret EINVAL; }
     var slot: *WatchSlot = port.head;
@@ -3009,6 +3463,9 @@ pub fun watch_close(port: *WatchPort) i64 {
 }
 
 # what a wait can watch beside others: readable once a notice can be read
+# ---
+# port: the watch port
+# ret:  the waitable, valid while the port is open
 pub fun watch_waitable(port: *WatchPort) os_shared.Waitable {
     ret os_shared.Waitable{native: port.fd::isize::usize};
 }
@@ -3017,6 +3474,8 @@ pub fun watch_waitable(port: *WatchPort) os_shared.Waitable {
 # reports it once: a call for a watcher already attending arms it again, and
 # reports at once when a notice is waiting
 # ---
+# port:    an open watcher
+# queue:   the queue to report it to
 # context: the nonzero context the queue's event carries
 # ret:     0, or negative errno
 pub fun watch_attend(port: *WatchPort, queue: *os_shared.IoQueue, context: u64) i64 {
@@ -3026,7 +3485,9 @@ pub fun watch_attend(port: *WatchPort, queue: *os_shared.IoQueue, context: u64) 
 
 # take the watcher off a queue watch_attend put it on
 # ---
-# ret: 0, also when it was not attending, or negative errno
+# port:  an open watcher
+# queue: the queue it was attending
+# ret:   0, also when it was not attending, or negative errno
 pub fun watch_leave(port: *WatchPort, queue: *os_shared.IoQueue) i64 {
     if (port == nil || port.fd < 0) { ret EINVAL; }
     ret io_queue_unwatch(queue, port.fd::usize);
@@ -3070,12 +3531,18 @@ fun watch_follow(port: *WatchPort, slot: *WatchSlot) bool {
 # watch what path names against dirfd, as kind says. a file need not exist,
 # its directory must
 # ---
-# slot: receives the watch, and stays where it is until watch_drop
-# kind: WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
-# ret:  0, or negative errno, which leaves the slot not added
+# port:  an open watcher
+# slot:  receives the watch, and stays where it is until watch_drop
+# dirfd: the directory path is resolved against, which stays open until watch_drop
+# path:  what to watch, which stays readable and unchanged until watch_drop
+# kind:  WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
+# ret:   0, EINVAL for a slot port already holds, which stays added, or negative
+#        errno, which leaves the slot not added
 pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64 {
     if (port == nil || slot == nil || path == nil || path[0] == 0) { ret EINVAL; }
     if (port.fd < 0)                                               { ret EBADF; }
+    # linking a slot twice would make the list a ring
+    if (slot.port == port) { ret EINVAL; }
     val length: usize = str_len(path::str);
     var held:   usize = length;
     slot.length  = 0;
@@ -3133,7 +3600,9 @@ pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kin
 # end a watch, whose slot its caller may then release. notices already read
 # for it are the caller's to discard
 # ---
-# ret: 0, or EINVAL for a slot not added to port
+# port: the watcher the slot was added to
+# slot: the watch to end
+# ret:  0, or EINVAL for a slot not added to port
 pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64 {
     if (port == nil || slot == nil || slot.port != port) { ret EINVAL; }
     if (slot.prev != nil)                                { slot.prev.next = slot.next; }
@@ -3181,6 +3650,7 @@ fun watch_judge(port: *WatchPort, slot: *WatchSlot, ident: i32, notes: u32) u32 
 # read the notices waiting, without waiting for one. a slot is reported
 # changed once in a call however often its subject changed
 # ---
+# port:     an open watcher
 # out:      receives the notices
 # capacity: the notices out holds, at least one
 # ret:      the notices written, 0 when none is waiting, or negative errno
@@ -3231,7 +3701,7 @@ pub fun watch_read(port: *WatchPort, out: *os_shared.WatchNotice, capacity: usiz
 # pthread migration tests
 #
 # the OS-layer thread primitives, asserted for effect. `std.sync.thread` covers
-# the portable API on top of these; what is tested here is what is specific to
+# the portable API on top of these. what is tested here is what is specific to
 # the darwin implementation and could be wrong without the portable tests
 # noticing - the opaque object sizes, native join ownership, and the
 # bucket sharing in the address-keyed wait.
@@ -3241,7 +3711,7 @@ val REGION: usize = 4096;
 
 rec Thread {
     state:       i64;
-    reclaimable: i64;
+    reclaimable: u32;
     native:      usize;
     base:        usize;
 }
@@ -3349,7 +3819,7 @@ test thread__threads_receive_distinct_userdata {
 # a waiter on its own word, which it reports entering and leaving
 #[testing]
 rec WordWaiter {
-    word:    *i64;
+    word:    *u32;
     entered: i64;
     result:  i64;
     done:    i64;
@@ -3359,7 +3829,7 @@ rec WordWaiter {
 fun tw_wait_word(arg: *u8) {
     val w: *WordWaiter = arg::*WordWaiter;
     atomic.store(?w.entered, 1);
-    for (atomic.load(w.word) == 0) { w.result = thread_wait(w.word, 0); }
+    for (atomic.load_u32(w.word) == 0) { w.result = thread_wait(w.word, 0); }
     atomic.store(?w.done, 1);
 }
 
@@ -3382,7 +3852,7 @@ fun tw_reached(flag: *i64) bool {
 # completion. a `signal` in thread_wake instead of a `broadcast` can hand the
 # single wakeup to the wrong waiter here, which fails the test.
 test thread_wake__colliding_wait_addresses_are_both_woken {
-    var slots: [256]i64;
+    var slots: [256]u32;
     var i:     usize = 0;
     for (i < 256) {
         slots[i] = 0;
@@ -3416,24 +3886,24 @@ test thread_wake__colliding_wait_addresses_are_both_woken {
     var tb: Thread;
     if (tt_spawn(tw_wait_word, (?wa)::*u8, ?ta) < 0) { ret 1; }
     if (tt_spawn(tw_wait_word, (?wb)::*u8, ?tb) < 0) {
-        atomic.store(?slots[a], 1);
+        atomic.store_u32(?slots[a], 1);
         thread_wake(?slots[a]);
         tt_join(?ta);
         ret 1;
     }
     if (!tw_reached(?wa.entered) || !tw_reached(?wb.entered)) {
-        atomic.store(?slots[a], 1);
-        atomic.store(?slots[b], 1);
+        atomic.store_u32(?slots[a], 1);
+        atomic.store_u32(?slots[b], 1);
         thread_wake(?slots[a]);
         thread_wake(?slots[b]);
         tt_join(?ta);
         tt_join(?tb);
         ret 4;
     }
-    # give both a moment to reach the sleep; a waiter not yet asleep only weakens the check
+    # give both a moment to reach the sleep. a waiter not yet asleep only weakens the check
     sleep(50000000);
-    atomic.store(?slots[a], 1);
-    atomic.store(?slots[b], 1);
+    atomic.store_u32(?slots[a], 1);
+    atomic.store_u32(?slots[b], 1);
     thread_wake(?slots[a]);
 
     var bad: i32 = 0;
@@ -3462,30 +3932,34 @@ pub val SO_REUSEPORT:        i32 = 0x0200;
 pub val SO_EXCLUSIVEADDRUSE: i32 = SO_UNSUPPORTED;
 pub val SO_KEEPALIVE:        i32 = 0x0008;
 val     SO_ERROR:            i32 = 0x1007;
+val     SO_NOSIGPIPE:        i32 = 0x1022;
 pub val SO_SNDBUF:           i32 = 0x1001;
 pub val SO_RCVBUF:           i32 = 0x1002;
-pub val SO_LINGER:           i32 = 0x0080;
-pub val SO_RCVTIMEO:         i32 = 0x1006;
-pub val IPPROTO_IP:          i32 = 0;
-pub val IPPROTO_TCP:         i32 = 6;
-pub val IPPROTO_IPV6:        i32 = 41;
-pub val IP_TOS:              i32 = 1;
-pub val IPV6_V6ONLY:         i32 = 27;
-pub val IPV6_TCLASS:         i32 = 36;
-pub val TCP_NODELAY:         i32 = 1;
-pub val TCP_KEEPIDLE:        i32 = 0x10;
-pub val TCP_KEEPINTVL:       i32 = 0x101;
-pub val TCP_KEEPCNT:         i32 = 0x102;
-pub val TCP_FASTOPEN:        i32 = 0x105;
-pub val SHUT_RD:             i32 = 0;
-pub val SHUT_WR:             i32 = 1;
-pub val SHUT_RDWR:           i32 = 2;
+# the header's SO_LINGER_SEC. its SO_LINGER, 0x0080, counts clock ticks where
+# every other system counts seconds
+pub val SO_LINGER:     i32 = 0x1080;
+pub val SO_RCVTIMEO:   i32 = 0x1006;
+pub val IPPROTO_IP:    i32 = 0;
+pub val IPPROTO_TCP:   i32 = 6;
+pub val IPPROTO_IPV6:  i32 = 41;
+pub val IP_TOS:        i32 = 1;
+pub val IPV6_V6ONLY:   i32 = 27;
+pub val IPV6_TCLASS:   i32 = 36;
+pub val TCP_NODELAY:   i32 = 1;
+pub val TCP_KEEPIDLE:  i32 = 0x10;
+pub val TCP_KEEPINTVL: i32 = 0x101;
+pub val TCP_KEEPCNT:   i32 = 0x102;
+pub val TCP_FASTOPEN:  i32 = 0x105;
+pub val SHUT_RD:       i32 = 0;
+pub val SHUT_WR:       i32 = 1;
+pub val SHUT_RDWR:     i32 = 2;
 
 pub val SOCKADDR_IN_SIZE:      usize = 16;
 pub val SOCKADDR_IN6_SIZE:     usize = 28;
 pub val SOCKADDR_STORAGE_SIZE: usize = 128;
 
-# send bytes on a connected socket through write
+# send bytes on a connected socket through write. SIGPIPE is off on every
+# socket sock_create and sock_accept made
 # ---
 # fd:  socket fd
 # buf: source bytes
@@ -3497,12 +3971,22 @@ pub fun sock_send(fd: usize, buf: *u8, len: usize) i64 {
 
 # raw native read semantics do not safely discard ancillary descriptor rights.
 # a darwin peer can send scm_rights that install descriptors without returning them.
+# ---
+# fd:  the socket
+# buf: receives the bytes
+# len: bytes to read at most
+# ret: bytes read, 0 at the end, or a negative native code
 pub fun sock_recv(fd: usize, buf: *u8, len: usize) i64 {
     ret read(fd::i32, buf, len);
 }
 
 # exclusively borrow the receive queue through peek and consume, including all aliases.
 # ancillary refusal leaves the socket and its queued rights owned by the caller.
+# ---
+# fd:     the socket
+# buffer: receives the bytes
+# length: bytes to read at most
+# ret:    bytes read, 0 at the end, or a negative native code
 pub fun local_stream_recv(fd: usize, buffer: *u8, length: usize) i64 {
     if (length == 0)                          { ret 0; }
     if (buffer == nil || length > 0x7fffffff) { ret EINVAL; }
@@ -3560,6 +4044,16 @@ pub fun sock_send_message(fd: usize, vectors: *IoVector, vector_count: usize, ad
 # raw recvmsg preserves native ancillary ownership and truncation behavior.
 # darwin can install unreported scm_rights descriptors with nil or undersized control.
 # callers receiving rights must provide adequate control storage and close each result.
+# ---
+# fd:             the socket
+# vectors:        the buffers that receive the bytes
+# vector_count:   how many
+# address:        receives the sender's address, or nil
+# address_length: its capacity, then its length
+# control:        receives the control messages
+# control_length: the capacity of control, then its length
+# flags:          MSG_ flags, then those of the message
+# ret:            bytes read, 0 at the end, or a negative native code
 pub fun sock_receive_message(fd: usize, vectors: *IoVector, vector_count: usize, address: *u8, address_length: *u32, control: *u8, control_length: *usize, flags: *i32) i64 {
     if (vectors == nil || vector_count == 0 || vector_count > 1024 || address_length == nil || control_length == nil || flags == nil || @control_length > 0xffffffff) { ret EINVAL; }
     var message: ls.MessageHeader;
@@ -3648,6 +4142,13 @@ pub fun sock_create(domain: i32, typ: i32, protocol: i32, out: *usize) i64 {
     ret sock_create_flags(domain, typ, protocol, false, true, out);
 }
 
+# have a send on the socket whose peer is gone fail with EPIPE and raise no
+# SIGPIPE, through whichever call it is made
+fun sock_silence(fd: i32) i64 {
+    var one: i32 = 1;
+    ret sock_setopt(fd::usize, SOL_SOCKET, SO_NOSIGPIPE, (?one)::*u8, 4);
+}
+
 fun configure_socket_flags(fd: i32, nonblocking: bool, non_inheritable: bool) i64 {
     if (non_inheritable) {
         val current: i64 = fd_flags(fd);
@@ -3664,7 +4165,8 @@ fun configure_socket_flags(fd: i32, nonblocking: bool, non_inheritable: bool) i6
     ret 0;
 }
 
-# create a socket with chosen blocking and inheritance
+# create a socket with chosen blocking and inheritance, whose sends raise no
+# SIGPIPE
 # ---
 # domain:          AF_* family
 # typ:             SOCK_* type
@@ -3678,7 +4180,8 @@ pub fun sock_create_flags(domain: i32, typ: i32, protocol: i32, nonblocking: boo
     @out = (-1)::isize::usize;
     val raw: i32 = ls.socket(domain, typ, protocol);
     if (raw == -1) { ret ls.fail_errno(); }
-    val configured: i64 = configure_socket_flags(raw, nonblocking, non_inheritable);
+    var configured: i64 = sock_silence(raw);
+    if (configured >= 0) { configured = configure_socket_flags(raw, nonblocking, non_inheritable); }
     if (configured < 0) {
         close(raw);
         ret configured;
@@ -3722,7 +4225,8 @@ pub fun sock_accept(fd: usize, addr: *u8, addrlen: *u32, out: *usize) i64 {
     ret sock_accept_flags(fd, addr, addrlen, false, true, out);
 }
 
-# accept a connection with chosen blocking and inheritance
+# accept a connection with chosen blocking and inheritance, as a socket whose
+# sends raise no SIGPIPE
 # ---
 # fd:              listening socket fd
 # addr:            receives the peer address, or nil
@@ -3736,7 +4240,10 @@ pub fun sock_accept_flags(fd: usize, addr: *u8, addrlen: *u32, nonblocking: bool
     @out = (-1)::isize::usize;
     val raw: i32 = ls.accept(fd::i32, addr, addrlen);
     if (raw == -1) { ret ls.fail_errno(); }
-    val configured: i64 = configure_socket_flags(raw, nonblocking, non_inheritable);
+    # a connection its peer already reset takes no option (EINVAL), and has the
+    # one its listener was created with
+    var configured: i64 = sock_silence(raw);
+    if (configured >= 0 || configured == EINVAL) { configured = configure_socket_flags(raw, nonblocking, non_inheritable); }
     if (configured < 0) {
         close(raw);
         ret configured;
@@ -3895,7 +4402,7 @@ pub fun sock_inheritable(fd: usize, out: *bool) i64 {
 # writes a struct timeval (tv_sec, tv_usec) derived from ms as the SO_RCVTIMEO
 # option value. ms == 0 clears the timeout, restoring indefinite blocking. once
 # set, a recv with no data pending fails with EAGAIN after the interval elapses.
-# darwin's tv_usec is 32-bit with 4 trailing pad bytes; a sub-second usec fits
+# darwin's tv_usec is 32-bit with 4 trailing pad bytes. a sub-second usec fits
 # the low word and the padding stays zero, so the byte image matches the linux
 # 64-bit-tv_usec layout.
 # ---
@@ -3986,6 +4493,16 @@ pub fun error_message(code: i64) str {
     or (code == ENOTEMPTY)    { ret "directory not empty"; }
     or (code == ENOTSUP)      { ret "operation not supported"; }
     or (code == ENOSYS)       { ret "function not implemented"; }
+    or (code == ERANGE)       { ret "numerical result out of range"; }
+    or (code == EADDRINUSE)   { ret "address already in use"; }
+    or (code == ENETUNREACH)  { ret "network is unreachable"; }
+    or (code == ECONNABORTED) { ret "software caused connection abort"; }
+    or (code == ECONNRESET)   { ret "connection reset by peer"; }
+    or (code == ENOTCONN)     { ret "transport endpoint is not connected"; }
+    or (code == ETIMEDOUT)    { ret "connection timed out"; }
+    or (code == ECONNREFUSED) { ret "connection refused"; }
+    or (code == EHOSTUNREACH) { ret "no route to host"; }
+    or (code == ECANCELED)    { ret "operation canceled"; }
     or                        { ret "unknown error"; }
 }
 
@@ -4031,6 +4548,23 @@ fun grouped_probe_descriptors() usize {
         fd = fd + 1;
     }
     ret count;
+}
+
+test close_inherited_fds__reaches_a_descriptor_above_the_soft_limit {
+    val child: i32 = ls.fork();
+    if (child < 0) { ret 1; }
+    if (child == 0) {
+        var limit: ls.ResourceLimit;
+        if (ls.dup2(1, 200) < 0 || ls.getrlimit(ls.RLIMIT_NOFILE, ?limit) != 0) { ls._exit(1); }
+        limit.current = 100;
+        if (ls.setrlimit(ls.RLIMIT_NOFILE, ?limit) != 0 || close_inherited_fds() < 0) { ls._exit(2); }
+        # a descriptor already closed refuses the second close
+        if (ls.close(200) == 0) { ls._exit(3); }
+        ls._exit(0);
+    }
+    var status: i32 = -1;
+    if (ls.wait4(child, ?status, 0, nil) != child || status != 0) { ret 2; }
+    ret 0;
 }
 
 test spawn_grouped__concurrent_launches_return_ready_groups_without_leaking {
@@ -4144,6 +4678,35 @@ test spawn__child_setup_failures_exit_127_or_126 {
     val redirected: i64 = spawn_redirected("/usr/bin/true", true_argv(?argv[0]), Environment.given{(?envp[0])::**u8}, -1, closed, -1);
     if (redirected <= 0)                   { ret 9; }
     if (reap_exit_code(redirected) != 126) { ret 10; }
+    ret 0;
+}
+
+# a child that ends by SIGPIPE when its disposition is the default, and exits 3
+# when the signal is ignored
+# ---
+# status: receives how the child ended
+# ret:    false when it could not be started or waited for
+#[testing]
+fun sigpipe_child(status: *os_shared.ProcessStatus) bool {
+    var argv: [4]*u8;
+    argv[0] = "sh";
+    argv[1] = "-c";
+    argv[2] = "kill -PIPE $$; exit 3";
+    argv[3] = nil;
+    val pid: i64 = spawn("/bin/sh", ?argv[0], Environment.inherit{});
+    if (pid < 0) { ret false; }
+    val waited: os_shared.WaitResult = wait_pid(pid, status, 0);
+    ret waited.pid == pid;
+}
+
+test ignore_sigpipe__children_get_the_default_unless_the_process_inherited_the_ignore {
+    var status: os_shared.ProcessStatus;
+    if (sigpipe_dispose(SIG_IGN) < 0 || ignore_sigpipe() != 0)                 { ret 1; }
+    if (!sigpipe_child(?status))                                               { ret 2; }
+    if (status.kind != os_shared.PROCESS_EXITED || status.code != 3)           { ret 3; }
+    if (sigpipe_dispose(SIG_DFL) < 0 || ignore_sigpipe() != 0)                 { ret 4; }
+    if (!sigpipe_child(?status))                                               { ret 5; }
+    if (status.kind != os_shared.PROCESS_SIGNALED || status.signal != SIGPIPE) { ret 6; }
     ret 0;
 }
 

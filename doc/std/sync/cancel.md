@@ -7,10 +7,18 @@ caller-owned hierarchical cancellation
 threading model
 each scope's lock guards its state, its registrations and its children's
 sibling links. attach and unregister take only their scope's lock, and
-make_child and dnit take the parent's (dnit then the scope's own).
+make_child, dnit and dnit_wait take the parent's (the last two then the
+scope's own).
 a cancel walks the subtree top-down, holding a parent's lock while it visits
 that parent's children. locks are only ever taken parent before child.
-finish and reason take no lock.
+finish, registration_wait and reason take no lock.
+
+reclaiming storage
+a cancel that claimed a registration reads it until its hooks have returned,
+and holds the scope the registration was attached to until then. unregister
+never waits for that and dnit answers busy, so both are safe in a callback or
+under a lock a callback takes. registration_wait and dnit_wait block until the
+cancel is done, so neither may be called there.
 
 a shared scope serializes attach and unregister across every thread using
 it, and a shared parent serializes make_child and dnit. servers should
@@ -27,22 +35,25 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.mutex`](mutex
 | [`Reason`](#reason) | `tag` | why a scope is no longer active, or that it still is |
 | [`StateError`](#stateerror) | `tag` | a refused scope or registration operation |
 | [`Deadline`](#deadline) | `rec` | the effective absolute monotonic deadline of a scope |
-| [`CancelFun`](#cancelfun) | `def` |  |
-| [`Transition`](#transition) | `def` |  |
-| [`Operation`](#operation) | `def` |  |
-| [`DeadlineQuery`](#deadlinequery) | `def` |  |
+| [`CancelFun`](#cancelfun) | `def` | a hook run on the cancelling thread, with the context it was attached with and why the scope ended |
+| [`Transition`](#transition) | `def` | whether a call made the change it names, or why it was refused |
+| [`Operation`](#operation) | `def` | nothing on success, or why the call was refused |
+| [`DeadlineQuery`](#deadlinequery) | `def` | a scope's effective deadline, none without one, or why it cannot be read |
 | [`Registration`](#registration) | `rec` | a caller-owned slot that ties a cancellation callback to a scope |
 | [`Scope`](#scope) | `rec` | a caller-owned node in a cancellation tree, fixed in memory once made |
 
 | Functions | |
 | :--- | :--- |
 | [`make_root`](#make_root) | scopes are fixed in memory and own no target handle or allocation callers stop starting new calls before reclaiming a destroyed scope |
+| [`retain`](#retain) | keep a scope from being destroyed until release |
+| [`release`](#release) | end one retain |
 | [`make_child`](#make_child) | child deadlines inherit the earliest absolute monotonic ancestor deadline |
 | [`registration_make`](#registration_make) | initialization is valid before first attachment or after terminal completion |
 | [`attach`](#attach) | successful registration is the ownership linearization point |
 | [`attach_with_completion`](#attach_with_completion) | completion publishes external work and must call finish under its lifetime lock |
 | [`finish`](#finish) | this must be the completion hook's final registration operation |
 | [`unregister`](#unregister) | completion wins only while the registration remains owned by its scope |
+| [`registration_wait`](#registration_wait) | block until no cancel holds a registration |
 | [`cancel`](#cancel) | cancel a scope and its whole subtree, running each claimed callback |
 | [`timeout`](#timeout) | time a scope and its whole subtree out, running each claimed callback |
 | [`expire`](#expire) | callers without a runtime may drive absolute deadlines explicitly |
@@ -50,7 +61,8 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.mutex`](mutex
 | [`reason`](#reason-1) | read why a scope is no longer active, or that it still is |
 | [`wait`](#wait) | block until a scope leaves active |
 | [`waiter_count`](#waiter_count) | count the threads blocked in wait on a scope |
-| [`dnit`](#dnit) | destruction rejects children, live registrations, waiters, and callbacks |
+| [`dnit`](#dnit) | destroy a scope, refusing while anything still uses it |
+| [`dnit_wait`](#dnit_wait) | destroy a scope once the calls and callbacks that still use it have returned |
 
 ---
 
@@ -84,7 +96,7 @@ a refused scope or registration operation
 | :--- | :--- | :--- |
 | `invalid` |  | nil operands, a deadline outside the target range, a scope parented to itself, or a scope that was never made |
 | `destroyed` |  | the scope (or the parent) has already been destroyed |
-| `busy` |  | destruction refused while children, registrations, waiters, running callbacks or in-flight callers remain |
+| `busy` |  | a scope refused destruction while children, registrations, waiters, its own running callbacks or in-flight callers remain, or a registration refused a wait while a scope still lists it |
 
 ### Deadline
 
@@ -108,23 +120,32 @@ the effective absolute monotonic deadline of a scope
 pub def CancelFun: fun(ptr, Reason)
 ```
 
+a hook run on the cancelling thread, with the context it was attached with
+and why the scope ended
+
 ### Transition
 
 ```mach
-pub def Transition:    res[bool, StateError]
+pub def Transition: res[bool, StateError]
 ```
+
+whether a call made the change it names, or why it was refused
 
 ### Operation
 
 ```mach
-pub def Operation:     err[StateError]
+pub def Operation: err[StateError]
 ```
+
+nothing on success, or why the call was refused
 
 ### DeadlineQuery
 
 ```mach
 pub def DeadlineQuery: res[opt[Deadline], StateError]
 ```
+
+a scope's effective deadline, none without one, or why it cannot be read
 
 ### Registration
 
@@ -137,8 +158,8 @@ pub rec Registration {
     callback:   CancelFun;
     completion: CancelFun;
     context:    ptr;
-    reason:     i64;
-    state:      i64;
+    reason:     u32;
+    state:      u32;
 }
 ```
 
@@ -146,17 +167,21 @@ a caller-owned slot that ties a cancellation callback to a scope
 
 prepare it with registration_make, then attach it. the fields are internal.
 
+the storage may be reclaimed or attached again once unregister returned true
+or registration_wait returned ok. with a completion hook, the hook's own
+finish says the same.
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `root` | `*Scope` | root of the scope it is attached to, nil while unattached |
-| `scope` | `*Scope` | scope it is listed on, nil while unattached or once claimed |
+| `scope` | `*Scope` | scope it is attached to, nil while unattached or once its callback runs |
 | `prev` | `*Registration` | previous registration on the scope's list |
 | `next` | `*Registration` | next registration on the scope's list, or on a cancel's claim list |
 | `callback` | `CancelFun` | hook run when the scope is cancelled or times out |
 | `completion` | `CancelFun` | optional hook run after callback, nil when absent |
 | `context` | `ptr` | caller pointer passed to both hooks |
-| `reason` | `i64` | state the claiming cancel moved the scope to |
-| `state` | `i64` | lifecycle state of the registration, changed atomically |
+| `reason` | `u32` | state the claiming cancel moved the scope to |
+| `state` | `u32` | lifecycle state of the registration, changed atomically |
 
 ### Scope
 
@@ -170,18 +195,17 @@ pub rec Scope {
     first_registration: *Registration;
     deadline:           opt[std.chrono.time.Instant];
     deadline_owner:     *Scope;
-    state:              i64;
-    waiters:            i64;
-    gate:               i64;
-    callback_count:     i64;
+    state:              u32;
+    waiters:            u32;
+    gate:               u32;
     lock:               std.sync.mutex.Mutex;
 }
 ```
 
 a caller-owned node in a cancellation tree, fixed in memory once made
 
-prepare it with make_root or make_child and release it with dnit. the fields
-are internal.
+prepare it with make_root or make_child and release it with dnit or
+dnit_wait. the fields are internal.
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -193,10 +217,9 @@ are internal.
 | `first_registration` | `*Registration` | head of the list of attached registrations |
 | `deadline` | `opt[std.chrono.time.Instant]` | effective absolute monotonic deadline, none when absent |
 | `deadline_owner` | `*Scope` | scope that declared the effective deadline |
-| `state` | `i64` | active, cancelled, timed out or destroyed, changed atomically |
-| `waiters` | `i64` | threads blocked in wait on this scope |
-| `gate` | `i64` | in-flight callers, or GATE_CLOSED once destroyed |
-| `callback_count` | `i64` | claimed callbacks still running, kept on the root |
+| `state` | `u32` | active, cancelled, timed out or destroyed, changed atomically |
+| `waiters` | `u32` | threads blocked in wait on this scope |
+| `gate` | `u32` | in-flight callers plus registrations of this scope a cancel claimed and has not finished with, plus GATE_AWAITED while dnit_wait sleeps on it, or GATE_CLOSED once destroyed |
 | `lock` | `std.sync.mutex.Mutex` | guards state, registrations and the children's sibling links |
 
 ## Functions
@@ -218,6 +241,35 @@ a deadline is an absolute monotonic Instant, for example
 | `scope` | storage to make into a root scope |
 | `deadline` | absolute monotonic deadline, or none |
 | **returns** | ok, or invalid for a nil scope or a malformed deadline |
+
+### retain
+
+```mach
+pub fun retain(scope: *Scope) Operation
+```
+
+keep a scope from being destroyed until release
+
+for a caller that found the scope through something only a lock pins, and
+calls into it after dropping that lock. while held, dnit answers busy and
+dnit_wait waits
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | live scope to hold |
+| **returns** | ok once held, invalid for nil, destroyed once the scope is gone |
+
+### release
+
+```mach
+pub fun release(scope: *Scope)
+```
+
+end one retain. the scope may be destroyed by its owner as soon as this runs
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | scope a retain answered ok for, once for each |
 
 ### make_child
 
@@ -305,10 +357,34 @@ pub fun unregister(registration: *Registration) Transition
 
 completion wins only while the registration remains owned by its scope
 
+this never waits. on false a cancel may still run the callback and read the
+registration and its context, so neither may be reclaimed until
+registration_wait returns ok or, where there is one, the completion hook has
+called finish
+
 | Parameter | |
 | :--- | :--- |
 | `registration` | registration to detach from its scope |
-| **returns** | true when this call detached the registration, false when cancellation already claimed it (the completion hook owns it), invalid for nil |
+| **returns** | true when this call detached the registration, false when cancellation already claimed it or it was not attached, invalid for nil |
+
+### registration_wait
+
+```mach
+pub fun registration_wait(registration: *Registration) Operation
+```
+
+block until no cancel holds a registration
+
+after an unregister that answered false, this returns once the claiming cancel
+has run every hook and will not touch the registration or its context again.
+one thread waits on a registration at a time. a hook of the same registration,
+or a caller holding a lock such a hook takes, must not call it, since the hook
+could then never return
+
+| Parameter | |
+| :--- | :--- |
+| `registration` | registration to wait for |
+| **returns** | ok once the storage may be reclaimed or attached again, busy while a scope still lists it (unregister it first), invalid for nil |
 
 ### cancel
 
@@ -408,9 +484,34 @@ count the threads blocked in wait on a scope
 pub fun dnit(scope: *Scope) Operation
 ```
 
-destruction rejects children, live registrations, waiters, and callbacks
+destroy a scope, refusing while anything still uses it
+
+this never waits. a call that only just returned on another thread can still
+count for a moment, a cancel of this scope above all, so an owner that has
+ended every use but may race a cancel calls dnit_wait
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | ok once the scope is destroyed, invalid for a nil or never-made scope, destroyed when it already was, busy while children, registrations, waiters, running callbacks or in-flight callers remain |
+| `scope` | scope to destroy |
+| **returns** | ok once the scope is destroyed, invalid for a nil or never-made scope, destroyed when it already was, busy while children, registrations, waiters, its own running callbacks or in-flight callers remain, with the scope unchanged and still linked in its parent |
+
+### dnit_wait
+
+```mach
+pub fun dnit_wait(scope: *Scope) Operation
+```
+
+destroy a scope once the calls and callbacks that still use it have returned
+
+the owner destroys the scope's children and unregisters its registrations
+first, and no thread starts another call on it. this then waits for every
+callback a cancel claimed from the scope and every call in flight on it. a
+blocked `wait` is such a call, so a scope that is still active and waited on is
+cancelled first. a callback of the scope, or a caller holding a lock such a
+callback takes, must not call it, since the callback could then never return
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | scope to destroy |
+| **returns** | ok once the scope is destroyed, invalid for a nil or never-made scope, destroyed when it already was, busy while children or registrations remain, with the scope unchanged and still linked in its parent |
 

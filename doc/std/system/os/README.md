@@ -16,19 +16,19 @@ The directory's root module is [`std.system.os`](../os.md).
 
 | Module | |
 | :--- | :--- |
-| [`darwin`](darwin.md) | darwin OS interface with ISA dispatch |
+| [`darwin`](darwin.md) | darwin OS interface |
 | [`errors`](errors.md) | the portable reading of a native code, written once over the selected OS's codes |
-| [`linux`](linux.md) | linux OS interface with ISA dispatch |
+| [`linux`](linux.md) | linux OS interface |
 | [`secret`](secret.md) | native primitives for secret-welded storage |
 | [`shared`](shared.md) | abstract types and constants for the OS interface |
-| [`tests`](tests.md) | import-attribution census for the two-level-namespace targets |
+| [`tests`](tests.md) | checks of the std.system.os sources themselves: the import attribution of the two-level-namespace targets, and the contract's member lists |
 | [`wasi`](wasi.md) | wasi OS interface with one implementation per preview |
-| [`windows`](windows.md) | windows OS interface with ISA dispatch |
+| [`windows`](windows.md) | windows OS interface |
 
 | Directory | |
 | :--- | :--- |
-| [`darwin/`](darwin/README.md) | darwin OS interface with ISA dispatch |
-| [`linux/`](linux/README.md) | linux OS interface with ISA dispatch |
+| [`darwin/`](darwin/README.md) | darwin OS interface |
+| [`linux/`](linux/README.md) | linux OS interface |
 | [`wasi/`](wasi/README.md) | wasi OS interface with one implementation per preview |
-| [`windows/`](windows/README.md) | windows OS interface with ISA dispatch |
+| [`windows/`](windows/README.md) | windows OS interface |
 

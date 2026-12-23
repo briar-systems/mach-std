@@ -11,6 +11,7 @@ $if ($mach.build.sys != $mach.sys.windows) {
 }
 
 use std.allocator;
+use openings: std.io.opening;
 use std.io.runtime;
 use std.memory;
 use std.memory.table;
@@ -26,6 +27,10 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
+
+# cancel only requests the abort and its packet settles it through dispatch,
+# so it never needs the native wait to yield
+pub val CANCEL_NEEDS_NATIVE_CONTROL: bool = false;
 
 # the native OVERLAPPED a request posts with, laid out as the kernel reads it
 # ---
@@ -114,6 +119,7 @@ pub rec Backend {
 # readiness is harvested in fixed batches, so the batch is not a capacity
 val NATIVE_BATCH: usize = 256;
 
+# the resource value that names no socket
 pub val INVALID_SOCKET: usize = (-1)::usize;
 
 # the operation record at a table index, which must be inside the table
@@ -230,6 +236,8 @@ fun grow_operations(backend: *Backend) bool {
 # only free operations are released, and a free operation owes no packet, so
 # no overlapped address the kernel still holds moves. runs where a lock hold
 # ends, never inside a publish, so the completions being filled stay put
+# ---
+# backend: the backend, locked
 pub fun trim_locked(backend: *Backend) {
     table.pool_trim(?backend.operation_pool, ?backend.operations, $offset_of(Header, generation));
     var keep: usize = backend.operations.capacity;
@@ -245,12 +253,23 @@ pub fun trim_locked(backend: *Backend) {
 
 # every hold of backend.lock that may have freed something ends here, so what
 # a drained peak grew goes back as soon as the lock is let go
+# ---
+# backend: the backend, locked
 pub fun unlock(backend: *Backend) {
     trim_locked(backend);
     mutex.unlock(?backend.lock);
 }
 
 # a free operation joins the socket record sock in state
+# ---
+# backend:  the backend, locked
+# sock:     the socket record index
+# kind:     the operation kind
+# resource: the native socket
+# context:  the caller's context, carried to the completion
+# state:    the state the operation starts in
+# token:    receives the operation's token
+# ret:      the operation, nil when the table cannot grow
 pub fun claim_locked(backend: *Backend, sock: u32, kind: runtime.Kind, resource: usize, context: u64, state: u8, token: *types.Token) *Header {
     if (table.pool_peek(?backend.operation_pool, ?backend.operations) == table.NO_INDEX && !grow_operations(backend)) { ret nil; }
     var fresh:     bool    = false;
@@ -301,6 +320,9 @@ fun settle_socket_locked(backend: *Backend, sock: u32) {
 }
 
 # the operation leaves its own socket record, never one found by socket value
+# ---
+# backend:   the backend, locked
+# operation: the operation to free
 pub fun release_locked(backend: *Backend, operation: *Header) {
     if (operation.link.state == iocp.CANCELLED) { backend.awaiting = backend.awaiting - 1; }
     val sock: u32 = iocp.release(?backend.core, ?backend.operations, operation.index);
@@ -360,16 +382,23 @@ fun emit_control_locked(backend: *Backend) {
 # initial is the size the backend starts at: the operation, completion and
 # socket tables grow on demand
 # ---
-# a:              where the tables, the socket map and the completion batch
-#                 come from; the backend keeps a copy, so a's context must
-#                 outlive it
+# backend:        the backend to initialize
+# queue:          the runtime's queue, borrowed
+# a:              where the tables, the socket map and the completion batch come
+#                 from. the backend keeps a copy, so a's context must outlive it
+# initial:        the records each table starts with
+# source_id:      the runtime's id for this driver, never 0
 # operation_size: bytes per operation record, which starts with a Header
+# hooks:          what the socket family brings
+# ret:            0, or a negative native error
 pub fun init(backend: *Backend, queue: *shared.IoQueue, a: *allocator.Allocator, initial: usize, source_id: u16, operation_size: usize, hooks: Hooks) i64 {
     if (backend == nil || queue == nil || queue.handle == 0 || a == nil || initial == 0 || source_id == 0 || operation_size < $size_of(Header)) { ret invalid(); }
 
     backend.allocator = @a;
-    if (!table.init(?backend.operations, ?backend.allocator, operation_size, initial)) { ret windows.ENOMEM; }
-    if (!table.init(?backend.completions, ?backend.allocator, $size_of(types.NativeCompletion), initial)) {
+    val made_operations: err[allocator.Error] = table.init(?backend.operations, ?backend.allocator, operation_size, initial);
+    if (sel made_operations.err) { ret windows.ENOMEM; }
+    val made_completions: err[allocator.Error] = table.init(?backend.completions, ?backend.allocator, $size_of(types.NativeCompletion), initial);
+    if (sel made_completions.err) {
         table.dnit(?backend.operations);
         ret windows.ENOMEM;
     }
@@ -404,9 +433,20 @@ pub fun init(backend: *Backend, queue: *shared.IoQueue, a: *allocator.Allocator,
 # belongs to a socket closed outside the driver, whose record the core drops.
 # associating a socket that is still associated fails, so a handle wrapped
 # twice from one live socket is refused rather than taken over
+# ---
+# backend:   the backend, locked
+# resource:  the native socket
+# opening:   the handle's opening
+# associate: attach the socket to the completion port
+# sock:      receives the socket record index
+# ret:       0, STATUS_STALE, or a negative native error
 pub fun acquire_locked(backend: *Backend, resource: usize, opening: u64, associate: bool, sock: *u32) i64 {
     val acquired: u8 = iocp.acquire(?backend.core, ?backend.operations, resource, opening, sock);
-    if (acquired == iocp.STALE)     { ret types.STATUS_STALE; }
+    if (acquired == iocp.STALE) {
+        # a record dropped with the refusal may have left operations ready
+        if (backend.core.ready_head != iocp.NONE) { windows.io_queue_wake(backend.queue); }
+        ret types.STATUS_STALE;
+    }
     if (acquired == iocp.EXHAUSTED) { ret windows.ENOMEM; }
     val record: *iocp.Socket = socket_record(backend, @sock);
     if (!associate || record.associated) { ret 0; }
@@ -419,31 +459,55 @@ pub fun acquire_locked(backend: *Backend, resource: usize, opening: u64, associa
     ret 0;
 }
 
-# a socket with a shutdown or close submitted takes no further requests
-pub fun controlled_locked(backend: *Backend, sock: u32) bool {
-    ret socket_record(backend, sock).control != iocp.NONE;
+# the refusal a socket's shutdown or close gives a new request of kind
+# ---
+# backend: the backend, locked
+# sock:    the socket record
+# kind:    the kind asking to join
+# ret:     0 when the request may join, ENOTCONN once a close is submitted, or
+#          EPIPE for a write or a second shutdown after a shutdown
+pub fun refusal_locked(backend: *Backend, sock: u32, kind: runtime.Kind) i64 {
+    if (!iocp.forbids(?backend.core, ?backend.operations, sock, kind)) { ret 0; }
+    val control: u32 = socket_record(backend, sock).control;
+    if (header_at(backend, control::usize).link.kind == runtime.CLOSE) { ret windows.ENOTCONN; }
+    ret windows.EPIPE;
 }
 
-# the socket record a request joins, or the refusal. backend.lock stays held on success
-pub fun admit(backend: *Backend, resource: usize, opening: u64, sock: *u32) i64 {
+# the socket record a request of kind joins, or the refusal. backend.lock stays held on success
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# kind:     the kind asking to join
+# sock:     receives the socket record index
+# ret:      0 with the lock held, or the refusal with it released
+pub fun admit(backend: *Backend, resource: usize, opening: u64, kind: runtime.Kind, sock: *u32) i64 {
     mutex.lock(?backend.lock);
     val acquired: i64 = acquire_locked(backend, resource, opening, true, sock);
     if (acquired < 0) {
         unlock(backend);
         ret acquired;
     }
-    if (controlled_locked(backend, @sock)) {
-        unlock(backend);
-        ret windows.ENOTCONN;
-    }
-    ret 0;
+    val refused: i64 = refusal_locked(backend, @sock, kind);
+    if (refused < 0) { unlock(backend); }
+    ret refused;
 }
 
 # a read, readiness wait or write over one borrowed buffer
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# buffer:   the borrowed bytes
+# length:   bytes in buffer
+# context:  the caller's context, carried to the completion
+# kind:     READ, READABLE or WRITE
+# token:    receives the operation's token
+# ret:      0 once queued, or a negative native error or STATUS_STALE
 pub fun submit_buffer(backend: *Backend, resource: usize, opening: u64, buffer: *u8, length: usize, context: u64, kind: runtime.Kind, token: *types.Token) i64 {
     if (backend == nil || token == nil || resource == INVALID_SOCKET || (buffer == nil && length != 0) || length > 0xffffffff) { ret invalid(); }
     var sock:     u32 = iocp.NONE;
-    val admitted: i64 = admit(backend, resource, opening, ?sock);
+    val admitted: i64 = admit(backend, resource, opening, kind, ?sock);
     if (admitted < 0) { ret admitted; }
     var state: u8 = iocp.ACTIVE;
     if (iocp.must_defer(?backend.core, sock, kind)) { state = iocp.DEFERRED; }
@@ -465,7 +529,9 @@ pub fun submit_buffer(backend: *Backend, resource: usize, opening: u64, buffer: 
     ret result;
 }
 
-# join a shutdown or close to its socket as the socket's one control, and act on what it makes due
+# join a shutdown or close to its socket as the socket's control, and act on
+# what it makes due. a close takes over from a shutdown, which settles
+# cancelled with the writes it was waiting for
 fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u64, kind: runtime.Kind, token: *types.Token) i64 {
     if (backend == nil || token == nil || resource == INVALID_SOCKET) { ret invalid(); }
     mutex.lock(?backend.lock);
@@ -475,9 +541,10 @@ fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u6
         unlock(backend);
         ret acquired;
     }
-    if (controlled_locked(backend, sock)) {
+    val refused: i64 = refusal_locked(backend, sock, kind);
+    if (refused < 0) {
         unlock(backend);
-        ret windows.EBUSY;
+        ret refused;
     }
     val operation: *Header = claim_locked(backend, sock, kind, resource, context, iocp.CONTROL_PENDING, token);
     if (operation == nil) {
@@ -487,8 +554,9 @@ fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u6
     if (kind == runtime.CLOSE) {
         var current: u32 = socket_record(backend, sock).ops_head;
         for (current != iocp.NONE) {
-            val pending: *Header = header_at(backend, current::usize);
-            if (iocp.abort(?backend.core, ?backend.operations, current, false, windows.ECANCELED)) {
+            val pending:    *Header = header_at(backend, current::usize);
+            val superseded: bool    = current != operation.index;
+            if (iocp.abort(?backend.core, ?backend.operations, current, superseded, windows.ECANCELED)) {
                 windows.io_queue_cancel(resource, (?pending.overlapped)::ptr);
             }
             current = pending.link.sock_next;
@@ -503,18 +571,37 @@ fun submit_control(backend: *Backend, resource: usize, opening: u64, context: u6
 }
 
 # a shutdown waits for the socket's writes, and runs once none is left
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# context:  the caller's context, carried to the completion
+# token:    receives the operation's token
+# ret:      0 once queued, or a negative native error or STATUS_STALE
 pub fun submit_shutdown_write(backend: *Backend, resource: usize, opening: u64, context: u64, token: *types.Token) i64 {
     ret submit_control(backend, resource, opening, context, runtime.SHUTDOWN, token);
 }
 
 # a close aborts the socket's requests and completes once they have all left.
 # the record is unmapped at once, so a reused socket value attaches fresh
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# context:  the caller's context, carried to the completion
+# token:    receives the operation's token
+# ret:      0 once queued, or a negative native error or STATUS_STALE
 pub fun submit_close(backend: *Backend, resource: usize, opening: u64, context: u64, token: *types.Token) i64 {
     ret submit_control(backend, resource, opening, context, runtime.CLOSE, token);
 }
 
 # close a socket without a completion. its outstanding requests settle on the
 # unmapped record, so a reused socket value attaches fresh
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# ret:      0, or a negative native error
 pub fun close_socket(backend: *Backend, resource: usize, opening: u64) i64 {
     if (backend == nil || resource == INVALID_SOCKET) { ret invalid(); }
     mutex.lock(?backend.lock);
@@ -531,17 +618,21 @@ pub fun close_socket(backend: *Backend, resource: usize, opening: u64) i64 {
 # as stale until a newer opening reuses the value. a socket this backend never
 # took under opening is not attached to its port
 # ---
-# ret: 0, EBUSY while an operation is on the socket, STATUS_STALE for a handle
-#      this backend already knows to be stale, ENOMEM when a retired record
-#      cannot be kept, or the native refusal to leave the port, which leaves
-#      the socket as it was
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# retire:   keep the record, retired under opening
+# ret:      0, EBUSY while an operation is on the socket, STATUS_STALE for a
+#           handle this backend already knows to be stale, ENOMEM when a retired
+#           record cannot be kept, or the native refusal to leave the port,
+#           which leaves the socket as it was
 pub fun detach(backend: *Backend, resource: usize, opening: u64, retire: bool) i64 {
     if (backend == nil || resource == INVALID_SOCKET) { ret invalid(); }
     mutex.lock(?backend.lock);
     var sock: u32 = iocp.lookup(?backend.core, resource);
     if (sock != iocp.NONE) {
         val record: *iocp.Socket = socket_record(backend, sock);
-        if (opening < record.opening || (record.retired && opening == record.opening)) {
+        if (opening < record.opening || (record.retired && opening == record.opening) || openings.stale(resource, opening)) {
             unlock(backend);
             ret types.STATUS_STALE;
         }
@@ -584,8 +675,11 @@ pub fun detach(backend: *Backend, resource: usize, opening: u64, retire: bool) i
 # carries, so a handle with an older opening is refused as stale. the socket
 # attaches to the port with its first request
 # ---
-# ret: 0, STATUS_STALE when this backend knows the value under a newer opening,
-#      or ENOMEM
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# ret:      0, STATUS_STALE when this backend knows the value under a newer
+#           opening, or ENOMEM
 pub fun adopt(backend: *Backend, resource: usize, opening: u64) i64 {
     if (backend == nil || resource == INVALID_SOCKET) { ret invalid(); }
     mutex.lock(?backend.lock);
@@ -603,6 +697,11 @@ pub fun adopt(backend: *Backend, resource: usize, opening: u64) i64 {
 # landed: a read's bytes, a write's sent bytes, a batch's datagrams. a request
 # the kernel never held is released at once and cancel returns 0. no finished
 # completion is ever held back here, so finished is always none
+# ---
+# backend:  the backend
+# token:    the operation token
+# finished: always set to none
+# ret:      0, CANCELLATION_PENDING, or a negative native error
 pub fun cancel(backend: *Backend, token: types.Token, finished: *opt[types.NativeCompletion]) i64 {
     if (finished != nil) { @finished = opt[types.NativeCompletion].none{}; }
     if (backend == nil)  { ret invalid(); }
@@ -639,6 +738,9 @@ pub fun cancel(backend: *Backend, token: types.Token, finished: *opt[types.Nativ
 }
 
 # whether the driver cancelled the operation while its request was outstanding
+# ---
+# operation: the operation
+# ret:       true when it was cancelled
 pub fun cancelled(operation: *Header) bool {
     ret operation.link.state == iocp.CANCELLED;
 }
@@ -646,6 +748,14 @@ pub fun cancelled(operation: *Header) bool {
 # publish the operation's result and release it. a cancelled operation reports
 # STATUS_CANCELLED with the transfer that finished before the cancellation. the
 # only socket it hands over is one an accept had already taken (#927)
+# ---
+# backend:       the backend, locked
+# operation:     the operation to publish
+# bytes:         bytes moved
+# items:         packets moved
+# resource:      the socket the completion reports
+# status:        0, a negative native error or a STATUS_ value
+# end_of_stream: a read saw the end of the stream
 pub fun settle_locked(backend: *Backend, operation: *Header, bytes: usize, items: usize, resource: usize, status: i64, end_of_stream: bool) {
     var reported_status:   i64   = status;
     var reported_resource: usize = resource;
@@ -661,6 +771,11 @@ pub fun settle_locked(backend: *Backend, operation: *Header, bytes: usize, items
 # readiness wait reads the queued byte count, and the rest report their bytes.
 # an accept whose abort landed after it took a connection still finishes it, and
 # its cancellation hands the socket over
+# ---
+# backend:   the backend, locked
+# operation: the operation to publish
+# status:    the native result
+# bytes:     bytes moved
 pub fun finish_locked(backend: *Backend, operation: *Header, status: i64, bytes: usize) {
     var result:             i64   = status;
     var completed_bytes:    usize = 0;
@@ -789,6 +904,10 @@ pub fun dispatch(
 }
 
 # one thread owns poll and completion storage
+# ---
+# backend:    the backend
+# timeout_ms: how long to block, -1 for no limit
+# ret:        completions published, or a negative native error
 pub fun poll(backend: *Backend, timeout_ms: i32) i64 {
     if (backend == nil || timeout_ms < -1) { ret invalid(); }
     mutex.lock(?backend.lock);
@@ -824,7 +943,21 @@ pub fun completion(backend: *Backend, index: usize, out: *types.NativeCompletion
     ret 0;
 }
 
+# the native code of the first refused release, `first` once one is held
+fun release_code(released: err[allocator.Error], first: i64) i64 {
+    if (first < 0)       { ret first; }
+    if (sel released.ok) { ret first; }
+    val cause: allocator.Error = released.err;
+    if (sel cause.release) { ret cause.release.code; }
+    ret invalid();
+}
+
 # a cancelled operation keeps the backend busy until its packet is consumed
+# ---
+# backend: the backend
+# ret:     0, a negative native error with the backend untouched (EBUSY while an
+#          operation is live), or the first release the allocator refused, with
+#          the backend torn down and its queue nil
 pub fun dnit(backend: *Backend) i64 {
     if (backend == nil) { ret invalid(); }
     mutex.lock(?backend.lock);
@@ -832,20 +965,23 @@ pub fun dnit(backend: *Backend) i64 {
         mutex.unlock(?backend.lock);
         ret windows.EBUSY;
     }
-    allocator.deallocate[windows.IoCompletion](?backend.allocator, backend.native, NATIVE_BATCH);
-    iocp.dnit(?backend.core);
-    table.dnit(?backend.completions);
-    table.dnit(?backend.operations);
+    var refused: i64 = release_code(allocator.deallocate[windows.IoCompletion](?backend.allocator, backend.native, NATIVE_BATCH), 0);
+    refused           = release_code(iocp.dnit(?backend.core), refused);
+    refused           = release_code(table.dnit(?backend.completions), refused);
+    refused           = release_code(table.dnit(?backend.operations), refused);
     backend.native    = nil;
     backend.active    = 0;
     backend.ready     = 0;
     backend.queue     = nil;
     backend.source_id = 0;
     mutex.unlock(?backend.lock);
-    ret 0;
+    ret refused;
 }
 
 # cancelled operations whose packet has not arrived yet
+# ---
+# backend: the backend
+# ret:     the number of such operations
 pub fun awaiting_cancellations(backend: *Backend) usize {
     if (backend == nil) { ret 0; }
     mutex.lock(?backend.lock);

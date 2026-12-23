@@ -33,6 +33,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.io.error`](error.md).
 
 | Functions | |
 | :--- | :--- |
+| [`message`](#message) | a static description of a failed write |
 | [`native_failure`](#native_failure) | a native failure as a write error |
 | [`persisted`](#persisted) | the bytes the sink persisted before the failure |
 | [`classify`](#classify) | a stall reported as a native error is the would_block case, which write() applies to every sink's failure and a caller that writes past a Writer applies to its own |
@@ -269,6 +270,19 @@ write fails natively, and a write that crosses it is cut at the limit.
 
 ## Functions
 
+### message
+
+```mach
+pub fun message(e: WriteError) str
+```
+
+a static description of a failed write
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
+
 ### native_failure
 
 ```mach
@@ -458,10 +472,15 @@ wire a writer into storage it grows through alloc
 ### memory_dnit
 
 ```mach
-pub fun memory_dnit(m: *Memory)
+pub fun memory_dnit(m: *Memory) err[std.allocator.Error]
 ```
 
 release the storage a growing memory holds; a fixed memory holds none
+
+| Parameter | |
+| :--- | :--- |
+| `m` | the memory |
+| **returns** | ok, or the allocator's refusal, with the storage still held |
 
 ### memory_text
 

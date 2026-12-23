@@ -22,6 +22,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.terminal.key`](key.md), 
 
 | Functions | |
 | :--- | :--- |
+| [`wait_outcome`](#wait_outcome) | what a posix wait that woke on the terminal reports |
 | [`code`](#code) | the native code behind a terminal failure |
 
 ---
@@ -85,6 +86,24 @@ pub def Transfer: res[usize, TermError]
 the outcome of a read or a write: the bytes moved, or the native refusal
 
 ## Functions
+
+### wait_outcome
+
+```mach
+pub fun wait_outcome(readable: bool, hung: bool, queued: usize, failure: std.io.error.Error) Ready
+```
+
+what a posix wait that woke on the terminal reports. a hung-up terminal polls as
+readable for good while every read returns nothing, so a hang-up is settled
+before readiness: only bytes still queued are input
+
+| Parameter | |
+| :--- | :--- |
+| `readable` | the poll reported input |
+| `hung` | the poll reported a hang-up, an error or a closed descriptor |
+| `queued` | when hung, the bytes still queued, 0 when the system would not say |
+| `failure` | the error of a hung-up terminal, which the backend builds from its system's EIO so this module needs no operating system |
+| **returns** | true when input is ready, false when nothing is, or failure once hung up with nothing queued |
 
 ### code
 

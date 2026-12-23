@@ -19,10 +19,14 @@ use std.allocator.page;
 use fs:       std.filesystem;
 #[testing]
 use io_error: std.io.error;
+use openings: std.io.opening;
 use std.io.runtime;
 use std.net.async.readiness;
 use std.net.async.types;
+#[testing]
+use std.net.local;
 use std.net.local.endpoint;
+use std.net.local.raw;
 use local_types: std.net.local.types;
 use local_impl:  std.net.local.unix;
 use std.sync.mutex;
@@ -44,6 +48,7 @@ fwd readiness.CANCEL_NEEDS_NATIVE_CONTROL;
 fwd readiness.Backend;
 fwd readiness.aliases;
 fwd readiness.cancel;
+fwd readiness.close_resource;
 fwd readiness.flush;
 fwd readiness.dispatch;
 fwd readiness.poll;
@@ -59,8 +64,13 @@ rec Request {
 # initial is the size the backend starts at: the operation, resource and ready
 # tables grow on demand and the resource map rehashes with them
 # ---
-# a: where the tables, the resource map and the completion batch come from;
-#    the backend keeps a copy, so a's context must outlive it
+# backend:   the backend to initialize
+# queue:     the runtime's queue, borrowed
+# a:         where the tables, the resource map and the completion batch come
+#            from. the backend keeps a copy, so a's context must outlive it
+# initial:   the records each table starts with
+# source_id: the runtime's id for this driver, never 0
+# ret:       0, or a negative native error
 pub fun init(backend: *readiness.Backend, queue: *shared.IoQueue, a: *allocator.Allocator, initial: usize, source_id: u16) i64 {
     ret readiness.init(backend, queue, a, initial, source_id, readiness.Protocol{
         operation_size: $size_of(Request),
@@ -84,10 +94,11 @@ fun attempt(backend: *readiness.Backend, resource: *readiness.Resource, operatio
         var address:        [128]u8;
         var address_length: u32 = 128;
         result = native.sock_accept_flags(operation.resource, ?address[0], ?address_length, true, true, ?completed_resource);
+        if (result >= 0) { openings.next(completed_resource); }
     }
     or (operation.kind == runtime.CONNECT) {
         if (operation.stage == 0) {
-            result = local_impl.connect_begin(operation.resource, (operation::*Request).peer);
+            result = raw.connect_begin(operation.resource, (operation::*Request).peer);
             if (result == native.CONNECT_PENDING) { operation.stage = 1; }
         }
         or {
@@ -115,8 +126,11 @@ fun attempt(backend: *readiness.Backend, resource: *readiness.Resource, operatio
     or {
         result = native.EINVAL;
     }
-    if (readiness.would_block(result)) { ret false; }
-    if (result < 0)                    { readiness.finish(backend, resource, operation, result, 0, 0, completed_resource, false); }
+    # a connect in flight is CONNECT_PENDING. its EAGAIN is a refusal that no
+    # readiness event ends, so it finishes the operation
+    if (operation.kind != runtime.CONNECT && readiness.would_block(result)) { ret false; }
+
+    if (result < 0) { readiness.finish(backend, resource, operation, result, 0, 0, completed_resource, false); }
     or {
         var bytes: usize = 0;
         if (operation.kind == runtime.READ || operation.kind == runtime.WRITE) { bytes = result::usize; }
@@ -131,7 +145,7 @@ fun attempt(backend: *readiness.Backend, resource: *readiness.Resource, operatio
 # resource: receives the socket, owned by the caller
 # ret:      0, or a negative native error
 pub fun create_connect(value: endpoint.Endpoint, resource: *usize) i64 {
-    ret local_impl.create_stream(value, true, resource);
+    ret raw.create_stream(true, resource);
 }
 
 # remove a listener's socket file when it is still the node the listener bound
@@ -153,21 +167,14 @@ pub fun rename_listener(listener: *local_types.Listener, replacement: endpoint.E
     ret local_impl.rename(listener, replacement);
 }
 
-# close a native socket outside any operation
-# ---
-# backend:  unused
-# resource: the native socket
-# ret:      0, or a negative native error
-pub fun close_resource(backend: *readiness.Backend, resource: usize) i64 {
-    ret os.sock_close(resource);
-}
-
 # give up a socket with nothing queued on it, so another backend can take it:
 # its registration and record go and the socket stays open
 # ---
+# backend:        the backend
 # resource_value: the socket to give up
 # ret:            0, EBUSY while an operation or a close is queued on it, or the
-#                 native refusal to deregister, which leaves the record as it was
+#                 native refusal to deregister, which leaves the record as it
+#                 was
 pub fun detach(backend: *readiness.Backend, resource_value: usize) i64 {
     if (backend == nil) { ret readiness.invalid(); }
     mutex.lock(?backend.lock);
@@ -288,7 +295,7 @@ pub fun submit_shutdown_write(backend: *readiness.Backend, resource_value: usize
     ret readiness.submit_shutdown_write(backend, resource_value, 0, context, token);
 }
 
-# queue a close, which closes the native socket once its queued writes finish
+# queue a close, which cancels every queued operation and closes the native socket
 # ---
 # backend:        the backend
 # resource_value: the native socket, owned by the backend from here
@@ -358,25 +365,24 @@ $if ($mach.build.sys == $mach.sys.linux) {
         var path:         os.ScratchPath;
         val res_endpoint: res[endpoint.Endpoint, io_error.Error] = endpoint.scratch_endpoint(?scratch, "rights.sock", ?path);
         if (sel res_endpoint.err) { ret 2; }
-        val bound:    endpoint.Endpoint = res_endpoint.ok;
-        var listener: local_types.Listener;
-        listener.handle            = (-1)::isize::usize;
-        listener.endpoint          = bound;
-        listener.ownership         = local_types.OWNED;
-        listener.has_node_identity = false;
+        val bound:   endpoint.Endpoint         = res_endpoint.ok;
         val options: local_types.ListenOptions = local_types.ListenOptions{
             backlog:     4, ownership: local_types.OWNED, stale: local_types.REMOVE_STALE_SOCKET,
             permissions: local_types.INHERIT_PERMISSIONS,
         };
-        if (local_impl.listen(?listener, bound, options) < 0) { ret 3; }
-        fin { local_impl.close_listener(?listener); }
+        val res_listening: res[local_types.Listener, io_error.Error] = local.listen(bound, options);
+        if (sel res_listening.err) { ret 3; }
+        var listener: local_types.Listener = res_listening.ok;
+        fin { local.listener_close(?listener); }
         var client: local_types.Stream;
-        if (local_impl.connect(?client, bound, true) < 0) { ret 4; }
+        client.handle = (-1)::isize::usize;
+        if (raw.connect(bound, true, ?client.handle) < 0) { ret 4; }
         fin {
             if (client.handle != (-1)::isize::usize) { native.sock_close(client.handle); }
         }
-        var server: local_types.Stream;
-        if (local_impl.accept(?listener, ?server, false) < 0) { ret 5; }
+        val res_accepted: res[local_types.Stream, io_error.Error] = local.accept(?listener);
+        if (sel res_accepted.err) { ret 5; }
+        var server: local_types.Stream = res_accepted.ok;
         fin { native.sock_close(server.handle); }
         var queue: shared.IoQueue;
         if (native.io_queue_create(?queue) < 0) { ret 6; }
@@ -413,4 +419,54 @@ $if ($mach.build.sys == $mach.sys.linux) {
         if (native.write(pipe[1], "k", 1) != 1 || native.read(pipe[0], ?byte, 1) != 1 || byte != 'k') { ret 26; }
         ret 0;
     }
+}
+
+test async_local__a_socket_closed_outside_an_operation_leaves_no_record_behind {
+    var pa: allocator.Allocator;
+    page.make(?pa);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 90; }
+    fin { fs.scratch_remove(?scratch); }
+
+    var path:         os.ScratchPath;
+    val res_endpoint: res[endpoint.Endpoint, io_error.Error] = endpoint.scratch_endpoint(?scratch, "reuse.sock", ?path);
+    if (sel res_endpoint.err) { ret 1; }
+    val bound:   endpoint.Endpoint         = res_endpoint.ok;
+    val options: local_types.ListenOptions = local_types.ListenOptions{
+        backlog:     4, ownership: local_types.OWNED, stale: local_types.REJECT_STALE,
+        permissions: local_types.INHERIT_PERMISSIONS,
+    };
+    val res_listening: res[local_types.Listener, io_error.Error] = local.listen(bound, options);
+    if (sel res_listening.err) { ret 2; }
+    var listener: local_types.Listener = res_listening.ok;
+    fin { local.listener_close(?listener); }
+
+    var queue: shared.IoQueue;
+    if (native.io_queue_create(?queue) < 0) { ret 3; }
+    fin { native.io_queue_close(?queue); }
+    var backend: Backend;
+    if (init(?backend, ?queue, ?pa, 4, 1) < 0) { ret 4; }
+    fin { dnit(?backend); }
+
+    # a cancelled read leaves the socket registered
+    var first: local_types.Stream;
+    first.handle = (-1)::isize::usize;
+    if (raw.connect(bound, true, ?first.handle) < 0) { ret 5; }
+    var byte:  u8 = 0;
+    var token: types.Token;
+    if (submit_read(?backend, first.handle, ?byte, 1, 1, ?token) < 0) { ret 6; }
+    if (cancel(?backend, token, nil) < 0)                             { ret 7; }
+    if (close_resource(?backend, first.handle) < 0)                   { ret 8; }
+    if (backend.resource_count != 0 || backend.registered != 0)       { ret 9; }
+
+    # the next socket takes the value, and its read waits for bytes
+    var second: local_types.Stream;
+    second.handle = (-1)::isize::usize;
+    if (raw.connect(bound, true, ?second.handle) < 0) { ret 10; }
+    fin { close_resource(?backend, second.handle); }
+    if (second.handle != first.handle)                                 { ret 11; }
+    if (submit_read(?backend, second.handle, ?byte, 1, 2, ?token) < 0) { ret 12; }
+    if (poll(?backend, 0) != 0)                                        { ret 13; }
+    if (cancel(?backend, token, nil) < 0)                              { ret 14; }
+    ret 0;
 }

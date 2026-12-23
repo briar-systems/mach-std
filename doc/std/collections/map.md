@@ -22,43 +22,43 @@ Uses types from [`std.allocator`](../allocator.md), [`std.crypto.hash.siphash`](
 | [`init_by`](#init_by) | create an empty map keyed by the given functions |
 | [`init_keyed`](#init_keyed) | create an empty map hashed under a SipHash key |
 | [`dnit`](#dnit) | free all backing storage and reset the map |
-| [`dnit_by`](#dnit_by) | free all backing storage of a `MapBy`; see `dnit` |
-| [`dnit_keyed`](#dnit_keyed) | free all backing storage of a `MapKeyed`; see `dnit` |
+| [`dnit_by`](#dnit_by) | free all backing storage of a `MapBy`, see `dnit` |
+| [`dnit_keyed`](#dnit_keyed) | free all backing storage of a `MapKeyed`, see `dnit` |
 | [`is_empty`](#is_empty) | check if the map has no entries |
-| [`is_empty_by`](#is_empty_by) | check if a `MapBy` has no entries; see `is_empty` |
-| [`is_empty_keyed`](#is_empty_keyed) | check if a `MapKeyed` has no entries; see `is_empty` |
+| [`is_empty_by`](#is_empty_by) | check if a `MapBy` has no entries, see `is_empty` |
+| [`is_empty_keyed`](#is_empty_keyed) | check if a `MapKeyed` has no entries, see `is_empty` |
 | [`length`](#length) | return the number of entries in the map |
-| [`length_by`](#length_by) | return the number of entries in a `MapBy`; see `length` |
-| [`length_keyed`](#length_keyed) | return the number of entries in a `MapKeyed`; see `length` |
+| [`length_by`](#length_by) | return the number of entries in a `MapBy`, see `length` |
+| [`length_keyed`](#length_keyed) | return the number of entries in a `MapKeyed`, see `length` |
 | [`capacity`](#capacity) | return the current capacity in slots |
-| [`capacity_by`](#capacity_by) | return the current capacity of a `MapBy` in slots; see `capacity` |
-| [`capacity_keyed`](#capacity_keyed) | return the current capacity of a `MapKeyed` in slots; see `capacity` |
+| [`capacity_by`](#capacity_by) | return the current capacity of a `MapBy` in slots, see `capacity` |
+| [`capacity_keyed`](#capacity_keyed) | return the current capacity of a `MapKeyed` in slots, see `capacity` |
 | [`clear`](#clear) | remove all entries but keep allocated capacity |
-| [`clear_by`](#clear_by) | remove all entries of a `MapBy` but keep allocated capacity; see `clear` |
-| [`clear_keyed`](#clear_keyed) | remove all entries of a `MapKeyed` but keep allocated capacity; see `clear` |
+| [`clear_by`](#clear_by) | remove all entries of a `MapBy` but keep allocated capacity, see `clear` |
+| [`clear_keyed`](#clear_keyed) | remove all entries of a `MapKeyed` but keep allocated capacity, see `clear` |
 | [`insert`](#insert) | insert or update a key-value pair |
-| [`insert_by`](#insert_by) | insert or update a key-value pair in a `MapBy`; see `insert` |
-| [`insert_keyed`](#insert_keyed) | insert or update a key-value pair in a `MapKeyed`; see `insert` |
-| [`insert_by_hashed`](#insert_by_hashed) | insert or update a key-value pair in a `MapBy` whose hash the caller already holds; see `insert` and `get_by_hashed`, whose contract on `hash` it shares |
+| [`insert_by`](#insert_by) | insert or update a key-value pair in a `MapBy`, see `insert` |
+| [`insert_keyed`](#insert_keyed) | insert or update a key-value pair in a `MapKeyed`, see `insert` |
+| [`insert_by_hashed`](#insert_by_hashed) | insert or update a key-value pair in a `MapBy` whose hash the caller already holds, see `insert` and `get_by_hashed`, whose contract on `hash` it shares |
 | [`get`](#get) | get a pointer to the value associated with a key |
-| [`get_by`](#get_by) | get a pointer to the value for a key in a `MapBy`; see `get` |
-| [`get_keyed`](#get_keyed) | get a pointer to the value for a key in a `MapKeyed`; see `get` |
+| [`get_by`](#get_by) | get a pointer to the value for a key in a `MapBy`, see `get` |
+| [`get_keyed`](#get_keyed) | get a pointer to the value for a key in a `MapKeyed`, see `get` |
 | [`get_by_hashed`](#get_by_hashed) | get the value for a key in a `MapBy` whose hash the caller already holds |
 | [`contains`](#contains) | check if the map contains a key |
-| [`contains_by`](#contains_by) | check if a `MapBy` contains a key; see `contains` |
-| [`contains_keyed`](#contains_keyed) | check if a `MapKeyed` contains a key; see `contains` |
+| [`contains_by`](#contains_by) | check if a `MapBy` contains a key, see `contains` |
+| [`contains_keyed`](#contains_keyed) | check if a `MapKeyed` contains a key, see `contains` |
 | [`remove`](#remove) | remove a key-value pair from the map |
-| [`remove_by`](#remove_by) | remove a key-value pair from a `MapBy`; see `remove` |
-| [`remove_keyed`](#remove_keyed) | remove a key-value pair from a `MapKeyed`; see `remove` |
+| [`remove_by`](#remove_by) | remove a key-value pair from a `MapBy`, see `remove` |
+| [`remove_keyed`](#remove_keyed) | remove a key-value pair from a `MapKeyed`, see `remove` |
 | [`clone`](#clone) | a copy of the map on another allocator, without rehashing |
-| [`clone_by`](#clone_by) | a copy of a `MapBy` on another allocator, carrying its functions; see `clone` |
-| [`clone_keyed`](#clone_keyed) | a copy of a `MapKeyed` on another allocator under the same key; see `clone` |
+| [`clone_by`](#clone_by) | a copy of a `MapBy` on another allocator, carrying its functions, see `clone` |
+| [`clone_keyed`](#clone_keyed) | a copy of a `MapKeyed` on another allocator under the same key, see `clone` |
 | [`iter`](#iter-1) | begin a walk over the map's entries |
-| [`iter_by`](#iter_by) | begin a walk over a `MapBy`'s entries; see `iter` |
-| [`iter_keyed`](#iter_keyed) | begin a walk over a `MapKeyed`'s entries; see `iter` |
+| [`iter_by`](#iter_by) | begin a walk over a `MapBy`'s entries, see `iter` |
+| [`iter_keyed`](#iter_keyed) | begin a walk over a `MapKeyed`'s entries, see `iter` |
 | [`next`](#next) | advance to the next live entry |
-| [`next_by`](#next_by) | advance to the next live entry of a `MapBy`; see `next` |
-| [`next_keyed`](#next_keyed) | advance to the next live entry of a `MapKeyed`; see `next` |
+| [`next_by`](#next_by) | advance to the next live entry of a `MapBy`, see `next` |
+| [`next_keyed`](#next_keyed) | advance to the next live entry of a `MapKeyed`, see `next` |
 
 ---
 
@@ -167,7 +167,7 @@ a walk over a map's live entries
 
 the walk visits every live entry exactly once, in slot order, which is
 unspecified and changes when the map grows. the entry just yielded may be
-removed; an insert may grow the table, after which the walk is over. a step
+removed. an insert may grow the table, after which the walk is over. a step
 skips empty and deleted slots, so a whole walk costs the capacity.
 
 | Field | Type | |
@@ -254,6 +254,7 @@ release fails, and the first failure is what is reported.
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | **returns** | ok when every buffer was released (or there were none), or the first refusal |
 
 ### dnit_by
@@ -262,7 +263,7 @@ release fails, and the first failure is what is reported.
 pub fun dnit_by[K, V](m: *MapBy[K, V]) err[std.allocator.Error]
 ```
 
-free all backing storage of a `MapBy`; see `dnit`
+free all backing storage of a `MapBy`, see `dnit`
 
 ### dnit_keyed
 
@@ -270,91 +271,94 @@ free all backing storage of a `MapBy`; see `dnit`
 pub fun dnit_keyed[K, V](m: *MapKeyed[K, V]) err[std.allocator.Error]
 ```
 
-free all backing storage of a `MapKeyed`; see `dnit`
+free all backing storage of a `MapKeyed`, see `dnit`
 
 ### is_empty
 
 ```mach
-pub fun is_empty[K, V](m: Map[K, V]) bool
+pub fun is_empty[K, V](m: *Map[K, V]) bool
 ```
 
 check if the map has no entries
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | **returns** | true if the map has no entries |
 
 ### is_empty_by
 
 ```mach
-pub fun is_empty_by[K, V](m: MapBy[K, V]) bool
+pub fun is_empty_by[K, V](m: *MapBy[K, V]) bool
 ```
 
-check if a `MapBy` has no entries; see `is_empty`
+check if a `MapBy` has no entries, see `is_empty`
 
 ### is_empty_keyed
 
 ```mach
-pub fun is_empty_keyed[K, V](m: MapKeyed[K, V]) bool
+pub fun is_empty_keyed[K, V](m: *MapKeyed[K, V]) bool
 ```
 
-check if a `MapKeyed` has no entries; see `is_empty`
+check if a `MapKeyed` has no entries, see `is_empty`
 
 ### length
 
 ```mach
-pub fun length[K, V](m: Map[K, V]) usize
+pub fun length[K, V](m: *Map[K, V]) usize
 ```
 
 return the number of entries in the map
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | **returns** | number of entries |
 
 ### length_by
 
 ```mach
-pub fun length_by[K, V](m: MapBy[K, V]) usize
+pub fun length_by[K, V](m: *MapBy[K, V]) usize
 ```
 
-return the number of entries in a `MapBy`; see `length`
+return the number of entries in a `MapBy`, see `length`
 
 ### length_keyed
 
 ```mach
-pub fun length_keyed[K, V](m: MapKeyed[K, V]) usize
+pub fun length_keyed[K, V](m: *MapKeyed[K, V]) usize
 ```
 
-return the number of entries in a `MapKeyed`; see `length`
+return the number of entries in a `MapKeyed`, see `length`
 
 ### capacity
 
 ```mach
-pub fun capacity[K, V](m: Map[K, V]) usize
+pub fun capacity[K, V](m: *Map[K, V]) usize
 ```
 
 return the current capacity in slots
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | **returns** | capacity in slots |
 
 ### capacity_by
 
 ```mach
-pub fun capacity_by[K, V](m: MapBy[K, V]) usize
+pub fun capacity_by[K, V](m: *MapBy[K, V]) usize
 ```
 
-return the current capacity of a `MapBy` in slots; see `capacity`
+return the current capacity of a `MapBy` in slots, see `capacity`
 
 ### capacity_keyed
 
 ```mach
-pub fun capacity_keyed[K, V](m: MapKeyed[K, V]) usize
+pub fun capacity_keyed[K, V](m: *MapKeyed[K, V]) usize
 ```
 
-return the current capacity of a `MapKeyed` in slots; see `capacity`
+return the current capacity of a `MapKeyed` in slots, see `capacity`
 
 ### clear
 
@@ -364,13 +368,17 @@ pub fun clear[K, V](m: *Map[K, V])
 
 remove all entries but keep allocated capacity
 
+| Parameter | |
+| :--- | :--- |
+| `m` | the map |
+
 ### clear_by
 
 ```mach
 pub fun clear_by[K, V](m: *MapBy[K, V])
 ```
 
-remove all entries of a `MapBy` but keep allocated capacity; see `clear`
+remove all entries of a `MapBy` but keep allocated capacity, see `clear`
 
 ### clear_keyed
 
@@ -378,7 +386,7 @@ remove all entries of a `MapBy` but keep allocated capacity; see `clear`
 pub fun clear_keyed[K, V](m: *MapKeyed[K, V])
 ```
 
-remove all entries of a `MapKeyed` but keep allocated capacity; see `clear`
+remove all entries of a `MapKeyed` but keep allocated capacity, see `clear`
 
 ### insert
 
@@ -395,6 +403,7 @@ it is replaced. a refused growth leaves the map unchanged.
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `key` | key to insert |
 | `value` | value to associate |
 | **returns** | true if a new entry was inserted, false if an existing entry was updated, or the allocator's refusal |
@@ -405,7 +414,7 @@ it is replaced. a refused growth leaves the map unchanged.
 pub fun insert_by[K, V](m: *MapBy[K, V], key: K, value: V) res[bool, std.allocator.Error]
 ```
 
-insert or update a key-value pair in a `MapBy`; see `insert`
+insert or update a key-value pair in a `MapBy`, see `insert`
 
 ### insert_keyed
 
@@ -413,7 +422,7 @@ insert or update a key-value pair in a `MapBy`; see `insert`
 pub fun insert_keyed[K, V](m: *MapKeyed[K, V], key: K, value: V) res[bool, std.allocator.Error]
 ```
 
-insert or update a key-value pair in a `MapKeyed`; see `insert`
+insert or update a key-value pair in a `MapKeyed`, see `insert`
 
 ### insert_by_hashed
 
@@ -422,7 +431,7 @@ pub fun insert_by_hashed[K, V](m: *MapBy[K, V], key: K, value: V, hash: u64) res
 ```
 
 insert or update a key-value pair in a `MapBy` whose hash the caller already
-holds; see `insert` and `get_by_hashed`, whose contract on `hash` it shares
+holds, see `insert` and `get_by_hashed`, whose contract on `hash` it shares
 
 ### get
 
@@ -436,6 +445,7 @@ the pointer is into the map's storage and is invalidated by any growth.
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `key` | pointer to the key to look up |
 | **returns** | pointer to the value, or none when the key is absent |
 
@@ -445,7 +455,7 @@ the pointer is into the map's storage and is invalidated by any growth.
 pub fun get_by[K, V](m: *MapBy[K, V], key: *K) opt[*V]
 ```
 
-get a pointer to the value for a key in a `MapBy`; see `get`
+get a pointer to the value for a key in a `MapBy`, see `get`
 
 ### get_keyed
 
@@ -453,7 +463,7 @@ get a pointer to the value for a key in a `MapBy`; see `get`
 pub fun get_keyed[K, V](m: *MapKeyed[K, V], key: *K) opt[*V]
 ```
 
-get a pointer to the value for a key in a `MapKeyed`; see `get`
+get a pointer to the value for a key in a `MapKeyed`, see `get`
 
 ### get_by_hashed
 
@@ -464,11 +474,12 @@ pub fun get_by_hashed[K, V](m: *MapBy[K, V], key: *K, hash: u64) opt[*V]
 get the value for a key in a `MapBy` whose hash the caller already holds
 
 for a caller that looks one key up in several maps sharing a hash function.
-`hash` must be what the map's hash function gives for `key`; any other value
+`hash` must be what the map's hash function gives for `key`. any other value
 finds nothing the key was stored under.
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `key` | pointer to the key to look up |
 | `hash` | the map's hash of `key` |
 | **returns** | pointer to the value, or none when the key is absent |
@@ -483,6 +494,7 @@ check if the map contains a key
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `key` | pointer to the key to check |
 | **returns** | true if the key exists |
 
@@ -492,7 +504,7 @@ check if the map contains a key
 pub fun contains_by[K, V](m: *MapBy[K, V], key: *K) bool
 ```
 
-check if a `MapBy` contains a key; see `contains`
+check if a `MapBy` contains a key, see `contains`
 
 ### contains_keyed
 
@@ -500,7 +512,7 @@ check if a `MapBy` contains a key; see `contains`
 pub fun contains_keyed[K, V](m: *MapKeyed[K, V], key: *K) bool
 ```
 
-check if a `MapKeyed` contains a key; see `contains`
+check if a `MapKeyed` contains a key, see `contains`
 
 ### remove
 
@@ -510,12 +522,13 @@ pub fun remove[K, V](m: *Map[K, V], key: *K) bool
 
 remove a key-value pair from the map
 
-the entry's slot is released; a key or value that owns storage must be read
+the entry's slot is released. a key or value that owns storage must be read
 back with `get` and released by the caller before it is removed. removal
 never allocates, so it cannot be refused.
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `key` | pointer to the key to remove |
 | **returns** | true if removed, false if the key was not found |
 
@@ -525,7 +538,7 @@ never allocates, so it cannot be refused.
 pub fun remove_by[K, V](m: *MapBy[K, V], key: *K) bool
 ```
 
-remove a key-value pair from a `MapBy`; see `remove`
+remove a key-value pair from a `MapBy`, see `remove`
 
 ### remove_keyed
 
@@ -533,7 +546,7 @@ remove a key-value pair from a `MapBy`; see `remove`
 pub fun remove_keyed[K, V](m: *MapKeyed[K, V], key: *K) bool
 ```
 
-remove a key-value pair from a `MapKeyed`; see `remove`
+remove a key-value pair from a `MapKeyed`, see `remove`
 
 ### clone
 
@@ -551,6 +564,7 @@ allocated. an empty map copies to an empty map on `alloc`.
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `alloc` | allocator for the copy's backing storage |
 | **returns** | the copy, or the allocator's refusal |
 
@@ -560,7 +574,7 @@ allocated. an empty map copies to an empty map on `alloc`.
 pub fun clone_by[K, V](m: *MapBy[K, V], alloc: *std.allocator.Allocator) res[MapBy[K, V], std.allocator.Error]
 ```
 
-a copy of a `MapBy` on another allocator, carrying its functions; see `clone`
+a copy of a `MapBy` on another allocator, carrying its functions, see `clone`
 
 ### clone_keyed
 
@@ -568,7 +582,7 @@ a copy of a `MapBy` on another allocator, carrying its functions; see `clone`
 pub fun clone_keyed[K, V](m: *MapKeyed[K, V], alloc: *std.allocator.Allocator) res[MapKeyed[K, V], std.allocator.Error]
 ```
 
-a copy of a `MapKeyed` on another allocator under the same key; see `clone`
+a copy of a `MapKeyed` on another allocator under the same key, see `clone`
 
 ### iter
 
@@ -580,6 +594,7 @@ begin a walk over the map's entries
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | **returns** | a cursor at the first slot |
 
 ### iter_by
@@ -588,7 +603,7 @@ begin a walk over the map's entries
 pub fun iter_by[K, V](m: *MapBy[K, V]) Iter
 ```
 
-begin a walk over a `MapBy`'s entries; see `iter`
+begin a walk over a `MapBy`'s entries, see `iter`
 
 ### iter_keyed
 
@@ -596,7 +611,7 @@ begin a walk over a `MapBy`'s entries; see `iter`
 pub fun iter_keyed[K, V](m: *MapKeyed[K, V]) Iter
 ```
 
-begin a walk over a `MapKeyed`'s entries; see `iter`
+begin a walk over a `MapKeyed`'s entries, see `iter`
 
 ### next
 
@@ -608,6 +623,7 @@ advance to the next live entry
 
 | Parameter | |
 | :--- | :--- |
+| `m` | the map |
 | `it` | the cursor, advanced past the entry yielded |
 | `out` | filled with the entry |
 | **returns** | true with `out` filled, or false when the walk is over |
@@ -618,7 +634,7 @@ advance to the next live entry
 pub fun next_by[K, V](m: *MapBy[K, V], it: *Iter, out: *Entry[K, V]) bool
 ```
 
-advance to the next live entry of a `MapBy`; see `next`
+advance to the next live entry of a `MapBy`, see `next`
 
 ### next_keyed
 
@@ -626,5 +642,5 @@ advance to the next live entry of a `MapBy`; see `next`
 pub fun next_keyed[K, V](m: *MapKeyed[K, V], it: *Iter, out: *Entry[K, V]) bool
 ```
 
-advance to the next live entry of a `MapKeyed`; see `next`
+advance to the next live entry of a `MapKeyed`, see `next`
 

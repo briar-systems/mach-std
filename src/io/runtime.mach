@@ -33,24 +33,12 @@ $if (capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES) {
     #[testing]
     use os_shared: std.system.os.shared;
     use std.system.panic;
-
-    $if ($mach.build.sys == $mach.sys.linux) {
-        use native_os: std.system.os.linux;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        use native_os: std.system.os.darwin;
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        use native_os: std.system.os.windows;
-    }
-    $or {
-        $error("std.io.runtime: unsupported target");
-    }
 }
 $or {
     $error("std.io.runtime needs the clock, io queue and pages capabilities (std.system.capability.HAS_CLOCK, HAS_IO_QUEUE, HAS_PAGES)");
 }
 
+# what an operation does
 pub def Kind: u8;
 pub val ACCEPT:       Kind = 0;
 pub val CONNECT:      Kind = 1;
@@ -68,7 +56,7 @@ pub val CLOSE:        Kind = 12;
 pub val BIND:         Kind = 13;
 pub val LISTEN:       Kind = 14;
 pub val RESOLVE:      Kind = 15;
-# a stream is readable, at EOF, or failed; nothing is read and no buffer is held
+# a stream is readable, at EOF, or failed. nothing is read and no buffer is held
 pub val READABLE: Kind = 16;
 
 # names one submitted operation until its completion is dequeued
@@ -81,6 +69,13 @@ pub rec Token {
 }
 
 # buffer is borrowed from successful submission until its completion is dequeued
+# ---
+# kind:     what to do
+# resource: native resource it acts on
+# buffer:   bytes it reads or writes, borrowed
+# length:   length of buffer
+# offset:   file offset, for file kinds
+# context:  caller value the completion carries back
 pub rec Operation {
     kind:     Kind;
     resource: usize;
@@ -99,6 +94,17 @@ pub rec Operation {
 # completion hands the caller a socket in resource: a successful accept or
 # connect, or a cancelled accept that had already accepted, whose socket the
 # caller owns and closes like any other
+# ---
+# token:         the operation that ended
+# kind:          its kind
+# context:       the operation's context
+# bytes:         bytes transferred
+# items:         datagrams a batch filled
+# resource:      the native resource, or the socket handed over
+# opening:       the handed over socket's opening, else zero
+# has_error:     whether it ended in failure
+# error:         the failure when has_error
+# end_of_stream: whether a read reached the end
 pub rec Completion {
     token:         Token;
     kind:          Kind;
@@ -110,17 +116,6 @@ pub rec Completion {
     has_error:     bool;
     error:         io_error.Error;
     end_of_stream: bool;
-}
-
-# one native completion, laid out as the platform's IoCompletion
-# ---
-# source: the id of the source the event belongs to, 0 for a wake
-pub rec NativeEvent {
-    context: u64;
-    events:  u32;
-    source:  u16;
-    status:  i64;
-    flags:   u64;
 }
 
 # names one registered source until it is released
@@ -137,12 +132,20 @@ pub rec SourceToken {
 # offered each native event carrying the source's id, and every wake (context
 # 0). returns true when the source consumed the event
 pub def DispatchFun: fun(ptr, u64, u32, i64, u64) bool;
-pub def CancelFun:   fun(ptr, Token, io_error.Error) i64;
-pub def ReleaseFun:  fun(ptr, *Completion);
+# cancels a source's operation. 0, CANCELLATION_PENDING when it publishes the
+# cancellation later, or a negative native code
+pub def CancelFun: fun(ptr, Token, io_error.Error) i64;
+# settles what a source keeps for a completion the caller is taking
+pub def ReleaseFun: fun(ptr, *Completion);
+# a CancelFun has asked, and the native side reports the end of the operation later
 pub val CANCELLATION_PENDING: i64 = 1;
 
 # wait is false when the driver must not poll: the runtime is closed or a
 # caller woke it, and woken says which
+# ---
+# wait:       whether the driver may poll
+# timeout_ms: the longest to wait, negative for no bound
+# woken:      whether this answers a caller's wake
 pub rec WaitPlan {
     wait:       bool;
     timeout_ms: i32;
@@ -196,16 +199,19 @@ rec Source {
 }
 
 rec Slot {
-    state:                  u8;
-    generation:             u32;
-    index:                  u32;
-    runtime:                *Runtime;
-    next:                   usize;
-    completion:             Completion;
-    operation_timer_index:  usize;
-    deadline_record:        usize;
-    cancellation_active:    bool;
-    cancellation_pending:   bool;
+    state:                 u8;
+    generation:            u32;
+    index:                 u32;
+    runtime:               *Runtime;
+    next:                  usize;
+    completion:            Completion;
+    operation_timer_index: usize;
+    deadline_record:       usize;
+    cancellation_active:   bool;
+    cancellation_pending:  bool;
+    # a thread is inside the source's canceller with the lock dropped, and only
+    # it may publish the slot
+    canceller_running:      bool;
     lifecycle_cancellation: bool;
     cancellation:           cancel.Registration;
     terminal_error:         io_error.Error;
@@ -244,11 +250,46 @@ rec DeadlineRecord {
     next:        usize;
 }
 
+# lifecycle states, as std.io.lifecycle names them
 pub val OPEN:    u8 = lifecycle.OPEN;
 pub val CLOSING: u8 = lifecycle.CLOSING;
 pub val CLOSED:  u8 = lifecycle.CLOSED;
 
 # one thread owns wait and dequeue, while submission and resolution may be concurrent
+# ---
+# queue:             the native queue waits block on
+# allocator:         where every table's chunks come from
+# slots:             one per live operation
+# timers:            heap of armed timers
+# sources:           registered backends
+# source_routes:     a route per source id ever issued
+# deadlines:         one record per scope deadline in use
+# deadline_index:    open addressed on (owner, at)
+# deadline_pool:     free deadline records
+# deadline_live:     deadline records in use
+# native_events:     the harvest batch
+# initial:           slots asked for at init
+# slot_pool:         free slots
+# head:              first queued completion
+# tail:              last queued completion
+# count:             queued completions
+# live:              operations not yet dequeued
+# timer_count:       armed timers
+# source_count:      registered sources
+# source_slots:      sources below this index are initialised
+# source_live:       registered sources per chunk of the source table
+# source_floor:      the source counterpart of the slot pool's floor
+# route_pool:        free source ids
+# collections_begun: native collections begun
+# collections_ended: native collections ended
+# unrouted:          events whose source id matched no source
+# native_controls:   native controllers holding the queue
+# lifecycle:         open, closing or closed
+# destroyed:         whether dnit ran
+# woken:             a caller's wake not yet answered
+# lock:              guards everything here
+# native_lock:       serializes native control with destruction
+# control_lock:      held for a whole native control, so a waiter can yield to one
 pub rec Runtime {
     queue: os.IoQueue;
     # where every table's chunks come from
@@ -263,7 +304,7 @@ pub rec Runtime {
     deadline_index: table.Table;
     deadline_pool:  table.Pool;
     deadline_live:  usize;
-    native_events:  *NativeEvent;
+    native_events:  *os.IoCompletion;
     initial:        usize;
     # its floor is the generation a slot of a regrown chunk starts from
     slot_pool:    table.Pool;
@@ -314,6 +355,11 @@ pub rec Runtime {
 # partially torn-down or destroyed owner, reports overlap. an empty range owns
 # no bytes and reports none. endpoints are inclusive: a one-byte range at
 # usize::MAX is valid, and anything extending past it is malformed.
+# ---
+# runtime: the runtime to check against
+# data:    first byte of the range
+# len:     length of the range
+# ret:     true when the range overlaps
 pub fun aliases(runtime: *Runtime, data: *u8, len: usize) bool {
     if (!memory.range_valid(data, len))                       { ret true; }
     if (len == 0)                                             { ret false; }
@@ -326,7 +372,7 @@ pub fun aliases(runtime: *Runtime, data: *u8, len: usize) bool {
         ret true;
     }
     var native_event_bytes: usize = 0;
-    if (!memory.range_scaled(NATIVE_BATCH, $size_of(NativeEvent),
+    if (!memory.range_scaled(NATIVE_BATCH, $size_of(os.IoCompletion),
         ?native_event_bytes)) { ret true; }
     ret table.aliases(?runtime.slots, data, len) ||
         table.aliases(?runtime.timers, data, len) ||
@@ -360,6 +406,9 @@ fun bucket_at(runtime: *Runtime, index: usize) *usize {
 
 # the slot table is the runtime's current size, not a limit it was given
 # the slots the runtime holds now, which grow with load and fall back after it
+# ---
+# runtime: the runtime to inspect
+# ret:     the slot count, 0 for a nil or destroyed runtime
 pub fun capacity(runtime: *Runtime) usize {
     if (runtime == nil || runtime.destroyed) { ret 0; }
     ret runtime.slots.capacity;
@@ -406,8 +455,9 @@ fun invalid(operation: io_error.Operation) io_error.Error {
     ret io_error.make(io_error.INVALID, operation);
 }
 
-fun exhausted(operation: io_error.Operation) io_error.Error {
-    ret io_error.make(io_error.RESOURCE_EXHAUSTED, operation);
+# what a creation answers when no slot is left
+fun exhausted() io_error.Error {
+    ret io_error.make(io_error.RESOURCE_EXHAUSTED, io_error.OP_CREATE);
 }
 
 fun init_slot(runtime: *Runtime, index: usize) {
@@ -421,6 +471,7 @@ fun init_slot(runtime: *Runtime, index: usize) {
     slot.deadline_record        = NO_RECORD;
     slot.cancellation_active    = false;
     slot.cancellation_pending   = false;
+    slot.canceller_running      = false;
     slot.lifecycle_cancellation = false;
     slot.terminal_error         = io_error.make(io_error.OTHER, io_error.OP_UNKNOWN);
     settle_clear(slot);
@@ -478,12 +529,21 @@ fun table_of(runtime: *Runtime, which: usize) *table.Table {
 # make table `which` empty at the size init gives it
 fun table_make(runtime: *Runtime, which: usize, initial: usize) bool {
     val t: *table.Table = table_of(runtime, which);
-    if (which == TABLE_SLOTS)         { ret table.init(t, ?runtime.allocator, $size_of(Slot), initial); }
-    or (which == TABLE_TIMERS)        { ret table.init(t, ?runtime.allocator, $size_of(TimerEntry), initial); }
-    or (which == TABLE_SOURCES)       { ret table.init(t, ?runtime.allocator, $size_of(Source), SOURCE_INITIAL); }
-    or (which == TABLE_SOURCE_ROUTES) { ret table.init(t, ?runtime.allocator, $size_of(Route), SOURCE_INITIAL); }
-    or (which == TABLE_DEADLINES)     { ret table.init(t, ?runtime.allocator, $size_of(DeadlineRecord), initial); }
-    ret deadline_index_make(t, ?runtime.allocator, initial * 2);
+    if (which == TABLE_DEADLINE_INDEX) { ret deadline_index_make(t, ?runtime.allocator, initial * 2); }
+    var element: usize = $size_of(DeadlineRecord);
+    var first:   usize = initial;
+    if (which == TABLE_SLOTS)  { element = $size_of(Slot); }
+    or (which == TABLE_TIMERS) { element = $size_of(TimerEntry); }
+    or (which == TABLE_SOURCES) {
+        element = $size_of(Source);
+        first   = SOURCE_INITIAL;
+    }
+    or (which == TABLE_SOURCE_ROUTES) {
+        element = $size_of(Route);
+        first   = SOURCE_INITIAL;
+    }
+    val made: err[allocator.Error] = table.init(t, ?runtime.allocator, element, first);
+    ret sel made.ok;
 }
 
 # release the first `made` tables init made, the last made first
@@ -550,7 +610,8 @@ fun deadline_index_remove(runtime: *Runtime, index: usize) {
 
 # an empty deadline index of `buckets` buckets in `t`, every bucket clear
 fun deadline_index_make(t: *table.Table, a: *allocator.Allocator, buckets: usize) bool {
-    if (!table.init(t, a, $size_of(usize), buckets)) { ret false; }
+    val made: err[allocator.Error] = table.init(t, a, $size_of(usize), buckets);
+    if (sel made.err) { ret false; }
     memory.raw_zero(t.chunks[0], t.capacity * $size_of(usize));
     ret true;
 }
@@ -679,7 +740,7 @@ pub fun init(runtime: *Runtime, a: *allocator.Allocator, initial: usize) err[io_
     for (made < TABLE_COUNT) {
         if (!table_make(runtime, made, initial)) {
             tables_release(runtime, made);
-            ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
+            ret err[io_error.Error].err{exhausted()};
         }
         made = made + 1;
     }
@@ -696,12 +757,12 @@ pub fun init(runtime: *Runtime, a: *allocator.Allocator, initial: usize) err[io_
     table.pool_adopt(?runtime.deadline_pool, ?runtime.deadlines);
     if (!reserve_timers(runtime, runtime.slots.capacity)) {
         tables_dnit(runtime);
-        ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
+        ret err[io_error.Error].err{exhausted()};
     }
-    val res_batch: res[*NativeEvent, allocator.Error] = allocator.zallocate[NativeEvent](?runtime.allocator, NATIVE_BATCH);
+    val res_batch: res[*os.IoCompletion, allocator.Error] = allocator.zallocate[os.IoCompletion](?runtime.allocator, NATIVE_BATCH);
     if (sel res_batch.err) {
         tables_dnit(runtime);
-        ret err[io_error.Error].err{exhausted(io_error.OP_CREATE)};
+        ret err[io_error.Error].err{exhausted()};
     }
     runtime.native_events = res_batch.ok;
 
@@ -728,7 +789,7 @@ pub fun init(runtime: *Runtime, a: *allocator.Allocator, initial: usize) err[io_
     runtime.control_lock = mutex.make();
     val code: i64 = os.io_queue_create(?runtime.queue);
     if (code < 0) {
-        allocator.deallocate[NativeEvent](?runtime.allocator, runtime.native_events, NATIVE_BATCH);
+        allocator.deallocate[os.IoCompletion](?runtime.allocator, runtime.native_events, NATIVE_BATCH);
         tables_dnit(runtime);
         runtime.native_events = nil;
         runtime.destroyed     = true;
@@ -836,14 +897,14 @@ pub fun register_source(
     val tag: u16 = take_source_id(runtime);
     if (tag == 0) {
         mutex.unlock(?runtime.lock);
-        ret res[SourceToken, io_error.Error].err{exhausted(io_error.OP_CREATE)};
+        ret res[SourceToken, io_error.Error].err{exhausted()};
     }
     var index: usize = 0;
     for (index < runtime.source_slots && source_at(runtime, index).state != SOURCE_UNUSED) { index = index + 1; }
     if (index == runtime.source_slots) {
         if (index == runtime.sources.capacity && !table.grow(?runtime.sources)) {
             mutex.unlock(?runtime.lock);
-            ret res[SourceToken, io_error.Error].err{exhausted(io_error.OP_CREATE)};
+            ret res[SourceToken, io_error.Error].err{exhausted()};
         }
         init_source(runtime, index);
         runtime.source_slots = runtime.source_slots + 1;
@@ -966,6 +1027,9 @@ pub fun source_id(token: SourceToken) u16 {
 # source is released between the harvest of a native batch and the dispatch of
 # that source's event. a count that keeps rising with no releases points at a
 # backend reporting a wrong id
+# ---
+# runtime: the runtime to inspect
+# ret:     the count, 0 for a nil runtime
 pub fun unrouted_events(runtime: *Runtime) u64 {
     if (runtime == nil) { ret 0; }
     mutex.lock(?runtime.lock);
@@ -1268,6 +1332,39 @@ fun remove_slot_timers(runtime: *Runtime, token: Token) {
     if (slot != nil) { deadline_release(runtime, slot); }
 }
 
+# claim an active slot for cancellation and tell its source, dropping the lock
+# for that call. the caller holds the lock on entry and on return, has made sure
+# the scope registration cannot fire for another thread, and publishes the slot
+# once cancellation_pending is false: nothing else publishes it meanwhile, so no
+# drain can free it under the call
+# ---
+# runtime:  the locked runtime
+# token:    the slot's token
+# slot:     an active slot
+# failure:  the error the cancellation reports
+# by_close: whether a lifecycle close claims it, which an escalation may revise
+# ret:      false when the source refused to give the operation up
+fun cancel_claimed_locked(runtime: *Runtime, token: Token, slot: *Slot, failure: io_error.Error, by_close: bool) bool {
+    remove_slot_timers(runtime, token);
+    slot.state                  = SLOT_CANCELLING;
+    slot.lifecycle_cancellation = by_close;
+    slot.terminal_error         = failure;
+    slot.cancellation_pending   = slot.source_index != NO_SOURCE;
+    if (slot.source_index == NO_SOURCE) { ret true; }
+
+    val source: *Source = source_at(runtime, slot.source_index::usize);
+    slot.canceller_running = true;
+    mutex.unlock(?runtime.lock);
+    val code: i64 = source.fn_cancel(source.context, token, failure);
+    mutex.lock(?runtime.lock);
+    slot.canceller_running = false;
+
+    if (code < 0)                     { ret false; }
+    if (code != CANCELLATION_PENDING) { slot.cancellation_pending = false; }
+    ret true;
+}
+
+# the scope registration's callback, its completion hook publishes the slot
 fun scope_cancel_callback(context: ptr, reason: cancel.Reason) {
     val slot:    *Slot    = context::*Slot;
     val runtime: *Runtime = slot.runtime;
@@ -1276,31 +1373,9 @@ fun scope_cancel_callback(context: ptr, reason: cancel.Reason) {
         panic.panic("std.io.runtime: cancellation lost operation ownership\n");
     }
     val token: Token = Token{index: slot.index, generation: slot.generation};
-    remove_slot_timers(runtime, token);
-    slot.state                  = SLOT_CANCELLING;
-    slot.lifecycle_cancellation = false;
-    slot.terminal_error         = cancellation_error(reason);
-    val source_index:   u32            = slot.source_index;
-    val terminal_error: io_error.Error = slot.terminal_error;
-    slot.cancellation_pending = source_index != NO_SOURCE;
-    var source: *Source = nil;
-    if (source_index != NO_SOURCE) { source = source_at(runtime, source_index::usize); }
-    mutex.unlock(?runtime.lock);
-    var code: i64 = 0;
-    if (source != nil) {
-        code = source.fn_cancel(source.context, token, terminal_error);
-    }
-    mutex.lock(?runtime.lock);
-    if (code < 0) {
+    if (!cancel_claimed_locked(runtime, token, slot, cancellation_error(reason), false)) {
         mutex.unlock(?runtime.lock);
         panic.panic("std.io.runtime: source cancellation lost operation ownership\n");
-    }
-    if (slot.state == SLOT_CANCELLING && code != CANCELLATION_PENDING) {
-        slot.cancellation_pending = false;
-    }
-    or (slot.state != SLOT_CANCELLING && slot.state != SLOT_QUEUED) {
-        mutex.unlock(?runtime.lock);
-        panic.panic("std.io.runtime: asynchronous cancellation lost operation ownership\n");
     }
     mutex.unlock(?runtime.lock);
 }
@@ -1328,8 +1403,17 @@ fun scope_cancel_complete(context: ptr, reason: cancel.Reason) {
     mutex.unlock(?runtime.lock);
 }
 
-fun release_claim_locked(runtime: *Runtime, token: Token) {
-    val slot: *Slot = slot_at(runtime, token.index::usize);
+# give an operation's slot back: out of its source's count and its lifecycle,
+# with every field a claim sets reset, onto the free list
+#
+# the caller holds the lock, and nothing else refers to the slot any more
+# ---
+# runtime: the locked runtime
+# index:   the slot's index
+# ret:     whether this was the last operation a close was waiting for, which a
+#          blocked wait has to be woken to see
+fun release_slot_locked(runtime: *Runtime, index: usize) bool {
+    val slot: *Slot = slot_at(runtime, index);
     if (slot.source_index != NO_SOURCE) {
         val source: *Source = source_at(runtime, slot.source_index::usize);
         source.live = source.live - 1;
@@ -1341,16 +1425,19 @@ fun release_claim_locked(runtime: *Runtime, token: Token) {
     slot.source_index           = NO_SOURCE;
     settle_clear(slot);
     cancel.registration_make(?slot.cancellation);
-    free_push(runtime, token.index::usize);
+    free_push(runtime, index);
     runtime.live = runtime.live - 1;
+
     val res_settled: res[bool, lifecycle.StateError] = lifecycle.settle(?slot.attachment);
-    if (sel res_settled.err) {
-        val current: lifecycle.Snapshot = lifecycle.snapshot(?runtime.lifecycle);
-        if (current.state != lifecycle.OPEN) {
-            panic.panic("std.io.runtime: released claim did not settle open lifecycle\n");
-        }
-    }
+    if (sel res_settled.err) { panic.panic("std.io.runtime: a released slot was not attached\n"); }
     trim_locked(runtime);
+    ret res_settled.ok;
+}
+
+# undo a claim whose submission failed. the lock has been held since the claim,
+# which needs an open lifecycle, so no close can be waiting for it
+fun release_claim_locked(runtime: *Runtime, token: Token) {
+    release_slot_locked(runtime, token.index::usize);
 }
 
 fun attach_scope_locked(runtime: *Runtime, token: Token, scope: *cancel.Scope) cancel.Reason {
@@ -1428,6 +1515,11 @@ fun submit_scoped_with_source(
 
 # prior cancellation is observed or the returned token is atomically scope-owned.
 # a passed deadline refuses the submission with TIMEOUT
+# ---
+# runtime:   the runtime
+# scope:     the scope that owns the operation
+# operation: the operation, whose buffer is borrowed until its completion is dequeued
+# ret:       the operation's token, or the failure
 pub fun submit_scoped(runtime: *Runtime, scope: *cancel.Scope, operation: Operation) res[Token, io_error.Error] {
     ret submit_scoped_with_source(runtime, SourceToken{index: 0, generation: 0, tag: 0}, false, scope, operation);
 }
@@ -1516,12 +1608,27 @@ fun resolve(runtime: *Runtime, token: Token, transfer: bool, bytes: usize, items
 
 # a byte completion. one that finishes after a cancellation claimed the
 # operation is carried by the cancelled completion instead, and still succeeds
+# ---
+# runtime:       the runtime
+# token:         the operation's token
+# bytes:         bytes transferred
+# resource:      the native resource the operation concerns
+# end_of_stream: whether a read reached the end of its stream
+# ret:           nothing, or why the resolution was refused
 pub fun complete(runtime: *Runtime, token: Token, bytes: usize, resource: usize, end_of_stream: bool) err[io_error.Error] {
     ret resolve(runtime, token, true, bytes, 0, resource, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), end_of_stream);
 }
 
 # copy is atomic with terminal publication. after a cancellation claimed the
 # operation the copy still lands and the cancelled completion reports it
+# ---
+# runtime:       the runtime
+# token:         the operation's token
+# source:        the bytes to copy into the operation buffer
+# bytes:         how many bytes
+# resource:      the native resource the operation concerns
+# end_of_stream: whether a read reached the end of its stream
+# ret:           nothing, or why the resolution was refused
 pub fun complete_copy(runtime: *Runtime, token: Token, source: *u8, bytes: usize, resource: usize, end_of_stream: bool) err[io_error.Error] {
     ret resolve_with_copy(runtime, token, source, true, true, bytes, 0, resource, 0, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), end_of_stream);
 }
@@ -1533,25 +1640,44 @@ pub fun complete_copy(runtime: *Runtime, token: Token, source: *u8, bytes: usize
 # it. after a cancellation claimed any other operation this is refused with
 # CLOSED, and the caller of this keeps, and closes, the socket
 # ---
+# runtime:  the runtime
+# token:    the operation's token
 # resource: the native socket
 # opening:  the opening its handle was stamped with (std.io.handle)
+# ret:      nothing, or why the resolution was refused
 pub fun complete_opened(runtime: *Runtime, token: Token, resource: usize, opening: u64) err[io_error.Error] {
     ret resolve_with_copy(runtime, token, nil, false, false, 0, 0, resource, opening, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), false);
 }
 
 # batch completions report byte progress and completed item count separately,
 # and after a cancellation claimed the operation both ride on its completion
+# ---
+# runtime:  the runtime
+# token:    the operation's token
+# bytes:    bytes transferred
+# items:    items completed
+# resource: the native resource the operation concerns
+# ret:      nothing, or why the resolution was refused
 pub fun complete_batch(runtime: *Runtime, token: Token, bytes: usize, items: usize, resource: usize) err[io_error.Error] {
     ret resolve(runtime, token, true, bytes, items, resource, false, io_error.make(io_error.OTHER, io_error.OP_UNKNOWN), false);
 }
 
 # a failure after a cancellation claimed the operation is refused with CLOSED:
 # the cancellation is reported in its place, with whatever transfer settled
+# ---
+# runtime: the runtime
+# token:   the operation's token
+# failure: why the operation failed
+# ret:     nothing, or why the resolution was refused
 pub fun fail(runtime: *Runtime, token: Token, failure: io_error.Error) err[io_error.Error] {
     ret resolve(runtime, token, false, 0, 0, 0, true, failure, false);
 }
 
 # asynchronous sources publish only after target ownership has quiesced
+# ---
+# runtime: the runtime
+# token:   the operation's token
+# ret:     nothing, or why the resolution was refused
 pub fun complete_cancellation(runtime: *Runtime, token: Token) err[io_error.Error] {
     ret complete_cancellation_transfer(runtime, token, 0, 0, false);
 }
@@ -1561,9 +1687,12 @@ pub fun complete_cancellation(runtime: *Runtime, token: Token) err[io_error.Erro
 # completion already recorded for the operation describes the same request,
 # so the larger of the two is published, never their sum
 # ---
+# runtime:       the runtime
+# token:         the operation's token
 # bytes:         bytes the request moved
 # items:         datagrams a batch filled
 # end_of_stream: whether a read reached the end of its stream
+# ret:           nothing, or why the resolution was refused
 pub fun complete_cancellation_transfer(runtime: *Runtime, token: Token, bytes: usize, items: usize, end_of_stream: bool) err[io_error.Error] {
     if (runtime == nil) { ret err[io_error.Error].err{invalid(io_error.OP_SUBMIT)}; }
     mutex.lock(?runtime.lock);
@@ -1578,8 +1707,8 @@ pub fun complete_cancellation_transfer(runtime: *Runtime, token: Token, bytes: u
     }
     slot.cancellation_pending = false;
     settle_merge(slot, bytes, items, end_of_stream);
-    # the scope's completion hook has yet to run and publishes the transfer
-    if (slot.cancellation_active) {
+    # a running canceller or the scope's completion hook publishes the transfer
+    if (slot.canceller_running || slot.cancellation_active) {
         mutex.unlock(?runtime.lock);
         ret err[io_error.Error].ok{};
     }
@@ -1592,6 +1721,11 @@ pub fun complete_cancellation_transfer(runtime: *Runtime, token: Token, bytes: u
 
 # deadlines are absolute monotonic instants and never expire early
 # late delivery is limited only by native scheduling and runtime dequeue latency
+# ---
+# runtime:  the runtime
+# deadline: absolute monotonic instant to fire at
+# context:  caller value the completion carries back
+# ret:      the timer's token, or the failure
 pub fun submit_timer(runtime: *Runtime, deadline: time.Instant, context: usize) res[Token, io_error.Error] {
     if (runtime == nil || deadline.sec < 0 || deadline.nsec < 0 || deadline.nsec >= 1000000000) {
         ret res[Token, io_error.Error].err{invalid(io_error.OP_SUBMIT)};
@@ -1672,6 +1806,10 @@ pub fun submit_timer_scoped(runtime: *Runtime, scope: *cancel.Scope, deadline: t
 }
 
 # expiry and cancellation race under one lock and publish one terminal result
+# ---
+# runtime: the runtime
+# token:   the timer's token
+# ret:     nothing, or CLOSED when the timer already resolved
 pub fun cancel_timer(runtime: *Runtime, token: Token) err[io_error.Error] {
     if (runtime == nil) { ret err[io_error.Error].err{invalid(io_error.OP_SUBMIT)}; }
     mutex.lock(?runtime.lock);
@@ -1750,22 +1888,9 @@ fun drain(runtime: *Runtime, output: *Completion, output_capacity: usize) usize 
         }
         output[written] = completion;
         mutex.lock(?runtime.lock);
-        slot.state                  = SLOT_FREE;
-        slot.cancellation_active    = false;
-        slot.cancellation_pending   = false;
-        slot.lifecycle_cancellation = false;
-        slot.source_index           = NO_SOURCE;
-        cancel.registration_make(?slot.cancellation);
-        free_push(runtime, index);
-        runtime.live = runtime.live - 1;
-        if (source != nil) {
-            source.live = source.live - 1;
-        }
-        val res_settled: res[bool, lifecycle.StateError] = lifecycle.settle(?slot.attachment);
-        if (sel res_settled.ok && res_settled.ok && os.io_queue_wake(?runtime.queue) < 0) {
+        if (release_slot_locked(runtime, index) && os.io_queue_wake(?runtime.queue) < 0) {
             panic.panic("std.io.runtime: terminal lifecycle wake failed\n");
         }
-        trim_locked(runtime);
         written = written + 1;
     }
     ret written;
@@ -1778,8 +1903,15 @@ fun settle_expired_locked(runtime: *Runtime) time.InstantClock {
     var expired_scope: *cancel.Scope     = nil;
     if (sel res_now.ok) { expired_scope = timers_expire(runtime, res_now.ok); }
     for (expired_scope != nil) {
+        # a registration pins the owner only while the lock is held, so hold it across the gap
+        val err_held: cancel.Operation = cancel.retain(expired_scope);
+        if (sel err_held.err) {
+            mutex.unlock(?runtime.lock);
+            panic.panic("std.io.runtime: an armed deadline outlived its scope\n");
+        }
         mutex.unlock(?runtime.lock);
         cancel.timeout(expired_scope);
+        cancel.release(expired_scope);
         mutex.lock(?runtime.lock);
         res_now       = time.instant();
         expired_scope = nil;
@@ -1813,6 +1945,11 @@ fun take(runtime: *Runtime, output: *Completion, output_capacity: usize, answer_
 
 # drains completions and expires due deadlines without entering the native wait
 # a pending caller wake stays pending for the next wait or wait plan
+# ---
+# runtime:         the runtime
+# output:          receives completions
+# output_capacity: how many fit in output
+# ret:             completions written, or the failure
 pub fun poll(runtime: *Runtime, output: *Completion, output_capacity: usize) res[usize, io_error.Error] {
     if (runtime == nil || output == nil || output_capacity == 0) {
         ret res[usize, io_error.Error].err{invalid(io_error.OP_WAIT)};
@@ -1829,6 +1966,7 @@ pub fun poll(runtime: *Runtime, output: *Completion, output_capacity: usize) res
 # time it has left, and ends early only on a plan with woken set, which answers
 # a caller's wake. a plan with wait unset must not be polled.
 # ---
+# runtime:    the runtime
 # timeout_ms: relative bound on the driver's poll, -1 for unbounded
 # ret:        the plan, or the runtime's refusal
 pub fun prepare_wait(runtime: *Runtime, timeout_ms: i32) res[WaitPlan, io_error.Error] {
@@ -1911,9 +2049,9 @@ fun native_poll(runtime: *Runtime, timeout_ms: i32, controlled: *bool) res[usize
     mutex.unlock(?runtime.lock);
     if (destroyed)   { ret res[usize, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_WAIT)}; }
     if (@controlled) { ret res[usize, io_error.Error].ok{0}; }
-    val polled: i64 = native_os.io_queue_poll(
+    val polled: i64 = os.io_queue_poll(
         ?runtime.queue,
-        runtime.native_events::*native_os.IoCompletion,
+        runtime.native_events,
         NATIVE_BATCH,
         timeout_ms,
     );
@@ -1922,7 +2060,7 @@ fun native_poll(runtime: *Runtime, timeout_ms: i32, controlled: *bool) res[usize
 }
 
 # the caller holds the lock, which is released on return
-fun offer_locked(runtime: *Runtime, source: *Source, event: NativeEvent) bool {
+fun offer_locked(runtime: *Runtime, source: *Source, event: os.IoCompletion) bool {
     source.busy = source.busy + 1;
     val context:  ptr         = source.context;
     val dispatch: DispatchFun = source.fn_dispatch;
@@ -1934,7 +2072,7 @@ fun offer_locked(runtime: *Runtime, source: *Source, event: NativeEvent) bool {
     ret claimed;
 }
 
-fun wake_source(runtime: *Runtime, index: usize, event: NativeEvent) {
+fun wake_source(runtime: *Runtime, index: usize, event: os.IoCompletion) {
     mutex.lock(?runtime.lock);
     if (runtime.destroyed || index >= runtime.source_slots || source_at(runtime, index).state != SOURCE_REGISTERED) {
         mutex.unlock(?runtime.lock);
@@ -1944,8 +2082,8 @@ fun wake_source(runtime: *Runtime, index: usize, event: NativeEvent) {
 }
 
 # a wake reaches every source, any other event only the source its id names
-fun dispatch_sources(runtime: *Runtime, event: NativeEvent) {
-    if ((event.events & native_os.IO_EVENT_WAKE) != 0) {
+fun dispatch_sources(runtime: *Runtime, event: os.IoCompletion) {
+    if ((event.events & os.IO_EVENT_WAKE) != 0) {
         var i: usize = 0;
         for (i < runtime.source_slots) {
             wake_source(runtime, i, event);
@@ -1975,9 +2113,9 @@ fun dispatch_sources(runtime: *Runtime, event: NativeEvent) {
 }
 
 fun flush_sources(runtime: *Runtime) {
-    dispatch_sources(runtime, NativeEvent{
+    dispatch_sources(runtime, os.IoCompletion{
         context: 0,
-        events:  native_os.IO_EVENT_WAKE,
+        events:  os.IO_EVENT_WAKE,
         status:  0,
         flags:   0,
         source:  0,
@@ -1998,7 +2136,7 @@ fun collect_native(runtime: *Runtime, timeout_ms: i32, controlled: *bool) res[us
         val waited: usize = res_polled.ok;
         var i:      usize = 0;
         for (i < waited) {
-            val event: NativeEvent = runtime.native_events[i];
+            val event: os.IoCompletion = runtime.native_events[i];
             dispatch_sources(runtime, event);
             i = i + 1;
         }
@@ -2027,7 +2165,8 @@ fun remaining_ms(timeout_ms: i32, deadline: time.Instant, now: time.Instant) i32
 # for the time that remains. a return that carries completions also answers a
 # pending wake.
 # ---
-# output:          completions are written here; the caller owns it and may
+# runtime:         the runtime
+# output:          completions are written here. the caller owns it and may
 #                  reuse it after this call returns
 # output_capacity: the most completions one call writes
 # timeout_ms:      relative bound, 0 to collect without blocking, -1 for
@@ -2106,17 +2245,28 @@ fun post_wake(runtime: *Runtime, caller: bool) err[io_error.Error] {
 
 # ends a blocked wait early, or the next wait if none is blocked
 # wakes coalesce: one wait answers every wake that came before its return
+# ---
+# runtime: the runtime
+# ret:     nothing, or the failure
 pub fun wake(runtime: *Runtime) err[io_error.Error] {
     ret post_wake(runtime, true);
 }
 
 # makes a blocked wait collect every source again without ending it
 # a source that queues completions off the native queue calls this, not wake
+# ---
+# runtime: the runtime
+# ret:     nothing, or the failure
 pub fun notify(runtime: *Runtime) err[io_error.Error] {
     ret post_wake(runtime, false);
 }
 
 # close rejects new work and queues one terminal completion for every active operation
+# ---
+# runtime: the runtime to close
+# mode:    graceful or abortive
+# cause:   why it is closing
+# ret:     what this call changed and the lifecycle state, or the failure
 pub fun begin_close(runtime: *Runtime, mode: lifecycle.Mode, cause: lifecycle.Cause) res[lifecycle.CloseResult, io_error.Error] {
     if (runtime == nil) { ret res[lifecycle.CloseResult, io_error.Error].err{invalid(io_error.OP_CLOSE)}; }
     mutex.lock(?runtime.lock);
@@ -2148,33 +2298,11 @@ pub fun begin_close(runtime: *Runtime, mode: lifecycle.Mode, cause: lifecycle.Ca
                 val token: Token = Token{index: i::u32, generation: slot.generation};
                 if (!slot.cancellation_active || transitioned(cancel.unregister(?slot.cancellation))) {
                     slot.cancellation_active = false;
-                    remove_slot_timers(runtime, token);
-                    slot.state                  = SLOT_CANCELLING;
-                    slot.lifecycle_cancellation = true;
-                    slot.terminal_error         = closed_error;
-                    val source_index:   u32            = slot.source_index;
-                    val terminal_error: io_error.Error = slot.terminal_error;
-                    slot.cancellation_pending = source_index != NO_SOURCE;
-                    var source: *Source = nil;
-                    if (source_index != NO_SOURCE) { source = source_at(runtime, source_index::usize); }
-                    mutex.unlock(?runtime.lock);
-                    var cancel_code: i64 = 0;
-                    if (source != nil) {
-                        cancel_code = source.fn_cancel(source.context, token, terminal_error);
-                    }
-                    mutex.lock(?runtime.lock);
-                    if (cancel_code < 0) {
+                    if (!cancel_claimed_locked(runtime, token, slot, closed_error, true)) {
                         mutex.unlock(?runtime.lock);
                         panic.panic("std.io.runtime: close lost source operation ownership\n");
                     }
-                    if (slot.state == SLOT_CANCELLING && cancel_code != CANCELLATION_PENDING) {
-                        slot.cancellation_pending = false;
-                        enqueue_cancellation(runtime, token, slot, closed_error);
-                    }
-                    or (slot.state != SLOT_CANCELLING && slot.state != SLOT_QUEUED) {
-                        mutex.unlock(?runtime.lock);
-                        panic.panic("std.io.runtime: asynchronous close lost operation ownership\n");
-                    }
+                    if (!slot.cancellation_pending) { enqueue_cancellation(runtime, token, slot, slot.terminal_error); }
                 }
             }
             i = table.pool_touched_from(?runtime.slot_pool, ?runtime.slots, i + 1);
@@ -2214,7 +2342,7 @@ fun locked_dnit(runtime: *Runtime) err[io_error.Error] {
         }
         i = i + 1;
     }
-    val native_events: *NativeEvent = runtime.native_events;
+    val native_events: *os.IoCompletion = runtime.native_events;
     runtime.destroyed = true;
     mutex.unlock(?runtime.lock);
     val queue_result: i64                  = os.io_queue_close(?runtime.queue);
@@ -2224,7 +2352,7 @@ fun locked_dnit(runtime: *Runtime) err[io_error.Error] {
     val err_index:    err[allocator.Error] = table.dnit(?runtime.deadline_index);
     val err_record:   err[allocator.Error] = table.dnit(?runtime.deadlines);
     val err_slot:     err[allocator.Error] = table.dnit(?runtime.slots);
-    val err_native:   err[allocator.Error] = allocator.deallocate[NativeEvent](?runtime.allocator, native_events, NATIVE_BATCH);
+    val err_native:   err[allocator.Error] = allocator.deallocate[os.IoCompletion](?runtime.allocator, native_events, NATIVE_BATCH);
     runtime.native_events = nil;
     runtime.source_slots  = 0;
     table.pool_make(?runtime.slot_pool, $offset_of(Slot, next));
@@ -2241,6 +2369,9 @@ fun locked_dnit(runtime: *Runtime) err[io_error.Error] {
 # that is not closed or already destroyed is INVALID, one with live operations,
 # queued completions, a native controller or a registered source is BUSY, and
 # a refused dnit keeps every allocation
+# ---
+# runtime: the runtime to destroy
+# ret:     nothing, INVALID or BUSY
 pub fun dnit(runtime: *Runtime) err[io_error.Error] {
     if (runtime == nil) {
         ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
@@ -2295,20 +2426,8 @@ fun ok_token(r: res[Token, io_error.Error]) bool {
     ret sel r.ok;
 }
 
-fun ok_source(r: res[SourceToken, io_error.Error]) bool {
-    ret sel r.ok;
-}
-
 #[testing]
 fun ok_usize(r: res[usize, io_error.Error]) bool {
-    ret sel r.ok;
-}
-
-fun ok_plan(r: res[WaitPlan, io_error.Error]) bool {
-    ret sel r.ok;
-}
-
-fun ok_close(r: res[lifecycle.CloseResult, io_error.Error]) bool {
     ret sel r.ok;
 }
 
@@ -2336,7 +2455,7 @@ test runtime__ownership_query_covers_every_backing_allocation {
         $size_of(TimerEntry) * 4) ||
         !aliases(?runtime, runtime.sources.chunks[0]::*u8, $size_of(Source)) ||
         !aliases(?runtime, runtime.native_events::*u8,
-        $size_of(NativeEvent) * 2) ||
+        $size_of(os.IoCompletion) * 2) ||
         aliases(?runtime, ?external[0], 8) ||
         !aliases(?runtime, (~(0::usize) - 1)::*u8, 3)) { ret 3; }
     # every chunk a growth adds is owned as well: eight live operations fill
@@ -2864,7 +2983,7 @@ test runtime__wake_is_retained_until_the_next_wait {
     if (!ok_err(wake(?runtime)))         { ret 1; }
     val res_start: time.InstantClock = time.instant();
     if (sel res_start.err) { ret 2; }
-    # a retained wake returns at once; the bound only turns a lost one into a failure
+    # a retained wake returns at once, and the bound only turns a lost one into a failure
     var output:     [1]Completion;
     val res_waited: res[usize, io_error.Error] = wait(?runtime, ?output[0], 1, 20000);
     val took:       i64                        = elapsed_ms(res_start.ok);
@@ -3056,10 +3175,11 @@ test runtime_timer__large_heaps_expire_in_deadline_order {
     ret 0;
 }
 
-# n operations under one deadline scope hold one heap entry, and expiry still
+# 1000 operations under one deadline scope hold one heap entry, and expiry still
 # ends every one still registered
 #[testing]
-fun scope_deadline_scale(n: usize) i32 {
+fun scope_deadline_scale() i32 {
+    val n:  usize = 1000;
     var pa: allocator.Allocator;
     page.make(?pa);
     var runtime: Runtime;
@@ -3105,7 +3225,7 @@ fun scope_deadline_scale(n: usize) i32 {
 }
 
 test runtime_scope__one_deadline_entry_serves_every_operation {
-    ret scope_deadline_scale(1000);
+    ret scope_deadline_scale();
 }
 
 # owners sharing one index bucket chain stay findable as records come and go
@@ -3282,7 +3402,7 @@ fun native_control_worker(arg: *u8) {
 }
 
 # polls flag off zero for 20 seconds at most, so a stuck worker fails the test
-# instead of hanging it; a worker that never moves is left running, since it
+# instead of hanging it. a worker that never moves is left running, since it
 # cannot be joined
 #[testing]
 fun flag_set_within(flag: *i64) bool {
@@ -3794,25 +3914,28 @@ rec RoutedSource {
 #[testing]
 fun routed_source_dispatch(context: ptr, native_context: u64, events: u32, status: i64, flags: u64) bool {
     val source: *RoutedSource = context::*RoutedSource;
-    if ((events & native_os.IO_EVENT_WAKE) != 0) { ret false; }
+    if ((events & os.IO_EVENT_WAKE) != 0) { ret false; }
     @source.offers = @source.offers + 1;
     if (os_shared.io_context_source(native_context) != source.id) { ret false; }
     source.claimed = source.claimed + 1;
     ret true;
 }
 
-# offers made to deliver one event to the last of count sources
 #[testing]
-fun routed_offers(count: usize, offers: *usize) i32 {
+val ROUTED_SOURCES: usize = 100;
+
+# offers made to deliver one event to the last of ROUTED_SOURCES sources
+#[testing]
+fun routed_offers(offers: *usize) i32 {
     var pa: allocator.Allocator;
     page.make(?pa);
     var runtime: Runtime;
     if (!ok_err(init(?runtime, ?pa, 1))) { ret 1; }
-    var sources: [100]RoutedSource;
-    var tokens:  [100]SourceToken;
+    var sources: [ROUTED_SOURCES]RoutedSource;
+    var tokens:  [ROUTED_SOURCES]SourceToken;
     var offered: usize = 0;
     var i:       usize = 0;
-    for (i < count) {
+    for (i < ROUTED_SOURCES) {
         sources[i] = RoutedSource{id: 0, offers: ?offered, claimed: 0};
         val res_registered: res[SourceToken, io_error.Error] = register_source(?runtime, (?sources[i])::ptr, routed_source_dispatch, source_cancel, source_release);
         if (sel res_registered.err) { ret 2; }
@@ -3820,10 +3943,10 @@ fun routed_offers(count: usize, offers: *usize) i32 {
         sources[i].id = source_id(res_registered.ok);
         i             = i + 1;
     }
-    val last: usize = count - 1;
-    dispatch_sources(?runtime, NativeEvent{
+    val last: usize = ROUTED_SOURCES - 1;
+    dispatch_sources(?runtime, os.IoCompletion{
         context: os_shared.io_source_context(sources[last].id, 1),
-        events:  native_os.IO_EVENT_READ,
+        events:  os.IO_EVENT_READ,
         status:  0,
         flags:   0,
         source:  sources[last].id,
@@ -3831,7 +3954,7 @@ fun routed_offers(count: usize, offers: *usize) i32 {
     if (sources[last].claimed != 1) { ret 3; }
     @offers = offered;
     i       = 0;
-    for (i < count) {
+    for (i < ROUTED_SOURCES) {
         if (!ok_err(unregister_source(?runtime, tokens[i]))) { ret 4; }
         i = i + 1;
     }
@@ -3842,7 +3965,7 @@ fun routed_offers(count: usize, offers: *usize) i32 {
 
 test runtime__a_native_event_is_offered_only_to_its_source {
     var offers: usize = 0;
-    val routed: i32   = routed_offers(100, ?offers);
+    val routed: i32   = routed_offers(?offers);
     if (routed != 0) { ret routed; }
     if (offers != 1) { ret 10; }
     ret 0;
@@ -3868,27 +3991,17 @@ test runtime__an_event_for_a_released_source_is_counted_never_offered {
     if (res_second.ok.index != res_first.ok.index) { ret 4; }
     live.id = source_id(res_second.ok);
     if (unrouted_events(?runtime) != 0) { ret 5; }
-    dispatch_sources(?runtime, NativeEvent{context: os_shared.io_source_context(gone.id, 1), events: native_os.IO_EVENT_READ, status: 0, flags: 0, source: gone.id});
-    dispatch_sources(?runtime, NativeEvent{context: 1, events: native_os.IO_EVENT_READ, status: 0, flags: 0, source: 0});
-    dispatch_sources(?runtime, NativeEvent{context: 1, events: native_os.IO_EVENT_READ, status: 0, flags: 0, source: 0xffff});
+    dispatch_sources(?runtime, os.IoCompletion{context: os_shared.io_source_context(gone.id, 1), events: os.IO_EVENT_READ, status: 0, flags: 0, source: gone.id});
+    dispatch_sources(?runtime, os.IoCompletion{context: 1, events: os.IO_EVENT_READ, status: 0, flags: 0, source: 0});
+    dispatch_sources(?runtime, os.IoCompletion{context: 1, events: os.IO_EVENT_READ, status: 0, flags: 0, source: 0xffff});
     if (unrouted_events(?runtime) != 3 || offered != 0) { ret 6; }
     collection_end(?runtime);
     if (live.id == gone.id) { ret 10; }
-    dispatch_sources(?runtime, NativeEvent{context: os_shared.io_source_context(live.id, 1), events: native_os.IO_EVENT_READ, status: 0, flags: 0, source: live.id});
+    dispatch_sources(?runtime, os.IoCompletion{context: os_shared.io_source_context(live.id, 1), events: os.IO_EVENT_READ, status: 0, flags: 0, source: live.id});
     if (unrouted_events(?runtime) != 3 || offered != 1 || live.claimed != 1) { ret 7; }
     if (!ok_err(unregister_source(?runtime, res_second.ok)))                 { ret 8; }
     close(?runtime);
     if (!ok_err(dnit(?runtime))) { ret 9; }
-    ret 0;
-}
-
-test runtime__a_native_event_is_laid_out_as_the_platform_completion {
-    if ($size_of(NativeEvent) != $size_of(native_os.IoCompletion) ||
-        $offset_of(NativeEvent, context) != $offset_of(native_os.IoCompletion, context) ||
-        $offset_of(NativeEvent, events) != $offset_of(native_os.IoCompletion, events) ||
-        $offset_of(NativeEvent, status) != $offset_of(native_os.IoCompletion, status) ||
-        $offset_of(NativeEvent, flags) != $offset_of(native_os.IoCompletion, flags) ||
-        $offset_of(NativeEvent, source) != $offset_of(native_os.IoCompletion, source)) { ret 1; }
     ret 0;
 }
 
@@ -3905,7 +4018,7 @@ fun racing_cycle(runtime: *Runtime, old: *RoutedSource, fresh: *RoutedSource) i3
     if (sel res_second.err) { ret 3; }
     fresh.id = source_id(res_second.ok);
     if (fresh.id == old.id) { ret 4; }
-    dispatch_sources(runtime, NativeEvent{context: os_shared.io_source_context(old.id, 1), events: native_os.IO_EVENT_READ, status: 0, flags: 0, source: old.id});
+    dispatch_sources(runtime, os.IoCompletion{context: os_shared.io_source_context(old.id, 1), events: os.IO_EVENT_READ, status: 0, flags: 0, source: old.id});
     collection_end(runtime);
     if (!ok_err(unregister_source(runtime, res_second.ok))) { ret 5; }
     ret 0;
@@ -4213,6 +4326,55 @@ fun raced_cancellation(source: *RacingSource, operation: Operation, timed_out: b
 #[testing]
 fun racing_source(mode: u8, bytes: usize, items: usize, eof: bool, data: *u8) RacingSource {
     ret RacingSource{runtime: nil, mode: mode, bytes: bytes, items: items, eof: eof, data: data, called: false, accepted: false};
+}
+
+# a source that drains the queue from inside its canceller, drained counts what
+# that took
+#[testing]
+rec DrainingSource {
+    runtime: *Runtime;
+    drained: usize;
+}
+
+# a canceller whose backend publishes and drains the cancellation before the
+# call returns, context counts what that drain took
+#[testing]
+fun draining_cancel(context: ptr, token: Token, reason: io_error.Error) i64 {
+    val source: *DrainingSource = context::*DrainingSource;
+    var output: Completion;
+    if (!ok_err(complete_cancellation(source.runtime, token))) { source.drained = 100; }
+    source.drained = source.drained + polled_count(poll(source.runtime, ?output, 1));
+    ret CANCELLATION_PENDING;
+}
+
+test runtime__a_cancellation_stays_unpublished_while_its_canceller_runs {
+    var pa: allocator.Allocator;
+    page.make(?pa);
+    var runtime: Runtime;
+    if (!ok_err(init(?runtime, ?pa, 1))) { ret 1; }
+    var source:         DrainingSource                   = DrainingSource{runtime: ?runtime, drained: 0};
+    val res_registered: res[SourceToken, io_error.Error] = register_source(?runtime, (?source)::ptr, source_dispatch, draining_cancel, racing_release);
+    if (sel res_registered.err) { ret 2; }
+
+    var scope: cancel.Scope;
+    if (!succeeded(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 3; }
+    var output: Completion;
+
+    # once through the scope's callback, once through a close
+    if (!ok_token(submit_scoped_owned(?runtime, res_registered.ok, ?scope, scripted_operation(READ, 1)))) { ret 4; }
+    if (!transitioned(cancel.cancel(?scope)))                                                             { ret 5; }
+    if (source.drained != 0 || polled_count(poll(?runtime, ?output, 1)) != 1)                             { ret 6; }
+
+    if (!ok_token(submit_owned(?runtime, res_registered.ok, scripted_operation(READ, 2)))) { ret 7; }
+    if (!ok_bool(close(?runtime)))                                                         { ret 8; }
+    if (source.drained != 0 || polled_count(poll(?runtime, ?output, 1)) != 1)              { ret 9; }
+
+    if (!succeeded(cancel.dnit(?scope))
+        || !ok_err(unregister_source(?runtime, res_registered.ok))
+        || !ok_err(dnit(?runtime))) {
+        ret 10;
+    }
+    ret 0;
 }
 
 # every way a source can resolve an operation while its cancellation is

@@ -56,15 +56,20 @@ create a Slice[T] from a pointer and element count
 ### is_empty
 
 ```mach
-pub fun is_empty[T](s: Slice[T]) bool
+pub fun is_empty[T](s: *Slice[T]) bool
 ```
 
 check if the slice has no elements
 
+| Parameter | |
+| :--- | :--- |
+| `s` | slice to check |
+| **returns** | true when the slice holds no elements |
+
 ### get
 
 ```mach
-pub fun get[T](s: Slice[T], index: usize) opt[*T]
+pub fun get[T](s: *Slice[T], index: usize) opt[*T]
 ```
 
 retrieve a reference to the element at the given index
@@ -78,7 +83,7 @@ retrieve a reference to the element at the given index
 ### set
 
 ```mach
-pub fun set[T](s: Slice[T], index: usize, value: T) bool
+pub fun set[T](s: *Slice[T], index: usize, value: T) bool
 ```
 
 update the element at the given index

@@ -26,7 +26,8 @@
 #
 # THE FREESTANDING ARM HAS NO WRITE TARGET of its own, so the program installs one with
 # `install` and the arm parks the core after it, or parks at once when none is installed. a
-# wasm module has no core to park, so it traps instead.
+# wasm module has no core to park, so it traps instead. the uefi arm does the same once
+# ExitBootServices has left it without a console.
 # The hook is set at run time rather than overridden at link time because a sink usually
 # drives a device the program brings up itself, so a panic before that point must park
 # rather than call into a device that is not ready yet.
@@ -46,6 +47,84 @@ use std.types.size.usize;
 # asm arms spell it as a literal because an immediate operand cannot take a named value;
 # keep them in step with this.
 pub val PANIC_EXIT: u32 = 255;
+
+# the sink and the park of the targets that can be left with no write target: bare
+# metal always, and uefi once ExitBootServices has taken the firmware's console
+$if ($mach.build.sys == $mach.sys.freestanding || $mach.build.sys == $mach.sys.uefi) {
+    # the sink the program installed, or nil for none
+    var installed: fun(*u8, usize);
+
+    # install the program's panic sink
+    #
+    # bare metal has no write target std could know, so the program says where a
+    # message goes: a uart, a framebuffer, a debug port. a uefi program is in the
+    # same position after ExitBootServices, and until then its panics go to the
+    # firmware console whatever is installed. the sink is called with the message
+    # and the core is parked when it returns, so a panic never returns either way.
+    # installing nil restores the default, which only parks.
+    # ---
+    # sink: called with the message bytes and their length
+    pub fun install(sink: fun(*u8, usize)) {
+        installed = sink;
+    }
+
+    # hand the message to the installed sink, then park the core
+    # ---
+    # msg: message bytes
+    # len: message length
+    #[noreturn]
+    fun sink_and_park(msg: *u8, len: usize) {
+        if (installed != nil) { installed(msg, len); }
+        park();
+    }
+
+    # stop the core for good, waking only to wait again
+    #[noreturn]
+    fun park() {
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            #[noreturn]
+            asm x86-64 {
+            1:
+                hlt
+                jmp 1b
+            }
+        }
+        $or ($mach.build.arch == $mach.arch.aarch64) {
+            #[noreturn]
+            asm armv8-a {
+            1:
+                wfi
+                b 1b
+            }
+        }
+        $or ($mach.build.arch == $mach.arch.riscv64) {
+            #[noreturn]
+            asm rv64i {
+            1:
+                .word 0x10500073 :: writes()    # wfi
+                j 1b
+            }
+        }
+        $or ($mach.build.arch == $mach.arch.riscv32) {
+            #[noreturn]
+            asm rv32i {
+            1:
+                .word 0x10500073 :: writes()    # wfi
+                j 1b
+            }
+        }
+        $or ($mach.build.arch == $mach.arch.wasm32) {
+            # a wasm module has no core to park, so it traps, which ends the call its host made
+            #[noreturn]
+            asm mvp {
+                unreachable
+            }
+        }
+        $or {
+            $error("std.system.panic: unsupported freestanding architecture");
+        }
+    }
+}
 
 $if ($mach.build.sys == $mach.sys.linux) {
     # write(2, msg, len) then exit_group(255)
@@ -227,49 +306,49 @@ $or ($mach.build.sys == $mach.sys.uefi) {
 
     # write the message to the standard error console, then Exit the image with EFI_ABORTED
     #
-    # output_string takes nul-terminated UCS-2, so the bytes are widened through a small
-    # buffer one chunk at a time. Exit on this image's own handle does not return, and since
-    # a call through the boot services table states no `noreturn`, a bare loop after it says so.
+    # ExitBootServices zeroes the system table's console and boot services fields.
+    # without boot services the panic goes to the installed sink and the core is
+    # parked, as on bare metal. without a console the image still exits.
+    #
+    # output_string takes nul-terminated UCS-2 and a new line as CR LF, so the bytes
+    # are widened through a small buffer one chunk at a time. Exit on this image's own
+    # handle does not return, and since a call through the boot services table states
+    # no `noreturn`, a bare loop after it says so.
     # ---
     # msg: message bytes
     # len: message length
     #[cold]
     #[noreturn]
     pub fun panic_sink(msg: *u8, len: usize) {
-        val table:  *SystemTable              = system_table();
-        val out:    *SimpleTextOutputProtocol = table.std_err;
-        var buffer: [128]u16;
-        var done:   usize                     = 0;
-        for (done < len) {
-            var count: usize = 0;
-            for (count < 127 && done + count < len) {
-                buffer[count] = msg[done + count]::u16;
-                count         = count + 1;
+        val table: *SystemTable = system_table();
+        if (table.boot_services == nil) { sink_and_park(msg, len); }
+
+        val out: *SimpleTextOutputProtocol = table.std_err;
+        if (out != nil) {
+            var buffer: [128]u16;
+            var done:   usize = 0;
+            for (done < len) {
+                # room is kept for a CR LF pair and the terminator
+                var count: usize = 0;
+                for (count < 126 && done < len) {
+                    if (msg[done] == '\n') {
+                        buffer[count] = '\r';
+                        count         = count + 1;
+                    }
+                    buffer[count] = msg[done]::u16;
+                    count         = count + 1;
+                    done          = done + 1;
+                }
+                buffer[count] = 0;
+                out.output_string(out, ?buffer[0]);
             }
-            buffer[count] = 0;
-            out.output_string(out, ?buffer[0]);
-            done = done + count;
         }
+
         table.boot_services.exit(image_handle(), ABORTED, 0, nil);
         for {}
     }
 }
 $or ($mach.build.sys == $mach.sys.freestanding) {
-    # the sink the program installed, or nil for none
-    var installed: fun(*u8, usize);
-
-    # install the program's panic sink
-    #
-    # bare metal has no write target std could know, so the program says where a
-    # message goes: a uart, a framebuffer, a debug port. the sink is called with
-    # the message and the core is parked when it returns, so a panic never
-    # returns either way. installing nil restores the default, which only parks.
-    # ---
-    # sink: called with the message bytes and their length
-    pub fun install(sink: fun(*u8, usize)) {
-        installed = sink;
-    }
-
     # hand the message to the installed sink, then park the core
     # ---
     # msg: message bytes
@@ -277,55 +356,7 @@ $or ($mach.build.sys == $mach.sys.freestanding) {
     #[cold]
     #[noreturn]
     pub fun panic_sink(msg: *u8, len: usize) {
-        if (installed != nil) { installed(msg, len); }
-        park();
-    }
-
-    # stop the core for good, waking only to wait again
-    #[noreturn]
-    fun park() {
-        $if ($mach.build.arch == $mach.arch.x86_64) {
-            #[noreturn]
-            asm x86-64 {
-            1:
-                hlt
-                jmp 1b
-            }
-        }
-        $or ($mach.build.arch == $mach.arch.aarch64) {
-            #[noreturn]
-            asm armv8-a {
-            1:
-                wfi
-                b 1b
-            }
-        }
-        $or ($mach.build.arch == $mach.arch.riscv64) {
-            #[noreturn]
-            asm rv64i {
-            1:
-                .word 0x10500073 :: writes()    # wfi
-                j 1b
-            }
-        }
-        $or ($mach.build.arch == $mach.arch.riscv32) {
-            #[noreturn]
-            asm rv32i {
-            1:
-                .word 0x10500073 :: writes()    # wfi
-                j 1b
-            }
-        }
-        $or ($mach.build.arch == $mach.arch.wasm32) {
-            # a wasm module has no core to park, so it traps, which ends the call its host made
-            #[noreturn]
-            asm mvp {
-                unreachable
-            }
-        }
-        $or {
-            $error("std.system.panic: unsupported freestanding architecture");
-        }
+        sink_and_park(msg, len);
     }
 }
 $or {

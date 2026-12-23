@@ -5,20 +5,20 @@ use std.allocator.fixed;
 use std.collections.vector;
 use std.collections.vector.Vector;
 use std.runtime.native.view.Unit;
+use std.text.string.str_dup;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
-use std.types.size.isize;
 use std.types.size.usize;
 use std.types.string.OwnedString;
 use std.types.string.StrError;
 use std.types.string.owned_dnit;
+use std.types.string.owned_dup;
 use std.types.string.str;
 use std.types.string.str_contains_char;
-use std.types.string.str_copy;
 use std.types.string.str_copy_slice;
 #[testing]
 use std.types.string.str_equals;
@@ -35,7 +35,6 @@ use io_handle: std.io.handle;
 use m_reader:  std.io.reader;
 use std.io.reader.ReadError;
 
-#[testing]
 use std.chrono.duration;
 use tm: std.chrono.time;
 use std.system.capability;
@@ -46,26 +45,24 @@ $if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && c
     #[testing]
     use process_testing: std.allocator.testing;
     use std.filesystem;
+    use std.io.stream;
     use std.process.env;
     use std.sync.cancel;
+    #[testing]
+    use std.sync.thread;
     use std.system.os;
 }
 $or {
     $error("std.process.exec needs the clock, files, process and threads capabilities (std.system.capability.HAS_CLOCK, HAS_FILES, HAS_PROCESS, HAS_THREADS)");
 }
 
-# a grouped spawn and the group functions below give every target the same
-# signature; the underlying primitive is platform-specific (posix
-# setpgid/kill(-pgid) vs a tracked windows job object), so the actual
-# implementation is per-platform in each function body.
 $if ($mach.build.sys == $mach.sys.linux) {
+    #[testing]
     use std.system.os.linux;
 }
 $or ($mach.build.sys == $mach.sys.darwin) {
+    #[testing]
     use std.system.os.darwin;
-}
-$or ($mach.build.sys == $mach.sys.windows) {
-    use std.system.os.windows;
 }
 
 fwd ExitStatus: os.ProcessStatus;
@@ -89,15 +86,18 @@ fwd os.NativeEnvironment;
 
 # handle to a spawned child process
 # ---
-# pid:  process id of the child
-# pgid: 0 if the child was not placed in its own group (see
-#       SpawnOptions.grouped and SpawnOptions.detached); otherwise the group
-#       token needed to signal the whole group - on linux/darwin this is the posix process group id
-#       (pgid == pid, since the child is its own group's leader); on windows
-#       it is a tracked group token backed by the retained child process
+# pid:        process id of the child
+# pgid:       0 if the child was not placed in its own group (see
+#             SpawnOptions.grouped, detached and foreground), otherwise the group
+#             token needed to signal the whole group - on linux/darwin this is the posix process group id
+#             (pgid == pid, since the child is its own group's leader). on windows
+#             it is a tracked group token backed by the retained child process
+# foreground: the group was spawned to have the terminal (SpawnOptions.foreground),
+#             which the wait that reaps the child takes back
 pub rec Child {
-    pid:  i64;
-    pgid: i64;
+    pid:        i64;
+    pgid:       i64;
+    foreground: bool;
 }
 
 # a failed process operation
@@ -105,7 +105,7 @@ pub rec Child {
 # kind:        the portable classification
 # code:        the native code behind the failure, zero when the refusal is this
 #              module's own
-# native_code: the exact windows GetLastError; zero on posix
+# native_code: the exact windows GetLastError, zero on posix
 # operation:   the os.PROCESS_OP_* stage that failed
 # child:       the unreaped child transferred to the caller, pid zero for none
 pub rec Failure {
@@ -130,20 +130,20 @@ pub rec OutputFailure {
 
 # why a process operation failed
 # ---
-# native:      a spawn, pipe, wait, status query, close or termination refused
-#              by the platform; the child it retains is the caller's to wait
-#              for again, or to terminate first, before releasing ownership
-# output:      the capture drain failed (the wait's outcome is inside)
-# alloc:       an owned path copy was refused
-# env:         the PATH read failed
-# empty_name:  the program name is empty
-# unset:       PATH is not set
-# not_found:   the name is on no directory of the search list
-# ungrouped:   the child was not spawned into a group, so no group can be signalled
-# unsupported: process groups do not exist on this platform
-# query:       the name was found nowhere, and at least one candidate could not
-#              be examined (the last such failure); the search continues past
-#              a refused query the way execvp does, so a hit still wins
+# native:     a spawn, pipe, wait, status query, close or termination refused
+#             by the platform. the child it retains is the caller's to wait
+#             for again, or to terminate first, before releasing ownership
+# output:     the capture drain failed (the wait's outcome is inside)
+# alloc:      an owned path copy was refused
+# env:        the PATH or PATHEXT read failed
+# empty_name: the program name is empty
+# unset:      PATH is not set
+# not_found:  the name is on no directory of the search list
+# ungrouped:  the child was not spawned into a group, so no group can be signalled
+# query:      no candidate can be spawned, and at least one could not be examined
+#             or is a file this process may not execute (the last such failure,
+#             PERMISSION for the latter). the search continues past such a
+#             candidate the way execvp does, so a hit still wins
 pub tag Error: u8 {
     native: Failure;
     output: OutputFailure;
@@ -153,12 +153,14 @@ pub tag Error: u8 {
     unset;
     not_found;
     ungrouped;
-    unsupported;
     query: io_error.Error;
 }
 
 # the child an error still owns: pid zero when none was retained. do not
-# discard an error while it owns a child; wait for it or terminate it first
+# discard an error while it owns a child. wait for it or terminate it first
+# ---
+# error: the failure
+# ret:   the child, for the caller to wait for or terminate
 pub fun retained(error: Error) Child {
     if (sel error.native) { ret error.native.child; }
     if (sel error.output) { ret error.output.child; }
@@ -166,31 +168,32 @@ pub fun retained(error: Error) Child {
 }
 
 # a rendering of the error for diagnostics
-pub fun error_message(error: Error) str {
+# ---
+# error: the failure
+# ret:   static text
+pub fun message(error: Error) str {
     if (sel error.native) {
         if (error.native.code < 0) { ret os.error_message(error.native.code); }
         ret io_error.kind_name(error.native.kind);
     }
-    if (sel error.output) {
-        if (sel error.output.read.native)      { ret os.message(error.output.read.native.error); }
-        if (sel error.output.read.alloc)       { ret "out of memory"; }
-        if (sel error.output.read.would_block) { ret "would block"; }
-        ret "end of file";
+    or (sel error.output) {
+        ret m_reader.message(error.output.read);
     }
-    if (sel error.alloc)      { ret "out of memory"; }
-    if (sel error.env)        { ret "environment read failed"; }
-    if (sel error.empty_name) { ret "empty program name"; }
-    if (sel error.unset)      { ret "PATH unset"; }
-    if (sel error.not_found)  { ret "not found on PATH"; }
-    if (sel error.ungrouped)  { ret "child is not in a process group"; }
-    if (sel error.query)      { ret os.message(error.query); }
-    ret "process groups are not supported on this platform";
+    or (sel error.alloc)      { ret A.message(error.alloc); }
+    or (sel error.env)        { ret env.message(error.env); }
+    or (sel error.empty_name) { ret "empty program name"; }
+    or (sel error.unset)      { ret "PATH unset"; }
+    or (sel error.not_found)  { ret "not found on PATH"; }
+    or (sel error.ungrouped)  { ret "child is not in a process group"; }
+    or                        { ret os.message(error.query); }
 }
 
+# a refusal by the platform, classified from its native code
 fun process_error(code: i64, operation: u8) Error {
     ret Error.native{Failure{kind: os.error_kind(code), code: code, operation: operation}};
 }
 
+# a refusal of this module's own, with no native code behind it
 fun refusal(kind: io_error.Kind, operation: u8) Error {
     ret Error.native{Failure{kind: kind, operation: operation}};
 }
@@ -235,7 +238,10 @@ pub fun run(pathname: str, argv: **u8, envp: os.Environment) res[ExitStatus, Err
 
 # spawn a process from native units and wait for it to exit (see spawn_native)
 # ---
-# ret: exit status, or an error retaining an unreaped child
+# pathname: nul-terminated path to executable
+# argv:     null-terminated array of nul-terminated arguments
+# envp:     the child's environment, given native entries or inherited
+# ret:      exit status, or an error retaining an unreaped child
 pub fun run_native(pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment) res[ExitStatus, Error] {
     val res_child: res[Child, Error] = spawn_native(pathname, argv, envp);
     if (sel res_child.err) { ret res[ExitStatus, Error].err{res_child.err}; }
@@ -299,6 +305,13 @@ fun cmd_shell_line(shell: str, command: str, line: *u8, cap: usize) bool {
     ret true;
 }
 
+# append one byte at off, and advance it
+# ---
+# line: the line under construction
+# cap:  its capacity in bytes
+# off:  the length written so far
+# byte: the byte to append
+# ret:  false when the byte would leave no room for the terminator
 fun line_put(line: *u8, cap: usize, off: *usize, byte: u8) bool {
     if (@off + 1 >= cap) { ret false; }
     line[@off] = byte;
@@ -306,6 +319,7 @@ fun line_put(line: *u8, cap: usize, off: *usize, byte: u8) bool {
     ret true;
 }
 
+# append a text as line_put appends each of its bytes
 fun line_append(line: *u8, cap: usize, off: *usize, text: str) bool {
     var i: usize = 0;
     for (text[i] != 0) {
@@ -342,7 +356,7 @@ $if ($mach.build.sys == $mach.sys.windows) {
         if (!cmd_shell_line((?shell[0])::str, command, ?line[0], SHELL_LINE_CAPACITY)) {
             ret res[Child, Error].err{refusal(io_error.RESOURCE_EXHAUSTED, os.PROCESS_OP_SPAWN)};
         }
-        ret spawned(windows.spawn_command_line(?shell[0], ?line[0], envp, cwd), 0);
+        ret spawned(os.spawn_command_line(?shell[0], ?line[0], envp, cwd));
     }
 }
 $or {
@@ -399,7 +413,11 @@ pub fun output(a: *A.Allocator, pathname: str, argv: **u8, envp: os.Environment)
 # run a process from native units and collect its stdout, as output does (see
 # spawn_native)
 # ---
-# ret: the exit status and captured stdout, or an error
+# a:        allocator for the captured output
+# pathname: nul-terminated path to executable
+# argv:     null-terminated array of nul-terminated arguments
+# envp:     the child's environment, given native entries or inherited
+# ret:      the exit status and captured stdout, or an error
 pub fun output_native(a: *A.Allocator, pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment) res[Output, Error] {
     var fds:   [2]usize;
     val piped: i64 = os.pipe(?fds[0], ?fds[1]);
@@ -417,12 +435,12 @@ fun captured(a: *A.Allocator, child: res[Child, Error], fds: [2]usize) res[Outpu
         ret res[Output, Error].err{child.err};
     }
 
-    # the parent never writes; closing its write end lets the drain see EOF
+    # the parent never writes, and closing its write end lets the drain see EOF
     # once the child's stdout closes
     os.close(fds[1]);
 
-    val pipe_file: filesystem.File            = filesystem.File{handle: io_handle.FileHandle{value: fds[0]}};
-    var rd:        m_reader.Reader            = filesystem.reader(pipe_file);
+    val pipe_file: stream.File                = stream.File{handle: io_handle.FileHandle{value: fds[0]}};
+    var rd:        m_reader.Reader            = stream.reader(pipe_file);
     val res_bytes: res[Vector[u8], ReadError] = m_reader.read_all(a, ?rd);
     os.close(fds[0]);
 
@@ -431,7 +449,7 @@ fun captured(a: *A.Allocator, child: res[Child, Error], fds: [2]usize) res[Outpu
 }
 
 # combine the drain and the wait: a failed drain is primary and carries the
-# wait's outcome beside it; a failed wait after a good drain releases the
+# wait's outcome beside it. a failed wait after a good drain releases the
 # capture and passes the wait's error, with its retained child, through
 fun finish_output(bytes_r: res[Vector[u8], ReadError], waited: res[ExitStatus, Error]) res[Output, Error] {
     if (sel bytes_r.err) {
@@ -457,9 +475,15 @@ fun finish_output(bytes_r: res[Vector[u8], ReadError], waited: res[ExitStatus, E
 }
 
 # the child a spawn primitive started, or its negative code as the spawn failure
-fun spawned(pid: i64, pgid: i64) res[Child, Error] {
+fun spawned(pid: i64) res[Child, Error] {
     if (pid < 0) { ret res[Child, Error].err{process_error(pid, os.PROCESS_OP_SPAWN)}; }
-    ret res[Child, Error].ok{Child{pid: pid, pgid: pgid}};
+    ret res[Child, Error].ok{Child{pid: pid}};
+}
+
+# spawned for a child that leads its own group, which its pid names too
+fun led(pid: i64, foreground: bool) res[Child, Error] {
+    if (pid < 0) { ret spawned(pid); }
+    ret res[Child, Error].ok{Child{pid: pid, pgid: pid, foreground: foreground}};
 }
 
 # how spawn_with_options starts a child, spawn_options giving the defaults
@@ -489,33 +513,49 @@ fun spawned(pid: i64, pgid: i64) res[Child, Error] {
 # on windows: a stream left to inherit that is this process's console handle
 # is no use to a child with no console, so redirect all three, and a console
 # program the child starts in turn gets a new console window of its own.
+#
+# a foreground child is a grouped one that has the terminal. on linux and darwin a
+# process outside the terminal's foreground group is stopped when it reads it, so a
+# grouped child that may read the terminal wants this. its group is given the
+# controlling terminal before it runs, and Ctrl-C and Ctrl-Z then reach it and not this
+# process. the wait that reaps the child takes the terminal back, and reclaim_terminal
+# does so for one wait_any reaped. a process with no terminal, or in the background
+# itself, has none to give and starts the child merely grouped. windows shares the
+# console among all groups, so there it is no more than grouped.
 # ---
-# cwd:      directory to run in, or empty to inherit this process's
-# stdin:    handle for the child's stdin, or os.INVALID_HANDLE to inherit
-# stdout:   handle for the child's stdout, or os.INVALID_HANDLE to inherit
-# stderr:   handle for the child's stderr, or os.INVALID_HANDLE to inherit
-# grouped:  place the child as the leader of its own new process group
-# detached: start the child with no controlling terminal or console, as the
-#           leader of its own new session and group whatever grouped says
+# cwd:        directory to run in, or empty to inherit this process's
+# stdin:      handle for the child's stdin, or os.INVALID_HANDLE to inherit
+# stdout:     handle for the child's stdout, or os.INVALID_HANDLE to inherit
+# stderr:     handle for the child's stderr, or os.INVALID_HANDLE to inherit
+# grouped:    place the child as the leader of its own new process group
+# detached:   start the child with no controlling terminal or console, as the
+#             leader of its own new session and group whatever grouped says
+# foreground: place the child as the leader of its own new process group, whatever
+#             grouped says, and give the group this process's terminal. refused as
+#             INVALID beside detached, which leaves the child no terminal
 pub rec SpawnOptions {
-    cwd:      str;
-    stdin:    usize;
-    stdout:   usize;
-    stderr:   usize;
-    grouped:  bool;
-    detached: bool;
+    cwd:        str;
+    stdin:      usize;
+    stdout:     usize;
+    stderr:     usize;
+    grouped:    bool;
+    detached:   bool;
+    foreground: bool;
 }
 
 # the options of a plain spawn: this process's directory, every stream
 # inherited, and this process's group and terminal
+# ---
+# ret: the options
 pub fun spawn_options() SpawnOptions {
     ret SpawnOptions{
-        cwd:      "",
-        stdin:    os.INVALID_HANDLE,
-        stdout:   os.INVALID_HANDLE,
-        stderr:   os.INVALID_HANDLE,
-        grouped:  false,
-        detached: false,
+        cwd:        "",
+        stdin:      os.INVALID_HANDLE,
+        stdout:     os.INVALID_HANDLE,
+        stderr:     os.INVALID_HANDLE,
+        grouped:    false,
+        detached:   false,
+        foreground: false,
     };
 }
 
@@ -527,70 +567,58 @@ pub fun spawn_options() SpawnOptions {
 # pathname: path to executable
 # argv:     null-terminated argument array
 # envp:     the child's environment, given entries or inherited
-# options:  directory, stream redirections, grouping and detachment (see
-#           SpawnOptions)
-# ret:      child handle, whose pgid names the group when grouped or detached,
-#           or the spawn failure
+# options:  directory, stream redirections, grouping, detachment and terminal
+#           (see SpawnOptions)
+# ret:      child handle, whose pgid names the group when grouped, detached or
+#           foreground, or the spawn failure
 pub fun spawn_with_options(pathname: str, argv: **u8, envp: os.Environment, options: SpawnOptions) res[Child, Error] {
+    if (options.foreground && options.detached) { ret res[Child, Error].err{refusal(io_error.INVALID, os.PROCESS_OP_SPAWN)}; }
     val cwd: *u8 = cwd_or_inherit(options.cwd);
-    if (!options.grouped && !options.detached) {
-        ret spawned(os.spawn_redirected_in(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr), 0);
+    if (!options.grouped && !options.detached && !options.foreground) {
+        ret spawned(os.spawn_redirected_in(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr));
     }
-    val stdin_fd:  i32 = native_fd(options.stdin);
-    val stdout_fd: i32 = native_fd(options.stdout);
-    val stderr_fd: i32 = native_fd(options.stderr);
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var pid: i64 = 0;
-        if (options.detached) { pid = linux.spawn_redirected_in_detached(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        or                    { pid = linux.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        ret spawned(pid, pid);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        var pid: i64 = 0;
-        if (options.detached) { pid = darwin.spawn_redirected_in_detached(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        or                    { pid = darwin.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        ret spawned(pid, pid);
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        var job: isize = 0;
-        var pid: i64   = 0;
-        if (options.detached) { pid = windows.spawn_redirected_in_detached(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, ?job); }
-        or                    { pid = windows.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, ?job); }
-        ret spawned(pid, job::i64);
-    }
-    $or {
-        ret res[Child, Error].err{Error.unsupported{}};
-    }
+    # the child leads its group, so its pid names the group too
+    var pid: i64 = 0;
+    if (options.foreground) { pid = os.spawn_redirected_in_foreground(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr); }
+    or (options.detached)   { pid = os.spawn_redirected_in_detached(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr); }
+    or                      { pid = os.spawn_redirected_in_grouped(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr); }
+    ret led(pid, options.foreground);
 }
 
 # how spawn_native_with_options starts a child: SpawnOptions with the working
 # directory in native units
 # ---
-# cwd:      nul-terminated directory to run in, or nil or empty to inherit
-# stdin:    handle for the child's stdin, or os.INVALID_HANDLE to inherit
-# stdout:   handle for the child's stdout, or os.INVALID_HANDLE to inherit
-# stderr:   handle for the child's stderr, or os.INVALID_HANDLE to inherit
-# grouped:  place the child as the leader of its own new process group
-# detached: start the child with no controlling terminal or console, as the
-#           leader of its own new session and group (see SpawnOptions)
+# cwd:        nul-terminated directory to run in, or nil or empty to inherit
+# stdin:      handle for the child's stdin, or os.INVALID_HANDLE to inherit
+# stdout:     handle for the child's stdout, or os.INVALID_HANDLE to inherit
+# stderr:     handle for the child's stderr, or os.INVALID_HANDLE to inherit
+# grouped:    place the child as the leader of its own new process group
+# detached:   start the child with no controlling terminal or console, as the
+#             leader of its own new session and group (see SpawnOptions)
+# foreground: place the child as the leader of its own new process group with this
+#             process's terminal (see SpawnOptions)
 pub rec NativeSpawnOptions {
-    cwd:      *Unit;
-    stdin:    usize;
-    stdout:   usize;
-    stderr:   usize;
-    grouped:  bool;
-    detached: bool;
+    cwd:        *Unit;
+    stdin:      usize;
+    stdout:     usize;
+    stderr:     usize;
+    grouped:    bool;
+    detached:   bool;
+    foreground: bool;
 }
 
 # the native options of a plain spawn, as spawn_options gives them
+# ---
+# ret: the options
 pub fun native_spawn_options() NativeSpawnOptions {
     ret NativeSpawnOptions{
-        cwd:      nil,
-        stdin:    os.INVALID_HANDLE,
-        stdout:   os.INVALID_HANDLE,
-        stderr:   os.INVALID_HANDLE,
-        grouped:  false,
-        detached: false,
+        cwd:        nil,
+        stdin:      os.INVALID_HANDLE,
+        stdout:     os.INVALID_HANDLE,
+        stderr:     os.INVALID_HANDLE,
+        grouped:    false,
+        detached:   false,
+        foreground: false,
     };
 }
 
@@ -606,46 +634,31 @@ pub fun native_spawn_options() NativeSpawnOptions {
 # pathname: nul-terminated path to executable
 # argv:     null-terminated array of nul-terminated arguments
 # envp:     the child's environment, given native entries or inherited
-# options:  directory, stream redirections, grouping and detachment
-# ret:      child handle, whose pgid names the group when grouped or detached,
-#           or the spawn failure
+# options:  directory, stream redirections, grouping, detachment and terminal
+# ret:      child handle, whose pgid names the group when grouped, detached or
+#           foreground, or the spawn failure
 pub fun spawn_native_with_options(pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment, options: NativeSpawnOptions) res[Child, Error] {
+    if (options.foreground && options.detached) { ret res[Child, Error].err{refusal(io_error.INVALID, os.PROCESS_OP_SPAWN)}; }
     var cwd: *Unit = options.cwd;
     if (cwd != nil && cwd[0] == 0) { cwd = nil; }
-    if (!options.grouped && !options.detached) {
-        ret spawned(os.spawn_redirected_in_native(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr), 0);
+    if (!options.grouped && !options.detached && !options.foreground) {
+        ret spawned(os.spawn_redirected_in_native(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr));
     }
-    val stdin_fd:  i32 = native_fd(options.stdin);
-    val stdout_fd: i32 = native_fd(options.stdout);
-    val stderr_fd: i32 = native_fd(options.stderr);
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var pid: i64 = 0;
-        if (options.detached) { pid = linux.spawn_redirected_in_detached_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        or                    { pid = linux.spawn_redirected_in_grouped_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        ret spawned(pid, pid);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        var pid: i64 = 0;
-        if (options.detached) { pid = darwin.spawn_redirected_in_detached_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        or                    { pid = darwin.spawn_redirected_in_grouped_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
-        ret spawned(pid, pid);
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        var job: isize = 0;
-        var pid: i64   = 0;
-        if (options.detached) { pid = windows.spawn_redirected_in_detached_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, ?job); }
-        or                    { pid = windows.spawn_redirected_in_grouped_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, ?job); }
-        ret spawned(pid, job::i64);
-    }
-    $or {
-        ret res[Child, Error].err{Error.unsupported{}};
-    }
+    # the child leads its group, so its pid names the group too
+    var pid: i64 = 0;
+    if (options.foreground) { pid = os.spawn_redirected_in_foreground_native(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr); }
+    or (options.detached)   { pid = os.spawn_redirected_in_detached_native(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr); }
+    or                      { pid = os.spawn_redirected_in_grouped_native(pathname, argv, envp, cwd, options.stdin, options.stdout, options.stderr); }
+    ret led(pid, options.foreground);
 }
 
 # start a process from native units without waiting (see
 # spawn_native_with_options)
 # ---
-# ret: child handle, or the spawn failure
+# pathname: nul-terminated path to executable
+# argv:     null-terminated array of nul-terminated arguments
+# envp:     the child's environment, given native entries or inherited
+# ret:      child handle, or the spawn failure
 pub fun spawn_native(pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment) res[Child, Error] {
     ret spawn_native_with_options(pathname, argv, envp, native_spawn_options());
 }
@@ -733,6 +746,9 @@ pub fun spawn_in(pathname: str, argv: **u8, envp: os.Environment, cwd: str) res[
 # start a process in a given working directory with its standard streams bound
 # to caller-supplied descriptors
 # ---
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
 # cwd:       directory to run in, or empty to inherit this process's
 # stdin_fd:  handle for the child's stdin, or os.INVALID_HANDLE to inherit
 # stdout_fd: handle for the child's stdout, or os.INVALID_HANDLE to inherit
@@ -749,18 +765,20 @@ pub fun spawn_redirected_in(pathname: str, argv: **u8, envp: os.Environment, cwd
 # start a process in a given working directory, with redirected streams, as the
 # leader of its own group (see SpawnOptions)
 # ---
-# ret: child handle whose pgid identifies the group, or the spawn failure
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       directory to run in, or empty to inherit this process's
+# stdin_fd:  handle for the child's stdin, or os.INVALID_HANDLE to inherit
+# stdout_fd: handle for the child's stdout, or os.INVALID_HANDLE to inherit
+# stderr_fd: handle for the child's stderr, or os.INVALID_HANDLE to inherit
+# ret:       child handle whose pgid identifies the group, or the spawn failure
 pub fun spawn_redirected_in_grouped(pathname: str, argv: **u8, envp: os.Environment, cwd: str,
     stdin_fd: usize, stdout_fd: usize,
     stderr_fd: usize) res[Child, Error] {
     ret spawn_with_options(pathname, argv, envp, SpawnOptions{
         cwd: cwd, stdin: stdin_fd, stdout: stdout_fd, stderr: stderr_fd, grouped: true, detached: false,
     });
-}
-
-# the native descriptor behind a redirection handle, -1 for inherit
-fun native_fd(handle: usize) i32 {
-    ret handle::isize::i32;
 }
 
 # a termination refused by the platform keeps the child with the caller
@@ -799,18 +817,7 @@ pub fun terminate_child(child: Child) err[Error] {
 # ret:   the native failure, which keeps the child with the caller
 pub fun terminate_group(child: Child) err[Error] {
     if (child.pgid == 0) { ret err[Error].err{Error.ungrouped{}}; }
-    $if ($mach.build.sys == $mach.sys.linux) {
-        ret terminated(linux.terminate_group(child.pgid), child);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        ret terminated(darwin.terminate_group(child.pgid), child);
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        ret terminated(windows.terminate_group(child.pgid), child);
-    }
-    $or {
-        ret err[Error].err{Error.unsupported{}};
-    }
+    ret terminated(os.terminate_group(child.pgid), child);
 }
 
 # forcefully stop every process in a child's group without reaping any of them
@@ -826,24 +833,9 @@ pub fun terminate_group(child: Child) err[Error] {
 # ret:   the native failure, which keeps the child with the caller
 pub fun kill_group(child: Child) err[Error] {
     if (child.pgid == 0) { ret err[Error].err{Error.ungrouped{}}; }
-    $if ($mach.build.sys == $mach.sys.linux) {
-        val killed: i64 = linux.kill_group(child.pgid);
-        if (killed == linux.ESRCH) { ret err[Error].ok{}; }
-        ret terminated(killed, child);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        val killed: i64 = darwin.kill_group(child.pgid);
-        if (killed == darwin.ESRCH) { ret err[Error].ok{}; }
-        ret terminated(killed, child);
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        val killed: i64 = windows.terminate_group(child.pgid);
-        if (killed == windows.ESRCH) { ret err[Error].ok{}; }
-        ret terminated(killed, child);
-    }
-    $or {
-        ret err[Error].err{Error.unsupported{}};
-    }
+    val killed: i64 = os.kill_group(child.pgid);
+    if (os.error_kind(killed) == io_error.NOT_FOUND) { ret err[Error].ok{}; }
+    ret terminated(killed, child);
 }
 
 # whether any process is left in a child's group, the child itself included
@@ -857,30 +849,32 @@ pub fun kill_group(child: Child) err[Error] {
 # ret:   true while a process is left, or the native failure
 pub fun group_alive(child: Child) res[bool, Error] {
     if (child.pgid == 0) { ret res[bool, Error].err{Error.ungrouped{}}; }
-    var probed: i64;
-    var absent: i64;
-    $if ($mach.build.sys == $mach.sys.linux) {
-        probed = linux.probe_group(child.pgid);
-        absent = linux.ESRCH;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        probed = darwin.probe_group(child.pgid);
-        absent = darwin.ESRCH;
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        probed = windows.probe_group(child.pgid);
-        absent = windows.ESRCH;
-    }
-    $or {
-        ret res[bool, Error].err{Error.unsupported{}};
-    }
-    if (probed == absent) { ret res[bool, Error].ok{false}; }
+    val probed: i64 = os.probe_group(child.pgid);
+    if (os.error_kind(probed) == io_error.NOT_FOUND) { ret res[bool, Error].ok{false}; }
     val err_probed: err[Error] = terminated(probed, child);
     if (sel err_probed.err) { ret res[bool, Error].err{err_probed.err}; }
     ret res[bool, Error].ok{true};
 }
 
+# take the terminal back from a foreground child's group (SpawnOptions.foreground)
+#
+# wait, try_wait and wait_within do this as they reap the child, so only a caller that
+# reaped it with wait_any needs to. it does nothing for any other child, or when the
+# group no longer has the terminal
+# ---
+# child: child handle from a foreground spawn
+# ret:   the native failure
+pub fun reclaim_terminal(child: Child) err[Error] {
+    if (!child.foreground) { ret err[Error].ok{}; }
+    val taken: i64 = os.terminal_reclaim(child.pgid);
+    if (taken < 0) { ret err[Error].err{process_error(taken, os.PROCESS_OP_WAIT)}; }
+    ret err[Error].ok{};
+}
+
 # wait for a child process to exit
+#
+# reaping a foreground child takes the terminal back from its group. the child has ended
+# either way, so a terminal that is gone by then does not fail the wait.
 #
 # a signal that interrupts the wait is not a failure and is not reported as
 # one: the wait is reissued until the child is reaped. the os layer bounds its
@@ -897,7 +891,10 @@ pub fun wait(child: Child) res[ExitStatus, Error] {
         val result: os.WaitResult = os.wait_pid(child.pid, ?status, 0);
         if (os.error_kind(result.error.code) == io_error.INTERRUPTED) { cnt; }
         if (result.error.code < 0)                                    { ret res[ExitStatus, Error].err{wait_error(result.error, child)}; }
-        if (result.pid > 0 && (exited(status) || signaled(status)))   { ret res[ExitStatus, Error].ok{status}; }
+        if (result.pid > 0 && (exited(status) || signaled(status))) {
+            reclaim_terminal(child);
+            ret res[ExitStatus, Error].ok{status};
+        }
     }
 }
 
@@ -907,9 +904,10 @@ pub fun wait(child: Child) res[ExitStatus, Error] {
 # gives up the ability to notice that a scope expired, so a supervisor polls
 # with this instead and keeps its own timing.
 #
-# a child that is still running is not an error; the result is simply absent.
+# a child that is still running is not an error, and the result is simply absent.
 # an interrupted probe is likewise not an error: it is reissued, so absent
-# always means still running and never means interrupted.
+# always means still running and never means interrupted. reaping a foreground child takes
+# the terminal back, as in wait.
 # ---
 # child: child handle from any spawn
 # ret:   the exit status if it has terminated, absent if it is still running,
@@ -922,6 +920,7 @@ pub fun try_wait(child: Child) res[opt[ExitStatus], Error] {
         if (os.error_kind(result.error.code) == io_error.INTERRUPTED) { cnt; }
         if (result.error.code < 0)                                    { ret res[opt[ExitStatus], Error].err{wait_error(result.error, child)}; }
         if (result.pid > 0 && (exited(status) || signaled(status))) {
+            reclaim_terminal(child);
             ret res[opt[ExitStatus], Error].ok{opt[ExitStatus].some{status}};
         }
         ret res[opt[ExitStatus], Error].ok{opt[ExitStatus].none{}};
@@ -954,50 +953,24 @@ pub rec ExitWatch {
 # ret:     the watch, or the native refusal, which keeps the child with the caller
 pub fun watch_exit(queue: *os.IoQueue, child: Child, context: u64) res[ExitWatch, Error] {
     if (queue == nil || child.pid <= 0 || context == 0) { ret res[ExitWatch, Error].err{refusal(io_error.INVALID, os.PROCESS_OP_WAIT)}; }
-    var watched: i64;
-    var gone:    i64;
-    $if ($mach.build.sys == $mach.sys.linux) {
-        watched = linux.process_watch(queue, child.pid, context);
-        gone    = linux.ESRCH;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        watched = darwin.process_watch(queue, child.pid, context);
-        gone    = darwin.ESRCH;
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        watched = windows.process_watch(queue, child.pid, context);
-        gone    = windows.ESRCH;
-    }
-    $or {
-        ret res[ExitWatch, Error].err{Error.unsupported{}};
-    }
-    if (watched == gone) { ret res[ExitWatch, Error].ok{ExitWatch{child: child, resource: -1}}; }
+    val watched: i64 = os.process_watch(queue, child.pid, context);
+    if (os.error_kind(watched) == io_error.NOT_FOUND) { ret res[ExitWatch, Error].ok{ExitWatch{child: child, resource: -1}}; }
     if (watched < 0) {
         ret res[ExitWatch, Error].err{Error.native{Failure{kind: os.error_kind(watched), code: watched, operation: os.PROCESS_OP_WAIT, child: child}}};
     }
     ret res[ExitWatch, Error].ok{ExitWatch{child: child, resource: watched}};
 }
 
-# release a watch watch_exit made, whether or not it fired; a second call
+# release a watch watch_exit made, whether or not it fired. a second call
 # releases nothing
 # ---
-# ret: the native refusal, which leaves the child with the caller
+# queue: the queue the child is watched on
+# watch: the watch to release
+# ret:   the native refusal, which leaves the child with the caller
 pub fun unwatch_exit(queue: *os.IoQueue, watch: *ExitWatch) err[Error] {
     if (queue == nil || watch == nil) { ret err[Error].err{refusal(io_error.INVALID, os.PROCESS_OP_WAIT)}; }
     if (watch.resource < 0)           { ret err[Error].ok{}; }
-    var released: i64;
-    $if ($mach.build.sys == $mach.sys.linux) {
-        released = linux.process_unwatch(queue, watch.resource);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        released = darwin.process_unwatch(queue, watch.resource);
-    }
-    $or ($mach.build.sys == $mach.sys.windows) {
-        released = windows.process_unwatch(queue, watch.resource);
-    }
-    $or {
-        ret err[Error].err{Error.unsupported{}};
-    }
+    val released: i64 = os.process_unwatch(queue, watch.resource);
     watch.resource = -1;
     if (released < 0) {
         ret err[Error].err{Error.native{Failure{kind: os.error_kind(released), code: released, operation: os.PROCESS_OP_WAIT, child: watch.child}}};
@@ -1016,7 +989,9 @@ pub fun unwatch_exit(queue: *os.IoQueue, watch: *ExitWatch) err[Error] {
 # serialize waits on the same child, and wait_any with all waits and termination
 # an error without a selected child leaves every existing child owner with its caller
 #
-# an interrupting signal is retried rather than reported, as in wait.
+# an interrupting signal is retried rather than reported, as in wait. the reaped child is
+# known by its pid alone, so the terminal of a foreground child stays with its group until
+# reclaim_terminal is given the handle its spawn returned.
 # ---
 # ret: the reaped child and its exit status, or a typed wait error
 pub fun wait_any() res[Reaped, Error] {
@@ -1032,17 +1007,189 @@ pub fun wait_any() res[Reaped, Error] {
 }
 
 # how a supervised child ended
+# ---
+# status:     the child's exit status
+# terminated: true when the deadline or a cancellation ended it rather than the
+#             child finishing on its own
+# reason:     the reason the scope carried when it ended, active when the child won
 pub rec Supervised {
-    status: ExitStatus;
-    # true when the deadline or a cancellation ended it rather than the child
-    # finishing on its own
+    status:     ExitStatus;
     terminated: bool;
-    # the reason the scope carried when it ended, ACTIVE when the child won
-    reason: cancel.Reason;
+    reason:     cancel.Reason;
 }
 
-# how often a supervised wait looks at the child and the clock
-val SUPERVISE_POLL_NSEC: i64 = 2000000;
+# how long wait_within gives a group it asked to stop before it kills what is left
+pub val STOP_GRACE: duration.Duration = 2 * duration.SECOND;
+
+# how often a supervised wait looks again where nothing would wake it: a group being
+# stopped, or a child with no watch left to fire
+val SUPERVISE_POLL: duration.Duration = 2 * duration.MILLISECOND;
+
+# stop a grouped child and every process in its group, and reap the child
+#
+# the group is asked with terminate_group and has STOP_GRACE to end. whatever is left of it
+# then, the child or a process it started, is killed. windows has no request to refuse, as
+# terminate_group already ends every process in the job.
+#
+# the group is probed after the child was reaped, as an unreaped child still counts as a
+# member. its id stays taken while a process is left in it. once empty it is noticed within
+# SUPERVISE_POLL, before a system that hands ids out in turn comes round to it again
+# ---
+# child: child handle from a grouped spawn, not yet reaped
+# ret:   the child's exit status, or the native failure, which retains the child until it
+#        was reaped
+fun stop_group(child: Child) res[ExitStatus, Error] {
+    val err_asked: err[Error] = terminate_group(child);
+    if (sel err_asked.err) { ret res[ExitStatus, Error].err{err_asked.err}; }
+
+    # the group as this function still holds it, its pid zero once the child was reaped, so a
+    # failure from there on hands no child back
+    var group:  Child             = child;
+    var status: ExitStatus;
+    var killed: bool              = false;
+    var waited: duration.Duration = 0;
+    for {
+        if (group.pid != 0) {
+            val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
+            if (sel res_probe.err) { ret res[ExitStatus, Error].err{res_probe.err}; }
+            if (sel res_probe.ok.some) {
+                status    = res_probe.ok.some;
+                group.pid = 0;
+            }
+        }
+
+        if (group.pid == 0) {
+            val res_left: res[bool, Error] = group_alive(group);
+            if (sel res_left.err)       { ret res[ExitStatus, Error].err{res_left.err}; }
+            if (killed || !res_left.ok) { ret res[ExitStatus, Error].ok{status}; }
+        }
+
+        if (waited >= STOP_GRACE && !killed) {
+            val err_killed: err[Error] = kill_group(group);
+            if (sel err_killed.err) { ret res[ExitStatus, Error].err{err_killed.err}; }
+            killed = true;
+            cnt;
+        }
+        os.sleep(SUPERVISE_POLL);
+        waited = waited + SUPERVISE_POLL;
+    }
+}
+
+# kill a child that is in no group, and reap it
+# ---
+# child: child handle, not yet reaped
+# ret:   the child's exit status, or the native failure, which retains the child
+fun stop_alone(child: Child) res[ExitStatus, Error] {
+    val err_killed: err[Error] = terminate_child(child);
+    if (sel err_killed.err) { ret res[ExitStatus, Error].err{err_killed.err}; }
+    ret wait(child);
+}
+
+# the context of a supervised child's exit on its wait queue
+val EXIT_CONTEXT: u64 = 1;
+
+# the cancel hook of a supervised wait
+# ---
+# context: the wait queue the supervisor sleeps on
+# why:     the reason the scope ended, which the supervisor reads itself
+fun wake_supervisor(context: ptr, why: cancel.Reason) {
+    os.io_queue_wake(context::*os.IoQueue);
+}
+
+# end a supervised wait's registration, waiting out a cancel that claimed it
+# ---
+# registration: the wait's registration, attached or never attached
+fun supervision_detach(registration: *cancel.Registration) {
+    val detached: cancel.Transition = cancel.unregister(registration);
+    if (sel detached.ok && !detached.ok) { cancel.registration_wait(registration); }
+}
+
+# how long a supervised wait may sleep, in milliseconds
+# ---
+# scope:    the scope whose deadline bounds the sleep
+# watching: whether the child's end still wakes the queue
+# ret:      the time left to the deadline rounded up, -1 with a watch and no
+#           deadline, SUPERVISE_POLL without a watch or without a clock reading
+fun supervision_limit_ms(scope: *cancel.Scope, watching: bool) i32 {
+    val poll_ms: i32 = duration.duration_msec(SUPERVISE_POLL)::i32;
+    if (!watching) { ret poll_ms; }
+
+    val res_deadline: cancel.DeadlineQuery = cancel.get_deadline(scope);
+    if (sel res_deadline.err)     { ret poll_ms; }
+    if (sel res_deadline.ok.none) { ret -1; }
+    val res_now: tm.InstantClock = tm.instant();
+    if (sel res_now.err) { ret poll_ms; }
+
+    # a deadline too far off for the wait's range is reached over several sleeps
+    val at: tm.Instant = res_deadline.ok.some.at;
+    if (at.sec - res_now.ok.sec > 1000000) { ret 1000000000; }
+    val left: duration.Duration = tm.instant_sub(at, res_now.ok);
+    if (left <= 0) { ret 0; }
+    ret ((left + duration.MILLISECOND - 1) / duration.MILLISECOND)::i32;
+}
+
+# a supervised wait the system refused, which keeps the child
+# ---
+# code:  the negative native code
+# child: the child still to be reaped
+# ret:   the typed wait error
+fun supervision_refused(code: i64, child: Child) Error {
+    ret Error.native{Failure{kind: os.error_kind(code), code: code, operation: os.PROCESS_OP_WAIT, child: child}};
+}
+
+# block until a child ends or its scope does
+#
+# the wait sleeps on a queue that the child's end and the scope's cancel wake,
+# with the scope's deadline as its timeout. it polls every SUPERVISE_POLL only
+# where the system has no process watch, or once the watch has fired
+# ---
+# child: the child to wait for
+# scope: the scope that bounds the wait
+# ret:   the reaped child's status, none once the scope left active with the
+#        child still running, or a typed error retaining the child
+fun await_exit(child: Child, scope: *cancel.Scope) res[opt[ExitStatus], Error] {
+    var queue:   os.IoQueue;
+    val created: i64 = os.io_queue_create(?queue);
+    if (created < 0) { ret res[opt[ExitStatus], Error].err{supervision_refused(created, child)}; }
+    fin { os.io_queue_close(?queue); }
+
+    # watch first and probe after, so an end between the two still wakes the queue
+    var watch:     ExitWatch             = ExitWatch{child: child, resource: -1};
+    val res_watch: res[ExitWatch, Error] = watch_exit(?queue, child, EXIT_CONTEXT);
+    if (sel res_watch.err) {
+        # only a system with no process watch is polled instead
+        if (!sel res_watch.err.native)                         { ret res[opt[ExitStatus], Error].err{res_watch.err}; }
+        if (res_watch.err.native.kind != io_error.UNSUPPORTED) { ret res[opt[ExitStatus], Error].err{res_watch.err}; }
+    }
+    or { watch = res_watch.ok; }
+    fin { unwatch_exit(?queue, ?watch); }
+
+    # a scope that has already ended refuses the hook, and the first pass sees why
+    var registration: cancel.Registration;
+    cancel.registration_make(?registration);
+    cancel.attach(scope, ?registration, wake_supervisor, (?queue)::ptr);
+    fin { supervision_detach(?registration); }
+
+    var watching: bool = watch.resource >= 0;
+    for {
+        val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
+        if (sel res_probe.err)     { ret res[opt[ExitStatus], Error].err{res_probe.err}; }
+        if (sel res_probe.ok.some) { ret res[opt[ExitStatus], Error].ok{res_probe.ok}; }
+
+        # the child is still running, so ask whether it is still allowed to
+        val res_now: tm.InstantClock = tm.instant();
+        # a clock failure only skips this pass's expiry check, the next pass retries and an explicit cancel still ends the scope
+        if (sel res_now.ok) { cancel.expire(scope, res_now.ok); }
+        val why: cancel.Reason = cancel.reason(scope);
+        if (!sel why.active) { ret res[opt[ExitStatus], Error].ok{opt[ExitStatus].none{}}; }
+
+        var completion: os.IoCompletion;
+        val taken:      i64 = os.io_queue_poll(?queue, ?completion, 1, supervision_limit_ms(scope, watching));
+        if (taken < 0) { ret res[opt[ExitStatus], Error].err{supervision_refused(taken, child)}; }
+        # the watch fires once, and a system may report the exit before the child can be reaped
+        if (taken > 0 && completion.context == EXIT_CONTEXT) { watching = false; }
+    }
+}
 
 # run a child to completion under a cancellation scope, terminating its whole
 # group if the scope ends first
@@ -1054,11 +1201,20 @@ val SUPERVISE_POLL_NSEC: i64 = 2000000;
 # if only the shell is signalled. so the group is what gets terminated, which is
 # why the child should come from one of the grouped spawns.
 #
+# the group is asked to stop first, SIGTERM on linux and darwin, so its processes can
+# clean up. what is left of it STOP_GRACE later is killed, so a process that ignores the
+# request, the child or one it started, outlives the scope by that much at most.
+#
+# the wait sleeps until the child ends, the scope is cancelled or its deadline
+# passes. meanwhile the scope holds a registration of this call.
+#
 # successful supervision reaps the child. a wait or termination failure returns
 # its retained child for explicit retry or cleanup, alongside the original cause.
+# a group that refuses to be probed or killed once its child was reaped is a
+# failure that retains none.
 #
-# a child that is not in a group is still supervised; expiry then terminates
-# just that child, and any grandchildren it started survive. that is a weaker
+# a child that is not in a group is still supervised. expiry then kills just
+# that child at once, and any grandchildren it started survive. that is a weaker
 # guarantee, not a silent one: prefer a grouped spawn when the child may spawn.
 # ---
 # child: child handle, ideally from a grouped spawn
@@ -1069,33 +1225,17 @@ pub fun wait_within(child: Child, scope: *cancel.Scope) res[Supervised, Error] {
         ret res[Supervised, Error].err{Error.native{Failure{kind: io_error.INVALID, operation: os.PROCESS_OP_WAIT, child: child}}};
     }
 
-    var terminated: bool = false;
-    for {
-        val res_probe: res[opt[ExitStatus], Error] = try_wait(child);
-        if (sel res_probe.err) { ret res[Supervised, Error].err{res_probe.err}; }
-        if (sel res_probe.ok.some) {
-            ret res[Supervised, Error].ok{Supervised{
-                status:     res_probe.ok.some,
-                terminated: terminated,
-                reason:     cancel.reason(scope)
-            }};
-        }
-
-        # the child is still running, so ask whether it is still allowed to
-        val res_now: tm.InstantClock = tm.instant();
-        # a clock failure only skips this poll's expiry check, the next poll retries and an explicit cancel still ends the scope
-        if (sel res_now.ok) { cancel.expire(scope, res_now.ok); }
-        val why: cancel.Reason = cancel.reason(scope);
-        if (!sel why.active && !terminated) {
-            var err_stopped: err[Error];
-            if (child.pgid != 0)     { err_stopped = terminate_group(child); }
-            or                       { err_stopped = terminate_child(child); }
-            if (sel err_stopped.err) { ret res[Supervised, Error].err{err_stopped.err}; }
-            terminated = true;
-            # fall through and keep polling: the child still has to be reaped
-        }
-        os.sleep(SUPERVISE_POLL_NSEC);
+    val res_ended: res[opt[ExitStatus], Error] = await_exit(child, scope);
+    if (sel res_ended.err) { ret res[Supervised, Error].err{res_ended.err}; }
+    if (sel res_ended.ok.some) {
+        ret res[Supervised, Error].ok{Supervised{status: res_ended.ok.some, reason: cancel.reason(scope)}};
     }
+
+    var res_stopped: res[ExitStatus, Error];
+    if (child.pgid != 0)     { res_stopped = stop_group(child); }
+    or                       { res_stopped = stop_alone(child); }
+    if (sel res_stopped.err) { ret res[Supervised, Error].err{res_stopped.err}; }
+    ret res[Supervised, Error].ok{Supervised{status: res_stopped.ok, terminated: true, reason: cancel.reason(scope)}};
 }
 
 # check if the process exited normally
@@ -1162,11 +1302,14 @@ pub fun exit(code: i64) {
     os.exit(code::u32);
 }
 
-# the most candidate spellings one PATH directory is probed for. posix uses
-# one; windows uses one per PATHEXT entry, and the cmd default has four.
-val CAND_MAX: usize = 16;
+# the most spellings one PATH directory is probed for. posix uses one, and windows
+# one per PATHEXT entry, of which the cmd default has four.
+val SPELLINGS_MAX: usize = 16;
 
-# a refused string copy; a slice this module computes is always inside its
+# the PATHEXT cmd.exe assumes when it is unset
+val DEFAULT_EXTENSIONS: str = ".COM;.EXE;.BAT;.CMD";
+
+# a refused string copy. a slice this module computes is always inside its
 # string, so a bounds refusal is invalid use rather than a reachable outcome
 fun copy_refused(failure: StrError) Error {
     if (sel failure.alloc) { ret Error.alloc{failure.alloc}; }
@@ -1200,16 +1343,109 @@ pub fun resolve(a: *A.Allocator, name: str) res[str, Error] {
     ret res_out;
 }
 
-# the candidate spellings are owned only when PATHEXT built them; the
-# single-spelling case aliases `name`, which belongs to the caller
-fun candidates_dnit(a: *A.Allocator, cand: *str, ncand: usize, exts: str, exts_extent: usize) {
-    if (str_is_empty(exts)) { ret; }
-    var k: usize = 0;
-    for (k < ncand) {
-        A.deallocate[u8](a, cand[k], str_len(cand[k]) + 1);
-        k = k + 1;
+# the spellings a program name is looked for under, in each directory of a search list
+# ---
+# names:      the spellings in the order they are tried, the first count of them
+# count:      how many there are
+# extensions: the PATHEXT text the spellings were built from. they are owned while it is,
+#             and the one spelling borrows the caller's name when it owns nothing
+rec Spellings {
+    names:      [SPELLINGS_MAX]str;
+    count:      usize;
+    extensions: OwnedString;
+}
+
+# the spellings of a bare name on this host
+#
+# windows spells an executable with an extension: `git` is not a file, `git.exe` is, so a
+# name without one is tried with each PATHEXT suffix in order. a name that carries an
+# extension is tried as written, and posix always has exactly one spelling
+# ---
+# a:    allocator for the spellings
+# name: the bare name, borrowed for as long as the spellings are
+# out:  filled on success, released with spellings_dnit
+# ret:  the PATHEXT read's failure or a refused copy, with nothing left to release
+fun spellings_make(a: *A.Allocator, name: str, out: *Spellings) err[Error] {
+    out.names[0]   = name;
+    out.count      = 1;
+    out.extensions = OwnedString{};
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (str_contains_char(name, '.')) { ret err[Error].ok{}; }
+
+        val res_read: res[opt[OwnedString], env.EnvError] = env.value(a, "PATHEXT");
+        if (sel res_read.err) { ret err[Error].err{Error.env{res_read.err}}; }
+        if (sel res_read.ok.some) {
+            var extensions: OwnedString = res_read.ok.some;
+            if (extensions.len != 0) { ret spellings_extend(a, name, extensions, out); }
+            owned_dnit(?extensions);
+        }
+
+        val res_default: res[OwnedString, A.Error] = owned_dup(a, DEFAULT_EXTENSIONS);
+        if (sel res_default.err) { ret err[Error].err{Error.alloc{res_default.err}}; }
+        ret spellings_extend(a, name, res_default.ok, out);
     }
-    A.deallocate[u8](a, exts, exts_extent);
+    ret err[Error].ok{};
+}
+
+# spell name with each entry of a `;` separated extension list, passing over empty entries
+# ---
+# a:          allocator for the spellings
+# name:       the bare name
+# extensions: the list, taken over whatever the outcome and split in place
+# out:        filled on success, released with spellings_dnit
+# ret:        a refused copy, with nothing left to release
+fun spellings_extend(a: *A.Allocator, name: str, extensions: OwnedString, out: *Spellings) err[Error] {
+    out.count      = 0;
+    out.extensions = extensions;
+
+    var at: usize = 0;
+    for (at < extensions.len && out.count < SPELLINGS_MAX) {
+        val start: usize = at;
+        for (at < extensions.len && extensions.data[at] != ';') { at = at + 1; }
+        val length: usize = at - start;
+        extensions.data[at] = 0;
+        at                  = at + 1;
+        if (length == 0) { cnt; }
+
+        val res_spelled: res[str, StrError] = str_join(a, name, (?extensions.data[start])::str);
+        if (sel res_spelled.err) {
+            spellings_dnit(a, out);
+            ret err[Error].err{copy_refused(res_spelled.err)};
+        }
+        out.names[out.count] = res_spelled.ok;
+        out.count            = out.count + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# release what spellings_make allocated
+fun spellings_dnit(a: *A.Allocator, spellings: *Spellings) {
+    if (spellings.extensions.data == nil) { ret; }
+    var i: usize = 0;
+    for (i < spellings.count) {
+        A.deallocate[u8](a, spellings.names[i], str_len(spellings.names[i]) + 1);
+        i = i + 1;
+    }
+    owned_dnit(?spellings.extensions);
+}
+
+# whether a candidate is a file this process can spawn
+#
+# posix keeps the right to execute on the file, and it is checked for the real
+# user, who differs from the effective one only in a set-id program. windows
+# spells the right in the extension, which the spellings carry
+# ---
+# candidate: the path to examine
+# ret:       true or false when it is a file or is none, or the refusal that
+#            keeps it from being examined or executed
+fun spawnable(candidate: str) res[bool, io_error.Error] {
+    val res_file: res[bool, io_error.Error] = filesystem.is_file(candidate);
+    if (sel res_file.err) { ret res_file; }
+    if (!res_file.ok)     { ret res_file; }
+
+    val allowed: i64 = os.access(os.working_dir(), candidate, os.X_OK, 0);
+    if (allowed < 0) { ret res[bool, io_error.Error].err{os.error(allowed, io_error.OP_OPTION)}; }
+    ret res[bool, io_error.Error].ok{true};
 }
 
 # resolve a program name against a caller-supplied search list
@@ -1231,6 +1467,10 @@ fun candidates_dnit(a: *A.Allocator, cand: *str, ncand: usize, exts: str, exts_e
 # on the value, which is how a caller ends up leaking one path and double
 # freeing the other.
 #
+# a file this process may not execute is passed over, so it cannot shadow the
+# program behind it. it is reported, as `query`, only when nothing further along
+# the list can be spawned.
+#
 # a refused copy anywhere in the walk is the allocator's error, never a
 # directory silently skipped: a search that could not look everywhere does
 # not get to answer `not_found`.
@@ -1248,62 +1488,16 @@ pub fun resolve_in(a: *A.Allocator, name: str, search: str) res[str, Error] {
         list_sep = ';';
     }
 
-    # windows spells an executable with an extension: `git` is not a file,
-    # `git.exe` is. joining the bare name alone would resolve nothing there, so
-    # a bare name is tried against each PATHEXT suffix, in order, within a
-    # directory before moving to the next. a name that already carries an
-    # extension is tried as written, and posix always has exactly one spelling.
-    var cand:  [CAND_MAX]str;
-    var ncand: usize = 1;
-    cand[0] = name;
-
-    var exts:        str   = 0::usize::str;
-    var exts_extent: usize = 0;
-    $if ($mach.build.sys == $mach.sys.windows) {
-        if (!str_contains_char(name, '.')) {
-            val res_exts: res[opt[OwnedString], env.EnvError] = env.value(a, "PATHEXT");
-            if (sel res_exts.err) { ret res[str, Error].err{Error.env{res_exts.err}}; }
-            if (sel res_exts.ok.some) {
-                exts        = res_exts.ok.some.data;
-                exts_extent = res_exts.ok.some.extent;
-            }
-
-            # the set cmd.exe assumes when PATHEXT is unset
-            if (str_is_empty(exts)) {
-                if (exts != 0::usize::str) { A.deallocate[u8](a, exts, exts_extent); }
-                val res_str_copy: res[str, StrError] = str_copy(a, ".COM;.EXE;.BAT;.CMD");
-                if (sel res_str_copy.err) { ret res[str, Error].err{copy_refused(res_str_copy.err)}; }
-                exts        = res_str_copy.ok;
-                exts_extent = str_len(exts) + 1;
-            }
-
-            val elen: usize = str_len(exts);
-            ncand = 0;
-            var e: usize = 0;
-            for (e < elen && ncand < CAND_MAX) {
-                val estart: usize = e;
-                for (e < elen && exts[e] != ';') { e = e + 1; }
-                val eseg: usize = e - estart;
-                exts[e] = 0;
-                e       = e + 1;
-                if (eseg == 0) { cnt; }
-
-                val res_str_join: res[str, StrError] = str_join(a, name, (?exts[estart])::str);
-                if (sel res_str_join.err) {
-                    candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-                    ret res[str, Error].err{copy_refused(res_str_join.err)};
-                }
-                cand[ncand] = res_str_join.ok;
-                ncand       = ncand + 1;
-            }
-        }
-    }
+    # a directory is probed under every spelling before the next one is
+    var spellings:   Spellings;
+    val err_spelled: err[Error] = spellings_make(a, name, ?spellings);
+    if (sel err_spelled.err) { ret res[str, Error].err{err_spelled.err}; }
+    fin { spellings_dnit(a, ?spellings); }
 
     val slen:              usize = str_len(search);
-    var found:             str   = 0::usize::str;
     var opt_refused_query: opt[io_error.Error];
     var i:                 usize = 0;
-    for (i < slen && str_is_empty(found)) {
+    for (i < slen) {
         val start: usize = i;
         for (i < slen && search[i] != list_sep) { i = i + 1; }
         val seg_len: usize = i - start;
@@ -1316,57 +1510,42 @@ pub fun resolve_in(a: *A.Allocator, name: str, search: str) res[str, Error] {
         # `search` belongs to the caller and may be a literal in read-only
         # memory, so the entry is copied out rather than terminated in place
         val res_dir: res[str, StrError] = str_copy_slice(a, search, start, seg_len);
-        if (sel res_dir.err) {
-            candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-            ret res[str, Error].err{copy_refused(res_dir.err)};
-        }
+        if (sel res_dir.err) { ret res[str, Error].err{copy_refused(res_dir.err)}; }
         val dir: str = res_dir.ok;
+        fin { A.deallocate[u8](a, dir, seg_len + 1); }
 
-        var c: usize = 0;
-        for (c < ncand) {
-            val res_cand: res[path.Path, A.Error] = path.join(a, dir, cand[c]);
-            if (sel res_cand.err) {
-                A.deallocate[u8](a, dir, seg_len + 1);
-                candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-                ret res[str, Error].err{Error.alloc{res_cand.err}};
-            }
-            val full:        str                       = res_cand.ok;
-            val res_present: res[bool, io_error.Error] = filesystem.is_file(full);
-            if (sel res_present.ok && res_present.ok) {
-                found = full;
-                brk;
-            }
-            if (sel res_present.err) { opt_refused_query = opt[io_error.Error].some{res_present.err}; }
-            A.deallocate[u8](a, full, str_len(full) + 1);
-            c = c + 1;
+        var s: usize = 0;
+        for (s < spellings.count) {
+            val res_joined: res[path.Path, A.Error] = path.join(a, dir, spellings.names[s]);
+            if (sel res_joined.err) { ret res[str, Error].err{Error.alloc{res_joined.err}}; }
+            val candidate:     str                       = res_joined.ok;
+            val res_spawnable: res[bool, io_error.Error] = spawnable(candidate);
+            if (sel res_spawnable.ok && res_spawnable.ok) { ret res[str, Error].ok{candidate}; }
+            if (sel res_spawnable.err)                    { opt_refused_query = opt[io_error.Error].some{res_spawnable.err}; }
+            A.deallocate[u8](a, candidate, str_len(candidate) + 1);
+            s = s + 1;
         }
-        A.deallocate[u8](a, dir, seg_len + 1);
     }
 
-    candidates_dnit(a, ?cand[0], ncand, exts, exts_extent);
-
-    if (str_is_empty(found)) {
-        if (sel opt_refused_query.some) { ret res[str, Error].err{Error.query{opt_refused_query.some}}; }
-        ret res[str, Error].err{Error.not_found{}};
-    }
-    ret res[str, Error].ok{found};
+    if (sel opt_refused_query.some) { ret res[str, Error].err{Error.query{opt_refused_query.some}}; }
+    ret res[str, Error].err{Error.not_found{}};
 }
 
 # an owned copy of a pathed name
 fun owned_copy(a: *A.Allocator, name: str) res[str, Error] {
-    val res_copied: res[str, StrError] = str_copy(a, name);
-    if (sel res_copied.err) { ret res[str, Error].err{copy_refused(res_copied.err)}; }
+    val res_copied: res[str, A.Error] = str_dup(a, name);
+    if (sel res_copied.err) { ret res[str, Error].err{Error.alloc{res_copied.err}}; }
     ret res[str, Error].ok{res_copied.ok};
 }
 
-# the exec contract is platform-neutral, but the test programs are not;
+# the exec contract is platform-neutral, but the test programs are not.
 # the $if blocks confine the differences to program paths, argv shapes,
 # and echo's line ending (cmd appends CRLF where posix echo appends LF).
 $if ($mach.build.sys == $mach.sys.windows) {
     #[testing]
     var comspec_buf: [260]u8;
 
-    # %ComSpec% names the command interpreter; fall back to the canonical
+    # %ComSpec% names the command interpreter. fall back to the canonical
     # path when unset
     #[testing]
     fun shell_path() str {
@@ -1582,7 +1761,7 @@ test output__captures_stdout {
 # in `wait` - both processes share the group terminate_group signals, and
 # neither is individually reachable through terminate_child (the sleep is not
 # even our own child). the grandchild's liveness is polled through getpgid
-# (ESRCH once gone) since wait_pid only works on this process's own children;
+# (ESRCH once gone) since wait_pid only works on this process's own children.
 # the shell's is polled through a non-blocking wait_pid, which also reaps it.
 #
 # windows has no equivalent of `&` backgrounding with a `$!`-style way to
@@ -1878,6 +2057,83 @@ test wait_any__reaps_each_child_once_then_no_child {
     ret 0;
 }
 
+# a command that ends once its standard input does
+#[testing]
+fun read_input_argv() [4]usize {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret make_shell_argv("set /p line=");
+    }
+    $or {
+        var buf: [4]usize;
+        buf[0] = ("/bin/sh")::usize;
+        buf[1] = ("-c")::usize;
+        buf[2] = ("read line")::usize;
+        buf[3] = 0;
+        ret buf;
+    }
+}
+
+# a command that ends by itself after about a second
+#[testing]
+fun one_second_argv() [4]usize {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret make_shell_argv("ping -n 2 127.0.0.1 >NUL");
+    }
+    $or {
+        var buf: [4]usize;
+        buf[0] = ("/bin/sh")::usize;
+        buf[1] = ("-c")::usize;
+        buf[2] = ("exec sleep 1")::usize;
+        buf[3] = 0;
+        ret buf;
+    }
+}
+
+# more children than one WaitForMultipleObjects takes, which are all spawned,
+# and the one that ends while the others run ends a blocked wait
+test wait_any__waits_across_more_children_than_one_windows_call_takes {
+    val READERS: usize = 70;
+    var input:   usize = os.INVALID_HANDLE;
+    var feed:    usize = os.INVALID_HANDLE;
+    if (os.pipe(?input, ?feed) < 0) { ret 1; }
+
+    # these end once the feed closes, which it also does if this process ends early
+    var options: SpawnOptions = spawn_options();
+    options.stdin = input;
+    var reading: [4]usize = read_input_argv();
+    var count:   usize    = 0;
+    for (count < READERS) {
+        val res_reader: res[Child, Error] = spawn_with_options(long_running_path(), (?reading[0])::**u8, Environment.inherit{}, options);
+        if (sel res_reader.err) { ret 2; }
+        count = count + 1;
+    }
+    os.close(input);
+
+    # the youngest child is the only one to end
+    var sleeping:    [4]usize          = one_second_argv();
+    val res_sleeper: res[Child, Error] = spawn(long_running_path(), (?sleeping[0])::**u8, Environment.inherit{});
+    if (sel res_sleeper.err) { ret 3; }
+    val res_first: res[Reaped, Error] = wait_any();
+    if (sel res_first.err)                                              { ret 4; }
+    if (res_first.ok.child.pid != res_sleeper.ok.pid)                   { ret 5; }
+    if (!exited(res_first.ok.status) || code(res_first.ok.status) != 0) { ret 6; }
+    os.close(feed);
+
+    # each of the others is reaped once, and then none is left
+    var reaped: usize = 0;
+    for (reaped < READERS) {
+        val res_reaped: res[Reaped, Error] = wait_any();
+        if (sel res_reaped.err)            { ret 7; }
+        if (!exited(res_reaped.ok.status)) { ret 8; }
+        reaped = reaped + 1;
+    }
+    val res_none: res[Reaped, Error] = wait_any();
+    if (!sel res_none.err)                             { ret 9; }
+    if (!sel res_none.err.native)                      { ret 9; }
+    if (res_none.err.native.kind != io_error.NO_CHILD) { ret 10; }
+    ret 0;
+}
+
 # run_shell starts the child in the requested directory: a relative path the
 # child creates lands there and not in the parent's cwd. the chdir happens after
 # the fork/clone, so the parent's own cwd is untouched - the check that would
@@ -1997,8 +2253,8 @@ test resolve_in__first_entry_wins {
     var fb: os.ScratchPath;
     os.scratch_path(?scratch, "a/std_exec_resolve_dup.tmp", ?fa);
     os.scratch_path(?scratch, "b/std_exec_resolve_dup.tmp", ?fb);
-    filesystem.write_bytes((?fa[0])::str, "a", 1, 0o644);
-    filesystem.write_bytes((?fb[0])::str, "b", 1, 0o644);
+    filesystem.write_bytes((?fa[0])::str, "a", 1, 0o755);
+    filesystem.write_bytes((?fb[0])::str, "b", 1, 0o755);
 
     var bad: u8 = 0;
 
@@ -2035,7 +2291,7 @@ test resolve_in__current_directory_is_never_searched {
     # the file must sit in the working directory to show it is not searched: it
     # takes the scratch directory's name, which no other process holds
     val leaf:        str                     = path.filename(os.scratch_dir(?scratch));
-    val err_written: err[filesystem.FsError] = filesystem.write_bytes(leaf, "x", 1, 0o644);
+    val err_written: err[filesystem.FsError] = filesystem.write_bytes(leaf, "x", 1, 0o755);
     if (sel err_written.err) { ret 3; }
     fin { filesystem.remove_file(leaf); }
 
@@ -2050,7 +2306,7 @@ test resolve_in__current_directory_is_never_searched {
 # a directory the process may not search does not hide a program further
 # along the list, and a name found nowhere past such a directory reports the
 # refused query rather than `not_found`. the fixture is a mode-000 directory,
-# which only refuses to a non-root caller on posix; when the probe shows the
+# which only refuses to a non-root caller on posix. when the probe shows the
 # platform answers the query anyway, the fixture cannot exhibit either rule
 # and the test passes vacuously
 test resolve_in__unsearchable_entry_is_query_unless_a_later_entry_hits {
@@ -2076,7 +2332,7 @@ test resolve_in__unsearchable_entry_is_query_unless_a_later_entry_hits {
     filesystem.create_dir(readable, 0o755);
     var fr: os.ScratchPath;
     os.scratch_path(?scratch, "readable/std_exec_resolve_denied.tmp", ?fr);
-    filesystem.write_bytes((?fr[0])::str, "r", 1, 0o644);
+    filesystem.write_bytes((?fr[0])::str, "r", 1, 0o755);
 
     var fd: os.ScratchPath;
     os.scratch_path(?scratch, "denied/std_exec_resolve_denied.tmp", ?fd);
@@ -2091,6 +2347,45 @@ test resolve_in__unsearchable_entry_is_query_unless_a_later_entry_hits {
     val res_after: res[str, Error] = resolve_in(?a, leaf, list_of(?a, denied, readable));
     if (!resolved_to(res_after, (?fr[0])::str)) { ret 4; }
     ret 0;
+}
+
+# a file without the execute right does not shadow the program behind it, and
+# when nothing is behind it the refusal says why rather than `not_found`.
+# windows has no such right to withhold
+$if ($mach.build.sys != $mach.sys.windows) {
+    test resolve_in__passes_over_a_file_it_may_not_execute {
+        var buf: [16384]u8;
+        var fst: fixed.FixedState;
+        var a:   A.Allocator;
+        fixed.make(?a, ?fst, ?buf[0], 16384);
+
+        var scratch: os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 1; }
+        fin { filesystem.scratch_remove(?scratch); }
+        val leaf:    str = "std_exec_resolve_plain.tmp";
+        var dp:      os.ScratchPath;
+        var dr:      os.ScratchPath;
+        val plain:   str = os.scratch_path(?scratch, "plain", ?dp);
+        val program: str = os.scratch_path(?scratch, "program", ?dr);
+        filesystem.create_dir(plain, 0o755);
+        filesystem.create_dir(program, 0o755);
+
+        var fp: os.ScratchPath;
+        var fr: os.ScratchPath;
+        os.scratch_path(?scratch, "plain/std_exec_resolve_plain.tmp", ?fp);
+        os.scratch_path(?scratch, "program/std_exec_resolve_plain.tmp", ?fr);
+        filesystem.write_bytes((?fp[0])::str, "p", 1, 0o644);
+        filesystem.write_bytes((?fr[0])::str, "r", 1, 0o755);
+
+        val res_behind: res[str, Error] = resolve_in(?a, leaf, list_of(?a, plain, program));
+        if (!resolved_to(res_behind, (?fr[0])::str)) { ret 2; }
+
+        val res_alone: res[str, Error] = resolve_in(?a, leaf, plain);
+        if (!sel res_alone.err)                              { ret 3; }
+        if (!sel res_alone.err.query)                        { ret 4; }
+        if (res_alone.err.query.kind != io_error.PERMISSION) { ret 5; }
+        ret 0;
+    }
 }
 
 # a refused copy is the allocator's error and leaves nothing behind, at the
@@ -2112,7 +2407,7 @@ test resolve_in__refused_copies_leak_nothing {
     if (!sel res_pathed.err.alloc) { ret 3; }
     if (tracking.live != 0)        { ret 4; }
 
-    # the walk copies each directory entry; the refusal of that copy is not a
+    # the walk copies each directory entry, and the refusal of that copy is not a
     # skipped directory followed by `not_found`. the name carries an extension
     # so that on windows the PATHEXT read does not come first: the directory
     # copy is the first acquisition on every platform
@@ -2138,6 +2433,36 @@ test resolve_in__refused_copies_leak_nothing {
     val res_searched: res[str, Error] = resolve_in(?tracking.a, "std_exec_no_such_program", os.scratch_dir(?scratch));
     if (!not_found(res_searched)) { ret 8; }
     if (tracking.live != 0)       { ret 9; }
+    ret 0;
+}
+
+# a PATHEXT list owns what was built from it whatever it holds: a list that starts with its
+# separator is split at its first byte, and is released like any other
+test spellings_extend__owns_a_list_with_empty_entries {
+    var tracking:    process_testing.Testing;
+    val err_tracked: err[A.Error] = process_testing.init(?tracking);
+    if (sel err_tracked.err) { ret 1; }
+    fin { process_testing.dnit(?tracking); }
+
+    val res_list: res[OwnedString, A.Error] = owned_dup(?tracking.a, ";.EXE;;.BAT;");
+    if (sel res_list.err) { ret 2; }
+    var spellings:   Spellings;
+    val err_spelled: err[Error] = spellings_extend(?tracking.a, "git", res_list.ok, ?spellings);
+    if (sel err_spelled.err)                        { ret 3; }
+    if (spellings.count != 2)                       { ret 4; }
+    if (!str_equals(spellings.names[0], "git.EXE")) { ret 5; }
+    if (!str_equals(spellings.names[1], "git.BAT")) { ret 6; }
+    spellings_dnit(?tracking.a, ?spellings);
+    if (tracking.live != 0) { ret 7; }
+
+    # the second spelling's copy is refused, and the first and the list go with it
+    val res_again: res[OwnedString, A.Error] = owned_dup(?tracking.a, ";.EXE;.BAT");
+    if (sel res_again.err) { ret 8; }
+    process_testing.fail_at_ordinal(?tracking, process_testing.attempt_count(?tracking) + 2);
+    val err_refused: err[Error] = spellings_extend(?tracking.a, "git", res_again.ok, ?spellings);
+    if (!sel err_refused.err)       { ret 9; }
+    if (!sel err_refused.err.alloc) { ret 10; }
+    if (tracking.live != 0)         { ret 11; }
     ret 0;
 }
 
@@ -2299,6 +2624,46 @@ test kill_group__stops_the_group_and_group_alive_follows_it {
     ret 0;
 }
 
+# cancel a scope late enough that the wait it bounds is already asleep
+# ---
+# arg: the scope to cancel
+#[testing]
+fun cancel_after_a_moment(arg: *u8) {
+    os.sleep(50000000);
+    cancel.cancel(arg::*cancel.Scope);
+}
+
+# with no deadline nothing but the watch or the cancel can end the sleep
+test wait_within__a_cancel_from_another_thread_ends_the_wait {
+    var scope: cancel.Scope;
+    val made:  cancel.Operation = cancel.make_root(?scope, opt[tm.Instant].none{});
+    if (!sel made.ok) { ret 1; }
+
+    var reading: [4]usize = read_input_argv();
+    var input:   usize    = os.INVALID_HANDLE;
+    var feed:    usize    = os.INVALID_HANDLE;
+    if (os.pipe(?input, ?feed) < 0) { ret 2; }
+    var options: SpawnOptions = spawn_options();
+    options.stdin = input;
+    val res_spawn: res[Child, Error] = spawn_with_options(long_running_path(), (?reading[0])::**u8, Environment.inherit{}, options);
+    os.close(input);
+    if (sel res_spawn.err) { ret 3; }
+
+    var canceller: thread.Thread;
+    thread.spawn_with(cancel_after_a_moment, (?scope)::*u8, ?canceller);
+    if (canceller.tid < 0) { ret 4; }
+    val res_supervised: res[Supervised, Error] = wait_within(res_spawn.ok, ?scope);
+    thread.join(?canceller);
+    os.close(feed);
+
+    if (sel res_supervised.err) { ret 5; }
+    val sup: Supervised = res_supervised.ok;
+    if (!sup.terminated || !sel sup.reason.cancelled) { ret 6; }
+    val gone: cancel.Operation = cancel.dnit(?scope);
+    if (!sel gone.ok) { ret 7; }
+    ret 0;
+}
+
 # a child that finishes inside its deadline is reported as its own outcome, not
 # as a termination
 test wait_within__child_finishing_first_is_not_terminated {
@@ -2393,7 +2758,7 @@ test wait_within__expired_deadline_terminates_and_reaps {
         ret 5;
     }
 
-    # the child would run for an hour; the deadline is 50ms, so returning at
+    # the child would run for an hour and the deadline is 50ms, so returning at
     # all is the first half of the claim
     val res_wait_within: res[Supervised, Error] = wait_within(child, ?scope);
     cancel.dnit(?scope);
@@ -2429,6 +2794,87 @@ test wait_within__expired_deadline_terminates_and_reaps {
     ret 0;
 }
 
+# windows ends a job without asking, so there is no request for a process to ignore
+$if ($mach.build.sys != $mach.sys.windows) {
+    # run a shell command as a group under a deadline that expires once the command has
+    # written to its stdout, and hold it to how its shell ended
+    # ---
+    # command: the command, which writes one line once it is ready to be stopped
+    # signum:  the signal its shell must have died of
+    # patient: the group must have been given the whole of STOP_GRACE
+    # ret:     0, or the failing check
+    #[testing]
+    fun stopped_by(command: str, signum: i32, patient: bool) i32 {
+        var fds: [2]usize;
+        if (os.pipe(?fds[0], ?fds[1]) < 0) { ret 1; }
+        var argv: [4]usize = make_argv2("/bin/sh", "-c");
+        argv[2] = command::usize;
+        val res_spawn: res[Child, Error] =
+            spawn_redirected_in_grouped("/bin/sh", (?argv[0])::**u8, Environment.inherit{}, "", os.INVALID_HANDLE, fds[1], os.INVALID_HANDLE);
+        os.close(fds[1]);
+        fin { os.close(fds[0]); }
+        if (sel res_spawn.err) { ret 2; }
+        val child: Child = res_spawn.ok;
+
+        var ready:       [8]u8;
+        val read:        i64             = os.read(fds[0], ?ready[0], 8);
+        val res_started: tm.InstantClock = tm.instant();
+        if (read <= 0 || sel res_started.err) {
+            kill_group(child);
+            wait(child);
+            ret 3;
+        }
+        if (sel res_started.err) { ret 3; }
+        var scope:    cancel.Scope;
+        val err_made: cancel.Operation = cancel.make_root(?scope, opt[tm.Instant].some{res_started.ok});
+        if (sel err_made.err) {
+            kill_group(child);
+            wait(child);
+            ret 4;
+        }
+
+        val res_supervised: res[Supervised, Error] = wait_within(child, ?scope);
+        val res_ended:      tm.InstantClock        = tm.instant();
+        cancel.dnit(?scope);
+        if (sel res_supervised.err || sel res_ended.err) {
+            kill_group(child);
+            ret 5;
+        }
+        if (sel res_supervised.err) { ret 5; }
+        if (sel res_ended.err)      { ret 5; }
+        val status: ExitStatus = res_supervised.ok.status;
+        if (!res_supervised.ok.terminated)                 { ret 6; }
+        if (!signaled(status) || signal(status) != signum) { ret 7; }
+        val took: duration.Duration = tm.instant_sub(res_ended.ok, res_started.ok);
+        if (patient && took < STOP_GRACE)   { ret 8; }
+        if (!patient && took >= STOP_GRACE) { ret 9; }
+
+        # nothing of the group is left, once whoever inherited its orphans reaped them
+        var polls: usize = 0;
+        for {
+            val res_left: res[bool, Error] = group_alive(child);
+            if (sel res_left.err) { ret 10; }
+            if (!res_left.ok)     { ret 0; }
+            if (polls >= 10000)   { ret 11; }
+            polls = polls + 1;
+            os.sleep(2 * duration.MILLISECOND);
+        }
+    }
+
+    test wait_within__a_group_that_stops_when_asked_is_not_waited_out {
+        ret stopped_by("echo ready; exec sleep 3600", 15, false);
+    }
+
+    test wait_within__a_child_that_ignores_the_request_is_killed {
+        ret stopped_by("trap '' TERM; echo ready; sleep 3600", 9, true);
+    }
+
+    # the shell ends when asked, and the process it started does not
+    test wait_within__a_grandchild_that_ignores_the_request_is_killed {
+        ret stopped_by("(trap '' TERM; echo ready; exec sleep 3600) & wait", 15, true);
+    }
+}
+
 test output__failed_wait_releases_capture_and_retains_the_child {
     var tracking:    process_testing.Testing;
     val err_tracked: err[A.Error] = process_testing.init(?tracking);
@@ -2449,7 +2895,7 @@ test output__failed_wait_releases_capture_and_retains_the_child {
         || error.child.pid != 123 || error.child.pgid != 123) { ret 6; }
     if (tracking.live != 0 || tracking.double_frees != 0) { ret 7; }
 
-    # a failed drain is primary; the wait's failure and its child ride beside it
+    # a failed drain is primary, and the wait's failure and its child ride beside it
     val res_both: res[Output, Error] = finish_output(
         res[Vector[u8], ReadError].err{ReadError.eof{3}}, res[ExitStatus, Error].err{cause});
     if (!sel res_both.err)        { ret 8; }
@@ -2540,6 +2986,85 @@ test spawn_with_options__applies_the_directory_the_redirection_and_the_group {
         if (child.pgid != child.pid)                               { ret 5; }
         if (native_pgid != child.pgid)                             { ret 6; }
         if (total != 2 || out[0] != '/'::u8 || out[1] != '\n'::u8) { ret 7; }
+        ret 0;
+    }
+}
+
+$if ($mach.build.sys != $mach.sys.windows) {
+    #[testing]
+    fun take_over(from: usize, to: usize) bool {
+        $if ($mach.build.sys == $mach.sys.linux) { ret linux.duplicate_to(from, to) == 0; }
+        $or                                      { ret darwin.duplicate_to(from, to) == 0; }
+    }
+
+    # run a child that writes "out" to its stdout and "err" to its stderr, while
+    # this process's own stdout and stderr are two pipes
+    # ---
+    # stdout: what the child takes as its stdout, its stderr being this process's stdout
+    # first:  receives what reached this process's stdout, nul-terminated
+    # second: receives what reached this process's stderr, nul-terminated
+    # ret:    0, or the step that failed
+    #[testing]
+    fun spawn_across_streams(stdout: usize, first: *[16]u8, second: *[16]u8) i32 {
+        var pipes: [4]usize;
+        if (os.pipe(?pipes[0], ?pipes[1]) < 0 || os.pipe(?pipes[2], ?pipes[3]) < 0) { ret 1; }
+        val kept_stdout: usize = 100;
+        val kept_stderr: usize = 101;
+        if (!take_over(1, kept_stdout) || !take_over(2, kept_stderr)) { ret 2; }
+        val installed: bool = take_over(pipes[1], 1) && take_over(pipes[3], 2);
+
+        var argv: [4]usize;
+        argv[0] = ("/bin/sh")::usize;
+        argv[1] = ("-c")::usize;
+        argv[2] = ("printf out && printf err >&2")::usize;
+        argv[3] = 0;
+        var options: SpawnOptions = spawn_options();
+        options.stdout = stdout;
+        options.stderr = 1;
+        val res_child: res[Child, Error] = spawn_with_options("/bin/sh", (?argv[0])::**u8, Environment.inherit{}, options);
+
+        # the streams come back before anything can report on them
+        val restored: bool = take_over(kept_stdout, 1) && take_over(kept_stderr, 2);
+        os.close(kept_stdout);
+        os.close(kept_stderr);
+        os.close(pipes[1]);
+        os.close(pipes[3]);
+        if (!installed || !restored)          { ret 3; }
+        if (sel res_child.err)                { ret 4; }
+        if (!exited_zero(wait(res_child.ok))) { ret 5; }
+
+        val from_stdout: i64 = os.read(pipes[0], ?first[0][0], 15);
+        val from_stderr: i64 = os.read(pipes[2], ?second[0][0], 15);
+        os.close(pipes[0]);
+        os.close(pipes[2]);
+        if (from_stdout < 0 || from_stderr < 0) { ret 6; }
+        first[0][from_stdout::usize]  = 0;
+        second[0][from_stderr::usize] = 0;
+        ret 0;
+    }
+
+    # a source that is itself a standard stream is taken before another install
+    # overwrites it, whatever order the three are installed in
+    test spawn_with_options__a_standard_stream_named_as_a_source_keeps_its_meaning {
+        var first:   [16]u8;
+        var second:  [16]u8;
+        val swapped: i32 = spawn_across_streams(2, ?first, ?second);
+        if (swapped != 0)                   { ret swapped; }
+        if (!str_equals(?first[0], "err"))  { ret 10; }
+        if (!str_equals(?second[0], "out")) { ret 11; }
+
+        # the parent's stdout as the child's stderr, beside a stdout of its own
+        var ends: [2]usize;
+        if (os.pipe(?ends[0], ?ends[1]) < 0) { ret 12; }
+        fin { os.close(ends[0]); }
+        val merged: i32 = spawn_across_streams(ends[1], ?first, ?second);
+        os.close(ends[1]);
+        if (merged != 0) { ret merged; }
+        var captured: [16]u8;
+        val count:    i64 = os.read(ends[0], ?captured[0], 15);
+        if (count != 3 || captured[0] != 'o') { ret 13; }
+        if (!str_equals(?first[0], "err"))    { ret 14; }
+        if (!str_equals(?second[0], ""))      { ret 15; }
         ret 0;
     }
 }
@@ -2640,10 +3165,10 @@ test spawn_native__a_name_with_no_utf_8_spelling_reaches_the_child {
         envp[0] = (?entry[0])::usize;
         envp[1] = (?root[0])::usize;
         envp[2] = 0;
-        val res_created: res[filesystem.File, io_error.Error] = filesystem.create_native(?name[0], 0o600);
+        val res_created: res[stream.File, io_error.Error] = filesystem.create_native(?name[0], 0o600);
         if (sel res_created.err) { ret 1; }
-        var file: filesystem.File = res_created.ok;
-        filesystem.close(?file);
+        var file: stream.File = res_created.ok;
+        stream.close(?file);
         var argv: [4]usize;
         argv[0] = (?shell[0])::usize;
         argv[1] = (?flag[0])::usize;

@@ -13,9 +13,8 @@ resolves from the tree under test through `../..`, the C oracles build with the 
 SDK, and a pass prints one JSON record with every check result. Any failure or
 timeout exits nonzero with the failing check.
 `test/lib/darwin-fixtures.py <mach> <target> <profile>` runs every fixture that owns
-a `verify.py` and declares the target in its `mach.toml`. std CI
-builds its compiler from `MACH_REF` in `.github/workflows/ci.yml`, and that is the
-compiler to pass.
+a `verify.py` and declares the target in its `mach.toml`. Pass a compiler that
+`[project].mach` in std's `mach.toml` accepts.
 
 Before the Mach probe builds, `native.c` runs as the oracle:
 

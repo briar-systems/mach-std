@@ -26,12 +26,12 @@ The directory's root module is [`std.net.async`](../async.md).
 
 | Module | |
 | :--- | :--- |
+| [`core`](core.md) | the driver core under std.net.async and std.net.async.local |
 | [`darwin`](darwin.md) | the darwin part of the linux and darwin readiness backend for internet sockets backend for std.net.async, signatures may change in a minor release (README, API surface) std.net.async.unix holds the backend |
 | [`iocp`](iocp.md) | per-socket bookkeeping shared by the windows completion port backends backend for std.net.async and std.net.async.local, signatures may change in a minor release (README, API surface) |
 | [`linux`](linux.md) | the linux part of the linux and darwin readiness backend for internet sockets backend for std.net.async, signatures may change in a minor release (README, API surface) std.net.async.unix holds the backend |
 | [`local`](local.md) | portable bounded asynchronous local byte streams |
 | [`readiness`](readiness.md) | bounded readiness engine shared by the linux and darwin socket backends engine for std.net.async.unix and std.net.async.local.unix, signatures may change in a minor release (README, API surface) a backend brings a Protocol: its operation record, the one nonblocking try at an operation, and how it admits a socket |
-| [`retired`](retired.md) | the openings detach retired, across every driver in the process |
 | [`types`](types.md) | portable asynchronous network descriptors |
 | [`unix`](unix.md) | bounded linux and darwin readiness backend for internet sockets backend for std.net.async, signatures may change in a minor release (README, API surface) the engine is std.net.async.readiness, and std.net.async.linux and .darwin hold the control-message layout that differs between the two |
 | [`windows`](windows.md) | bounded windows IOCP backend and overlapped socket operations backend for std.net.async, signatures may change in a minor release (README, API surface) |

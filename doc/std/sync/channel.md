@@ -11,9 +11,10 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | Type | | |
 | :--- | :--- | :--- |
 | [`Status`](#status) | `tag` | the outcome of a transfer |
+| [`Handoff`](#handoff) | `tag` | the outcome of a transfer made in place, which carries no value |
 | [`StateError`](#stateerror) | `tag` | a refused channel state operation |
-| [`Operation`](#operation) | `def` |  |
-| [`Transition`](#transition) | `def` |  |
+| [`Operation`](#operation) | `def` | nothing on success, or why the call was refused |
+| [`Transition`](#transition) | `def` | whether a call made the change it names, or why it was refused |
 | [`Channel`](#channel) | `rec` | a bounded fifo ring of T over caller storage, guarded by one lock |
 
 | Functions | |
@@ -23,10 +24,14 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | [`send`](#send) | blocking send sleeps until one slot is owned or the channel closes |
 | [`send_until`](#send_until) | deadlines are absolute monotonic instants and never fire early |
 | [`send_scoped`](#send_scoped) | cancellation owns the registration until unregister or completion returns |
+| [`send_with`](#send_with) | send by writing the value straight into its slot, sleeping until one is free |
+| [`try_send_with`](#try_send_with) | send_with that never sleeps |
+| [`receive_with`](#receive_with) | receive by reading the oldest value in its slot, sleeping until one is queued |
 | [`try_receive`](#try_receive) | the value is carried on the received case only |
 | [`receive`](#receive) | close drains accepted values before receivers observe closure |
 | [`receive_until`](#receive_until) | receive, sleeping no later than an absolute monotonic deadline |
 | [`receive_scoped`](#receive_scoped) | receive, sleeping until a value arrives or the scope is cancelled or times out |
+| [`remove`](#remove) | take one queued value out of its turn, without blocking |
 | [`close`](#close) | close is idempotent and wakes every blocked sender and receiver |
 | [`close_abort`](#close_abort) | abort transfers every queued value to output in fifo order |
 | [`count`](#count) | count the queued values |
@@ -57,6 +62,21 @@ the outcome of a transfer
 | `cancelled` |  | the scope was cancelled first |
 | `aborted` |  | close_abort transferred every queued value |
 
+### Handoff
+
+```mach
+pub tag Handoff: u8 { invalid; done; full; closed; }
+```
+
+the outcome of a transfer made in place, which carries no value
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `invalid` |  | a nil or destroyed channel, or a nil callback |
+| `done` |  | the callback ran on a slot and the transfer is made |
+| `full` |  | no slot was available (try_send_with) |
+| `closed` |  | the channel is closed (and drained, for receive_with) |
+
 ### StateError
 
 ```mach
@@ -75,14 +95,18 @@ a refused channel state operation
 ### Operation
 
 ```mach
-pub def Operation:  err[StateError]
+pub def Operation: err[StateError]
 ```
+
+nothing on success, or why the call was refused
 
 ### Transition
 
 ```mach
 pub def Transition: res[bool, StateError]
 ```
+
+whether a call made the change it names, or why it was refused
 
 ### Channel
 
@@ -194,6 +218,57 @@ cancellation owns the registration until unregister or completion returns
 | `value` | value to queue |
 | **returns** | sent, closed, cancelled, timed_out, or invalid for a nil or destroyed scope, a nil or destroyed channel or a refused native wait |
 
+### send_with
+
+```mach
+pub fun send_with[T, C](channel: *Channel[T], context: *C, write: fun(*C, *T)) Handoff
+```
+
+send by writing the value straight into its slot, sleeping until one is free
+
+write runs under the channel's lock: it fills the slot, which holds a stale or
+unset T, and must not call back into the channel.
+
+| Parameter | |
+| :--- | :--- |
+| `channel` | channel to send on |
+| `context` | handed to write |
+| `write` | fills the slot |
+| **returns** | done, closed, or invalid |
+
+### try_send_with
+
+```mach
+pub fun try_send_with[T, C](channel: *Channel[T], context: *C, write: fun(*C, *T)) Handoff
+```
+
+send_with that never sleeps
+
+| Parameter | |
+| :--- | :--- |
+| `channel` | channel to send on |
+| `context` | handed to write |
+| `write` | fills the slot |
+| **returns** | done, full, closed, or invalid |
+
+### receive_with
+
+```mach
+pub fun receive_with[T, C](channel: *Channel[T], context: *C, read: fun(*C, *T)) Handoff
+```
+
+receive by reading the oldest value in its slot, sleeping until one is queued
+
+read runs under the channel's lock: the slot is free again once it returns,
+so it takes what it needs and must not call back into the channel.
+
+| Parameter | |
+| :--- | :--- |
+| `channel` | channel to receive from |
+| `context` | handed to read |
+| `read` | takes what it needs from the slot |
+| **returns** | done, closed once closed and drained, or invalid |
+
 ### try_receive
 
 ```mach
@@ -250,6 +325,24 @@ receive, sleeping until a value arrives or the scope is cancelled or times out
 | `scope` | cancellation scope that ends the wait, its deadline included |
 | **returns** | received, closed once closed and drained, cancelled, timed_out, or invalid for a nil or destroyed scope, a nil or destroyed channel or a refused native wait |
 
+### remove
+
+```mach
+pub fun remove[T](channel: *Channel[T], context: ptr, matches: fun(ptr, *T) bool) Status[T]
+```
+
+take one queued value out of its turn, without blocking
+
+the values left keep their order. matches runs under the channel's lock, so it
+must not call into the channel
+
+| Parameter | |
+| :--- | :--- |
+| `channel` | channel to take from, open or closed |
+| `context` | caller pointer passed to matches |
+| `matches` | tells whether a queued value is the one wanted |
+| **returns** | received with the oldest value matches accepts, empty when none is queued, or invalid for a nil or destroyed channel or a nil matches |
+
 ### close
 
 ```mach
@@ -278,7 +371,7 @@ the channel is closed and left empty, and every blocked caller is woken
 | `channel` | channel to abort |
 | `output` | caller array that receives the queued values, may be nil when none are queued |
 | `output_capacity` | number of slots in output |
-| `output_len` | receives the number of values written |
+| `output_len` | receives the number of values written, 0 when refused |
 | **returns** | aborted, or invalid for a nil output_len, a nil or destroyed channel, or output too small for the queued values, with the channel untouched |
 
 ### count
@@ -317,5 +410,6 @@ destruction succeeds only after close, drain, and all waiter exit
 
 | Parameter | |
 | :--- | :--- |
+| `channel` | closed and drained channel |
 | **returns** | ok once destroyed, invalid for a nil, never-made or already destroyed channel, open while the channel is open, busy while values, waiters or in-flight callers remain |
 

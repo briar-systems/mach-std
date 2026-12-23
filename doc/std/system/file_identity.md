@@ -15,7 +15,7 @@ Source: [`src/system/file_identity.mach`](../../../src/system/file_identity.mach
 | :--- | :--- |
 | [`equal`](#equal) | compare two identities byte for byte |
 | [`lasting`](#lasting) | whether an identity names its file for as long as the file exists |
-| [`encode`](#encode) | failure leaves the output untouched |
+| [`encode`](#encode) | write an identity as 82 lowercase hex digits and a terminating nul |
 | [`decode`](#decode) | only the complete current representation is accepted |
 | [`native`](#native) | build an identity from a backend's volume and file numbers |
 
@@ -25,14 +25,14 @@ Source: [`src/system/file_identity.mach`](../../../src/system/file_identity.mach
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `METADATA_ONLY` | `Access` | `0` |  |
-| `READ_AUTHORIZED` | `Access` | `1` |  |
-| `LINUX_LOCAL` | `u8` | `1` |  |
-| `DARWIN_LOCAL` | `u8` | `2` |  |
-| `WINDOWS_LOCAL` | `u8` | `3` |  |
-| `WASI_LOCAL` | `u8` | `4` |  |
+| `METADATA_ONLY` | `Access` | `0` | the file is opened for its metadata alone |
+| `READ_AUTHORIZED` | `Access` | `1` | the file may be opened for reading |
+| `LINUX_LOCAL` | `u8` | `1` | the backend in byte 0 of an identity: a linux file |
+| `DARWIN_LOCAL` | `u8` | `2` | a darwin file |
+| `WINDOWS_LOCAL` | `u8` | `3` | a windows file with a stable file id |
+| `WASI_LOCAL` | `u8` | `4` | a wasi file |
 | `WINDOWS_ENTRY` | `u8` | `5` | a windows volume with no stable file id, such as fat or exfat: the volume serial and the 64-bit file index, which names the file's directory entry |
-| `TEXT_CAPACITY` | `usize` | `83` |  |
+| `TEXT_CAPACITY` | `usize` | `83` | the buffer encode needs: 82 hex digits and a terminating nul |
 
 ## Types
 
@@ -103,9 +103,9 @@ stays open and unrenamed, never across a close or once stored for later
 pub fun encode(value: Identity, out: *u8, capacity: usize) bool
 ```
 
-failure leaves the output untouched
+write an identity as 82 lowercase hex digits and a terminating nul
 
-writes the identity as 82 lowercase hex digits and a terminating nul
+failure leaves the output untouched
 
 | Parameter | |
 | :--- | :--- |

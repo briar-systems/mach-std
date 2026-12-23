@@ -63,7 +63,10 @@ Source: [`src/system/capability.mach`](../../../src/system/capability.mach)
 | `HAS_PROCESS` | `bool` | `(GROUPS & PROCESS) != 0` |  |
 | `REUSE_PORT_BALANCES` | `bool` | `$mach.build.sys == $mach.sys.linux` | SO_REUSEPORT spreads a port's connections and datagrams across the sockets bound to it |
 | `HAS_FILE_MODES` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the files group's stat reports permission bits and set_mode changes them |
+| `HAS_FILE_MAPPING` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the files group's files can be mapped into memory |
+| `HAS_FILE_HOLES` | `bool` | `HAS_FILES && ($mach.build.sys == $mach.sys.linux \|\| $mach.build.sys == $mach.sys.darwin)` | a file written past its end reads as zeros between, and a filesystem that keeps holes gives those bytes no storage |
 | `HAS_TERMINAL` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the target has terminal control: whether a descriptor is a terminal, raw mode and single-key polls |
+| `UNALIGNED_ACCESS` | `bool` | `$mach.build.arch == $mach.arch.x86_64 \|\| ($mach.build.arch == $mach.arch.aarch64 && $mach.build.sys != $mach.sys.freestanding)` | a word or a 16-byte vector is loaded and stored at any address in one instruction |
 | `HAS_CPU_FEATURES` | `bool` | `(GROUPS & CPU) != 0` | std.system.os fills std.system.cpu.features.Features on this target |
 | `HAS_WATCH` | `bool` | `(GROUPS & WATCH) != 0` | std.system.os tells a watcher that a directory's names or a file changed |
 

@@ -33,21 +33,23 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`resource_acquire`](#resource_acquire) | the resource for a native socket, created when there is none |
 | [`resource_release_unwatched`](#resource_release_unwatched) | free a resource whose native registration is already gone, removing it from the map |
 | [`set_watched`](#set_watched) | every registration change goes through here, so destroy can prove it gave up each one before the runtime recycles the source id they carry |
+| [`close_resource`](#close_resource) | close a socket outside any operation |
 | [`operation_claim`](#operation_claim) | claim a free operation, growing the table when none is free |
 | [`operation_release`](#operation_release) | return an operation to the free pool |
 | [`trim_locked`](#trim_locked) | give back what a peak grew |
 | [`finish`](#finish) | a finished operation carries its own completion and the queue links them, so the finished queue is never a table that has to be sized |
 | [`would_block`](#would_block) | a connect in flight is the contract's CONNECT_PENDING, never this |
-| [`stale`](#stale) | whether a handle under opening names a socket this backend knows was closed and reused, or detached |
-| [`begin`](#begin) | a refused submission may have dropped a stale resource, so it trims too |
+| [`stale`](#stale) | whether a handle under opening names a socket that was closed and its value reused, or detached |
+| [`begin`](#begin) | claim an operation and queue it on its socket's lane |
+| [`settle_locked`](#settle_locked) | end a call that queued no operation but may have dropped a replaced resource: trim, and wake the waiter for the operations that completed with it |
 | [`submission_done`](#submission_done) | end a submission: drive the resource once, trim, unlock and wake the waiter |
 | [`init`](#init) | initial is the size the backend starts at: the operation, resource and ready tables grow on demand and the resource map rehashes with them |
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait for the stream to be readable without a buffer: the completion reports end_of_stream at orderly EOF, and nothing is read |
 | [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
-| [`begin_close_locked`](#begin_close_locked) | start a close: queued reads finish cancelled and the close waits for the writes to drain |
-| [`submit_close`](#submit_close) | queue a close, which closes the native socket once its queued writes finish |
+| [`begin_close_locked`](#begin_close_locked) | start a close: every queued operation finishes cancelled, writes and a queued shutdown included, and the close runs when the resource is next driven |
+| [`submit_close`](#submit_close) | queue a close, which cancels every queued operation and closes the native socket |
 | [`cancel`](#cancel) | cancel an operation |
 | [`flush`](#flush) | publish the finished operations without waiting |
 | [`dispatch`](#dispatch) | handle one event the runtime's shared queue delivered |
@@ -63,10 +65,10 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `true` | cancel ends native access synchronously, so it runs while no thread is inside the native wait |
-| `LANE_NONE` | `u8` | `0` |  |
-| `LANE_READ` | `u8` | `1` |  |
-| `LANE_WRITE` | `u8` | `2` |  |
-| `NONE` | `u32` | `0xffffffff` |  |
+| `LANE_NONE` | `u8` | `0` | the lane an operation queues on, LANE_NONE for a close |
+| `LANE_READ` | `u8` | `1` | reads, accepts, readiness waits and receives |
+| `LANE_WRITE` | `u8` | `2` | writes, connects, sends and shutdowns |
+| `NONE` | `u32` | `0xffffffff` | the empty value of an operation or resource index |
 
 ## Types
 
@@ -136,7 +138,7 @@ one native socket the engine tracks: its queued operations and its registration
 | `read_tail` | `u32` | last queued read lane operation, NONE when empty |
 | `write_head` | `u32` | first queued write lane operation, NONE when empty |
 | `write_tail` | `u32` | last queued write lane operation, NONE when empty |
-| `close_index` | `u32` | the close waiting for both lanes to drain, NONE when none |
+| `close_index` | `u32` | the submitted close that has not run yet, NONE when none |
 | `armed` | `bool` | a native registration is armed for it |
 | `watched` | `bool` | it holds a native registration |
 | `closing` | `bool` | a close was submitted, so new operations are refused |
@@ -155,8 +157,9 @@ pub rec Protocol {
     attempt: fun(*Backend, *Resource, *Operation) bool;
     # the first sight of a native handle: 0 when the backend drives it
     admit: fun(*Backend, usize) i64;
-    # handles carry openings, so a registration that vanished means the socket
-    # was closed outside the driver and its operations complete stale
+    # handles carry openings, so an operation is checked against the socket its
+    # value names now before each try, and a registration that vanished means
+    # the socket was closed outside the driver and its operations complete stale
     openings: bool;
 }
 ```
@@ -286,6 +289,12 @@ does; the generation is what makes a stale completion detectable, and 16 bits
 means an index must be recycled a multiple of 65535 times between a context
 being orphaned and arriving for a stale one to pass as live
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `token` | the resource token |
+| **returns** | the wire context |
+
 ### context_token
 
 ```mach
@@ -382,6 +391,27 @@ pub fun set_watched(backend: *Backend, resource: *Resource, watched: bool)
 every registration change goes through here, so destroy can prove it gave up
 each one before the runtime recycles the source id they carry
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `resource` | the resource |
+| `watched` | whether it now holds a registration |
+
+### close_resource
+
+```mach
+pub fun close_resource(backend: *Backend, native: usize) i64
+```
+
+close a socket outside any operation. its registration and record go first, so
+the socket that reuses its value starts clean
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `native` | the native socket, with no operation or close queued on it |
+| **returns** | 0, or a negative native error |
+
 ### operation_claim
 
 ```mach
@@ -424,6 +454,10 @@ but never below what the last publish filled, and the resource map is
 rehashed to the smaller table. only free entries are released, so no live
 token, queued completion or registration context moves or goes stale
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+
 ### finish
 
 ```mach
@@ -433,6 +467,17 @@ pub fun finish(backend: *Backend, resource: *Resource, operation: *Operation, st
 a finished operation carries its own completion and the queue links them, so
 the finished queue is never a table that has to be sized
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `resource` | the operation's resource |
+| `operation` | the operation to finish |
+| `status` | 0, a negative native error or a STATUS_ value |
+| `bytes` | bytes moved |
+| `items` | packets moved |
+| `native_resource` | the socket the completion reports |
+| `end_of_stream` | a read saw the end of the stream |
+
 ### would_block
 
 ```mach
@@ -441,14 +486,26 @@ pub fun would_block(status: i64) bool
 
 a connect in flight is the contract's CONNECT_PENDING, never this
 
+| Parameter | |
+| :--- | :--- |
+| `status` | the result of a nonblocking try |
+| **returns** | true when the try should wait for readiness |
+
 ### stale
 
 ```mach
 pub fun stale(backend: *Backend, native: usize, opening: u64) bool
 ```
 
-whether a handle under opening names a socket this backend knows was closed
-and reused, or detached
+whether a handle under opening names a socket that was closed and its value
+reused, or detached
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `native` | the native socket |
+| `opening` | the handle's opening, 0 for a backend whose handles carry none |
+| **returns** | true when the handle must be refused |
 
 ### begin
 
@@ -456,7 +513,34 @@ and reused, or detached
 pub fun begin(backend: *Backend, native: usize, opening: u64, kind: std.io.runtime.Kind, context: u64, lane: u8, token: *std.net.async.types.Token, resource_out: **Resource, operation_out: **Operation) i64
 ```
 
-a refused submission may have dropped a stale resource, so it trims too
+claim an operation and queue it on its socket's lane. a refused submission may
+have dropped a replaced resource, so it settles
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `native` | the native socket |
+| `opening` | the handle's opening, 0 for a backend whose handles carry none |
+| `kind` | the operation kind |
+| `context` | the caller's context, carried to the completion |
+| `lane` | the lane it queues on, LANE_NONE for a close |
+| `token` | receives the operation's token |
+| `resource_out` | receives the resource it acts on |
+| `operation_out` | receives the operation, its backend part zeroed |
+| **returns** | 0, or a negative native error or STATUS_STALE |
+
+### settle_locked
+
+```mach
+pub fun settle_locked(backend: *Backend)
+```
+
+end a call that queued no operation but may have dropped a replaced resource:
+trim, and wake the waiter for the operations that completed with it
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
 
 ### submission_done
 
@@ -482,8 +566,13 @@ tables grow on demand and the resource map rehashes with them
 
 | Parameter | |
 | :--- | :--- |
-| `a` | where the tables, the resource map and the completion batch come from; the backend keeps a copy, so a's context must outlive it |
+| `backend` | the backend to initialize |
+| `queue` | the runtime's queue, borrowed |
+| `a` | where the tables, the resource map and the completion batch come from. the backend keeps a copy, so a's context must outlive it |
+| `initial` | the records each table starts with |
+| `source_id` | the runtime's id for this driver, never 0 |
 | `protocol` | what the backend brings, kept by the engine |
+| **returns** | 0, or a negative native error |
 
 ### submit_read
 
@@ -512,6 +601,15 @@ pub fun submit_readable(backend: *Backend, native: usize, opening: u64, context:
 
 wait for the stream to be readable without a buffer: the completion reports
 end_of_stream at orderly EOF, and nothing is read
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `native` | the native socket |
+| `opening` | the handle's opening |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
 
 ### submit_write
 
@@ -555,7 +653,8 @@ queue a shutdown of the write side, behind the writes already queued
 pub fun begin_close_locked(backend: *Backend, native: usize, opening: u64, context: u64, token: *std.net.async.types.Token, resource_out: **Resource) i64
 ```
 
-start a close: queued reads finish cancelled and the close waits for the writes to drain
+start a close: every queued operation finishes cancelled, writes and a queued
+shutdown included, and the close runs when the resource is next driven
 
 | Parameter | |
 | :--- | :--- |
@@ -573,7 +672,7 @@ start a close: queued reads finish cancelled and the close waits for the writes 
 pub fun submit_close(backend: *Backend, native: usize, opening: u64, context: u64, token: *std.net.async.types.Token) i64
 ```
 
-queue a close, which closes the native socket once its queued writes finish
+queue a close, which cancels every queued operation and closes the native socket
 
 | Parameter | |
 | :--- | :--- |
@@ -594,6 +693,13 @@ cancel an operation. one that already finished and waits to be published is
 withdrawn and handed back through finished, whatever it moved included, so the
 caller reports it with the cancellation: an accepted socket in it is the
 caller's to hand over or close
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `token` | the operation token |
+| `finished` | receives a completion already finished, or nil |
+| **returns** | 0, EBADF for a stale token, or EINVAL |
 
 ### flush
 
@@ -641,6 +747,12 @@ pub fun poll(backend: *Backend, timeout_ms: i32) i64
 
 one thread owns poll and completion retrieval
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `timeout_ms` | how long to block, -1 for no limit |
+| **returns** | completions published, or a negative native error |
+
 ### completion
 
 ```mach
@@ -667,7 +779,7 @@ release the backend, its idle resources and their registrations
 | Parameter | |
 | :--- | :--- |
 | `backend` | the backend |
-| **returns** | 0, EBUSY while an operation is live or unpublished, EINVAL for nil |
+| **returns** | 0, EINVAL for nil or EBUSY while an operation is live or unpublished with the backend untouched, or the first release the allocator refused, with the backend torn down and its queue nil |
 
 ### socket_close
 

@@ -17,6 +17,41 @@ pub rec Timespec {
     nsec: i64;
 }
 
+# the point on a clock some nanoseconds past another
+# ---
+# from: a point on the clock
+# nsec: how far past it, 0 or more
+# ret:  the later point
+pub fun timespec_after(from: Timespec, nsec: i64) Timespec {
+    var out: Timespec = Timespec{sec: from.sec + nsec / 1000000000, nsec: from.nsec + nsec % 1000000000};
+    if (out.nsec >= 1000000000) {
+        out.sec  = out.sec + 1;
+        out.nsec = out.nsec - 1000000000;
+    }
+    ret out;
+}
+
+# the whole milliseconds that cover the time left until a deadline
+# ---
+# now:      the present on the deadline's clock
+# deadline: the point waited for, less than 2^31 milliseconds away
+# ret:      the milliseconds, rounded up, 0 once the deadline is reached
+pub fun timespec_left_ms(now: Timespec, deadline: Timespec) i32 {
+    val left: i64 = (deadline.sec - now.sec) * 1000000000 + (deadline.nsec - now.nsec);
+    if (left <= 0) { ret 0; }
+    ret ((left + 999999) / 1000000)::i32;
+}
+
+test timespec__a_deadline_carries_its_nanoseconds_and_counts_down_rounded_up {
+    val deadline: Timespec = timespec_after(Timespec{sec: 5, nsec: 999000000}, 2002000000);
+    if (deadline.sec != 8 || deadline.nsec != 1000000)                         { ret 1; }
+    if (timespec_left_ms(Timespec{sec: 5, nsec: 999000000}, deadline) != 2002) { ret 2; }
+    if (timespec_left_ms(Timespec{sec: 8, nsec: 999999}, deadline) != 1)       { ret 3; }
+    if (timespec_left_ms(deadline, deadline) != 0)                             { ret 4; }
+    if (timespec_left_ms(Timespec{sec: 9, nsec: 0}, deadline) != 0)            { ret 5; }
+    ret 0;
+}
+
 # one buffer of a gather write, laid out as struct iovec on linux and darwin
 # and as wasi's ciovec
 # ---
@@ -70,16 +105,49 @@ pub rec IoQueue {
     wake_pending: usize;
 }
 
+# what a completion reports, as bits. READ and WRITE are readiness, and a peer
+# that has finished sending is READ, since a read then returns the end of the
+# stream. HANGUP is a resource that can carry nothing more, so like ERROR it
+# concerns whoever waits on either direction. WAKE is a wake of the queue
+pub val IO_EVENT_READ:   u32 = 0x01;
+pub val IO_EVENT_WRITE:  u32 = 0x02;
+pub val IO_EVENT_ERROR:  u32 = 0x04;
+pub val IO_EVENT_HANGUP: u32 = 0x08;
+pub val IO_EVENT_WAKE:   u32 = 0x10;
+
+# one completion a poll collected
+# ---
+# context: the value the registration carried, opaque to the OS, 0 for a wake.
+#          windows reports the address of the request's OVERLAPPED
+# events:  the IO_EVENT_ bits
+# source:  the id of the source that registered the context, 0 for a wake. it
+#          sits in the padding after events, so the record stays 32 bytes
+# status:  0, or a negative native code
+# flags:   what the host adds, 0 where it adds nothing. windows reports the
+#          bytes the request transferred
+pub rec IoCompletion {
+    context: u64;
+    events:  u32;
+    source:  u16;
+    status:  i64;
+    flags:   u64;
+}
+
 # whether this request must post the native wake: only the first since the
 # last harvest does. a later request finds its work done by the collector that
 # harvests the posted wake, because the collector clears the flag after taking
 # the wake and before it looks for work
+# ---
+# queue: the queue
+# ret:   true when the caller must post the wake
 pub fun io_wake_claim(queue: *IoQueue) bool {
     var expected: usize = 0;
     ret atomic.cas_word(?queue.wake_pending, ?expected, 1);
 }
 
 # the posted wake was taken, or a claimed one could not be posted
+# ---
+# queue: the queue
 pub fun io_wake_harvested(queue: *IoQueue) {
     atomic.store_word(?queue.wake_pending, 0);
 }
@@ -90,13 +158,48 @@ pub fun io_wake_harvested(queue: *IoQueue) {
 pub val IO_SOURCE_SHIFT: u64 = 48;
 
 # the source id a registered readiness context carries
+# ---
+# context: the context
+# ret:     the source id, 0 for the runtime's own
 pub fun io_context_source(context: u64) u16 {
     ret (context >> IO_SOURCE_SHIFT)::u16;
 }
 
 # a readiness context for source from the source's own 48 low bits
+# ---
+# source: the source id
+# low:    the source's own bits, the high 16 clear
+# ret:    the context
 pub fun io_source_context(source: u16, low: u64) u64 {
     ret (source::u64 << IO_SOURCE_SHIFT) | (low & ((1::u64 << IO_SOURCE_SHIFT) - 1));
+}
+
+# the descriptors a spawned child takes as its standard streams, by stream: a
+# non-negative one is installed there and -1 inherits the parent's stream
+pub def SpawnStreams: [3]i32;
+
+# move the sources an install would overwrite out of the standard streams, so
+# the three installs that follow take what the caller named in any order
+#
+# the child calls it before its first install, on descriptors of its own. the
+# copies are left for the child to close with everything else it inherited
+# ---
+# streams: the sources, each one below 3 that is not already its own stream
+#          replaced by a copy at 3 or above
+# lift:    copies a descriptor to one at 3 or above, or returns a negative code
+# ret:     0, or the code of the copy that failed
+pub fun spawn_streams_lift(streams: *SpawnStreams, lift: fun(i32) i64) i64 {
+    var stream: usize = 0;
+    for (stream < 3) {
+        val source: i32 = streams[0][stream];
+        if (source >= 0 && source < 3 && source::usize != stream) {
+            val lifted: i64 = lift(source);
+            if (lifted < 0) { ret lifted; }
+            streams[0][stream] = lifted::i32;
+        }
+        stream = stream + 1;
+    }
+    ret 0;
 }
 
 # the per-thread block std installs for each thread it runs
@@ -161,6 +264,9 @@ pub rec NativeEntry {
 }
 
 # initialization failure and failed duplicate cleanup remain independent
+# ---
+# code:         0, or the negative code that stopped the initialization
+# cleanup_code: 0, or the negative code of a duplicate that would not close
 pub rec DirectoryInitResult {
     code:         i64;
     cleanup_code: i64;
@@ -239,17 +345,22 @@ pub rec ProcessWaitError {
     operation:   u8;
 }
 
-# the open-file limit. soft is the limit in force, hard its ceiling for an
-# unprivileged raise, and ceiling the highest soft value this process may set,
-# which the implementation fills and a set ignores
+# the open-file limit
+# ---
+# soft:    the limit in force
+# hard:    its ceiling for an unprivileged raise
+# ceiling: the highest soft value this process may set, which the implementation
+#          fills and a set ignores
 pub rec FileLimit {
     soft:    u64;
     hard:    u64;
     ceiling: u64;
 }
 
-# the locked-memory limit in bytes. soft is the limit in force and hard its
-# ceiling for an unprivileged raise
+# the locked-memory limit in bytes
+# ---
+# soft: the limit in force
+# hard: its ceiling for an unprivileged raise
 pub rec MemoryLimit {
     soft: u64;
     hard: u64;
@@ -258,7 +369,10 @@ pub rec MemoryLimit {
 # a limit with no bound
 pub val LIMIT_UNLIMITED: u64 = 0xffffffffffffffff;
 
-# pid is positive for an observation, zero for no event or an error
+# what a wait for a child came to
+# ---
+# pid:   the child observed, 0 for no event or an error
+# error: why nothing was observed
 pub rec WaitResult {
     pid:   i64;
     error: ProcessWaitError;
@@ -286,6 +400,10 @@ pub def Environment: EnvironmentOf[u8];
 pub def NativeEnvironment: EnvironmentOf[Unit];
 
 # native producers identify their own continued encoding before decoding
+# ---
+# raw:       the wait status as the kernel gave it
+# continued: the caller's native code for a continued child matched
+# ret:       the decoded status
 pub fun posix_status(raw: i32, continued: bool) ProcessStatus {
     if (continued) { ret ProcessStatus{kind: PROCESS_CONTINUED}; }
     val signal: i32 = raw & 0x7f;
@@ -325,6 +443,35 @@ pub fun posix_temp_dir(found: i64, buf: *u8, cap: usize) i64 {
     }
     if (i < cap) { buf[i] = 0; }
     ret 4;
+}
+
+# the longest name a comparison takes, the largest object a pointer spans
+val NAME_LIMIT: usize = ~(0::usize) / 2;
+
+# the order of two variable names on a host that takes them as bytes: the first
+# byte that differs decides, and a name sorts before one it prefixes
+# ---
+# left:         the left name, not terminated
+# left_length:  its length in bytes, any pointer when zero
+# right:        the right name, not terminated
+# right_length: its length in bytes, any pointer when zero
+# output:       -1, 0 or 1, written only on success
+# too_long:     the caller's native code for a length no object has
+# ret:          0, or too_long
+pub fun posix_name_compare(left: *u8, left_length: usize, right: *u8, right_length: usize, output: *i32, too_long: i64) i64 {
+    if (left_length > NAME_LIMIT || right_length > NAME_LIMIT) { ret too_long; }
+    var i: usize = 0;
+    for (i < left_length && i < right_length && left[i] == right[i]) { i = i + 1; }
+
+    var order: i32 = 0;
+    if (i < left_length && i < right_length) {
+        order = 1;
+        if (left[i] < right[i]) { order = -1; }
+    }
+    or (left_length < right_length) { order = -1; }
+    or (left_length > right_length) { order = 1; }
+    @output = order;
+    ret 0;
 }
 
 # the bytes a scratch path may take, its nul included

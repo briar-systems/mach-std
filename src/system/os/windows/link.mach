@@ -1,0 +1,361 @@
+# reparse points: symlinks, junctions and the identity of a local socket's file
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.isize;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.EIO;
+use std.system.os.windows.errors.ENOENT;
+use std.system.os.windows.errors.ENOMEM;
+use std.system.os.windows.errors.ENOTSUP;
+use std.system.os.windows.errors.ERANGE;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.win32_error;
+use std.system.os.windows.memory.allocate;
+use std.system.os.windows.memory.deallocate;
+use std.system.os.windows.path.WIDE_PATH;
+use std.system.os.windows.path.path_is_abs;
+use std.system.os.windows.path.utf8_path;
+use std.system.os.windows.path.wide_named;
+use std.system.os.windows.path.wide_path_dnit;
+use std.system.os.windows.utf16.native_spelling;
+use std.system.os.windows.utf16.units_allocate;
+use std.system.os.windows.utf16.wide_len;
+use std.system.os.windows.win32.BY_HANDLE_FILE_INFORMATION;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.CreateFileW;
+use std.system.os.windows.win32.ERROR_NOT_A_REPARSE_POINT;
+use std.system.os.windows.win32.FILE_ATTRIBUTE_DIRECTORY;
+use std.system.os.windows.win32.FILE_FLAG_BACKUP_SEMANTICS;
+use std.system.os.windows.win32.FILE_FLAG_OPEN_REPARSE_POINT;
+use std.system.os.windows.win32.FILE_SHARE_DELETE;
+use std.system.os.windows.win32.FILE_SHARE_READ;
+use std.system.os.windows.win32.FILE_SHARE_WRITE;
+use std.system.os.windows.win32.GetFileInformationByHandle;
+use std.system.os.windows.win32.GetLastError;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+use std.system.os.windows.win32.OPEN_EXISTING;
+
+# the control that reads a reparse point, and the tags std knows
+val FSCTL_GET_REPARSE_POINT:    u32 = 0x000900a8;
+val IO_REPARSE_TAG_AF_UNIX:     u32 = 0x80000023;
+val IO_REPARSE_TAG_SYMLINK:     u32 = 0xa000000c;
+val IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa0000003;
+
+# the most a reparse point holds is 16384 bytes. its header is a tag, a length and a
+# reserved word, a link's four name fields follow, and the rest is the names
+val REPARSE_HEADER: u32   = 8;
+val REPARSE_NAMES:  usize = 8;
+val REPARSE_UNITS:  usize = 8184;
+
+# CreateSymbolicLink flags
+val SYMBOLIC_LINK_FLAG_DIRECTORY:                 u32 = 0x1;
+val SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x2;
+
+#[library("kernel32")]
+ext fun DeviceIoControl(p0: isize, p1: u32, p2: ptr, p3: u32, p4: ptr, p5: u32, p6: *u32, p7: ptr) i32;
+
+#[library("kernel32")]
+ext fun GetFileAttributesW(p0: *u16) u32;
+
+# createsymboliclinkw returns a single-byte boolean
+#[library("kernel32")]
+ext fun CreateSymbolicLinkW(p0: *u16, p1: *u16, p2: u32) u8;
+
+# what a reparse point holds, REPARSE_DATA_BUFFER at the most a point can hold.
+# the fields past the header are those of a link, with a mount point's names one
+# word earlier, as it has no flags
+# ---
+# tag:               what the point is, one of IO_REPARSE_TAG_*
+# data_length:       the bytes past reserved
+# reserved:          unused
+# substitute_offset: where the target starts among the names, in bytes
+# substitute_length: the target's length in bytes
+# print_offset:      where the target's display form starts, in bytes
+# print_length:      the display form's length in bytes
+# names:             a symlink's flags, then the names, or a mount point's names
+rec REPARSE_DATA {
+    tag:               u32;
+    data_length:       u16;
+    reserved:          u16;
+    substitute_offset: u16;
+    substitute_length: u16;
+    print_offset:      u16;
+    print_length:      u16;
+    names:             [REPARSE_UNITS]u16;
+}
+
+# read what an open reparse point holds
+# ---
+# out: receives it, its data_length checked against what the system wrote
+# ret: 0, ENOTSUP when the handle is on no reparse point, or a negative native code
+fun reparse_read(handle: isize, out: *REPARSE_DATA) i64 {
+    var returned: u32 = 0;
+    if (DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nil, 0, out::ptr, $size_of(REPARSE_DATA)::u32, ?returned, nil) == 0) {
+        val native_error: u32 = GetLastError();
+        if (native_error == ERROR_NOT_A_REPARSE_POINT) { ret ENOTSUP; }
+        ret win32_error(native_error);
+    }
+    if (returned < REPARSE_HEADER || out.data_length::u32 > returned - REPARSE_HEADER) { ret EIO; }
+    ret 0;
+}
+
+# the target a reparse point links to, its units inside the record
+# ---
+# units: the target as the system stores it
+# count: its length in units
+rec REPARSE_TARGET {
+    units: *u16;
+    count: usize;
+}
+
+# find the target a symlink's or mount point's reparse data holds
+# ---
+# out: receives the target, borrowed from reparse
+# ret: 0, EINVAL for a reparse point that is no link, or EIO for names out of bounds
+fun reparse_target(reparse: *REPARSE_DATA, out: *REPARSE_TARGET) i64 {
+    var first: usize = 0;
+    if (reparse.tag == IO_REPARSE_TAG_SYMLINK)     { first = 2; }
+    or (reparse.tag != IO_REPARSE_TAG_MOUNT_POINT) { ret EINVAL; }
+
+    val start: usize = first + reparse.substitute_offset::usize / 2;
+    val count: usize = reparse.substitute_length::usize / 2;
+    if (REPARSE_NAMES + (start + count) * 2 > reparse.data_length::usize) { ret EIO; }
+    out.units = ?reparse.names[start];
+    out.count = count;
+    ret 0;
+}
+
+# read the target the symlink or directory junction at path holds, in UTF-16 units
+#
+# a relative target is as it was stored. an absolute one is stored under the
+# object manager's \??\, which no win32 path has, so it is given as a drive or
+# UNC path, or under \\?\ where it names a volume by neither
+# ---
+# path: path of the link
+# buf:  receives the target and its terminator
+# size: units buf holds, including room for the terminator
+# ret:  length of the target in units, excluding the terminator, or a negative
+#       native code, EINVAL when path names no link and ERANGE when it does not fit
+pub fun read_link_native(path: *u16, buf: *u16, size: usize) i64 {
+    if (!wide_named(path)) { ret EINVAL; }
+    val handle: isize = CreateFileW(path, 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nil, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if (handle == INVALID_HANDLE_VALUE) { ret last_error(); }
+    var reparse: REPARSE_DATA;
+    val held:    i64 = reparse_read(handle, ?reparse);
+    CloseHandle(handle);
+    if (held == ENOTSUP) { ret EINVAL; }
+    if (held < 0)        { ret held; }
+
+    var target: REPARSE_TARGET;
+    val found:  i64 = reparse_target(?reparse, ?target);
+    if (found < 0) { ret found; }
+
+    # what goes in front of the units kept from the stored target
+    var lead: str   = "";
+    var skip: usize = 0;
+    if (units_start(target, 0, "\\??\\")) {
+        skip = 4;
+        if (units_start(target, 4, "UNC\\")) {
+            lead = "\\";
+            skip = 7;
+        }
+        or (target.count < 6 || target.units[5] != ':'::u16) {
+            lead = "\\\\?\\";
+        }
+    }
+
+    val lead_length: usize = str_len(lead);
+    val length:      usize = lead_length + target.count - skip;
+    if (length >= size) { ret ERANGE; }
+    var i: usize = 0;
+    for (i < length) {
+        if (i < lead_length) { buf[i] = lead[i]::u16; }
+        or                   { buf[i] = target.units[skip + i - lead_length]; }
+        i = i + 1;
+    }
+    buf[length] = 0;
+    ret length::i64;
+}
+
+# whether a target holds an ASCII text at a unit
+fun units_start(target: REPARSE_TARGET, at: usize, text: str) bool {
+    val length: usize = str_len(text);
+    if (target.count < at + length) { ret false; }
+    var i: usize = 0;
+    for (i < length) {
+        if (target.units[at + i] != text[i]::u16) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# read_link_native for a UTF-8 path, the target spelled in UTF-8
+# ---
+# path: path of the link
+# buf:  destination buffer
+# size: buffer capacity in bytes, including room for the terminator
+# ret:  length of the target in bytes, excluding the terminator, or a negative
+#       native code, EINVAL when path names no link, ENOTSUP when its target has
+#       no UTF-8 spelling, and ERANGE when it does not fit
+pub fun read_link(path: *u8, buf: *u8, size: usize) i64 {
+    if (size == 0) { ret ERANGE; }
+    var wide:      WIDE_PATH;
+    val converted: i64 = utf8_path(path, ?wide);
+    if (converted < 0) { ret converted; }
+    var target: [REPARSE_UNITS]u16;
+    val units:  i64 = read_link_native(wide.data, ?target[0], REPARSE_UNITS);
+    wide_path_dnit(?wide);
+    if (units < 0) { ret units; }
+
+    # the converter's EINVAL would read as no link at all
+    val length: i64 = native_spelling(?target[0], units::usize, buf, size - 1);
+    if (length == EINVAL) { ret ENOTSUP; }
+    if (length < 0)       { ret length; }
+    buf[length::usize] = 0;
+    ret length;
+}
+
+# the volume and file index of the AF_UNIX socket a UTF-8 path names
+# ---
+# path:   the path, nul-terminated UTF-8
+# device: receives the volume serial number
+# file:   receives the file index
+# ret:    0, ENOTSUP when the path is not an AF_UNIX reparse point, or a
+#         negative native code
+pub fun local_endpoint_identity(path: *u8, device: *u64, file: *u64) i64 {
+    if (path == nil || device == nil || file == nil) { ret EINVAL; }
+    var wide:      WIDE_PATH;
+    val converted: i64 = utf8_path(path, ?wide);
+    if (converted < 0) { ret converted; }
+    val handle: isize = CreateFileW(
+        wide.data,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nil,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        0,
+    );
+    wide_path_dnit(?wide);
+    if (handle == INVALID_HANDLE_VALUE) { ret last_error(); }
+    var reparse: REPARSE_DATA;
+    var code:    i64 = reparse_read(handle, ?reparse);
+    if (code >= 0 && reparse.tag != IO_REPARSE_TAG_AF_UNIX) { code = ENOTSUP; }
+    var info: BY_HANDLE_FILE_INFORMATION;
+    if (code >= 0 && GetFileInformationByHandle(handle, (?info)::*u8) == 0) { code = last_error(); }
+    if (code >= 0) {
+        @device = info.dwVolumeSerialNumber::u64;
+        @file   = info.nFileIndexLow::u64 | (info.nFileIndexHigh::u64 << 32);
+    }
+    if (CloseHandle(handle) == 0 && code >= 0) { code = last_error(); }
+    ret code;
+}
+
+# relative targets remain relative, with native separators in the reparse data
+# ---
+# target:   what the link names
+# linkpath: the link to make
+# ret:      0, or a negative native code
+pub fun symlink(target: *u8, linkpath: *u8) i64 {
+    var native_target: WIDE_PATH;
+    val target_result: i64 = utf8_path(target, ?native_target);
+    if (target_result < 0) { ret target_result; }
+    var native_link: WIDE_PATH;
+    val link_result: i64 = utf8_path(linkpath, ?native_link);
+    if (link_result < 0) {
+        wide_path_dnit(?native_target);
+        ret link_result;
+    }
+    val result: i64 = symlink_owned(?native_target, native_link.data);
+    wide_path_dnit(?native_target);
+    wide_path_dnit(?native_link);
+    ret result;
+}
+
+# symlink for nul-terminated UTF-16 names, the units unchanged. the target is
+# copied, since its separators are made native in the copy
+# ---
+# target:   what the link names
+# linkpath: the link to make
+# ret:      0, or a negative native code
+pub fun symlink_native(target: *u16, linkpath: *u16) i64 {
+    if (!wide_named(target) || !wide_named(linkpath)) { ret EINVAL; }
+    val units: usize = wide_len(target);
+    var owned: WIDE_PATH;
+    owned.size = (units + 1) * 2;
+    owned.data = units_allocate(owned.size);
+    if (owned.data == nil) { ret ENOMEM; }
+    var i: usize = 0;
+    for (i <= units) {
+        owned.data[i] = target[i];
+        i             = i + 1;
+    }
+    val result: i64 = symlink_owned(?owned, linkpath);
+    wide_path_dnit(?owned);
+    ret result;
+}
+
+# create the link once both names are wide. the owned target gets native separators
+fun symlink_owned(target: *WIDE_PATH, linkpath: *u16) i64 {
+    var i: usize = 0;
+    for (target.data[i] != 0) {
+        if (target.data[i] == '/'::u16) { target.data[i] = '\\'::u16; }
+        i = i + 1;
+    }
+    var directory: bool = false;
+    val probed:    i64  = symlink_target_is_dir(target, linkpath, ?directory);
+    if (probed < 0) { ret probed; }
+    var flags: u32 = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (directory)                                              { flags = flags | SYMBOLIC_LINK_FLAG_DIRECTORY; }
+    if (CreateSymbolicLinkW(linkpath, target.data, flags) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# relative targets are probed against the link parent, absent targets stay file links
+fun symlink_target_is_dir(target: *WIDE_PATH, linkpath: *u16, directory: *bool) i64 {
+    var parent_units: usize = 0;
+    if (!path_is_abs(target.data)) {
+        val link_units: usize = wide_len(linkpath);
+        var i:          usize = 0;
+        for (i < link_units) {
+            if (linkpath[i] == '/'::u16 || linkpath[i] == '\\'::u16) {
+                parent_units = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+    var probe:      *u16  = target.data;
+    var probe_size: usize = 0;
+    if (parent_units != 0) {
+        probe_size = parent_units * 2 + target.size;
+        probe      = allocate(probe_size)::*u16;
+        if (probe == nil) { ret ENOMEM; }
+        var i: usize = 0;
+        for (i < parent_units) {
+            probe[i] = linkpath[i];
+            i        = i + 1;
+        }
+        var j: usize = 0;
+        for (j < target.size / 2) {
+            probe[parent_units + j] = target.data[j];
+            j                       = j + 1;
+        }
+    }
+    val attributes: u32 = GetFileAttributesW(probe);
+    var result:     i64 = 0;
+    if (attributes == 0xffffffff) {
+        result = last_error();
+        if (result == ENOENT) { result = 0; }
+    }
+    or                   { @directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0; }
+    if (probe_size != 0) { deallocate(probe::ptr, probe_size); }
+    ret result;
+}

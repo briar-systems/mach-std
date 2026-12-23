@@ -1,25 +1,25 @@
 # windows terminal keyboard input backend (see ../terminal.mach)
 #
 # windows has no termios/ioctl -- console mode is toggled via kernel32's
-# GetConsoleMode/SetConsoleMode, and single keys are polled via
-# GetNumberOfConsoleInputEvents + ReadConsoleInputA, since the console layer
-# delivers structured key-event records, not a raw byte stream. arrows already
-# arrive as a distinct virtual-key code, so this backend decodes them in
-# poll_key and the parent's poll_key_decoded is a passthrough here.
+# GetConsoleMode/SetConsoleMode, and input arrives as structured key-event
+# records rather than a byte stream. poll_key and read_input take from one
+# stream over them: each record's utf-16 is converted to utf-8 by
+# std.terminal.wide, and the bytes of a key are held until they are taken.
 #
-# full raw mode reads the console as a byte stream instead: with
-# ENABLE_VIRTUAL_TERMINAL_INPUT the console encodes every key as the same utf-8
-# and escape sequences a unix terminal sends, read here as utf-16 key events and
-# converted by std.terminal.wide. output goes through WriteConsoleW from utf-8
-# the same way, after enable_vt_output turns on escape-sequence processing.
+# with ENABLE_VIRTUAL_TERMINAL_INPUT, which full raw mode sets, the console
+# encodes every key as the escape sequences a unix terminal sends. without it an
+# arrow carries no char, and poll_key reports it as the special key itself.
+# output goes through WriteConsoleW from utf-8, after enable_vt_output turns on
+# escape-sequence processing.
 #
-# raw-mode and vt state are process-global toggles and are not thread-safe. this
-# backend cannot be built or tested on a non-windows host.
+# raw-mode and vt state, held key bytes and a held character are process-global
+# and not thread-safe.
 
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.isize;
 use std.types.size.usize;
 
@@ -28,6 +28,7 @@ use terr:     std.terminal.error;
 use std.terminal.key;
 use dims: std.terminal.size;
 use std.terminal.wide;
+use std.text.utf8;
 
 $if ($mach.build.sys == $mach.sys.windows) {
     use std.system.os;
@@ -49,15 +50,13 @@ ext fun SetConsoleMode(p0: isize, p1: u32) i32;
 #[library("kernel32")]
 ext fun GetNumberOfConsoleInputEvents(p0: isize, p1: *u32) i32;
 #[library("kernel32")]
-ext fun ReadConsoleInputA(p0: isize, p1: *InputRecord, p2: u32, p3: *u32) i32;
+ext fun ReadConsoleInputW(p0: isize, p1: *InputRecord, p2: u32, p3: *u32) i32;
 #[library("kernel32")]
-ext fun ReadConsoleInputW(p0: isize, p1: *InputRecordW, p2: u32, p3: *u32) i32;
+ext fun PeekConsoleInputW(p0: isize, p1: *InputRecord, p2: u32, p3: *u32) i32;
 #[library("kernel32")]
-ext fun PeekConsoleInputW(p0: isize, p1: *InputRecordW, p2: u32, p3: *u32) i32;
+ext fun FlushConsoleInputBuffer(p0: isize) i32;
 #[library("kernel32")]
 ext fun GetConsoleScreenBufferInfo(p0: isize, p1: *ScreenBufferInfo) i32;
-#[library("kernel32")]
-ext fun WaitForSingleObject(p0: isize, p1: u32) u32;
 #[library("kernel32")]
 ext fun WaitForMultipleObjects(p0: u32, p1: ptr, p2: i32, p3: u32) u32;
 #[library("kernel32")]
@@ -85,9 +84,10 @@ val WAIT_TIMEOUT: u32 = 0x00000102;
 val WAIT_FAILED:  u32 = 0xFFFFFFFF;
 val VK_MENU:      u16 = 0x12;
 
-val BATCH:   usize = 16;   # input records read or peeked per console call
-val SPILL:   usize = 256;  # bytes of converted input held for the next read
-val STAGING: usize = 512;  # utf-16 units written per WriteConsoleW
+val BATCH:    usize = 16;   # input records peeked per console call
+val KEY_ROOM: usize = 6;    # the utf-8 bytes of one unit, wide.utf8_room(1)
+val STAGING:  usize = 512;  # utf-16 units written per WriteConsoleW
+val SEQUENCE: usize = 4;    # the bytes of the longest utf-8 sequence
 
 val KEY_EVENT:                u16 = 0x0001;
 val WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
@@ -97,28 +97,8 @@ val VK_LEFT:  u16 = 0x25;
 val VK_RIGHT: u16 = 0x27;
 val VK_DOWN:  u16 = 0x28;
 
-# mirrors Win32's KEY_EVENT_RECORD: 16 bytes, no gaps -- every field already
-# lands on its own natural alignment at these offsets.
+# Win32's KEY_EVENT_RECORD: 16 bytes, no gaps, every field on its own alignment
 rec KeyEventRecord {
-    key_down:          i32;  # BOOL
-    repeat_count:      u16;
-    virtual_key_code:  u16;
-    virtual_scan_code: u16;
-    ascii_char:        u8;  # low byte of the AsciiChar/UnicodeChar union
-    _reserved:         u8;  # high byte of that union -- unused here
-    control_key_state: u32;
-}
-
-# mirrors Win32's INPUT_RECORD: a 2-byte EventType, 2 bytes of padding to align
-# the union to 4 bytes, then the union sized to its largest member.
-rec InputRecord {
-    event_type: u16;
-    _pad:       u16;
-    key_event:  KeyEventRecord;
-}
-
-# Win32's KEY_EVENT_RECORD with the whole utf-16 unit of its char union
-rec KeyEventRecordW {
     key_down:          i32;  # BOOL
     repeat_count:      u16;
     virtual_key_code:  u16;
@@ -127,11 +107,12 @@ rec KeyEventRecordW {
     control_key_state: u32;
 }
 
-# Win32's INPUT_RECORD read through ReadConsoleInputW, the same 20 bytes
-rec InputRecordW {
+# Win32's INPUT_RECORD: a 2-byte EventType, 2 bytes of padding to align the union
+# to 4 bytes, then the union sized to its largest member
+rec InputRecord {
     event_type: u16;
     _pad:       u16;
-    key_event:  KeyEventRecordW;
+    key_event:  KeyEventRecord;
 }
 
 # Win32's CONSOLE_SCREEN_BUFFER_INFO: COORD, COORD, WORD, SMALL_RECT, COORD, 22 bytes
@@ -158,13 +139,19 @@ var _saved_out_mode: u32   = 0;
 var _saved_cp:       u32   = 0;
 var _vt_active:      bool  = false;
 
-# converted input past what the last read had room for, and a high surrogate
-# a read ended on
-var _spill:     [SPILL]u8;
-var _spill_at:  usize = 0;
-var _spill_len: usize = 0;
-var _carry:     u16   = 0;
+# the utf-8 bytes of the key being taken, how far into them the taking is, the
+# times the key repeats after this one, and a high surrogate a record ended on
+var _key:     [KEY_ROOM]u8;
+var _key_at:  usize = 0;
+var _key_len: usize = 0;
+var _repeats: u16   = 0;
+var _carry:   u16   = 0;
 
+# the start of a utf-8 sequence a console write ended inside
+var _begun:     [SEQUENCE]u8;
+var _begun_len: usize = 0;
+
+# the standard input handle, looked up once
 fun handle() isize {
     if (_handle == 0) {
         _handle = GetStdHandle(STD_INPUT_HANDLE);
@@ -172,6 +159,7 @@ fun handle() isize {
     ret _handle;
 }
 
+# the standard output handle, looked up once
 fun out_handle() isize {
     if (_out_handle == 0) {
         _out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -179,6 +167,7 @@ fun out_handle() isize {
     ret _out_handle;
 }
 
+# the last native error as the refusal of op
 fun failure(op: io_error.Operation) terr.TermError {
     ret terr.TermError.native{os.error(sys.last_error(), op)};
 }
@@ -188,12 +177,12 @@ pub fun is_raw() bool {
     ret _raw_active;
 }
 
-# no FlushConsoleInputBuffer binding yet -- poll_key already consumes only one
-# event per call, so there is nothing separate to flush for this surface. a
-# real binding would go here if that changes.
+# drop the input waiting on the console, held bytes included
 # ---
-# ret: ok (always succeeds)
+# ret: ok, or the native refusal (stdin is not a console)
 pub fun flush_input() terr.Operation {
+    drop_held();
+    if (FlushConsoleInputBuffer(handle()) == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
     ret terr.Operation.ok{};
 }
 
@@ -224,8 +213,8 @@ pub fun stdout_is_terminal() bool {
 
 # switch stdin into raw mode -- same semantics as terminal.linux.enable_raw:
 # no line buffering, no local echo. windows has no VMIN/VTIME equivalent;
-# non-blocking polling comes from checking GetNumberOfConsoleInputEvents before
-# reading, in poll_key below, rather than from the mode itself.
+# non-blocking reads come from checking GetNumberOfConsoleInputEvents before
+# reading, in next_record, rather than from the mode itself.
 # ---
 # ret: ok, or the native refusal (EINVAL when stdin is not a console)
 pub fun enable_raw() terr.Operation {
@@ -258,8 +247,7 @@ fun enter_raw(clear: u32, set: u32) terr.Operation {
     val raw_mode: u32 = (_saved_mode & ~clear) | set;
     if (SetConsoleMode(h, raw_mode) == 0) { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
 
-    _carry      = 0;
-    _spill_len  = 0;
+    drop_held();
     _raw_active = true;
     ret terr.Operation.ok{};
 }
@@ -280,40 +268,87 @@ pub fun disable_raw() terr.Operation {
     ret terr.Operation.ok{};
 }
 
-# read one key-event record without blocking
+# read one key without blocking
 #
-# unlike linux/darwin's raw byte, this checks GetNumberOfConsoleInputEvents
-# first and reports absence if nothing is queued -- there's no
-# read-returns-0-when-empty convention on the console API. a failed console
-# call is the error, distinct from an empty queue. non-key events (a key-up,
-# resize, or mouse event) are consumed and reported as absence so the next
-# poll sees fresh data rather than piling up.
+# the key's bytes come one a call, the same bytes read_input reads. an arrow the
+# console reports with no char, as it does without virtual-terminal input, is the
+# special key. events that are neither, such as a key release, a resize or a
+# mouse move, are consumed on the way.
 # ---
-# ret: some{byte} for an ascii key, some{special} for a decoded arrow, none
-#      when nothing usable was queued, or the native console failure
+# ret: some{key}, none when nothing usable was queued, or the native console failure
 pub fun poll_key() terr.Poll {
+    for {
+        if (held()) { ret waiting(key.key_byte(take_held())); }
+
+        var ev:        InputRecord;
+        val res_taken: res[bool, terr.TermError] = next_record(?ev);
+        if (sel res_taken.err) { ret terr.Poll.err{res_taken.err}; }
+        if (!res_taken.ok)     { ret terr.Poll.ok{opt[key.Key].none{}}; }
+
+        val arrow: opt[key.Special] = arrow_of(?ev);
+        if (sel arrow.some) { ret waiting(key.key_special(arrow.some)); }
+        hold(?ev);
+    }
+}
+
+# take the oldest record off the console's input queue without blocking
+# ---
+# ev:  receives the record
+# ret: true when one was taken, false when the queue was empty, or the native failure
+fun next_record(ev: *InputRecord) res[bool, terr.TermError] {
     var pending: u32 = 0;
-    val got:     i32 = GetNumberOfConsoleInputEvents(handle(), ?pending);
-    if (got == 0)     { ret terr.Poll.err{terr.TermError.native{os.error(sys.last_error(), io_error.OP_READ)}}; }
-    if (pending == 0) { ret nothing(); }
+    if (GetNumberOfConsoleInputEvents(handle(), ?pending) == 0) { ret res[bool, terr.TermError].err{failure(io_error.OP_READ)}; }
+    if (pending == 0)                                           { ret res[bool, terr.TermError].ok{false}; }
 
-    var ev:    InputRecord;
-    var nread: u32 = 0;
-    val okr:   i32 = ReadConsoleInputA(handle(), ?ev, 1, ?nread);
-    if (okr == 0)   { ret terr.Poll.err{terr.TermError.native{os.error(sys.last_error(), io_error.OP_READ)}}; }
-    if (nread == 0) { ret nothing(); }
+    var got: u32 = 0;
+    if (ReadConsoleInputW(handle(), ev, 1, ?got) == 0) { ret res[bool, terr.TermError].err{failure(io_error.OP_READ)}; }
+    ret res[bool, terr.TermError].ok{got != 0};
+}
 
-    if (ev.event_type != KEY_EVENT) { ret nothing(); }
-    if (ev.key_event.key_down == 0) { ret nothing(); }  # ignore key-up
+# whether bytes of a key are still to be taken
+fun held() bool {
+    ret _key_at < _key_len || _repeats > 0;
+}
 
-    if (ev.key_event.ascii_char != 0) { ret waiting(key.key_byte(ev.key_event.ascii_char)); }
+# take the next held byte, starting the key over while it repeats. held() first
+fun take_held() u8 {
+    if (_key_at == _key_len) {
+        _repeats = _repeats - 1;
+        _key_at  = 0;
+    }
+    val b: u8 = _key[_key_at];
+    _key_at = _key_at + 1;
+    ret b;
+}
 
-    if (ev.key_event.virtual_key_code == VK_UP)    { ret waiting(key.key_special(key.KEY_UP)); }
-    if (ev.key_event.virtual_key_code == VK_DOWN)  { ret waiting(key.key_special(key.KEY_DOWN)); }
-    if (ev.key_event.virtual_key_code == VK_LEFT)  { ret waiting(key.key_special(key.KEY_LEFT)); }
-    if (ev.key_event.virtual_key_code == VK_RIGHT) { ret waiting(key.key_special(key.KEY_RIGHT)); }
+# forget the held key and surrogate
+fun drop_held() {
+    _key_at  = 0;
+    _key_len = 0;
+    _repeats = 0;
+    _carry   = 0;
+}
 
-    ret nothing();
+# hold the bytes of a record's text. nothing may be held already
+fun hold(ev: *InputRecord) {
+    if (!is_text(ev)) { ret; }
+    _key_at  = 0;
+    _key_len = wide.to_utf8(?ev.key_event.unicode_char, 1, ?_carry, ?_key[0]);
+    _repeats = 0;
+    # a high surrogate gives no bytes until its pair arrives
+    if (_key_len > 0 && ev.key_event.repeat_count > 1) { _repeats = ev.key_event.repeat_count - 1; }
+}
+
+# the special key a record is, none for any other record
+fun arrow_of(ev: *InputRecord) opt[key.Special] {
+    if (ev.event_type != KEY_EVENT || ev.key_event.key_down == 0 || ev.key_event.unicode_char != 0) { ret opt[key.Special].none{}; }
+
+    val code: u16 = ev.key_event.virtual_key_code;
+    if (code == VK_UP)    { ret opt[key.Special].some{key.KEY_UP}; }
+    if (code == VK_DOWN)  { ret opt[key.Special].some{key.KEY_DOWN}; }
+    if (code == VK_LEFT)  { ret opt[key.Special].some{key.KEY_LEFT}; }
+    if (code == VK_RIGHT) { ret opt[key.Special].some{key.KEY_RIGHT}; }
+    ret opt[key.Special].none{};
 }
 
 # the visible size of the console standard output writes to
@@ -332,12 +367,12 @@ pub fun size() terr.Measured {
 # ---
 # ev:  the record
 # ret: it carries text
-fun is_text(ev: *InputRecordW) bool {
+fun is_text(ev: *InputRecord) bool {
     if (ev.event_type != KEY_EVENT || ev.key_event.unicode_char == 0) { ret false; }
     ret ev.key_event.key_down != 0 || ev.key_event.virtual_key_code == VK_MENU;
 }
 
-# wait until standard input has bytes to read, or the timeout passes
+# wait until standard input has a key to read, or the timeout passes
 #
 # the console signals its handle for every input event, so a wait woken by a
 # key release, a focus change or a mouse move consumes those events and waits
@@ -364,7 +399,7 @@ pub fun wait_input_with(wake: os.Waitable, timeout_ms: i64) terr.Ready {
 
 # the wait on the console and, unless 0, the handle `wake`
 fun wait_on(wake: isize, timeout_ms: i64) terr.Ready {
-    if (_spill_len > 0) { ret terr.Ready.ok{true}; }
+    if (held()) { ret terr.Ready.ok{true}; }
 
     val h:       isize = handle();
     val start:   u64   = GetTickCount64();
@@ -386,92 +421,49 @@ fun wait_on(wake: isize, timeout_ms: i64) terr.Ready {
         if (r == WAIT_TIMEOUT) { ret terr.Ready.ok{false}; }
         if (r == 1)            { ret terr.Ready.ok{false}; }
 
-        var recs: [BATCH]InputRecordW;
+        var recs: [BATCH]InputRecord;
         var n:    u32 = 0;
         if (PeekConsoleInputW(h, ?recs[0], BATCH::u32, ?n) == 0) { ret terr.Ready.err{failure(io_error.OP_WAIT)}; }
         var resized: bool = false;
         var i:       u32  = 0;
         for (i < n) {
-            if (is_text(?recs[i]))                              { ret terr.Ready.ok{true}; }
+            val arrow: opt[key.Special] = arrow_of(?recs[i]);
+            if (is_text(?recs[i]) || sel arrow.some)            { ret terr.Ready.ok{true}; }
             if (recs[i].event_type == WINDOW_BUFFER_SIZE_EVENT) { resized = true; }
             i = i + 1;
         }
 
-        # nothing that reads as text: drop what was peeked and wait on, unless it was a resize
+        # nothing that reads as a key: drop what was peeked and wait on, unless it was a resize
         var got: u32 = 0;
         if (n > 0 && ReadConsoleInputW(h, ?recs[0], n, ?got) == 0) { ret terr.Ready.err{failure(io_error.OP_WAIT)}; }
         if (resized || wait == 0)                                  { ret terr.Ready.ok{false}; }
     }
 }
 
-# move converted bytes to the caller's buffer, holding what does not fit
-# ---
-# bytes: the converted bytes
-# n:     how many
-# buf:   the caller's buffer
-# cap:   its room
-# w:     bytes already in it, advanced
-fun emit(bytes: *u8, n: usize, buf: *u8, cap: usize, w: *usize) {
-    var i: usize = 0;
-    for (i < n) {
-        if (@w < cap) {
-            buf[@w] = bytes[i];
-            @w      = @w + 1;
-        }
-        or (_spill_at + _spill_len < SPILL) {
-            _spill[_spill_at + _spill_len] = bytes[i];
-            _spill_len                     = _spill_len + 1;
-        }
-        i = i + 1;
-    }
-}
-
 # read the input bytes waiting on standard input without blocking
 #
-# reads the console's key events as utf-16 and converts them to utf-8, so in
-# full raw mode the bytes are the ones a unix terminal sends. a key repeated
-# past the room in buf is held for the next read, up to a few hundred bytes.
+# the console's key events converted from utf-16 to utf-8, so in full raw mode
+# the bytes are the ones a unix terminal sends. what does not fit buf is held for
+# the next read. an arrow the console reports with no char has no bytes and is
+# dropped.
 # ---
 # buf: receives the bytes
 # cap: the room in buf
 # ret: the bytes read, 0 when none were waiting, or the native console failure
 pub fun read_input(buf: *u8, cap: usize) terr.Transfer {
     var w: usize = 0;
-    for (w < cap && _spill_len > 0) {
-        buf[w]     = _spill[_spill_at];
-        w          = w + 1;
-        _spill_at  = _spill_at + 1;
-        _spill_len = _spill_len - 1;
-    }
-    if (_spill_len == 0) { _spill_at = 0; }
-
-    val h: isize = handle();
     for (w < cap) {
-        var pending: u32 = 0;
-        if (GetNumberOfConsoleInputEvents(h, ?pending) == 0) { ret terr.Transfer.err{failure(io_error.OP_READ)}; }
-        if (pending == 0)                                    { brk; }
-
-        var want: u32 = pending;
-        if (want > BATCH::u32) { want = BATCH::u32; }
-        var recs: [BATCH]InputRecordW;
-        var got:  u32 = 0;
-        if (ReadConsoleInputW(h, ?recs[0], want, ?got) == 0) { ret terr.Transfer.err{failure(io_error.OP_READ)}; }
-
-        var i: u32 = 0;
-        for (i < got) {
-            val ev: *InputRecordW = ?recs[i];
-            if (is_text(ev)) {
-                var bytes: [4]u8;
-                var times: u16 = ev.key_event.repeat_count;
-                if (times == 0) { times = 1; }
-                for (times > 0) {
-                    val n: usize = wide.to_utf8(?ev.key_event.unicode_char, 1, ?_carry, ?bytes[0]);
-                    emit(?bytes[0], n, buf, cap, ?w);
-                    times = times - 1;
-                }
-            }
-            i = i + 1;
+        if (held()) {
+            buf[w] = take_held();
+            w      = w + 1;
+            cnt;
         }
+
+        var ev:        InputRecord;
+        val res_taken: res[bool, terr.TermError] = next_record(?ev);
+        if (sel res_taken.err) { ret terr.Transfer.err{res_taken.err}; }
+        if (!res_taken.ok)     { brk; }
+        hold(?ev);
     }
 
     ret terr.Transfer.ok{w};
@@ -480,7 +472,9 @@ pub fun read_input(buf: *u8, cap: usize) terr.Transfer {
 # write every byte to standard output
 #
 # a console takes the bytes as utf-8 converted to utf-16 for WriteConsoleW,
-# whatever its code page. anything else, a file or a pipe, takes them as they are.
+# whatever its code page. a character a write ends inside is held, counted as
+# written, and completed by the next one. anything else, a file or a pipe, takes
+# them as they are.
 # ---
 # buf: the utf-8 bytes
 # n:   how many
@@ -500,19 +494,53 @@ pub fun write_output(buf: *u8, n: usize) terr.Transfer {
         ret terr.Transfer.ok{n};
     }
 
+    # finish the character the last write ended inside, or find that it cannot be
+    if (_begun_len > 0) {
+        for (done < n && utf8.is_continuation(buf[done]) && wide.utf8_tail(?_begun[0], _begun_len) == _begun_len) {
+            _begun[_begun_len] = buf[done];
+            _begun_len         = _begun_len + 1;
+            done               = done + 1;
+        }
+        if (done == n && wide.utf8_tail(?_begun[0], _begun_len) == _begun_len) { ret terr.Transfer.ok{n}; }
+
+        val held_bytes: usize = _begun_len;
+        _begun_len = 0;
+        val err_held: terr.Operation = write_console(h, ?_begun[0], held_bytes);
+        if (sel err_held.err) { ret terr.Transfer.err{err_held.err}; }
+    }
+
+    val tail:      usize          = wide.utf8_tail(?buf[done], n - done);
+    val err_whole: terr.Operation = write_console(h, ?buf[done], n - done - tail);
+    if (sel err_whole.err) { ret terr.Transfer.err{err_whole.err}; }
+
+    for (_begun_len < tail) {
+        _begun[_begun_len] = buf[n - tail + _begun_len];
+        _begun_len         = _begun_len + 1;
+    }
+    ret terr.Transfer.ok{n};
+}
+
+# write whole utf-8 sequences to a console as utf-16
+# ---
+# h:     the console
+# bytes: the utf-8 bytes
+# n:     how many
+# ret:   ok, or the native write failure
+fun write_console(h: isize, bytes: *u8, n: usize) terr.Operation {
     var units: [STAGING]u16;
+    var done:  usize = 0;
     for (done < n) {
         var used:  usize = 0;
-        val count: usize = wide.from_utf8(?buf[done], n - done, ?units[0], STAGING, ?used);
+        val count: usize = wide.from_utf8(?bytes[done], n - done, ?units[0], STAGING, ?used);
         var sent:  usize = 0;
         for (sent < count) {
             var wrote: u32 = 0;
-            if (WriteConsoleW(h, ?units[sent], (count - sent)::u32, ?wrote, nil) == 0) { ret terr.Transfer.err{failure(io_error.OP_WRITE)}; }
+            if (WriteConsoleW(h, ?units[sent], (count - sent)::u32, ?wrote, nil) == 0) { ret terr.Operation.err{failure(io_error.OP_WRITE)}; }
             sent = sent + wrote::usize;
         }
         done = done + used;
     }
-    ret terr.Transfer.ok{n};
+    ret terr.Operation.ok{};
 }
 
 # turn on escape-sequence processing and utf-8 output on the standard output console
@@ -542,12 +570,14 @@ pub fun enable_vt_output() terr.Operation {
     ret terr.Operation.ok{};
 }
 
-# restore the output mode and code page enable_vt_output replaced
+# restore the output mode and code page enable_vt_output replaced, and drop a
+# character a write ended inside
 #
-# safe to call when enable_vt_output never ran (no-op).
+# safe to call when enable_vt_output never ran.
 # ---
 # ret: ok, or the native refusal; vt output stays active after a refusal
 pub fun disable_vt_output() terr.Operation {
+    _begun_len = 0;
     if (!_vt_active) { ret terr.Operation.ok{}; }
 
     if (SetConsoleMode(out_handle(), _saved_out_mode) == 0)   { ret terr.Operation.err{failure(io_error.OP_OPTION)}; }
@@ -557,18 +587,58 @@ pub fun disable_vt_output() terr.Operation {
     ret terr.Operation.ok{};
 }
 
-fun nothing() terr.Poll {
-    ret terr.Poll.ok{opt[key.Key].none{}};
-}
-
+# a poll that found a key
 fun waiting(k: key.Key) terr.Poll {
     ret terr.Poll.ok{opt[key.Key].some{k}};
 }
 
 test input_record__layout {
-    if ($size_of(KeyEventRecord) != 16)                                                  { ret 1; }
-    if ($size_of(InputRecord) != 20)                                                     { ret 2; }
-    if ($size_of(InputRecordW) != 20 || $offset_of(KeyEventRecordW, unicode_char) != 10) { ret 3; }
-    if ($size_of(ScreenBufferInfo) != 22 || $offset_of(ScreenBufferInfo, left) != 10)    { ret 4; }
+    if ($size_of(KeyEventRecord) != 16 || $offset_of(KeyEventRecord, unicode_char) != 10) { ret 1; }
+    if ($size_of(InputRecord) != 20)                                                      { ret 2; }
+    if ($size_of(ScreenBufferInfo) != 22 || $offset_of(ScreenBufferInfo, left) != 10)     { ret 3; }
     ret 0;
+}
+
+# a key press record of one utf-16 unit
+#[testing]
+fun pressed(unit: u16, code: u16, repeats: u16) InputRecord {
+    var ev: InputRecord;
+    ev.event_type                 = KEY_EVENT;
+    ev.key_event.key_down         = 1;
+    ev.key_event.repeat_count     = repeats;
+    ev.key_event.virtual_key_code = code;
+    ev.key_event.unicode_char     = unit;
+    ret ev;
+}
+
+# a repeated two-byte key, a surrogate pair and an arrow with no char
+test hold__a_record_becomes_the_bytes_read_input_and_poll_key_take {
+    drop_held();
+    var accented: InputRecord = pressed(0x00E9, 0, 2);
+    hold(?accented);
+    var i: usize = 0;
+    for (i < 4) {
+        if (!held()) { ret 1; }
+        val b: u8 = take_held();
+        if (i % 2 == 0 && b != 0xC3) { ret 2; }
+        if (i % 2 == 1 && b != 0xA9) { ret 2; }
+        i = i + 1;
+    }
+    if (held()) { ret 3; }
+
+    var high: InputRecord = pressed(0xD83D, 0, 1);
+    var low:  InputRecord = pressed(0xDE00, 0, 1);
+    hold(?high);
+    if (held()) { ret 4; }
+    hold(?low);
+    if (!held() || take_held() != 0xF0 || take_held() != 0x9F) { ret 5; }
+    drop_held();
+
+    var up:    InputRecord      = pressed(0, VK_UP, 1);
+    val arrow: opt[key.Special] = arrow_of(?up);
+    if (!sel arrow.some)          { ret 6; }
+    if (arrow.some != key.KEY_UP) { ret 7; }
+    var esc:  InputRecord      = pressed(27, 0, 1);
+    val none: opt[key.Special] = arrow_of(?esc);
+    if (sel none.some) { ret 8; }
 }

@@ -7,7 +7,13 @@ generic allocator interface and utilities
 this is intended to be the glue between platform memory primitives and higher
 level containers/types
 
+teardown follows one rule across std. a dnit that releases something which can
+be refused returns err and reports the first refusal, one that cannot fail
+returns nothing, and a nil or zeroed value is ok to tear down
+
 Source: [`src/allocator.mach`](../../src/allocator.mach)
+
+Uses types from [`std.io.error`](io/error.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -16,6 +22,8 @@ Source: [`src/allocator.mach`](../../src/allocator.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`message`](#message) | a static description of a refusal |
+| [`first_refusal`](#first_refusal) | the outcome of two releases that both ran: the first refusal, else ok |
 | [`reclaims`](#reclaims) | whether memory given back to a is available to a later allocation from it |
 | [`allocate_raw`](#allocate_raw) | allocate raw bytes using this allocator |
 | [`reallocate_raw`](#reallocate_raw) | reallocate an allocation in-place if possible, otherwise may return a new pointer |
@@ -36,7 +44,7 @@ pub tag Error: u8 {
     exhausted;
     overflow;
     invalid;
-    release: i64;
+    release: std.io.error.Error;
 }
 ```
 
@@ -50,7 +58,7 @@ reads as a refused request.
 | `exhausted` |  | the backend refused the request, out of memory or over its bound |
 | `overflow` |  | the byte count of the request does not fit usize |
 | `invalid` |  | a nil allocator, an alignment that is zero or not a power of two, or another call that violates the interface contract |
-| `release` | `i64` | the backend reported a negative native code while releasing storage |
+| `release` | `std.io.error.Error` | the system refused to take storage back |
 
 ### Allocator
 
@@ -59,8 +67,9 @@ pub rec Allocator {
     ctx:           ptr;
     fn_allocate:   fun(ptr, usize, usize) opt[ptr];
     fn_reallocate: fun(ptr, ptr, usize, usize, usize) opt[ptr];
-    fn_deallocate: fun(ptr, ptr, usize, usize) i64;
+    fn_deallocate: fun(ptr, ptr, usize, usize) err[Error];
     retains:       bool;
+    fn_zallocate:  fun(ptr, usize, usize) opt[ptr];
 }
 ```
 
@@ -79,10 +88,41 @@ when the peak returns
 | `ctx` | `ptr` | opaque context passed to callbacks. |
 | `fn_allocate` | `fun(ptr, usize, usize) opt[ptr]` | allocate (ctx, size, align) -> some(ptr), or none when refused. |
 | `fn_reallocate` | `fun(ptr, ptr, usize, usize, usize) opt[ptr]` | reallocate (ctx, p, old_size, new_size, align) -> some(ptr), or none when refused. new_size is never 0, since reallocate_raw frees that case through fn_deallocate. |
-| `fn_deallocate` | `fun(ptr, ptr, usize, usize) i64` | deallocate (ctx, p, size, align) -> i64 (0 on success, negative backend native code on failure). |
-| `retains` | `bool` | memory given back is never reused, zero for an allocator that reclaims  fn_allocate gives storage no other pointer reaches until it is given back: not a live allocation, not the allocator's own state, and not a buffer the allocator was handed while it draws from it. allocate_raw, allocate and zallocate promise their result fresh (`#[result("fresh")]`) on that word, and the compiler trusts it unchecked, so a backend that breaks it is wrong |
+| `fn_deallocate` | `fun(ptr, ptr, usize, usize) err[Error]` | deallocate (ctx, p, size, align) -> ok, `release` with the system's refusal, or `invalid` for a block that is not the backend's. |
+| `retains` | `bool` | memory given back is never reused, zero for an allocator that reclaims |
+| `fn_zallocate` | `fun(ptr, usize, usize) opt[ptr]` | allocate zeroed bytes (ctx, size, align) -> some(ptr), or none when refused. nil for a backend that cannot tell which of its memory is already zero, whose blocks are zeroed after fn_allocate  fn_allocate gives storage no other pointer reaches until it is given back: not a live allocation, not the allocator's own state, and not a buffer the allocator was handed while it draws from it. allocate_raw, allocate and zallocate promise their result fresh (`#[result("fresh")]`) on that word, and the compiler trusts it unchecked, so a backend that breaks it is wrong |
 
 ## Functions
+
+### message
+
+```mach
+pub fun message(e: Error) *char
+```
+
+a static description of a refusal
+
+a refused release is described by its kind. std.system.os.message gives the
+system's own text for one
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the refusal |
+| **returns** | static text, a str |
+
+### first_refusal
+
+```mach
+pub fun first_refusal(first: err[Error], next: err[Error]) err[Error]
+```
+
+the outcome of two releases that both ran: the first refusal, else ok
+
+| Parameter | |
+| :--- | :--- |
+| `first` | the earlier outcome |
+| `next` | the later outcome |
+| **returns** | first when it refused, else next |
 
 ### reclaims
 
@@ -140,8 +180,7 @@ pub fun deallocate_raw(a: *Allocator, p: ptr, size: usize, align: usize) err[Err
 
 deallocate an allocation previously returned by allocate_raw or reallocate_raw
 
-a nil pointer is a no-op that succeeds. the backend's negative status is
-carried as `release`, so a refused release keeps its native cause.
+a nil pointer is a no-op that succeeds
 
 | Parameter | |
 | :--- | :--- |
@@ -149,7 +188,7 @@ carried as `release`, so a refused release keeps its native cause.
 | `p` | pointer previously returned by allocate_raw or reallocate_raw |
 | `size` | size in bytes that was allocated |
 | `align` | alignment in bytes |
-| **returns** | ok, `invalid` for a nil allocator, or the backend's status as `release` |
+| **returns** | ok, `invalid` for a nil allocator, or the backend's refusal |
 
 ### allocate
 
@@ -175,6 +214,9 @@ pub fun zallocate[T](a: *Allocator, count: usize) res[*T, Error]
 ```
 
 allocate and zero-initialize count elements of T
+
+over a backend with fn_zallocate, memory the system delivered zeroed is not
+written, so a large block costs its pages only as they are first used
 
 | Parameter | |
 | :--- | :--- |
@@ -212,5 +254,5 @@ elements.
 | `a` | Allocator to use for this operation |
 | `p` | pointer returned by allocate/zallocate (may be nil) |
 | `count` | number of elements to deallocate |
-| **returns** | ok on success (including the nil-pointer / count == 0 no-op), or the deallocator's negative status as `release` |
+| **returns** | ok on success (including the nil-pointer / count == 0 no-op), or the backend's refusal |
 

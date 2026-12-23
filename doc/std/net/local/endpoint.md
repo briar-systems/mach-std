@@ -10,7 +10,7 @@ Uses types from [`std.io.error`](../../io/error.md).
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Kind`](#kind) | `def` |  |
+| [`Kind`](#kind) | `def` | how an endpoint is named |
 | [`Endpoint`](#endpoint) | `rec` | names are byte sequences and are never truncated or implicitly normalized |
 | [`Capabilities`](#capabilities) | `rec` | what the target's local transport supports |
 
@@ -19,6 +19,7 @@ Uses types from [`std.io.error`](../../io/error.md).
 | [`capabilities`](#capabilities-1) | the local transport capabilities of the build target |
 | [`maximum_name_length`](#maximum_name_length) | the longest name the target accepts for a kind |
 | [`supported`](#supported) | check an endpoint's name is non-empty and within its kind's limit on this target |
+| [`path_bytes`](#path_bytes) | the nul-terminated path a filesystem endpoint names |
 | [`filesystem_bytes`](#filesystem_bytes) | a filesystem endpoint named by length bytes of a path |
 | [`filesystem`](#filesystem) | a filesystem endpoint named by a nul-terminated path |
 | [`filesystem_native`](#filesystem_native) | a filesystem endpoint from a nul-terminated path in std.runtime.native units |
@@ -35,10 +36,10 @@ Uses types from [`std.io.error`](../../io/error.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `FILESYSTEM` | `Kind` | `1` |  |
-| `ABSTRACT` | `Kind` | `2` |  |
-| `TARGET` | `Kind` | `3` |  |
-| `NAME_CAPACITY` | `usize` | `108` |  |
+| `FILESYSTEM` | `Kind` | `1` | a path in the filesystem |
+| `ABSTRACT` | `Kind` | `2` | a name in linux's abstract namespace, with no file |
+| `TARGET` | `Kind` | `3` | reserved for an address form of a target's own, which no target has yet |
+| `NAME_CAPACITY` | `usize` | `108` | the bytes of a sockaddr_un's path field, the longest name on any target |
 
 ## Types
 
@@ -47,6 +48,8 @@ Uses types from [`std.io.error`](../../io/error.md).
 ```mach
 pub def Kind: u8
 ```
+
+how an endpoint is named
 
 ### Endpoint
 
@@ -150,6 +153,19 @@ check an endpoint's name is non-empty and within its kind's limit on this target
 | `endpoint` | the endpoint to check |
 | **returns** | true when the target can use it |
 
+### path_bytes
+
+```mach
+pub fun path_bytes(value: Endpoint, output: *u8)
+```
+
+the nul-terminated path a filesystem endpoint names
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the endpoint |
+| `output` | receives length bytes and a terminator, so 108 bytes hold any |
+
 ### filesystem_bytes
 
 ```mach
@@ -179,6 +195,8 @@ a filesystem endpoint named by a nul-terminated path
 
 ### filesystem_native
 
+Only where `capability.HAS_FILES`.
+
 ```mach
 pub fun filesystem_native(name: *Unit) res[Endpoint, std.io.error.Error]
 ```
@@ -189,7 +207,8 @@ linux and darwin take the path as bytes, so they are the endpoint's name
 unchanged, valid UTF-8 or not. windows sun_path is a byte string too, spelled
 in UTF-8, so the UTF-16 path is converted once, and a path holding an
 unpaired surrogate, which has no UTF-8 spelling, cannot name a local socket
-there. it is refused with INVALID here, before any socket call
+there. it is refused with INVALID here, before any socket call. a target
+without the files group has no such paths and no such function
 
 | Parameter | |
 | :--- | :--- |

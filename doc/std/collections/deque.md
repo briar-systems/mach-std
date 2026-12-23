@@ -49,7 +49,7 @@ growable ring buffer of T with pushes and pops at both ends
 | `data` | `*T` | ring buffer of cap slots, nil until the first push |
 | `head` | `usize` | slot index of the front element |
 | `len` | `usize` | number of elements held |
-| `cap` | `usize` | number of slots in data |
+| `cap` | `usize` | number of slots in data, 0 or a power of two |
 
 ## Functions
 
@@ -79,30 +79,33 @@ release before this runs.
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | **returns** | ok when the buffer was released (or there was none), or the refusal, in which case the deque is left as it was |
 
 ### is_empty
 
 ```mach
-pub fun is_empty[T](dq: Deque[T]) bool
+pub fun is_empty[T](dq: *Deque[T]) bool
 ```
 
 check if the deque is empty
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | **returns** | true if the deque has no elements |
 
 ### length
 
 ```mach
-pub fun length[T](dq: Deque[T]) usize
+pub fun length[T](dq: *Deque[T]) usize
 ```
 
 return the number of elements in the deque
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | **returns** | number of elements |
 
 ### push_back
@@ -115,6 +118,7 @@ append a value to the back of the deque
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | `value` | value to append |
 | **returns** | the new length, or the allocator's refusal, which leaves the deque unchanged and the value the caller's |
 
@@ -128,6 +132,7 @@ prepend a value to the front of the deque
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | `value` | value to prepend |
 | **returns** | the new length, or the allocator's refusal, which leaves the deque unchanged and the value the caller's |
 
@@ -139,10 +144,11 @@ pub fun pop_back[T](dq: *Deque[T]) opt[T]
 
 remove and return the element at the back
 
-the element is copied out; one that owns storage is now the caller's.
+the element is copied out, and one that owns storage is now the caller's.
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | **returns** | the value, or none when the deque is empty |
 
 ### pop_front
@@ -153,10 +159,11 @@ pub fun pop_front[T](dq: *Deque[T]) opt[T]
 
 remove and return the element at the front
 
-the element is copied out; one that owns storage is now the caller's.
+the element is copied out, and one that owns storage is now the caller's.
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | **returns** | the value, or none when the deque is empty |
 
 ### get
@@ -171,6 +178,7 @@ the pointer is into the deque's storage and is invalidated by any growth.
 
 | Parameter | |
 | :--- | :--- |
+| `dq` | the deque |
 | `index` | logical index (0 = front) |
 | **returns** | pointer to element, or none when the index is out of range |
 
@@ -181,4 +189,8 @@ pub fun clear[T](dq: *Deque[T])
 ```
 
 reset the deque to empty without freeing memory
+
+| Parameter | |
+| :--- | :--- |
+| `dq` | the deque |
 

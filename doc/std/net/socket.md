@@ -14,13 +14,13 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | [`BoolOption`](#booloption) | `def` |  |
 | [`ValueOption`](#valueoption) | `def` |  |
 | [`Linger`](#linger) | `rec` | the SO_LINGER setting of a socket |
-| [`BindOptions`](#bindoptions) | `rec` | socket options applied between creation and bind |
+| [`BindOptions`](#bindoptions) | `rec` | how a socket is created and set up before it is bound |
 
 | Functions | |
 | :--- | :--- |
 | [`blocking_flags`](#blocking_flags) | the flags for a blocking socket that child processes do not inherit |
 | [`async_flags`](#async_flags) | the flags for a nonblocking socket that child processes do not inherit |
-| [`bind_options`](#bind_options) | the options the plain bind and listen functions use |
+| [`bind_options`](#bind_options) | the options the plain bind and listen functions use: a blocking socket that child processes do not inherit, SO_REUSEADDR and no SO_REUSEPORT |
 | [`check_bind_options`](#check_bind_options) | refuses options the target cannot apply, before any socket exists |
 | [`apply_bind_options`](#apply_bind_options) | applies bind options to a freshly created socket |
 | [`create`](#create) | create a socket |
@@ -29,7 +29,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | [`value_option_supported`](#value_option_supported) | whether the target supports a value option |
 | [`set_bool`](#set_bool) | turn a boolean option on or off |
 | [`get_bool`](#get_bool) | read a boolean option |
-| [`set_value`](#set_value) | setters copy values immediately and retain no caller storage units are seconds, probe count, requested bytes, or an 8-bit traffic class |
+| [`set_value`](#set_value) | set an option that takes a number |
 | [`get_value`](#get_value) | read a value option |
 | [`set_linger`](#set_linger) | set a socket's SO_LINGER |
 | [`get_linger`](#get_linger) | read a socket's SO_LINGER |
@@ -108,15 +108,21 @@ the SO_LINGER setting of a socket
 
 ```mach
 pub rec BindOptions {
+    flags:         Flags;
     reuse_address: bool;
     reuse_port:    bool;
 }
 ```
 
-socket options applied between creation and bind
+how a socket is created and set up before it is bound
+
+bind_options gives the values the plain bind and listen functions use. a
+literal that omits flags asks for a blocking socket that child processes
+inherit, so start from bind_options and change what differs
 
 | Field | Type | |
 | :--- | :--- | :--- |
+| `flags` | `Flags` | the creation state the handle starts with |
 | `reuse_address` | `bool` | rebind an address whose closed connections still linger, set by default as the plain bind functions do. SO_REUSEADDR does this on posix. windows does it without an option, and its SO_REUSEADDR would let the socket take an address another socket is using, so nothing is set there |
 | `reuse_port` | `bool` | SO_REUSEPORT, so several sockets can bind one address. linux spreads the traffic across them, and only linux does, which std.system.capability.REUSE_PORT_BALANCES answers per target. darwin binds them all but delivers everything to the last one bound, which still serves a fast restart and not a multi-worker server. windows refuses with UNSUPPORTED |
 
@@ -130,6 +136,10 @@ pub fun blocking_flags() Flags
 
 the flags for a blocking socket that child processes do not inherit
 
+| Parameter | |
+| :--- | :--- |
+| **returns** | the flags |
+
 ### async_flags
 
 ```mach
@@ -138,13 +148,22 @@ pub fun async_flags() Flags
 
 the flags for a nonblocking socket that child processes do not inherit
 
+| Parameter | |
+| :--- | :--- |
+| **returns** | the flags |
+
 ### bind_options
 
 ```mach
 pub fun bind_options() BindOptions
 ```
 
-the options the plain bind and listen functions use
+the options the plain bind and listen functions use: a blocking socket that
+child processes do not inherit, SO_REUSEADDR and no SO_REUSEPORT
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the options |
 
 ### check_bind_options
 
@@ -170,7 +189,7 @@ applies bind options to a freshly created socket
 
 | Parameter | |
 | :--- | :--- |
-| `handle` | the socket, not yet bound |
+| `handle` | the socket, created with the options' flags and not yet bound |
 | `options` | the options to apply |
 | **returns** | ok, or the native refusal |
 
@@ -266,8 +285,17 @@ read a boolean option
 pub fun set_value(handle: std.io.handle.SocketHandle, option: ValueOption, value: u32) err[std.io.error.Error]
 ```
 
-setters copy values immediately and retain no caller storage
-units are seconds, probe count, requested bytes, or an 8-bit traffic class
+set an option that takes a number
+
+the unit is the option's own: seconds, a probe count, bytes, or an 8-bit
+traffic class
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the socket |
+| `option` | the option |
+| `value` | the value, copied before the call returns |
+| **returns** | none on success, or the refusal |
 
 ### get_value
 
@@ -295,7 +323,7 @@ set a socket's SO_LINGER
 | :--- | :--- |
 | `handle` | the socket |
 | `value` | the linger setting |
-| **returns** | ok, or the failure. INVALID when seconds exceeds what the target stores, 65535 on windows and 0x7fffffff elsewhere |
+| **returns** | ok, or the failure. INVALID when seconds exceeds what the target stores, 65535 on windows, 327 on darwin and 0x7fffffff on linux |
 
 ### get_linger
 

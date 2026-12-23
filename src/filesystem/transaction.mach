@@ -58,6 +58,7 @@
 # including an invalid owned-replacement request. failed validation leaves it owned.
 
 use H: std.crypto.hash.hasher;
+#[testing]
 use std.format;
 use io_errors: std.io.error;
 use std.runtime.native.view.Unit;
@@ -82,14 +83,13 @@ fwd identities.Identity;
 fwd identities.METADATA_ONLY;
 fwd identities.READ_AUTHORIZED;
 
-$if ($mach.build.sys == $mach.sys.linux)  { use nofollow_os: std.system.os.linux; }
-$or ($mach.build.sys == $mach.sys.darwin) { use nofollow_os: std.system.os.darwin; }
-
+use path_set: std.collections.set;
 #[testing]
 use std.collections.slice.Slice;
+use std.collections.sort;
 use std.collections.vector;
 use std.collections.vector.Vector;
-use ehex:         std.encoding.hex;
+use std.crypto.hash.fnv1a;
 use std_io_error: std.io.error;
 use m_writer:     std.io.writer;
 use std.io.writer.WriteError;
@@ -106,8 +106,8 @@ $if (capability.HAS_FILES && capability.HAS_PAGES && capability.HAS_THREADS) {
     use std.allocator.testing;
     use std.crypto.rand;
     #[testing]
-    use fs:       std.filesystem;
-    use fsnative: std.filesystem.native;
+    use fs: std.filesystem;
+    use std.filesystem.entry_name;
     use std.filesystem.removal;
     use std.filesystem.transaction.ownership;
 
@@ -118,14 +118,6 @@ $if (capability.HAS_FILES && capability.HAS_PAGES && capability.HAS_THREADS) {
 }
 $or {
     $error("std.filesystem.transaction needs the files, pages and threads capabilities (std.system.capability.HAS_FILES, HAS_PAGES, HAS_THREADS)");
-}
-
-# a formatted name from a literal format string with its holes filled: the
-# only refusal the format can report is the allocator's, so it is MEMORY
-fun sprint_name(alloc: *A.Allocator, op: Op, fmt: str, va: ...) res[str, Error] {
-    val res_sprint: res[str, format.FormatError] = format.sprint(alloc, fmt, va...);
-    if (sel res_sprint.err) { ret res[str, Error].err{error(MEMORY, op)}; }
-    ret res[str, Error].ok{res_sprint.ok};
 }
 
 # what went wrong. the set is closed: every failure this module reports is one
@@ -158,14 +150,36 @@ pub val UNSUPPORTED: ErrorKind = 11;
 # which step failed, so a caller can say where without this module having to
 # build a sentence.
 pub def Op: u8;
+# opening the publication root
 pub val OP_ROOT_OPEN: Op = 0;
-pub val OP_LOCK:      Op = 1;
-pub val OP_PREPARE:   Op = 2;
-pub val OP_VALIDATE:  Op = 3;
-pub val OP_COMMIT:    Op = 4;
-pub val OP_ABORT:     Op = 5;
-pub val OP_RECOVER:   Op = 6;
-pub val OP_REMOVE:    Op = 7;
+# locking the publication root
+pub val OP_LOCK: Op = 1;
+# preparing the publication
+pub val OP_PREPARE: Op = 2;
+# validating the staged content
+pub val OP_VALIDATE: Op = 3;
+# committing the publication
+pub val OP_COMMIT: Op = 4;
+# aborting the publication
+pub val OP_ABORT: Op = 5;
+# clearing the residue of an earlier publication
+pub val OP_RECOVER: Op = 6;
+# removing a tree under the root
+pub val OP_REMOVE: Op = 7;
+# probing an entry under the root
+pub val OP_PROBE: Op = 8;
+# reading an entry's identity
+pub val OP_IDENTITY: Op = 9;
+# reading an entry
+pub val OP_READ: Op = 10;
+# making a directory entry
+pub val OP_MAKE_DIR: Op = 11;
+# renaming an entry
+pub val OP_RENAME: Op = 12;
+# unlinking an entry
+pub val OP_UNLINK: Op = 13;
+# removing an empty directory entry
+pub val OP_RMDIR: Op = 14;
 
 # a publication failure
 # ---
@@ -228,6 +242,12 @@ fun owned_error(op: Op, source: removal.Error) Error {
     ret result;
 }
 
+# the allocator refusing to take memory back, keeping its native code
+fun release_error(op: Op, source: A.Error) Error {
+    if (sel source.release) { ret io_error(op, source.release.code); }
+    ret error(INVALID, op);
+}
+
 # a stable description of the failure kind
 #
 # the returned string is a literal, so this never allocates and never returns
@@ -236,7 +256,7 @@ fun owned_error(op: Op, source: removal.Error) Error {
 # ---
 # e:   the error to describe
 # ret: a non-empty description of `e.kind`
-pub fun error_message(e: Error) str {
+pub fun message(e: Error) str {
     if (e.kind == CONTAINMENT)  { ret "path escapes the publication root"; }
     or (e.kind == PRECONDITION) { ret "destination changed since prepare"; }
     or (e.kind == DURABILITY)   { ret "required durability could not be achieved"; }
@@ -263,6 +283,13 @@ pub fun error_op_name(e: Error) str {
     or (e.op == OP_COMMIT)    { ret "committing the publication"; }
     or (e.op == OP_ABORT)     { ret "aborting the publication"; }
     or (e.op == OP_REMOVE)    { ret "removing a tree under the root"; }
+    or (e.op == OP_PROBE)     { ret "probing an entry under the root"; }
+    or (e.op == OP_IDENTITY)  { ret "reading an entry's identity"; }
+    or (e.op == OP_READ)      { ret "reading an entry"; }
+    or (e.op == OP_MAKE_DIR)  { ret "making a directory entry"; }
+    or (e.op == OP_RENAME)    { ret "renaming an entry"; }
+    or (e.op == OP_UNLINK)    { ret "unlinking an entry"; }
+    or (e.op == OP_RMDIR)     { ret "removing an empty directory entry"; }
     ret "recovering the publication root";
 }
 
@@ -297,28 +324,6 @@ pub fun identity_decode(text: str, out: *Identity) bool {
     ret identities.decode(text, out);
 }
 
-# true when `name` is a single path component that can be published into
-#
-# `.` and `..` are refused because they do not name an entry to replace, and a
-# separator is refused because a leaf is resolved against a directory
-# descriptor and must not walk.
-fun leaf_is_component[T](name: *T) bool {
-    if (name == nil || name[0] == 0)                                                { ret false; }
-    if (name[0] == '.'::T && (name[1] == 0 || (name[1] == '.'::T && name[2] == 0))) { ret false; }
-    var i: usize = 0;
-    for (name[i] != 0) {
-        if (name[i] == '/'::T || name[i] == '\\'::T) { ret false; }
-        i = i + 1;
-    }
-    ret true;
-}
-
-fun name_units[T](name: *T) usize {
-    var n: usize = 0;
-    for (name[n] != 0) { n = n + 1; }
-    ret n;
-}
-
 # whether name starts with the lowercase prefix, ignoring ASCII case in name
 fun journal_prefix[T](name: *T, prefix: str) bool {
     var i: usize = 0;
@@ -333,9 +338,9 @@ fun journal_prefix[T](name: *T, prefix: str) bool {
 
 # whether name is a component outside the reserved staging and lock names
 fun publication_leaf[T](name: *T) bool {
-    if (!leaf_is_component[T](name))                                                     { ret false; }
-    if (journal_prefix[T](name, STAGING_TAG))                                            { ret false; }
-    if (name_units[T](name) == str_len(LOCK_LEAF) && journal_prefix[T](name, LOCK_LEAF)) { ret false; }
+    if (!entry_name.is_component[T](name))                                                   { ret false; }
+    if (journal_prefix[T](name, STAGING_TAG))                                                { ret false; }
+    if (path.units_len[T](name) == str_len(LOCK_LEAF) && journal_prefix[T](name, LOCK_LEAF)) { ret false; }
     ret true;
 }
 
@@ -344,7 +349,7 @@ fun publication_leaf[T](name: *T) bool {
 fun rel_is_canonical[T](rel: *T) bool {
     if (rel == nil || rel[0] == 0) { ret false; }
     if (rel[0] == '/'::T)          { ret false; }
-    val n: usize = name_units[T](rel);
+    val n: usize = path.units_len[T](rel);
     if (rel[n - 1] == '/'::T) { ret false; }
     var start: usize = 0;
     var i:     usize = 0;
@@ -352,8 +357,7 @@ fun rel_is_canonical[T](rel: *T) bool {
         if (i == n || rel[i] == '/'::T) {
             if (i == start) { ret false; }
             val clen: usize = i - start;
-            if (clen == 1 && rel[start] == '.'::T)                             { ret false; }
-            if (clen == 2 && rel[start] == '.'::T && rel[start + 1] == '.'::T) { ret false; }
+            if (entry_name.is_dot_span[T](?rel[start], clen)) { ret false; }
             start = i + 1;
         }
         or (rel[i] == '\\'::T) { ret false; }
@@ -369,10 +373,6 @@ fun units_equal[T](a: *T, b: *T) bool {
         i = i + 1;
     }
     ret false;
-}
-
-fun units_free(alloc: *A.Allocator, name: *Unit) {
-    if (name != nil) { A.deallocate[Unit](alloc, name, name_units[Unit](name) + 1); }
 }
 
 # a nul-terminated copy of `length` units of `rel` from `start`
@@ -433,11 +433,12 @@ fun component_dnit(component: *ComponentScratch) {
 # a symlinked ancestor is refused rather than traversed. passing an empty `rel`
 # or `.` opens `base` itself.
 # ---
+# out:  initialized in place, where it stays until it is released
 # base: absolute or process-relative path of the anchor directory
 # rel:  canonical relative path beneath `base`, or empty for `base` itself
-# ret:  none when initialized in caller-provided final storage
-# failure retains the primary cause and first cleanup error, with no new root
-# descriptors passed to close are consumed even when close reports an error
+# ret:  none on success, or the primary cause with the first cleanup error, and
+#       out then holds no root. a descriptor passed to close is consumed even
+#       when close reports an error
 pub fun root_open(out: *Root, base: Path, rel: Path) err[Error] {
     if (out == nil) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     var names:         RootNames;
@@ -449,6 +450,11 @@ pub fun root_open(out: *Root, base: Path, rel: Path) err[Error] {
 }
 
 # root_open for a base and rel in native units, the walk done in them
+# ---
+# out:  initialized in place, where it stays until it is released
+# base: the existing directory the walk starts at
+# rel:  the path below it
+# ret:  none on success, or the failure
 pub fun root_open_native(out: *Root, base: *Unit, rel: *Unit) err[Error] {
     if (out == nil) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     val res_opened: res[usize, Error] = open_root_descriptor(base, rel);
@@ -469,7 +475,11 @@ pub fun root_open_native(out: *Root, base: *Unit, rel: *Unit) err[Error] {
 # the caller keeps it alive through the root's use. a home on another
 # filesystem cannot receive an owned-replacement backup by rename.
 # ---
+# out:  initialized in place, where it stays until it is released
+# base: absolute or process-relative path of the anchor directory
+# rel:  canonical relative path beneath `base`, or empty for `base` itself
 # home: an open root over the control directory
+# ret:  none on success, or the failure
 pub fun root_open_with_home(out: *Root, base: Path, rel: Path, home: *Root) err[Error] {
     if (out == nil || !ownership.root_valid(home)) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     var names:         RootNames;
@@ -481,6 +491,12 @@ pub fun root_open_with_home(out: *Root, base: Path, rel: Path, home: *Root) err[
 }
 
 # root_open_with_home for a base and rel in native units
+# ---
+# out:  initialized in place, where it stays until it is released
+# base: the existing directory the walk starts at
+# rel:  the path below it
+# home: the root whose directory takes the control files, kept open by the caller
+# ret:  none on success, or the failure
 pub fun root_open_with_home_native(out: *Root, base: *Unit, rel: *Unit, home: *Root) err[Error] {
     if (out == nil || !ownership.root_valid(home)) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     val res_opened: res[usize, Error] = open_root_descriptor(base, rel);
@@ -496,6 +512,10 @@ pub fun root_open_with_home_native(out: *Root, base: *Unit, rel: *Unit, home: *R
 
 # home an open root that is not locked: the same borrowed-home contract as
 # `root_open_with_home`, for a root reached by descent rather than by path
+# ---
+# r:    the root
+# home: the root whose directory takes the control files, kept open by the caller
+# ret:  none on success, or the failure
 pub fun root_adopt_home(r: *Root, home: *Root) err[Error] {
     if (!ownership.root_valid(home)) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     val err_adopted: err[removal.Error] = ownership.root_set_home(r, home.dirfd);
@@ -507,6 +527,11 @@ pub fun root_adopt_home(r: *Root, home: *Root) err[Error] {
 # the caller keeps parent alive and reserves leaf across derivation and use
 # no ancestor pathname is reconstructed and a symlink leaf is refused
 # a child of a homed root is homed at `home/leaf`, created when absent
+# ---
+# out:    initialized in place, where it stays until it is released
+# parent: the open root it is under
+# leaf:   the entry, a single component
+# ret:    none on success, or the failure
 pub fun root_open_child(out: *Root, parent: *Root, leaf: str) err[Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
@@ -517,9 +542,14 @@ pub fun root_open_child(out: *Root, parent: *Root, leaf: str) err[Error] {
 }
 
 # root_open_child for a leaf in native units
+# ---
+# out:    initialized in place, where it stays until it is released
+# parent: the open root it is under
+# leaf:   the entry, a single component
+# ret:    none on success, or the failure
 pub fun root_open_child_native(out: *Root, parent: *Root, leaf: *Unit) err[Error] {
     if (out == nil || !ownership.root_valid(parent)) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
-    if (!leaf_is_component[Unit](leaf))              { ret err[Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
+    if (!entry_name.is_component[Unit](leaf))        { ret err[Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
     val homed: bool = ownership.root_homed(parent);
     if (homed && !publication_leaf[Unit](leaf)) { ret err[Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
     val res_opened: res[usize, Error] = verified_directory(parent.dirfd, leaf, OP_ROOT_OPEN);
@@ -595,7 +625,7 @@ fun open_root_descriptor(base: *Unit, rel: *Unit) res[usize, Error] {
         ret res[usize, Error].err{with_cleanup_error(error(CONTAINMENT, OP_ROOT_OPEN), closed)};
     }
 
-    val n:     usize = name_units[Unit](rel);
+    val n:     usize = path.native_len(rel);
     var start: usize = 0;
     for (start < n) {
         var end: usize = start;
@@ -635,6 +665,9 @@ fun root_step_result(next: res[usize, Error], closed: i64) res[usize, Error] {
 #
 # idempotent: a second call is a no-op, so a caller may release on every exit
 # path without tracking whether it already did.
+# ---
+# r:   the root
+# ret: none on success, or the failure
 pub fun root_dnit(r: *Root) err[Error] {
     val err_closed: err[removal.Error] = ownership.root_dnit(r);
     if (sel err_closed.err) { ret err[Error].err{owned_error(OP_ROOT_OPEN, err_closed.err)}; }
@@ -642,7 +675,10 @@ pub fun root_dnit(r: *Root) err[Error] {
 }
 
 # the descriptor behind a root, for callers that must reach the operating
-# system directly. the root retains ownership; do not close it.
+# system directly. the root retains ownership. do not close it.
+# ---
+# r:   the root
+# ret: the borrowed descriptor
 pub fun root_fd(r: *Root) usize {
     if (!ownership.root_valid(r)) { ret os.INVALID_HANDLE; }
     ret r.dirfd;
@@ -650,12 +686,18 @@ pub fun root_fd(r: *Root) usize {
 
 # the directory holding the root's lock sentinel, claims and backups: the
 # root itself unless it was opened with a home. the root retains ownership.
+# ---
+# r:   the root
+# ret: the borrowed descriptor
 pub fun root_home_fd(r: *Root) usize {
     if (!ownership.root_valid(r)) { ret os.INVALID_HANDLE; }
     ret ownership.control_fd(r);
 }
 
 # the identity of the root directory itself
+# ---
+# r:   the root
+# ret: the identity, or the failure
 pub fun root_identity(r: *Root) res[Identity, Error] {
     if (!ownership.root_valid(r)) { ret res[Identity, Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     var identity: Identity;
@@ -670,6 +712,10 @@ pub fun root_identity(r: *Root) res[Identity, Error] {
 # makes the answer trustworthy: it describes an entry in the directory the
 # capability was granted over, and cannot be redirected by an ancestor that
 # changed since.
+# ---
+# present:      the name refers to something
+# is_regular:   it is a regular file
+# is_directory: it is a directory
 pub rec EntryProbe {
     present:      bool;
     is_regular:   bool;
@@ -688,25 +734,29 @@ pub rec EntryProbe {
 pub fun entry_probe(r: *Root, leaf: str) res[EntryProbe, Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
-    if (code < 0) { ret res[EntryProbe, Error].err{io_error(OP_ROOT_OPEN, code)}; }
+    if (code < 0) { ret res[EntryProbe, Error].err{io_error(OP_PROBE, code)}; }
     val res_probed: res[EntryProbe, Error] = entry_probe_native(r, name.units);
     os.native_path_dnit(?name);
     ret res_probed;
 }
 
 # entry_probe for a leaf in native units
+# ---
+# r:    the root
+# leaf: the entry, a single component
+# ret:  what the name refers to, or the failure
 pub fun entry_probe_native(r: *Root, leaf: *Unit) res[EntryProbe, Error] {
-    if (!ownership.root_valid(r))       { ret res[EntryProbe, Error].err{error(INVALID, OP_ROOT_OPEN)}; }
-    if (!leaf_is_component[Unit](leaf)) { ret res[EntryProbe, Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
+    if (!ownership.root_valid(r))             { ret res[EntryProbe, Error].err{error(INVALID, OP_PROBE)}; }
+    if (!entry_name.is_component[Unit](leaf)) { ret res[EntryProbe, Error].err{error(CONTAINMENT, OP_PROBE)}; }
 
     var e:   EntryProbe;
     var st:  os.stat_t;
     val raw: i64 = os.stat_path_native(r.dirfd, leaf, ?st, os.AT_SYMLINK_NOFOLLOW);
     if (raw < 0) {
         if (os.error_kind(raw) == io_errors.NOT_FOUND) { ret res[EntryProbe, Error].ok{e}; }
-        ret res[EntryProbe, Error].err{io_error(OP_ROOT_OPEN, raw)};
+        ret res[EntryProbe, Error].err{io_error(OP_PROBE, raw)};
     }
-    val mode: u32 = fsnative.stat_mode(?st);
+    val mode: u32 = os.stat_mode(?st);
     e.present      = true;
     e.is_regular   = (mode & os.S_IFMT) == os.S_IFREG;
     e.is_directory = (mode & os.S_IFMT) == os.S_IFDIR;
@@ -714,27 +764,39 @@ pub fun entry_probe_native(r: *Root, leaf: *Unit) res[EntryProbe, Error] {
 }
 
 # identity is separate from presence and type, and may be unsupported
+# ---
+# r:    the root
+# leaf: the entry, a single component
+# ret:  the identity, none for an absent entry, or the failure
 pub fun entry_identity(r: *Root, leaf: str) res[opt[Identity], Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
-    if (code < 0) { ret res[opt[Identity], Error].err{io_error(OP_ROOT_OPEN, code)}; }
+    if (code < 0) { ret res[opt[Identity], Error].err{io_error(OP_IDENTITY, code)}; }
     val res_identity: res[opt[Identity], Error] = entry_identity_native(r, name.units);
     os.native_path_dnit(?name);
     ret res_identity;
 }
 
 # entry_identity for a leaf in native units
+# ---
+# r:    the root
+# leaf: the entry, a single component
+# ret:  the identity, none for an absent entry, or the failure
 pub fun entry_identity_native(r: *Root, leaf: *Unit) res[opt[Identity], Error] {
-    if (!ownership.root_valid(r))       { ret res[opt[Identity], Error].err{error(INVALID, OP_ROOT_OPEN)}; }
-    if (!leaf_is_component[Unit](leaf)) { ret res[opt[Identity], Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
-    ret query_entry_identity(r.dirfd, leaf, OP_ROOT_OPEN);
+    if (!ownership.root_valid(r))             { ret res[opt[Identity], Error].err{error(INVALID, OP_IDENTITY)}; }
+    if (!entry_name.is_component[Unit](leaf)) { ret res[opt[Identity], Error].err{error(CONTAINMENT, OP_IDENTITY)}; }
+    ret query_entry_identity(r.dirfd, leaf, OP_IDENTITY);
 }
 
 # both distinct reservations are borrowed before native effects begin
+# ---
+# from: the claim on the source
+# to:   the claim on the target
+# ret:  none on success, or the failure
 pub fun entry_rename(from: *Claim, to: *Claim) err[Error] {
-    val err_source: err[Error] = borrow_claim(from, OP_COMMIT);
+    val err_source: err[Error] = borrow_claim(from, OP_RENAME);
     if (sel err_source.err) { ret err_source; }
-    val err_target: err[Error] = borrow_claim(to, OP_COMMIT);
+    val err_target: err[Error] = borrow_claim(to, OP_RENAME);
     if (sel err_target.err) {
         return_claim(from);
         ret err_target;
@@ -742,43 +804,51 @@ pub fun entry_rename(from: *Claim, to: *Claim) err[Error] {
     val renamed: i64 = os.rename_native(from.owner.root.dirfd, from.name, to.owner.root.dirfd, to.name);
     return_claim(to);
     return_claim(from);
-    if (renamed < 0) { ret err[Error].err{io_error(OP_COMMIT, renamed)}; }
+    if (renamed < 0) { ret err[Error].err{io_error(OP_RENAME, renamed)}; }
     ret err[Error].ok{};
 }
 
 # a native same-entry rename may preserve the existing on-disk spelling
+# ---
+# destination: the live claim
+# spelling:    the new spelling of the same entry
+# ret:         none on success, or the failure
 pub fun entry_rename_alias(destination: *Claim, spelling: str) err[Error] {
-    if (!publication_leaf[u8](spelling)) { ret err[Error].err{error(CONTAINMENT, OP_COMMIT)}; }
+    if (!publication_leaf[u8](spelling)) { ret err[Error].err{error(CONTAINMENT, OP_RENAME)}; }
     var name: os.NativePath;
     val code: i64 = named(spelling, ?name);
-    if (code < 0) { ret err[Error].err{io_error(OP_COMMIT, code)}; }
+    if (code < 0) { ret err[Error].err{io_error(OP_RENAME, code)}; }
     val err_renamed: err[Error] = entry_rename_alias_native(destination, name.units);
     os.native_path_dnit(?name);
     ret err_renamed;
 }
 
 # entry_rename_alias for a spelling in native units
+# ---
+# destination: the live claim
+# spelling:    the new spelling of the same entry
+# ret:         none on success, or the failure
 pub fun entry_rename_alias_native(destination: *Claim, spelling: *Unit) err[Error] {
-    if (!publication_leaf[Unit](spelling)) { ret err[Error].err{error(CONTAINMENT, OP_COMMIT)}; }
-    val err_borrowed: err[Error] = borrow_claim(destination, OP_COMMIT);
+    if (!publication_leaf[Unit](spelling)) { ret err[Error].err{error(CONTAINMENT, OP_RENAME)}; }
+    val err_borrowed: err[Error] = borrow_claim(destination, OP_RENAME);
     if (sel err_borrowed.err) { ret err_borrowed; }
     fin { return_claim(destination); }
     var held_identity: Identity;
     val held:          i64 = os.file_identity(destination.reservation.claim_fd, ?held_identity);
-    if (held < 0) { ret err[Error].err{io_error(OP_COMMIT, held)}; }
+    if (held < 0) { ret err[Error].err{io_error(OP_RENAME, held)}; }
     var alias_identity: Identity;
     val alias:          i64 = os.identity_at_native(destination.owner.claims_fd, spelling, ?alias_identity);
-    if (os.error_kind(alias) == io_errors.NOT_FOUND)    { ret err[Error].err{error(CONFLICT, OP_COMMIT)}; }
-    if (alias < 0)                                      { ret err[Error].err{io_error(OP_COMMIT, alias)}; }
-    if (!identity_equal(held_identity, alias_identity)) { ret err[Error].err{error(CONFLICT, OP_COMMIT)}; }
+    if (os.error_kind(alias) == io_errors.NOT_FOUND)    { ret err[Error].err{error(CONFLICT, OP_RENAME)}; }
+    if (alias < 0)                                      { ret err[Error].err{io_error(OP_RENAME, alias)}; }
+    if (!identity_equal(held_identity, alias_identity)) { ret err[Error].err{error(CONFLICT, OP_RENAME)}; }
     var renamed_to: ClaimName;
-    val err_copied: err[Error] = claim_name(destination.alloc, spelling, ?renamed_to, OP_COMMIT);
+    val err_copied: err[Error] = claim_name(destination.alloc, spelling, ?renamed_to, OP_RENAME);
     if (sel err_copied.err) { ret err_copied; }
     val renamed: i64 = os.rename_native(destination.owner.root.dirfd, destination.name,
         destination.owner.root.dirfd, renamed_to.name);
     if (renamed < 0) {
         claim_name_dnit(destination.alloc, ?renamed_to);
-        ret err[Error].err{io_error(OP_COMMIT, renamed)};
+        ret err[Error].err{io_error(OP_RENAME, renamed)};
     }
     var previous: ClaimName = ClaimName{name: destination.name, leaf: destination.leaf};
     mutex.lock(?destination.gate);
@@ -791,23 +861,29 @@ pub fun entry_rename_alias_native(destination: *Claim, spelling: *Unit) err[Erro
 }
 
 # ordinary unlink policy is retained, including readonly-file refusal
+# ---
+# destination: the live claim
+# ret:         none on success, or the failure
 pub fun entry_unlink(destination: *Claim) err[Error] {
-    val err_borrowed: err[Error] = borrow_claim(destination, OP_ABORT);
+    val err_borrowed: err[Error] = borrow_claim(destination, OP_UNLINK);
     if (sel err_borrowed.err) { ret err_borrowed; }
     val removed: i64 = os.unlink_native(destination.owner.root.dirfd, destination.name, 0);
     return_claim(destination);
-    if (removed < 0 && os.error_kind(removed) != io_errors.NOT_FOUND) { ret err[Error].err{io_error(OP_ABORT, removed)}; }
+    if (removed < 0 && os.error_kind(removed) != io_errors.NOT_FOUND) { ret err[Error].err{io_error(OP_UNLINK, removed)}; }
     ret err[Error].ok{};
 }
 
 # absent and nonempty directories remain successful cleanup no-ops
+# ---
+# destination: the live claim
+# ret:         none on success, or the failure
 pub fun entry_rmdir_if_empty(destination: *Claim) err[Error] {
-    val err_borrowed: err[Error] = borrow_claim(destination, OP_ABORT);
+    val err_borrowed: err[Error] = borrow_claim(destination, OP_RMDIR);
     if (sel err_borrowed.err) { ret err_borrowed; }
     val removed: i64 = os.unlink_native(destination.owner.root.dirfd, destination.name, os.AT_REMOVEDIR);
     return_claim(destination);
     if (removed < 0 && os.error_kind(removed) != io_errors.NOT_FOUND && os.error_kind(removed) != io_errors.NOT_EMPTY) {
-        ret err[Error].err{io_error(OP_ABORT, removed)};
+        ret err[Error].err{io_error(OP_RMDIR, removed)};
     }
     ret err[Error].ok{};
 }
@@ -833,6 +909,9 @@ pub fun entry_rmdir_if_empty(destination: *Claim) err[Error] {
 #   - a directory swapped for a symlink between the check and the descent,
 #     refused by the native nofollow directory open
 #   - a tree deeper than MAX_REMOVE_DEPTH, since depth is input too
+#
+# an entry that is already gone, or lies below a directory that is, is not an
+# error and removes nothing.
 #
 # what it removed is reported only on success. a failure part-way returns the
 # error and no count, because a partial count invites a caller to treat a
@@ -884,7 +963,7 @@ fun remove_relative(dirfd: usize, rel: *Unit) res[usize, Error] {
     # step so no part of the path is ever resolved as a string
     var fd:    usize = dirfd;
     var held:  bool  = false;
-    val n:     usize = name_units[Unit](rel);
+    val n:     usize = path.native_len(rel);
     var start: usize = 0;
 
     for (start < n) {
@@ -907,8 +986,13 @@ fun remove_relative(dirfd: usize, rel: *Unit) res[usize, Error] {
         }
         val res_next: res[usize, Error] = verified_directory(fd, component.name, OP_REMOVE);
         component_dnit(?component);
-        if (held)             { os.close(fd); }
-        if (sel res_next.err) { ret res[usize, Error].err{res_next.err}; }
+        if (held) { os.close(fd); }
+        if (sel res_next.err) {
+            # nothing is left to remove below a directory that is not there
+            val e: Error = res_next.err;
+            if (e.kind == IO && os.error_kind(e.code) == io_errors.NOT_FOUND) { ret res[usize, Error].ok{0}; }
+            ret res[usize, Error].err{e};
+        }
         fd    = res_next.ok;
         held  = true;
         start = end + 1;
@@ -926,7 +1010,7 @@ fun remove_entry_checked(dirfd: usize, name: *Unit, removed: *usize) err[Error] 
         if (os.error_kind(sr) == io_errors.NOT_FOUND) { ret err[Error].ok{}; }
         ret err[Error].err{io_error(OP_REMOVE, sr)};
     }
-    if ((fsnative.stat_mode(?st) & os.S_IFMT) == os.S_IFLNK) {
+    if ((os.stat_mode(?st) & os.S_IFMT) == os.S_IFLNK) {
         ret err[Error].err{error(CONTAINMENT, OP_REMOVE)};
     }
     ret remove_counted(dirfd, name, removed);
@@ -934,14 +1018,16 @@ fun remove_entry_checked(dirfd: usize, name: *Unit, removed: *usize) err[Error] 
 
 # create a directory under a root
 # ---
-# ret: true when this call created it, false when it already existed
+# destination: the live claim
+# mode:        the permission bits
+# ret:         true when this call created it, false when it already existed
 pub fun entry_make_dir(destination: *Claim, mode: i32) res[bool, Error] {
-    val err_borrowed: err[Error] = borrow_claim(destination, OP_PREPARE);
+    val err_borrowed: err[Error] = borrow_claim(destination, OP_MAKE_DIR);
     if (sel err_borrowed.err) { ret res[bool, Error].err{err_borrowed.err}; }
     val made: i64 = os.make_dir_native(destination.owner.root.dirfd, destination.name, mode);
     return_claim(destination);
     if (os.error_kind(made) == io_errors.EXISTS) { ret res[bool, Error].ok{false}; }
-    if (made < 0)                                { ret res[bool, Error].err{io_error(OP_PREPARE, made)}; }
+    if (made < 0)                                { ret res[bool, Error].err{io_error(OP_MAKE_DIR, made)}; }
     ret res[bool, Error].ok{true};
 }
 
@@ -952,43 +1038,50 @@ pub fun entry_make_dir(destination: *Claim, mode: i32) res[bool, Error] {
 # to grow a buffer for. the leaf is never followed: a symlink is refused with
 # CONTAINMENT, and anything else that is not a regular file with INVALID.
 # ---
+# r:       the root
+# leaf:    the entry, a single component
 # out:     destination buffer
-# out_cap: its capacity; a file larger than this is refused, not truncated
+# out_cap: its capacity. a file larger than this is refused, not truncated
 # ret:     the byte count, or none when the file does not exist
 pub fun entry_read_all(r: *Root, leaf: str, out: *u8,
     out_cap: usize) res[opt[usize], Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
-    if (code < 0) { ret res[opt[usize], Error].err{io_error(OP_ROOT_OPEN, code)}; }
+    if (code < 0) { ret res[opt[usize], Error].err{io_error(OP_READ, code)}; }
     val res_read: res[opt[usize], Error] = entry_read_all_native(r, name.units, out, out_cap);
     os.native_path_dnit(?name);
     ret res_read;
 }
 
 # entry_read_all for a leaf in native units
+# ---
+# r:       the root
+# leaf:    the entry, a single component
+# out:     receives the content
+# out_cap: its capacity, a larger file is refused
+# ret:     the bytes read, none for an absent entry, or the failure
 pub fun entry_read_all_native(r: *Root, leaf: *Unit, out: *u8,
     out_cap: usize) res[opt[usize], Error] {
-    if (!ownership.root_valid(r))       { ret res[opt[usize], Error].err{error(INVALID, OP_ROOT_OPEN)}; }
-    if (!leaf_is_component[Unit](leaf)) { ret res[opt[usize], Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
+    if (!ownership.root_valid(r))             { ret res[opt[usize], Error].err{error(INVALID, OP_READ)}; }
+    if (!entry_name.is_component[Unit](leaf)) { ret res[opt[usize], Error].err{error(CONTAINMENT, OP_READ)}; }
 
     var before: os.stat_t;
     val probed: i64 = os.stat_path_native(r.dirfd, leaf, ?before, os.AT_SYMLINK_NOFOLLOW);
     if (probed < 0) {
         if (os.error_kind(probed) == io_errors.NOT_FOUND) { ret res[opt[usize], Error].ok{opt[usize].none{}}; }
-        ret res[opt[usize], Error].err{io_error(OP_ROOT_OPEN, probed)};
+        ret res[opt[usize], Error].err{io_error(OP_READ, probed)};
     }
-    val kind: u32 = fsnative.stat_mode(?before) & os.S_IFMT;
-    if (kind == os.S_IFLNK) { ret res[opt[usize], Error].err{error(CONTAINMENT, OP_ROOT_OPEN)}; }
-    if (kind != os.S_IFREG) { ret res[opt[usize], Error].err{error(INVALID, OP_ROOT_OPEN)}; }
+    val kind: u32 = os.stat_mode(?before) & os.S_IFMT;
+    if (kind == os.S_IFLNK) { ret res[opt[usize], Error].err{error(CONTAINMENT, OP_READ)}; }
+    if (kind != os.S_IFREG) { ret res[opt[usize], Error].err{error(INVALID, OP_READ)}; }
 
     # nofollow and nonblocking so an entry swapped after the probe is refused, never followed or waited on
-    var flags: i32 = os.O_RDONLY;
-    $if ($mach.build.sys != $mach.sys.windows) { flags = flags | nofollow_os.O_NOFOLLOW | nofollow_os.O_NONBLOCK; }
+    val flags:      i32   = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK;
     var raw_handle: usize = os.INVALID_HANDLE;
     val raw:        i64   = os.open_native(r.dirfd, leaf, flags, 0, ?raw_handle);
     if (raw < 0) {
         if (os.error_kind(raw) == io_errors.NOT_FOUND) { ret res[opt[usize], Error].ok{opt[usize].none{}}; }
-        ret res[opt[usize], Error].err{io_error(OP_ROOT_OPEN, raw)};
+        ret res[opt[usize], Error].err{io_error(OP_READ, raw)};
     }
     val fd: usize = raw_handle;
 
@@ -996,16 +1089,16 @@ pub fun entry_read_all_native(r: *Root, leaf: *Unit, out: *u8,
     val sr: i64 = os.stat(fd, ?st);
     if (sr < 0) {
         os.close(fd);
-        ret res[opt[usize], Error].err{io_error(OP_ROOT_OPEN, sr)};
+        ret res[opt[usize], Error].err{io_error(OP_READ, sr)};
     }
-    if ((fsnative.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) {
+    if ((os.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) {
         os.close(fd);
-        ret res[opt[usize], Error].err{error(INVALID, OP_ROOT_OPEN)};
+        ret res[opt[usize], Error].err{error(INVALID, OP_READ)};
     }
     val len: usize = st.st_size::usize;
     if (len > out_cap) {
         os.close(fd);
-        ret res[opt[usize], Error].err{error(INVALID, OP_ROOT_OPEN)};
+        ret res[opt[usize], Error].err{error(INVALID, OP_READ)};
     }
 
     var got: usize = 0;
@@ -1013,8 +1106,8 @@ pub fun entry_read_all_native(r: *Root, leaf: *Unit, out: *u8,
         val n: i64 = os.read(fd, ?out[got], len - got);
         if (n <= 0) {
             os.close(fd);
-            if (n < 0) { ret res[opt[usize], Error].err{io_error(OP_ROOT_OPEN, n)}; }
-            ret res[opt[usize], Error].err{error(IO, OP_ROOT_OPEN)};
+            if (n < 0) { ret res[opt[usize], Error].err{io_error(OP_READ, n)}; }
+            ret res[opt[usize], Error].err{error(IO, OP_READ)};
         }
         got = got + n::usize;
     }
@@ -1045,6 +1138,10 @@ pub fun coordinator_entry(name: str) bool {
 # crashes, so a claim can never outlive its holder and be mistaken for a live
 # writer.
 # acquire without waiting, keeping the root alive until unlock
+# ---
+# out: initialized in place, where it stays until it is released
+# r:   the root
+# ret: none on success, or the failure
 pub fun lock(out: *Lock, r: *Root) err[Error] {
     val err_acquired: err[removal.Error] = ownership.acquire(out, r);
     if (sel err_acquired.err && err_acquired.err.kind == io_errors.WOULD_BLOCK) { ret err[Error].err{error(LOCK_HELD, OP_LOCK)}; }
@@ -1053,6 +1150,9 @@ pub fun lock(out: *Lock, r: *Root) err[Error] {
 }
 
 # live borrowers and active recovery refuse release without closing anything
+# ---
+# held: the held lock
+# ret:  none on success, or the failure
 pub fun unlock(held: *Lock) err[Error] {
     val err_released: err[removal.Error] = ownership.release_lock(held);
     if (sel err_released.err) { ret err[Error].err{owned_error(OP_LOCK, err_released.err)}; }
@@ -1119,22 +1219,22 @@ fun claim_name(alloc: *A.Allocator, units: *Unit, out: *ClaimName, op: Op) err[E
     out.name = res_cloned.ok;
     $if ($mach.build.sys == $mach.sys.windows) {
         out.leaf = nil;
-        val length:   usize = name_units[Unit](out.name);
+        val length:   usize = path.native_len(out.name);
         val measured: i64   = os.native_spelling(out.name, length, nil, 0);
         if (measured < 0 && os.error_kind(measured) == io_errors.INVALID) { ret err[Error].ok{}; }
         if (measured < 0) {
-            units_free(alloc, out.name);
+            path.native_free(alloc, out.name);
             ret err[Error].err{io_error(op, measured)};
         }
         val res_spelled: res[*u8, A.Error] = A.allocate[u8](alloc, measured::usize + 1);
         if (sel res_spelled.err) {
-            units_free(alloc, out.name);
+            path.native_free(alloc, out.name);
             ret err[Error].err{error(MEMORY, op)};
         }
         val written: i64 = os.native_spelling(out.name, length, res_spelled.ok, measured::usize);
         if (written < 0) {
             A.deallocate[u8](alloc, res_spelled.ok, measured::usize + 1);
-            units_free(alloc, out.name);
+            path.native_free(alloc, out.name);
             ret err[Error].err{io_error(op, written)};
         }
         res_spelled.ok[measured::usize] = 0;
@@ -1146,16 +1246,25 @@ fun claim_name(alloc: *A.Allocator, units: *Unit, out: *ClaimName, op: Op) err[E
     ret err[Error].ok{};
 }
 
-fun claim_name_dnit(alloc: *A.Allocator, named: *ClaimName) {
+fun claim_name_dnit(alloc: *A.Allocator, named: *ClaimName) err[A.Error] {
+    var released: err[A.Error] = err[A.Error].ok{};
     $if ($mach.build.sys == $mach.sys.windows) {
-        str_free(alloc, named.leaf);
+        released = str_free(alloc, named.leaf);
     }
-    units_free(alloc, named.name);
+    val name: err[A.Error] = path.native_free(alloc, named.name);
     named.name = nil;
     named.leaf = nil;
+    if (sel released.err) { ret released; }
+    ret name;
 }
 
 # reserves one complete destination spelling before workers or staging are admitted
+# ---
+# out:   initialized in place, where it stays until it is released
+# alloc: where names and buffers come from
+# held:  the held lock
+# leaf:  the entry, a single component
+# ret:   none on success, or the failure
 pub fun claim(out: *Claim, alloc: *A.Allocator, held: *Lock, leaf: str) err[Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
@@ -1167,6 +1276,12 @@ pub fun claim(out: *Claim, alloc: *A.Allocator, held: *Lock, leaf: str) err[Erro
 
 # claim for a leaf in native units, reserved by those units in the claims
 # directory
+# ---
+# out:   initialized in place, where it stays until it is released
+# alloc: where names and buffers come from
+# held:  the held lock
+# leaf:  the entry, a single component
+# ret:   none on success, or the failure
 pub fun claim_native(out: *Claim, alloc: *A.Allocator, held: *Lock, leaf: *Unit) err[Error] {
     if (out == nil || alloc == nil || !ownership.lock_valid(held)) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
     if (out.address != 0 && (out.address != out::usize || out.owner != nil)) {
@@ -1195,6 +1310,9 @@ pub fun claim_native(out: *Claim, alloc: *A.Allocator, held: *Lock, leaf: *Unit)
 
 # borrowed until successful alias rename or release, stable during active use.
 # nil when the reserved name has no UTF-8 spelling
+# ---
+# destination: the live claim
+# ret:         the name, or nil
 pub fun claim_leaf(destination: *Claim) str {
     if (destination == nil || destination.address != destination::usize) { ret nil; }
     mutex.lock(?destination.gate);
@@ -1204,6 +1322,9 @@ pub fun claim_leaf(destination: *Claim) str {
 }
 
 # claim_leaf in native units, never nil for a live claim
+# ---
+# destination: the live claim
+# ret:         the name
 pub fun claim_leaf_native(destination: *Claim) *Unit {
     if (destination == nil || destination.address != destination::usize) { ret nil; }
     mutex.lock(?destination.gate);
@@ -1232,6 +1353,9 @@ fun return_claim(destination: *Claim) {
 }
 
 # release refuses copied owners and active borrowers without changing their claim
+# ---
+# destination: the live claim
+# ret:         none on success, or the failure
 pub fun claim_dnit(destination: *Claim) err[Error] {
     if (destination == nil)                        { ret err[Error].err{error(INVALID, OP_LOCK)}; }
     if (destination.address == 0)                  { ret err[Error].ok{}; }
@@ -1249,7 +1373,7 @@ pub fun claim_dnit(destination: *Claim) err[Error] {
     mutex.unlock(?destination.gate);
     val err_released: err[removal.Error] = ownership.release_borrow(?destination.reservation);
     var name:         ClaimName          = ClaimName{name: destination.name, leaf: destination.leaf};
-    claim_name_dnit(destination.alloc, ?name);
+    val err_name:     err[A.Error]       = claim_name_dnit(destination.alloc, ?name);
     mutex.lock(?destination.gate);
     destination.owner   = nil;
     destination.leaf    = nil;
@@ -1257,6 +1381,7 @@ pub fun claim_dnit(destination: *Claim) err[Error] {
     destination.closing = false;
     mutex.unlock(?destination.gate);
     if (sel err_released.err) { ret err[Error].err{owned_error(OP_LOCK, err_released.err)}; }
+    if (sel err_name.err)     { ret err[Error].err{release_error(OP_LOCK, err_name.err)}; }
     ret err[Error].ok{};
 }
 
@@ -1264,7 +1389,7 @@ pub fun claim_dnit(destination: *Claim) err[Error] {
 # success
 pub def Durability: u8;
 
-# order nothing; the destination appears when the operating system gets to it
+# order nothing. the destination appears when the operating system gets to it
 pub val DUR_NONE: Durability = 0;
 # flush the content, so a destination that survives a crash is complete
 pub val DUR_FILE: Durability = 1;
@@ -1343,32 +1468,17 @@ pub val STAGING_TAG:      str = ".machtxn.";
 val     BACKUP_CONTAINER: str = ".machtxn.backup";
 
 # a staging name collides only if the random suffix repeats, so a bounded
-# retry is enough; exhausting it means the entropy source is broken.
+# retry is enough. exhausting it means the entropy source is broken.
 val MAX_STAGING_ATTEMPTS: usize = 64;
-
-# hex text of len bytes, owned by the caller through alloc
-fun hex_of(alloc: *A.Allocator, bytes: *u8, len: usize) res[str, Error] {
-    val opt_cap: opt[usize] = ehex.encoded_len(len);
-    if (sel opt_cap.none) { ret res[str, Error].err{error(MEMORY, OP_PREPARE)}; }
-    val cap:          usize             = opt_cap.some;
-    val res_allocate: res[*u8, A.Error] = A.allocate[u8](alloc, cap);
-    if (sel res_allocate.err) { ret res[str, Error].err{error(MEMORY, OP_PREPARE)}; }
-    val buf: *u8 = res_allocate.ok;
-    ehex.encode(bytes, len, buf, cap);
-    ret res[str, Error].ok{buf::str};
-}
 
 # a fresh random staging name, STAGING_TAG and 16 hex digits, owned through alloc
 fun make_staging_name(alloc: *A.Allocator) res[str, Error] {
-    var rnd:        [8]u8;
-    val err_filled: err[io_errors.Error] = rand.fill(?rnd[0], 8);
+    var rnd:        [entry_name.RANDOM_BYTES]u8;
+    val err_filled: err[io_errors.Error] = rand.fill(?rnd[0], entry_name.RANDOM_BYTES);
     if (sel err_filled.err) { ret res[str, Error].err{error(ENTROPY, OP_PREPARE)}; }
-    val res_hex: res[str, Error] = hex_of(alloc, ?rnd[0], 8);
-    if (sel res_hex.err) { ret res_hex; }
-    val hex:      str             = res_hex.ok;
-    val res_name: res[str, Error] = sprint_name(alloc, OP_PREPARE, "{}{}", STAGING_TAG, hex);
-    str_free(alloc, hex);
-    ret res_name;
+    val res_name: res[*u8, A.Error] = entry_name.temporary[u8](alloc, STAGING_TAG, ?rnd[0]);
+    if (sel res_name.err) { ret res[str, Error].err{error(MEMORY, OP_PREPARE)}; }
+    ret res[str, Error].ok{res_name.ok::str};
 }
 
 # the identity of `leaf` under `dirfd`, or none when it does not exist
@@ -1464,7 +1574,7 @@ fun transaction_dnit_retaining(t: *Transaction, remove: bool, op: Op, residue: *
     }
     if (remove && t.staging_name != nil) {
         if (t.kind == ENTRY_FILE) {
-            val removed: i64 = fsnative.unlink_force_native(t.dirfd, t.staging.units, 0);
+            val removed: i64 = os.unlink_force_native(t.dirfd, t.staging.units, 0);
             if (removed < 0 && os.error_kind(removed) != io_errors.NOT_FOUND) {
                 remaining = true;
                 if (!sel err_failure.err) { err_failure = err[Error].err{io_error(op, removed)}; }
@@ -1556,6 +1666,8 @@ pub fun transaction_kind(t: *Transaction) EntryKind {
 
 # the identity the destination had when prepare ran
 # ---
+# t:   the prepared transaction
+# out: receives the identity
 # ret: false when the destination did not exist, leaving `out` untouched
 pub fun transaction_prior_identity(t: *Transaction, out: *Identity) bool {
     if (!t.had_prior) { ret false; }
@@ -1568,6 +1680,9 @@ pub fun transaction_prior_identity(t: *Transaction, out: *Identity) bool {
 # a caller that records what it is about to publish needs this: after the
 # commit the staged name is gone, and the identity is the only thing that ties
 # the destination back to the transaction that produced it.
+# ---
+# t:   the prepared transaction
+# ret: the identity, or the failure
 pub fun transaction_staged_identity(t: *Transaction) res[Identity, Error] {
     if (!prepared(t)) { ret res[Identity, Error].err{error(INVALID, OP_PREPARE)}; }
     var identity: Identity;
@@ -1580,6 +1695,10 @@ pub fun transaction_staged_identity(t: *Transaction) res[Identity, Error] {
 
 # observe one prepared subtree child through its original held staging directory
 # the observation does not transfer a reference or admit a mutation
+# ---
+# t:    the prepared transaction
+# leaf: the entry, a single component
+# ret:  the identity, or the failure
 pub fun transaction_staged_child_identity(t: *Transaction, leaf: str) res[Identity, Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
@@ -1590,22 +1709,19 @@ pub fun transaction_staged_child_identity(t: *Transaction, leaf: str) res[Identi
 }
 
 # transaction_staged_child_identity for a leaf in native units
+# ---
+# t:    the prepared transaction
+# leaf: the entry, a single component
+# ret:  the identity, or the failure
 pub fun transaction_staged_child_identity_native(t: *Transaction, leaf: *Unit) res[Identity, Error] {
     if (!prepared(t) || t.kind == ENTRY_FILE || t.staging_fd == os.INVALID_HANDLE) {
         ret res[Identity, Error].err{error(INVALID, OP_PREPARE)};
     }
-    if (!leaf_is_component[Unit](leaf)) { ret res[Identity, Error].err{error(CONTAINMENT, OP_PREPARE)}; }
+    if (!entry_name.is_component[Unit](leaf)) { ret res[Identity, Error].err{error(CONTAINMENT, OP_PREPARE)}; }
     var identity: Identity;
     val observed: i64 = os.identity_at_native(t.staging_fd, leaf, ?identity);
     if (observed < 0) { ret res[Identity, Error].err{io_error(OP_PREPARE, observed)}; }
     ret res[Identity, Error].ok{identity};
-}
-
-fun dot_entry[T](name: *T) bool {
-    if (name[0] != '.'::T)                 { ret false; }
-    if (name[1] == 0)                      { ret true; }
-    if (name[1] == '.'::T && name[2] == 0) { ret true; }
-    ret false;
 }
 
 # append a copy of every name in dirfd but . and .. to out, each owned through alloc
@@ -1625,8 +1741,8 @@ fun list_entries(alloc: *A.Allocator, dirfd: usize, out: *Vector[*Unit]) err[Err
             err_listed = err[Error].err{io_error(OP_RECOVER, next)};
             brk;
         }
-        if (next == 0)                   { brk; }
-        if (dot_entry[Unit](entry.name)) { cnt; }
+        if (next == 0)                           { brk; }
+        if (entry_name.is_dot[Unit](entry.name)) { cnt; }
         val res_copied: res[*Unit, A.Error] = path.native_clone(alloc, entry.name);
         if (sel res_copied.err) {
             err_listed = err[Error].err{error(MEMORY, OP_RECOVER)};
@@ -1635,7 +1751,7 @@ fun list_entries(alloc: *A.Allocator, dirfd: usize, out: *Vector[*Unit]) err[Err
         val name:       *Unit               = res_copied.ok;
         val res_pushed: res[usize, A.Error] = vector.push[*Unit](out, name);
         if (sel res_pushed.err) {
-            units_free(alloc, name);
+            path.native_free(alloc, name);
             err_listed = err[Error].err{error(MEMORY, OP_RECOVER)};
             brk;
         }
@@ -1650,11 +1766,17 @@ fun list_entries(alloc: *A.Allocator, dirfd: usize, out: *Vector[*Unit]) err[Err
     ret err_listed;
 }
 
-# removal borrows names in place, but native cursor acquisition can fail
-# private residue stays owned and reported when cleanup cannot complete
-fun remove_recursive(dirfd: usize, name: *Unit) err[Error] {
-    var ignored: usize = 0;
-    ret remove_counted(dirfd, name, ?ignored);
+# remove a backup this transaction module owns. a replaced tree may hold
+# directories that deny their owner writing, which are widened on the way down
+# ---
+# backupfd: the backup container
+# leaf:     the backup
+# ret:      none on success, or the failure
+fun remove_backup(backupfd: usize, leaf: *Unit) err[Error] {
+    var ignored: usize              = 0;
+    val removed: err[removal.Error] = removal.private_tree_native(backupfd, leaf, ?ignored, MAX_REMOVE_DEPTH);
+    if (sel removed.err) { ret err[Error].err{removal_error(OP_REMOVE, removed.err)}; }
+    ret err[Error].ok{};
 }
 
 # how deep a removal will descend before refusing
@@ -1752,15 +1874,18 @@ fun staging_name_dnit(alloc: *A.Allocator, candidate: *StagingName) {
 # nothing about the destination changes here. on any failure the staging entry
 # is removed and the destination is left exactly as it was.
 # ---
+# [W]:         write_cb's context type
+# out:         initialized in place, where it stays until it is released
 # alloc:       allocator for the transaction's own strings
 # destination: the session-owned reservation borrowed until commit or abort
 # write_ctx:   context handed back to `write_cb`
-# write_cb:    produces the content through the writer; its error, the
-#              writer's own tag, rejects the prepare
-# mode:        creation permission bits, or final file bits when exact_mode is true
-# exact modes are applied after writing and before the requested durability barrier
-# digest: fed every byte written, nil for none
-# ret:    none when out owns a prepared transaction
+# write_cb:    produces the content through the writer. its error, the writer's
+#              own tag, rejects the prepare
+# mode:        creation permission bits, or with exact_mode the final file bits,
+#              applied after writing and before the requested durability barrier
+# digest:      fed every byte written, nil for none
+# options:     the publication's policy
+# ret:         none when out owns a prepared transaction
 pub fun prepare[W](out: *Transaction, alloc: *A.Allocator, destination: *Claim,
     write_ctx: *W, write_cb: fun(*W, *m_writer.Writer) err[WriteError],
     mode: i32, digest: *H.Hasher, options: PrepareOptions) err[Error] {
@@ -1783,7 +1908,7 @@ pub fun prepare[W](out: *Transaction, alloc: *A.Allocator, destination: *Claim,
     var st:       os.stat_t;
     val observed: i64 = os.stat(out.staging_fd, ?st);
     if (observed < 0) { ret prepare_failed(out, io_error(OP_PREPARE, observed)); }
-    if (options.exact_mode && (fsnative.stat_mode(?st) & 0o7777) != (mode::u32 & 0o7777)) {
+    if (options.exact_mode && (os.stat_mode(?st) & 0o7777) != (mode::u32 & 0o7777)) {
         ret prepare_failed(out, error(UNSUPPORTED, OP_PREPARE));
     }
     out.len = st.st_size::usize;
@@ -1807,6 +1932,16 @@ fun bytes_write_cb(b: *BytesSource, w: *m_writer.Writer) err[WriteError] {
 #
 # the trivial writer: everything `prepare` says applies, with the content
 # supplied as a buffer instead of a callback.
+# ---
+# out:         initialized in place, where it stays until it is released
+# alloc:       where names and buffers come from
+# destination: the live claim
+# data:        the bytes
+# len:         how many
+# mode:        the permission bits
+# digest:      fed the content, or nil
+# options:     the publication's policy
+# ret:         none on success, or the failure
 pub fun prepare_bytes(out: *Transaction, alloc: *A.Allocator, destination: *Claim,
     data: *u8, len: usize, mode: i32, digest: *H.Hasher,
     options: PrepareOptions) err[Error] {
@@ -1820,10 +1955,11 @@ pub fun prepare_bytes(out: *Transaction, alloc: *A.Allocator, destination: *Clai
 # a step on the prepared value rather than an argument to prepare, so a caller
 # can decide what to check after seeing what was produced, and so a rejection
 # is reported separately from a write failure. the whole staged content is read
-# back from the staging descriptor and handed to `validator`; a validator that
+# back from the staging descriptor and handed to `validator`. a validator that
 # returns false leaves the staging entry in place, so the caller still owns
 # the transaction and must abort it.
 # ---
+# [V]:       validator's context type
 # t:         the prepared transaction, which must be a file
 # ctx:       context handed back to `validator`
 # validator: false rejects the content
@@ -1918,6 +2054,10 @@ fun fail_backup_commit(t: *Transaction, out: *BackupOutcome, failure: Error) Bac
 # staging_residue transfers only the name allocation when private removal fails.
 # the caller frees that string with t.alloc and retains its journal for recovery.
 # an invalid or copied transaction is not consumed. every valid prepared owner is.
+# ---
+# t:      the prepared transaction
+# backup: the claim the original moves to
+# ret:    every effect that took place
 pub fun commit_with_backup(t: *Transaction, backup: *Claim) BackupOutcome {
     var out: BackupOutcome = BackupOutcome{failure: err[Error].ok{}, cleanup_failure: err[Error].ok{}};
     if (!prepared(t)) {
@@ -1943,7 +2083,7 @@ pub fun commit_with_backup(t: *Transaction, backup: *Claim) BackupOutcome {
     if (t.had_prior) {
         val prior_stat: i64 = os.stat(t.prior_fd, ?st);
         if (prior_stat < 0) { ret fail_backup_commit(t, ?out, io_error(OP_COMMIT, prior_stat)); }
-        if ((fsnative.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) {
+        if ((os.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) {
             ret fail_backup_commit(t, ?out, error(CONFLICT, OP_COMMIT));
         }
     }
@@ -2026,6 +2166,9 @@ fun publication_finished(t: *Transaction, flushed: bool) res[Outcome, Error] {
 
 # consumes the prepared transaction using its preparation-time policy
 # a failure after rename reports an error without claiming publication rolled back
+# ---
+# t:   the prepared transaction
+# ret: what was achieved, or the failure
 pub fun commit(t: *Transaction) res[Outcome, Error] {
     if (!prepared(t)) { ret res[Outcome, Error].err{error(INVALID, OP_COMMIT)}; }
     t.state = STATE_SPENT;
@@ -2043,7 +2186,8 @@ pub fun commit(t: *Transaction) res[Outcome, Error] {
 #
 # the destination is never touched. the transaction is spent afterwards.
 # ---
-# ret: none on success; an error means residue may remain, which a later
+# t:   the prepared transaction
+# ret: none on success. an error means residue may remain, which a later
 #      `recover` will remove
 pub fun abort(t: *Transaction) err[Error] {
     if (!prepared(t)) { ret err[Error].err{error(INVALID, OP_ABORT)}; }
@@ -2089,12 +2233,22 @@ pub fun entry_dir(rel: str, mode: i32) Entry {
 
 # entry_file for a canonical path in native units, borrowed until the
 # inventory is released
+# ---
+# rel:  the canonical path
+# data: the bytes
+# len:  how many
+# mode: the permission bits
+# ret:  the entry
 pub fun entry_file_native(rel: *Unit, data: *u8, len: usize, mode: i32) Entry {
     ret Entry{kind: ENTRY_FILE, data: data, len: len, mode: mode, native: os.NativePath{units: rel, size: 0}};
 }
 
 # entry_dir for a canonical path in native units, borrowed until the
 # inventory is released
+# ---
+# rel:  the canonical path
+# mode: the permission bits
+# ret:  the entry
 pub fun entry_dir_native(rel: *Unit, mode: i32) Entry {
     ret Entry{kind: ENTRY_DIR, data: nil, len: 0, mode: mode, native: os.NativePath{units: rel, size: 0}};
 }
@@ -2104,8 +2258,23 @@ pub fun entry_dir_native(rel: *Unit, mode: i32) Entry {
 # collected up front so the whole shape is known before anything is written,
 # which is what lets a subtree be built privately and moved into place in one
 # step rather than appearing a file at a time.
+# ---
+# entries: the items, in the order they were added
+# paths:   their native paths, borrowed from the items, to refuse a repeat
 pub rec Inventory {
     entries: Vector[Entry];
+    paths:   path_set.SetBy[*Unit];
+}
+
+# hash of a native path's units, unkeyed FNV-1a over their bytes
+fun path_hash(key: **Unit) u64 {
+    val units: *Unit = @key;
+    ret fnv1a.step_bytes(fnv1a.FNV_INIT, units::*u8, path.native_len(units) * $size_of(Unit));
+}
+
+# whether two native paths hold the same units
+fun path_same(a: **Unit, b: **Unit) bool {
+    ret units_equal[Unit](@a, @b);
 }
 
 # an empty inventory
@@ -2115,25 +2284,33 @@ pub rec Inventory {
 pub fun inventory_init(alloc: *A.Allocator) Inventory {
     var inv: Inventory;
     inv.entries = vector.init[Entry](alloc);
+    inv.paths   = path_set.init_by[*Unit](alloc, path_hash, path_same);
     ret inv;
 }
 
 # release an inventory and the native paths it converted
 # ---
 # inv: the inventory
-# ret: ok, or the allocator's failure releasing the entries
+# ret: ok, or the allocator's first failure releasing the storage
 pub fun inventory_dnit(inv: *Inventory) err[A.Error] {
-    var i: usize = 0;
+    val err_paths: err[A.Error] = path_set.dnit_by[*Unit](?inv.paths);
+    var i:         usize        = 0;
     for (i < inv.entries.len) {
         os.native_path_dnit(?inv.entries.data[i].native);
         i = i + 1;
     }
-    ret vector.dnit[Entry](?inv.entries);
+    val err_entries: err[A.Error] = vector.dnit[Entry](?inv.entries);
+    if (sel err_paths.err) { ret err_paths; }
+    ret err_entries;
 }
 
 # add an item, refusing a path that is not canonical or that repeats one
 # already added. a UTF-8 path is converted here, once, so every path in the
 # inventory is held and compared in native units
+# ---
+# inv: the inventory
+# e:   the item
+# ret: none on success, or the failure
 pub fun inventory_push(inv: *Inventory, e: Entry) err[Error] {
     var entry: Entry = e;
     if (entry.native.units == nil) {
@@ -2147,25 +2324,26 @@ pub fun inventory_push(inv: *Inventory, e: Entry) err[Error] {
     ret err_pushed;
 }
 
+# append an item whose native path is canonical and new
 fun inventory_admit(inv: *Inventory, e: Entry) err[Error] {
     if (!rel_is_canonical[Unit](e.native.units)) { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
-    var i: usize = 0;
-    for (i < inv.entries.len) {
-        if (units_equal[Unit](inv.entries.data[i].native.units, e.native.units)) {
-            ret err[Error].err{error(INVALID, OP_PREPARE)};
-        }
-        i = i + 1;
-    }
+    var units: *Unit = e.native.units;
+    if (path_set.contains_by[*Unit](?inv.paths, ?units)) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
     val res_entries_pushed: res[usize, A.Error] = vector.push[Entry](?inv.entries, e);
     if (sel res_entries_pushed.err) { ret err[Error].err{error(MEMORY, OP_PREPARE)}; }
+    val res_recorded: res[bool, A.Error] = path_set.insert_by[*Unit](?inv.paths, units);
+    if (sel res_recorded.err) {
+        vector.pop[Entry](?inv.entries);
+        ret err[Error].err{error(MEMORY, OP_PREPARE)};
+    }
     ret err[Error].ok{};
 }
 
 # `a/b` in native units, or a copy of b when a is empty
 fun join_units(alloc: *A.Allocator, a: *Unit, b: *Unit) res[*Unit, Error] {
     var a_len: usize = 0;
-    if (a != nil) { a_len = name_units[Unit](a); }
-    val b_len: usize = name_units[Unit](b);
+    if (a != nil) { a_len = path.native_len(a); }
+    val b_len: usize = path.native_len(b);
     var size:  usize = b_len + 1;
     if (a_len != 0) { size = a_len + 1 + b_len + 1; }
     val res_allocate: res[*Unit, A.Error] = A.allocate[Unit](alloc, size);
@@ -2192,20 +2370,10 @@ fun join_units(alloc: *A.Allocator, a: *Unit, b: *Unit) res[*Unit, Error] {
     ret res[*Unit, Error].ok{out};
 }
 
-# true when rel continues prefix, which holds prefix_len units, with a separator
-fun below_units(rel: *Unit, prefix: *Unit, prefix_len: usize) bool {
-    var i: usize = 0;
-    for (i < prefix_len) {
-        if (rel[i] != prefix[i]) { ret false; }
-        i = i + 1;
-    }
-    ret rel[prefix_len] == '/'::Unit;
-}
-
 fun unit_names_dnit(alloc: *A.Allocator, v: *Vector[*Unit]) {
     var i: usize = 0;
     for (i < v.len) {
-        units_free(alloc, v.data[i]);
+        path.native_free(alloc, v.data[i]);
         i = i + 1;
     }
     vector.dnit[*Unit](v);
@@ -2224,7 +2392,7 @@ fun open_private_directory(dirfd: usize, name: *Unit, private: *PrivateDirectory
     var st:       os.stat_t;
     val observed: i64 = os.stat_path_native(dirfd, name, ?st, os.AT_SYMLINK_NOFOLLOW);
     if (observed < 0) { ret res[usize, Error].err{io_error(OP_PREPARE, observed)}; }
-    val mode: u32 = fsnative.stat_mode(?st);
+    val mode: u32 = os.stat_mode(?st);
     if ((mode & os.S_IFMT) != os.S_IFDIR) { ret res[usize, Error].err{error(CONTAINMENT, OP_PREPARE)}; }
     private.final_mode = (mode & 0o7777)::i32;
     private.widened    = false;
@@ -2264,67 +2432,68 @@ fun write_subtree_file(t: *Transaction, dirfd: usize, name: *Unit, e: *Entry) er
     ret err[Error].ok{};
 }
 
-# explicit modes are selected before implicit parents are created
-fun build_subtree_directory(t: *Transaction, dirfd: usize, prefix: *Unit,
-    inv: *Inventory, depth: usize) err[Error] {
-    if (depth > MAX_REMOVE_DEPTH) { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
-    var seen: Vector[*Unit] = vector.init[*Unit](t.alloc);
-    fin { unit_names_dnit(t.alloc, ?seen); }
-    var prefix_len: usize = 0;
-    if (prefix != nil) { prefix_len = name_units[Unit](prefix); }
-    var start: usize = 0;
-    if (prefix_len != 0) { start = prefix_len + 1; }
-    var i: usize = 0;
-    for (i < inv.entries.len) {
-        val e: *Entry = ?inv.entries.data[i];
+# a unit's rank in tree order: the end of a path, then the separator, then the rest
+fun tree_rank(c: Unit) u32 {
+    if (c == 0)         { ret 0; }
+    if (c == '/'::Unit) { ret 1; }
+    ret c::u32 + 1;
+}
+
+# order entries so each comes just before everything below it, and a
+# directory's descendants stay together
+fun tree_order(a: **Entry, b: **Entry) i64 {
+    val left:  *Unit = (@a).native.units;
+    val right: *Unit = (@b).native.units;
+    var i:     usize = 0;
+    for (left[i] == right[i]) {
+        if (left[i] == 0) { ret 0; }
         i = i + 1;
-        val rel:    *Unit = e.native.units;
-        val length: usize = name_units[Unit](rel);
-        if (length <= start)                                          { cnt; }
-        if (prefix_len != 0 && !below_units(rel, prefix, prefix_len)) { cnt; }
-        if (depth >= MAX_REMOVE_DEPTH)                                { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
-        var end: usize = start;
-        for (end < length && rel[end] != '/'::Unit) { end = end + 1; }
+    }
+    if (tree_rank(left[i]) < tree_rank(right[i])) { ret -1; }
+    ret 1;
+}
+
+# whether rel holds, at `start`, the component that spans start to end in first
+fun same_component(rel: *Unit, first: *Unit, start: usize, end: usize) bool {
+    var i: usize = start;
+    for (i < end) {
+        if (rel[i] != first[i]) { ret false; }
+        i = i + 1;
+    }
+    ret rel[end] == 0 || rel[end] == '/'::Unit;
+}
+
+# build the directory holding entries order[low, high), whose paths share their
+# first `start` units. explicit modes are selected before implicit parents are
+# created
+fun build_subtree_directory(t: *Transaction, dirfd: usize, order: **Entry,
+    low: usize, high: usize, start: usize, depth: usize) err[Error] {
+    if (depth > MAX_REMOVE_DEPTH)                { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
+    if (low < high && depth >= MAX_REMOVE_DEPTH) { ret err[Error].err{error(CONTAINMENT, OP_PREPARE)}; }
+    var next: usize = low;
+    for (next < high) {
+        val first: *Entry = order[next];
+        val rel:   *Unit  = first.native.units;
+        var end:   usize  = start;
+        for (rel[end] != 0 && rel[end] != '/'::Unit) { end = end + 1; }
+        var below: usize = next;
+        next = next + 1;
+        for (next < high && same_component(order[next].native.units, rel, start, end)) { next = next + 1; }
+
+        # the component's own entry sorts first, and the rest of its run is below it
+        var declared: *Entry = nil;
+        if (rel[end] == 0) {
+            declared = first;
+            below    = below + 1;
+        }
+
         val res_copied: res[*Unit, A.Error] = units_slice[Unit](t.alloc, rel, start, end - start);
         if (sel res_copied.err) { ret err[Error].err{error(MEMORY, OP_PREPARE)}; }
-        val name:  *Unit = res_copied.ok;
-        var known: bool  = false;
-        var j:     usize = 0;
-        for (j < seen.len) {
-            if (units_equal[Unit](seen.data[j], name)) {
-                known = true;
-                brk;
-            }
-            j = j + 1;
-        }
-        if (known) {
-            units_free(t.alloc, name);
-            cnt;
-        }
-        val res_recorded: res[usize, A.Error] = vector.push[*Unit](?seen, name);
-        if (sel res_recorded.err) {
-            units_free(t.alloc, name);
-            ret err[Error].err{error(MEMORY, OP_PREPARE)};
-        }
-        val res_joined: res[*Unit, Error] = join_units(t.alloc, prefix, name);
-        if (sel res_joined.err) { ret err[Error].err{res_joined.err}; }
-        val child_rel: *Unit = res_joined.ok;
-        fin { units_free(t.alloc, child_rel); }
-        val child_len:   usize  = name_units[Unit](child_rel);
-        var declared:    *Entry = nil;
-        var descendants: bool   = false;
-        j = 0;
-        for (j < inv.entries.len) {
-            val candidate: *Entry = ?inv.entries.data[j];
-            j = j + 1;
-            if (units_equal[Unit](candidate.native.units, child_rel)) {
-                if (declared != nil) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
-                declared = candidate;
-            }
-            or (below_units(candidate.native.units, child_rel, child_len)) { descendants = true; }
-        }
+        val name: *Unit = res_copied.ok;
+        fin { path.native_free(t.alloc, name); }
+
         if (declared != nil && declared.kind == ENTRY_FILE) {
-            if (descendants) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
+            if (below < next) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
             val err_written: err[Error] = write_subtree_file(t, dirfd, name, declared);
             if (sel err_written.err) { ret err_written; }
             cnt;
@@ -2337,12 +2506,12 @@ fun build_subtree_directory(t: *Transaction, dirfd: usize, prefix: *Unit,
         var private:    PrivateDirectory;
         val res_opened: res[usize, Error] = open_private_directory(dirfd, name, ?private);
         if (sel res_opened.err) { ret err[Error].err{res_opened.err}; }
-        val child:                       usize      = res_opened.ok;
-        var err_build_subtree_directory: err[Error] = build_subtree_directory(t, child, child_rel, inv, depth + 1);
-        if (!sel err_build_subtree_directory.err) { err_build_subtree_directory = finish_private_directory(t, child, ?private); }
+        val child:     usize      = res_opened.ok;
+        var err_child: err[Error] = build_subtree_directory(t, child, order, below, next, end + 1, depth + 1);
+        if (!sel err_child.err) { err_child = finish_private_directory(t, child, ?private); }
         val closed: i64 = os.close(child);
-        if (sel err_build_subtree_directory.err) { ret err_build_subtree_directory; }
-        if (closed < 0)                          { ret err[Error].err{io_error(OP_PREPARE, closed)}; }
+        if (sel err_child.err) { ret err_child; }
+        if (closed < 0)        { ret err[Error].err{io_error(OP_PREPARE, closed)}; }
     }
     ret err[Error].ok{};
 }
@@ -2357,7 +2526,22 @@ fun build_subtree(t: *Transaction, inv: *Inventory) err[Error] {
         if (e.kind == ENTRY_FILE && e.data == nil && e.len != 0) { ret err[Error].err{error(INVALID, OP_PREPARE)}; }
         i = i + 1;
     }
-    ret build_subtree_directory(t, t.staging_fd, nil, inv, 0);
+    val count: usize = inv.entries.len;
+    if (count == 0) { ret err[Error].ok{}; }
+
+    # the walk reads a sorted view, so the inventory keeps its own order
+    val res_order: res[**Entry, A.Error] = A.allocate[*Entry](t.alloc, count);
+    if (sel res_order.err) { ret err[Error].err{error(MEMORY, OP_PREPARE)}; }
+    val order: **Entry = res_order.ok;
+    fin { A.deallocate[*Entry](t.alloc, order, count); }
+    i = 0;
+    for (i < count) {
+        order[i] = ?inv.entries.data[i];
+        i        = i + 1;
+    }
+    sort.sort_by[*Entry](order, count, tree_order);
+
+    ret build_subtree_directory(t, t.staging_fd, order, 0, count, 0, 0);
 }
 
 # prepare a subtree publication
@@ -2366,10 +2550,12 @@ fun build_subtree(t: *Transaction, inv: *Inventory) err[Error] {
 # one rename of the subtree root and the destination never exists in a partial
 # state. every descendant is created through held directory descriptors.
 # ---
+# out:         initialized in place, where it stays until it is released
 # alloc:       allocator for the transaction's own strings
 # destination: the session-owned reservation borrowed until commit or abort
 # inv:         everything the subtree contains
 # mode:        permission bits for the subtree root directory
+# options:     the publication's policy
 # ret:         none when out owns a prepared transaction
 pub fun prepare_subtree(out: *Transaction, alloc: *A.Allocator, destination: *Claim,
     inv: *Inventory, mode: i32, options: PrepareOptions) err[Error] {
@@ -2394,6 +2580,13 @@ pub fun prepare_subtree(out: *Transaction, alloc: *A.Allocator, destination: *Cl
 # prepare an empty directory publication
 #
 # the degenerate subtree: one directory and nothing in it.
+# ---
+# out:         initialized in place, where it stays until it is released
+# alloc:       where names and buffers come from
+# destination: the live claim
+# mode:        the permission bits
+# options:     the publication's policy
+# ret:         none on success, or the failure
 pub fun prepare_dir(out: *Transaction, alloc: *A.Allocator, destination: *Claim,
     mode: i32, options: PrepareOptions) err[Error] {
     val err_begun: err[Error] = begin_prepare(out, alloc, destination, ENTRY_DIR, options);
@@ -2449,34 +2642,34 @@ fun walk_owned[C](alloc: *A.Allocator, dirfd: usize, prefix: *Unit, depth: usize
         var st: os.stat_t;
         val sr: i64 = os.stat_path_native(dirfd, name, ?st, os.AT_SYMLINK_NOFOLLOW);
         if (sr < 0) {
-            units_free(alloc, rel);
+            path.native_free(alloc, rel);
             err_failure = err[Error].err{io_error(OP_COMMIT, sr)};
             cnt;
         }
 
-        val smode:   u32  = fsnative.stat_mode(?st);
+        val smode:   u32  = os.stat_mode(?st);
         val is_dir:  bool = (smode & os.S_IFMT) == os.S_IFDIR;
         val is_file: bool = (smode & os.S_IFMT) == os.S_IFREG;
         if (!is_dir && !is_file) {
-            units_free(alloc, rel);
+            path.native_free(alloc, rel);
             err_failure = err[Error].err{error(CONFLICT, OP_COMMIT)};
             cnt;
         }
         val res_decided: res[bool, Error] = owns(ctx, rel, is_dir);
         if (sel res_decided.err) {
-            units_free(alloc, rel);
+            path.native_free(alloc, rel);
             err_failure = err[Error].err{res_decided.err};
             cnt;
         }
         if (!res_decided.ok) {
-            units_free(alloc, rel);
+            path.native_free(alloc, rel);
             err_failure = err[Error].err{error(CONFLICT, OP_COMMIT)};
             cnt;
         }
         if (is_dir) {
             val res_opened: res[usize, Error] = verified_directory(dirfd, name, OP_COMMIT);
             if (sel res_opened.err) {
-                units_free(alloc, rel);
+                path.native_free(alloc, rel);
                 err_failure = err[Error].err{res_opened.err};
                 cnt;
             }
@@ -2486,7 +2679,7 @@ fun walk_owned[C](alloc: *A.Allocator, dirfd: usize, prefix: *Unit, depth: usize
             if (sel err_sub.err) { err_failure = err_sub; }
             or (closed < 0)      { err_failure = err[Error].err{io_error(OP_COMMIT, closed)}; }
         }
-        units_free(alloc, rel);
+        path.native_free(alloc, rel);
     }
     unit_names_dnit(alloc, ?names);
     ret err_failure;
@@ -2509,11 +2702,10 @@ fun verified_directory(dirfd: usize, name: *Unit, op: Op) res[usize, Error] {
     var before: os.stat_t;
     val probed: i64 = os.stat_path_native(dirfd, name, ?before, os.AT_SYMLINK_NOFOLLOW);
     if (probed < 0) { ret res[usize, Error].err{io_error(op, probed)}; }
-    if ((fsnative.stat_mode(?before) & os.S_IFMT) != os.S_IFDIR) {
+    if ((os.stat_mode(?before) & os.S_IFMT) != os.S_IFDIR) {
         ret res[usize, Error].err{error(CONTAINMENT, op)};
     }
-    var flags: i32 = os.O_RDONLY | os.O_DIRECTORY;
-    $if ($mach.build.sys != $mach.sys.windows) { flags = flags | nofollow_os.O_NOFOLLOW; }
+    val flags:         i32   = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW;
     var opened_handle: usize = os.INVALID_HANDLE;
     val opened:        i64   = os.open_native(dirfd, name, flags, 0, ?opened_handle);
     if (opened < 0) { ret res[usize, Error].err{io_error(op, opened)}; }
@@ -2524,7 +2716,7 @@ fun verified_directory(dirfd: usize, name: *Unit, op: Op) res[usize, Error] {
         val closed: i64 = os.close(fd);
         ret res[usize, Error].err{with_cleanup_error(io_error(op, checked), closed)};
     }
-    if ((fsnative.stat_mode(?after) & os.S_IFMT) != os.S_IFDIR) {
+    if ((os.stat_mode(?after) & os.S_IFMT) != os.S_IFDIR) {
         val closed: i64 = os.close(fd);
         ret res[usize, Error].err{with_cleanup_error(error(CONTAINMENT, op), closed)};
     }
@@ -2554,7 +2746,7 @@ fun resolve_backup(dirfd: usize, leaf: *Unit, backupfd: usize) res[bool, Error] 
     val found:  i64 = os.stat_path_native(backupfd, leaf, ?backup, os.AT_SYMLINK_NOFOLLOW);
     if (os.error_kind(found) == io_errors.NOT_FOUND) { ret res[bool, Error].ok{false}; }
     if (found < 0)                                   { ret res[bool, Error].err{io_error(OP_RECOVER, found)}; }
-    if ((fsnative.stat_mode(?backup) & os.S_IFMT) != os.S_IFDIR) {
+    if ((os.stat_mode(?backup) & os.S_IFMT) != os.S_IFDIR) {
         ret res[bool, Error].err{error(CONFLICT, OP_RECOVER)};
     }
     var destination: os.stat_t;
@@ -2565,10 +2757,10 @@ fun resolve_backup(dirfd: usize, leaf: *Unit, backupfd: usize) res[bool, Error] 
     }
     or (present < 0) { ret res[bool, Error].err{io_error(OP_RECOVER, present)}; }
     or {
-        if ((fsnative.stat_mode(?destination) & os.S_IFMT) != os.S_IFDIR) {
+        if ((os.stat_mode(?destination) & os.S_IFMT) != os.S_IFDIR) {
             ret res[bool, Error].err{error(CONFLICT, OP_RECOVER)};
         }
-        val err_removed: err[Error] = remove_recursive(backupfd, leaf);
+        val err_removed: err[Error] = remove_backup(backupfd, leaf);
         if (sel err_removed.err) { ret res[bool, Error].err{err_removed.err}; }
     }
     ret res[bool, Error].ok{true};
@@ -2584,8 +2776,11 @@ fun owned_replace_failed(t: *Transaction, backupfd: usize, remove: bool, failure
 }
 
 # consumes even invalid replacement requests and never recovers a live session
-# the destination may be temporarily absent between the backup and publication renames
+# the destination may be temporarily absent between the backup and publication renames.
+# recovery from there restores the old tree, its root writable by its owner
 # ---
+# [T]:  the callback's context type
+# t:    the prepared transaction
 # ctx:  the caller's context, handed to owns
 # owns: whether the caller owns an entry, given its path relative to the target
 #       in UTF-8 with `/` separators and whether it is a directory
@@ -2601,6 +2796,12 @@ pub fun commit_replacing_owned[T](t: *Transaction, ctx: *T,
 # commit_replacing_owned with an owns callback that takes each path relative to
 # the target in native units, joined with `/`, so a tree holding a name with no
 # UTF-8 spelling can be replaced
+# ---
+# [T]:  the callback's context type
+# t:    the prepared transaction
+# ctx:  the callback's context
+# owns: whether the caller owns a path, given it and whether it is a directory
+# ret:  what was achieved, or the failure
 pub fun commit_replacing_owned_native[T](t: *Transaction, ctx: *T,
     owns: fun(*T, *Unit, bool) bool) res[Outcome, Error] {
     var native: OwnsNative[T] = OwnsNative[T]{ctx: ctx, owns: owns};
@@ -2630,7 +2831,7 @@ rec OwnsSpelled[T] {
 # converter's refusal, which the UTF-8 listing gave as OP_RECOVER
 fun owns_spelled[T](c: *OwnsSpelled[T], rel: *Unit, is_dir: bool) res[bool, Error] {
     $if ($mach.build.sys == $mach.sys.windows) {
-        val length:   usize = name_units[Unit](rel);
+        val length:   usize = path.native_len(rel);
         val measured: i64   = os.native_spelling(rel, length, nil, 0);
         if (measured < 0) { ret res[bool, Error].err{io_error(OP_RECOVER, measured)}; }
         val size:        usize             = measured::usize + 1;
@@ -2649,6 +2850,32 @@ fun owns_spelled[T](c: *OwnsSpelled[T], rel: *Unit, is_dir: bool) res[bool, Erro
     $or {
         ret res[bool, Error].ok{c.owns(c.ctx, rel::str, is_dir)};
     }
+}
+
+# outside windows a directory moves to another parent only while its owner may
+# write it, so one that denies that is widened before it is vacated. an
+# interrupted replacement is recovered with the widened mode
+# ---
+# dirfd: the directory holding name
+# name:  the directory about to move
+# ret:   the mode to restore if it does not move, none when nothing changed
+fun widen_moved_directory(dirfd: usize, name: *Unit) res[opt[i32], Error] {
+    # windows moves such a directory as it is, and cannot set the mode its read-only attribute reports
+    if (!capability.HAS_FILE_MODES || $mach.build.sys == $mach.sys.windows) { ret res[opt[i32], Error].ok{opt[i32].none{}}; }
+    var st:     os.stat_t;
+    val probed: i64 = os.stat_path_native(dirfd, name, ?st, os.AT_SYMLINK_NOFOLLOW);
+    if (probed < 0) { ret res[opt[i32], Error].err{io_error(OP_COMMIT, probed)}; }
+    val mode: i32 = (os.stat_mode(?st) & 0o7777)::i32;
+    if ((mode & 0o200) != 0) { ret res[opt[i32], Error].ok{opt[i32].none{}}; }
+    val widened: i64 = os.set_mode_at_native(dirfd, name, mode | 0o200);
+    if (widened < 0) { ret res[opt[i32], Error].err{io_error(OP_COMMIT, widened)}; }
+    ret res[opt[i32], Error].ok{opt[i32].some{mode}};
+}
+
+# put back the mode widen_moved_directory replaced, returning the native code
+fun restore_mode(dirfd: usize, name: *Unit, mode: opt[i32]) i64 {
+    if (sel mode.none) { ret 0; }
+    ret os.set_mode_at_native(dirfd, name, mode.some);
 }
 
 # the owned replacement both callback forms run. callable is false when the
@@ -2690,57 +2917,54 @@ fun replace_owned[C](t: *Transaction, callable: bool, ctx: *C,
         if (sel res_created.err) { ret commit_failed(t, true, res_created.err); }
         backupfd = res_created.ok;
     }
+    val res_mode: res[opt[i32], Error] = widen_moved_directory(t.dirfd, t.leaf);
+    if (sel res_mode.err) { ret owned_replace_failed(t, backupfd, true, res_mode.err); }
     val vacated: i64 = os.rename_native(t.dirfd, t.leaf, backupfd, t.leaf);
-    if (vacated < 0) { ret owned_replace_failed(t, backupfd, true, io_error(OP_COMMIT, vacated)); }
+    if (vacated < 0) {
+        val failure: Error = io_error(OP_COMMIT, vacated);
+        ret owned_replace_failed(t, backupfd, true, with_cleanup_error(failure, restore_mode(t.dirfd, t.leaf, res_mode.ok)));
+    }
     val placed: i64 = os.rename_native(t.dirfd, t.staging.units, t.dirfd, t.leaf);
     if (placed < 0) {
         val restored: i64 = os.rename_native(backupfd, t.leaf, t.dirfd, t.leaf);
         if (restored < 0) { ret owned_replace_failed(t, backupfd, true, io_error(OP_COMMIT, restored)); }
-        ret owned_replace_failed(t, backupfd, true, io_error(OP_COMMIT, placed));
+        val failure: Error = io_error(OP_COMMIT, placed);
+        ret owned_replace_failed(t, backupfd, true, with_cleanup_error(failure, restore_mode(t.dirfd, t.leaf, res_mode.ok)));
     }
-    val err_removed: err[Error] = remove_recursive(backupfd, t.leaf);
+    val err_removed: err[Error] = remove_backup(backupfd, t.leaf);
     if (sel err_removed.err) { ret owned_replace_failed(t, backupfd, false, err_removed.err); }
     val closed: i64 = os.close(backupfd);
     if (closed < 0) { ret commit_failed(t, false, io_error(OP_COMMIT, closed)); }
     ret publication_finished(t, t.content_flushed);
 }
 
-# whether name is exactly a staging name, STAGING_TAG and 16 lowercase hex digits
-fun staging_residue[T](name: *T) bool {
-    val suffix: usize = str_len(STAGING_TAG);
-    var i:      usize = 0;
-    for (i < suffix) {
-        if (name[i] != STAGING_TAG[i]::T) { ret false; }
-        i = i + 1;
-    }
-    for (i < suffix + 16) {
-        val unit: T = name[i];
-        if (!((unit >= '0'::T && unit <= '9'::T) || (unit >= 'a'::T && unit <= 'f'::T))) { ret false; }
-        i = i + 1;
-    }
-    ret name[i] == 0;
-}
-
 # requires the supplied coordinator lock and no live claims or workers
 # admission remains closed when any recovery or claims initialization step fails
-pub fun recover(alloc: *A.Allocator, held: *Lock, leaf: str) res[usize, Error] {
+# ---
+# held: the held lock
+# leaf: the entry whose backup is resolved, empty for none
+# ret:  how many staging entries went, or the failure
+pub fun recover(held: *Lock, leaf: str) res[usize, Error] {
     var name: os.NativePath;
     val code: i64 = named(leaf, ?name);
     if (code < 0) { ret res[usize, Error].err{io_error(OP_RECOVER, code)}; }
-    val res_recovered: res[usize, Error] = recover_native(alloc, held, name.units);
+    val res_recovered: res[usize, Error] = recover_native(held, name.units);
     os.native_path_dnit(?name);
     ret res_recovered;
 }
 
 # recover for a leaf in native units, nil or empty to resolve no backup
-pub fun recover_native(alloc: *A.Allocator, held: *Lock, leaf: *Unit) res[usize, Error] {
+# ---
+# held: the held lock
+# leaf: the entry whose backup is resolved, nil or empty for none
+# ret:  how many staging entries went, or the failure
+pub fun recover_native(held: *Lock, leaf: *Unit) res[usize, Error] {
     var chosen: *Unit = leaf;
     if (chosen != nil && chosen[0] == 0)                  { chosen = nil; }
-    if (alloc == nil)                                     { ret res[usize, Error].err{error(INVALID, OP_RECOVER)}; }
     if (chosen != nil && !publication_leaf[Unit](chosen)) { ret res[usize, Error].err{error(CONTAINMENT, OP_RECOVER)}; }
     val err_begun: err[removal.Error] = ownership.begin_recovery(held);
     if (sel err_begun.err) { ret res[usize, Error].err{error(INVALID, OP_RECOVER)}; }
-    val res_swept: res[usize, Error] = recover_entries(alloc, held.root, chosen);
+    val res_swept: res[usize, Error] = recover_entries(held.root, chosen);
     if (sel res_swept.err) {
         ownership.end_recovery(held, false);
         ret res_swept;
@@ -2753,9 +2977,11 @@ pub fun recover_native(alloc: *A.Allocator, held: *Lock, leaf: *Unit) res[usize,
 }
 
 # resolve the backup of leaf when given, then remove every staging residue entry
-#
-# ret counts the residue entries removed
-fun recover_entries(alloc: *A.Allocator, r: *Root, leaf: *Unit) res[usize, Error] {
+# ---
+# r:    the root swept
+# leaf: the entry whose backup is resolved, nil to resolve none
+# ret:  how many residue entries went, or the failure
+fun recover_entries(r: *Root, leaf: *Unit) res[usize, Error] {
     if (leaf != nil) {
         if (!publication_leaf[Unit](leaf)) { ret res[usize, Error].err{error(CONTAINMENT, OP_RECOVER)}; }
         val res_opened: res[usize, Error] = open_backup_container(ownership.control_fd(r), false);
@@ -2769,8 +2995,6 @@ fun recover_entries(alloc: *A.Allocator, r: *Root, leaf: *Unit) res[usize, Error
     }
     var removed: usize = 0;
     for {
-        val rewound: i64 = os.seek(r.dirfd, 0, os.SEEK_SET);
-        if (rewound < 0) { ret res[usize, Error].err{io_error(OP_RECOVER, rewound)}; }
         var cursor:      os.DirectoryCursor     = os.DirectoryCursor{};
         val initialized: os.DirectoryInitResult = os.directory_init(?cursor, r.dirfd);
         if (initialized.code < 0) {
@@ -2787,8 +3011,8 @@ fun recover_entries(alloc: *A.Allocator, r: *Root, leaf: *Unit) res[usize, Error
                 err_failure = err[Error].err{io_error(OP_RECOVER, next)};
                 brk;
             }
-            if (next == 0)                          { brk; }
-            if (!staging_residue[Unit](entry.name)) { cnt; }
+            if (next == 0)                                               { brk; }
+            if (!entry_name.is_temporary[Unit](entry.name, STAGING_TAG)) { cnt; }
             var count:       usize              = 0;
             val err_cleaned: err[removal.Error] = removal.private_tree_native(r.dirfd, entry.name, ?count, MAX_REMOVE_DEPTH);
             if (sel err_cleaned.err) {
@@ -2838,11 +3062,13 @@ pub rec NativeDescent {
 # every component up to the first missing one must be a real directory,
 # checked without following symlinks, exactly as `root_open` does.
 # ---
+# out:   initialized in place, where it stays until it is released
 # alloc: allocator for the returned strings
 # base:  absolute path of the anchor directory
 # rel:   canonical relative path beneath `base`
-# ret:   true when out owns the first missing location, false when all of rel exists
-# failure retains the primary cause and first cleanup error, with no new descent
+# ret:   true when out owns the first missing location, false when all of rel
+#        exists, or the primary cause with the first cleanup error, and out then
+#        holds no descent
 pub fun descend(out: *Descent, alloc: *A.Allocator, base: Path, rel: Path) res[bool, Error] {
     if (out == nil || alloc == nil || str_is_empty(base)) {
         ret res[bool, Error].err{error(INVALID, OP_ROOT_OPEN)};
@@ -2878,6 +3104,13 @@ pub fun descend(out: *Descent, alloc: *A.Allocator, base: Path, rel: Path) res[b
 }
 
 # descend for a base and rel in native units, the walk done in them
+# ---
+# out:   initialized in place, where it stays until it is released
+# alloc: where names and buffers come from
+# base:  the existing directory the walk starts at
+# rel:   the path below it
+# ret:   true when out owns the first missing location, false when all of rel
+#        exists, or the failure
 pub fun descend_native(out: *NativeDescent, alloc: *A.Allocator, base: *Unit, rel: *Unit) res[bool, Error] {
     if (out == nil || alloc == nil || base == nil || base[0] == 0) {
         ret res[bool, Error].err{error(INVALID, OP_ROOT_OPEN)};
@@ -2936,7 +3169,7 @@ fun component_start[T](rel: *T, index: usize) usize {
 
 # copy the component of rel at start and the rest below it, nil when none
 fun descent_split[T](alloc: *A.Allocator, rel: *T, start: usize, first: **T, remainder: **T) bool {
-    val n:   usize = name_units[T](rel);
+    val n:   usize = path.units_len[T](rel);
     var end: usize = start;
     for (end < n && rel[end] != '/'::T) { end = end + 1; }
     val res_comp: res[*T, A.Error] = units_slice[T](alloc, rel, start, end - start);
@@ -2964,7 +3197,7 @@ fun descend_walk(root: *Root, base: *Unit, rel: *Unit) res[opt[usize], Error] {
     if (base_raw < 0) { ret res[opt[usize], Error].err{io_error(OP_ROOT_OPEN, base_raw)}; }
     var fd: usize = base_raw_handle;
 
-    val n:     usize = name_units[Unit](rel);
+    val n:     usize = path.native_len(rel);
     var start: usize = 0;
     for (start < n) {
         var end: usize = start;
@@ -2993,7 +3226,7 @@ fun descend_walk(root: *Root, base: *Unit, rel: *Unit) res[opt[usize], Error] {
             val closed: i64 = os.close(fd);
             ret res[opt[usize], Error].err{with_cleanup_error(io_error(OP_ROOT_OPEN, sr), closed)};
         }
-        if ((fsnative.stat_mode(?st) & os.S_IFMT) != os.S_IFDIR) {
+        if ((os.stat_mode(?st) & os.S_IFMT) != os.S_IFDIR) {
             component_dnit(?component);
             val closed: i64 = os.close(fd);
             ret res[opt[usize], Error].err{with_cleanup_error(error(CONTAINMENT, OP_ROOT_OPEN), closed)};
@@ -3016,30 +3249,42 @@ fun descend_walk(root: *Root, base: *Unit, rel: *Unit) res[opt[usize], Error] {
 }
 
 # release a descent and everything it allocated
+# ---
+# alloc: where names and buffers come from
+# d:     the descent
+# ret:   none on success, or the failure
 pub fun descent_dnit(alloc: *A.Allocator, d: *Descent) err[Error] {
     if (alloc == nil || d == nil) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     val err_closed: err[Error] = root_dnit(?d.root);
     if (sel err_closed.err) { ret err_closed; }
-    str_free(alloc, d.first_missing);
-    str_free(alloc, d.remainder);
+    val err_missing:   err[A.Error] = str_free(alloc, d.first_missing);
+    val err_remainder: err[A.Error] = str_free(alloc, d.remainder);
     d.first_missing = nil;
     d.remainder     = nil;
+    if (sel err_missing.err)   { ret err[Error].err{release_error(OP_ROOT_OPEN, err_missing.err)}; }
+    if (sel err_remainder.err) { ret err[Error].err{release_error(OP_ROOT_OPEN, err_remainder.err)}; }
     ret err[Error].ok{};
 }
 
 # release a native descent and everything it allocated
+# ---
+# alloc: where names and buffers come from
+# d:     the descent
+# ret:   none on success, or the failure
 pub fun native_descent_dnit(alloc: *A.Allocator, d: *NativeDescent) err[Error] {
     if (alloc == nil || d == nil) { ret err[Error].err{error(INVALID, OP_ROOT_OPEN)}; }
     val err_closed: err[Error] = root_dnit(?d.root);
     if (sel err_closed.err) { ret err_closed; }
-    units_free(alloc, d.first_missing);
-    units_free(alloc, d.remainder);
+    val err_missing:   err[A.Error] = path.native_free(alloc, d.first_missing);
+    val err_remainder: err[A.Error] = path.native_free(alloc, d.remainder);
     d.first_missing = nil;
     d.remainder     = nil;
+    if (sel err_missing.err)   { ret err[Error].err{release_error(OP_ROOT_OPEN, err_missing.err)}; }
+    if (sel err_remainder.err) { ret err[Error].err{release_error(OP_ROOT_OPEN, err_remainder.err)}; }
     ret err[Error].ok{};
 }
 
-# sel takes a place; the assertion sites hand a call, or an outcome they read
+# sel takes a place. the assertion sites hand a call, or an outcome they read
 # in an unguarded arm, to one of these
 #[testing]
 fun failed(r: err[Error]) bool {
@@ -3140,13 +3385,13 @@ fun session_dnit(session: *Session) {
 fun end_batch_and_recover(session: *Session, leaf: str) res[usize, Error] {
     val err_ended: err[Error] = session_release_claims(session);
     if (sel err_ended.err) { ret res[usize, Error].err{error_of(err_ended)}; }
-    ret recover(session.alloc, ?session.held, leaf);
+    ret recover(?session.held, leaf);
 }
 
 #[testing]
 fun reserve(session: *Session, leaf: str) *Claim {
     if (!session.held.initialized) {
-        if (res_failed[usize](recover(session.alloc, ?session.held, ""))) { ret nil; }
+        if (res_failed[usize](recover(?session.held, ""))) { ret nil; }
     }
     var i: usize = 0;
     for (i < session.claims.len) {
@@ -3181,7 +3426,7 @@ fun scratch_root(alloc: *A.Allocator) res[str, fs.FsError] {
     val res_dup: res[str, StrError] = str_copy_slice(alloc, os.scratch_dir(?scratch), 0, scratch.length);
     if (sel res_dup.err) {
         os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
-        ret res[str, fs.FsError].err{fs.FsError.alloc{A.Error.exhausted{}}};
+        ret res[str, fs.FsError].err{fs.FsError.alloc{fs.WithCleanup[A.Error]{error: A.Error.exhausted{}}}};
     }
     ret res[str, fs.FsError].ok{res_dup.ok};
 }
@@ -3941,15 +4186,9 @@ fun recovery_streaming(a: *A.Allocator, session: *Session, base: str) i32 {
         i = i + 1;
     }
     if (fixture_write(root, ".machtxn.not-residue", "keep") != 0) { ret 4; }
-    var tracker:     testing.Testing;
-    val err_tracker: err[A.Error] = testing.init(?tracker);
-    if (sel err_tracker.err) { ret 5; }
-    fin { testing.dnit(?tracker); }
-    testing.fail_at_ordinal(?tracker, 1);
-    val res_swept: res[usize, Error] = recover(testing.allocator_of(?tracker), ?session.held, "");
-    if (sel res_swept.err)                                                                             { ret 6; }
-    if (res_value[usize](res_swept) != 64 || !session.held.initialized)                                { ret 7; }
-    if (tracker.attempts != 0 || testing.leaked(?tracker) || testing.double_free_count(?tracker) != 0) { ret 8; }
+    val res_swept: res[usize, Error] = recover(?session.held, "");
+    if (sel res_swept.err)                                              { ret 6; }
+    if (res_value[usize](res_swept) != 64 || !session.held.initialized) { ret 7; }
     i = 0;
     for (i < 512) {
         recovery_entry_name(?name[0], i, false);
@@ -3966,14 +4205,14 @@ fun recovery_streaming(a: *A.Allocator, session: *Session, base: str) i32 {
         i = i + 1;
     }
     if (entry_absent(root.dirfd, ".machtxn.not-residue")) { ret 13; }
-    val res_again: res[usize, Error] = recover(testing.allocator_of(?tracker), ?session.held, "");
+    val res_again: res[usize, Error] = recover(?session.held, "");
     if (sel res_again.err || res_value[usize](res_again) != 0) { ret 14; }
-    if (tracker.attempts != 0 || !session.held.initialized)    { ret 15; }
+    if (!session.held.initialized)                             { ret 15; }
     if (reserve(session, "after-recovery") == nil)             { ret 16; }
     ret 0;
 }
 
-test recover__streaming_mutation_preserves_entries_without_per_name_allocation {
+test recover__streaming_mutation_preserves_entries {
     ret journal_run(recovery_streaming);
 }
 
@@ -4182,7 +4421,7 @@ test root_open_with_home__a_rewrite_leaves_nothing_but_the_destination_beside_it
     var session: Session;
     if (failed(session_init(?session, ?alloc, ?f.dest_root))) { ret 20; }
     var bad:           i32               = 0;
-    val res_recovered: res[usize, Error] = recover(?alloc, ?session.held, "");
+    val res_recovered: res[usize, Error] = recover(?session.held, "");
     if (sel res_recovered.err) { bad = 21; }
     var t_storage:         Transaction;
     val err_prepare_bytes: err[Error] = prepare_bytes(?t_storage, ?alloc, reserve(?session, "out"), "after", 5, 0o644, nil,
@@ -4211,7 +4450,7 @@ test root_open_with_home__a_rewrite_leaves_nothing_but_the_destination_beside_it
         var held: Lock;
         if (failed(lock(?held, ?child))) { bad = 32; }
         or {
-            if (res_failed[usize](recover(?alloc, ?held, "")))   { bad = 33; }
+            if (res_failed[usize](recover(?held, "")))           { bad = 33; }
             if (bad == 0 && !listing_has(?alloc, f.home, "sub")) { bad = 34; }
             unlock(?held);
         }
@@ -4593,6 +4832,68 @@ test commit_replacing_owned__replaces_recognized_content_and_stale_entries_disap
     str_free(?alloc, d);
     str_free(?alloc, manifest_path);
     str_free(?alloc, stale_path);
+    ret bad;
+}
+
+test commit_replacing_owned__replaces_a_tree_that_denies_its_owner_writing {
+    if (!capability.HAS_FILE_MODES) { ret 77; }
+    var alloc:    A.Allocator;
+    val err_page: err[A.Error] = page.make(?alloc);
+    if (sel err_page.err) { ret 1; }
+    val res_root: res[str, fs.FsError] = scratch_root(?alloc);
+    if (sel res_root.err) { ret 1; }
+    val root: str = res_root.ok;
+    fin {
+        fs.remove_all(?alloc, root);
+        str_free(?alloc, root);
+    }
+
+    var bad: i32 = 0;
+    val d:   str = abs_of(?alloc, root, "site");
+    val ro:  str = abs_of(?alloc, root, "site/ro");
+    val f:   str = abs_of(?alloc, root, "site/ro/page");
+    fs.create_dir(d, 0o755);
+    fs.create_dir(ro, 0o755);
+    fs.write_bytes(f, "old", 3, 0o644);
+    # both the root and a directory below it are read-only
+    if (os.set_mode_at(os.working_dir(), ro, 0o500) < 0 || os.set_mode_at(os.working_dir(), d, 0o500) < 0) { ret 2; }
+
+    var names: [2]str;
+    names[0] = "ro";
+    names[1] = "ro/page";
+    var owns: OwnsNames;
+    owns.names = ?names[0];
+    owns.count = 2;
+
+    var opened_root: Root;
+    val err_opened:  err[Error] = root_open(?opened_root, root, "");
+    if (sel err_opened.err) { bad = 3; }
+    or {
+        val g: *Root = ?opened_root;
+        fin { root_dnit(g); }
+        var g_session: Session;
+        if (failed(session_init(?g_session, ?alloc, g))) { ret 90; }
+        fin { session_dnit(?g_session); }
+        var inv:          Inventory  = sample_inventory(?alloc);
+        var t_storage:    Transaction;
+        val err_prepared: err[Error] = prepare_subtree(?t_storage, ?alloc, reserve(?g_session, "site"), ?inv, 0o755, PrepareOptions{precondition: PRE_REPLACE, durability: durability_none()});
+        fin {
+            if (t_storage.state == STATE_PREPARED) { abort(?t_storage); }
+        }
+        if (sel err_prepared.err) { bad = 4; }
+        or {
+            val res_committed: res[Outcome, Error] = commit_replacing_owned[OwnsNames](?t_storage, ?owns, owns_listed);
+            if (sel res_committed.err) { bad = 5; }
+        }
+        if (bad == 0 && absent(read_back(?alloc, root, "site/mach.toml"))) { bad = 6; }
+        # no backup is left behind
+        if (bad == 0 && payload_entry_count(?alloc, root) != 2) { bad = 7; }
+        inventory_dnit(?inv);
+    }
+
+    str_free(?alloc, d);
+    str_free(?alloc, ro);
+    str_free(?alloc, f);
     ret bad;
 }
 
@@ -5100,7 +5401,11 @@ test transaction__entry_mutations_act_and_tolerate_work_already_done {
         # removing something already gone is success
         if (bad == 0 && failed(entry_unlink(reserve(?g_session, "b.txt")))) { bad = 13; }
 
-        # an empty directory goes; a populated one is left alone
+        # a failure names the step on the entry
+        if (bad == 0 && error_of(entry_unlink(reserve(?g_session, "made"))).op != OP_UNLINK)                               { bad = 16; }
+        if (bad == 0 && error_of(entry_rename(reserve(?g_session, "gone"), reserve(?g_session, "other"))).op != OP_RENAME) { bad = 17; }
+
+        # an empty directory goes. a populated one is left alone
         val inner: str = abs_of(?alloc, root, "made/keep.txt");
         fs.write_bytes(inner, "keep", 4, 0o644);
         if (bad == 0 && failed(entry_rmdir_if_empty(reserve(?g_session, "made")))) { bad = 14; }
@@ -5382,6 +5687,12 @@ test root_remove_tree__removes_only_the_named_descendant {
             val res_removed: res[usize, Error] = root_remove_tree(reserve(?g_session, "tree"), "b/d");
             if (sel res_removed.err)                { bad = 6; }
             or (res_value[usize](res_removed) != 2) { bad = 7; }
+
+            # a missing component anywhere on the way leaves nothing to remove
+            val res_leaf:  res[usize, Error] = root_remove_tree(reserve(?g_session, "tree"), "absent");
+            val res_below: res[usize, Error] = root_remove_tree(reserve(?g_session, "tree"), "absent/child");
+            if (bad == 0 && (sel res_leaf.err || sel res_below.err))                               { bad = 12; }
+            or (bad == 0 && (res_value[usize](res_leaf) != 0 || res_value[usize](res_below) != 0)) { bad = 13; }
         }
     }
 
@@ -5398,6 +5709,44 @@ test root_remove_tree__removes_only_the_named_descendant {
     if (bad == 0 && absent(read_back(?alloc, root, "tree/a"))) { bad = 11; }
 
     ret bad;
+}
+
+# a directory's entries are published together whatever order they were pushed
+# in, past names that sort between it and its children
+test prepare_subtree__an_unordered_inventory_is_one_tree {
+    var alloc:    A.Allocator;
+    val err_page: err[A.Error] = page.make(?alloc);
+    if (sel err_page.err) { ret 1; }
+    val res_base: res[str, fs.FsError] = scratch_root(?alloc);
+    if (sel res_base.err) { ret 2; }
+    val base: str = res_base.ok;
+    fin {
+        fs.remove_all(?alloc, base);
+        str_free(?alloc, base);
+    }
+    var opened_root: Root;
+    val err_opened:  err[Error] = root_open(?opened_root, base, "");
+    if (sel err_opened.err) { ret 3; }
+    fin { root_dnit(?opened_root); }
+    var session: Session;
+    if (failed(session_init(?session, ?alloc, ?opened_root))) { ret 4; }
+    fin { session_dnit(?session); }
+
+    var inv: Inventory = inventory_init(?alloc);
+    fin { inventory_dnit(?inv); }
+    if (failed(inventory_push(?inv, entry_file("a/b", "1", 1, 0o644))))   { ret 5; }
+    if (failed(inventory_push(?inv, entry_file("a-x", "2", 1, 0o644))))   { ret 6; }
+    if (failed(inventory_push(?inv, entry_dir("a", 0o755))))              { ret 7; }
+    if (failed(inventory_push(?inv, entry_file("a/c/d", "3", 1, 0o644)))) { ret 8; }
+    var prepared_storage: Transaction;
+    val err_prepared:     err[Error] = prepare_subtree(?prepared_storage, ?alloc, reserve(?session, "tree"), ?inv, 0o755, PrepareOptions{precondition: PRE_ABSENT, durability: durability_none()});
+    if (sel err_prepared.err) { ret 9; }
+    val res_committed: res[Outcome, Error] = commit(?prepared_storage);
+    if (sel res_committed.err)                         { ret 10; }
+    if (absent(read_back(?alloc, base, "tree/a/b")))   { ret 11; }
+    if (absent(read_back(?alloc, base, "tree/a-x")))   { ret 12; }
+    if (absent(read_back(?alloc, base, "tree/a/c/d"))) { ret 13; }
+    ret 0;
 }
 
 test prepare_subtree__a_renamed_root_keeps_every_staged_descendant {
@@ -5625,7 +5974,7 @@ fun fixture_write(root: *Root, leaf: str, content: str) i32 {
 }
 
 #[testing]
-fun journal_child_write(a: *A.Allocator, root: *Root, leaf: str, content: str) i32 {
+fun journal_child_write(root: *Root, leaf: str, content: str) i32 {
     var opened_handle: usize = os.INVALID_HANDLE;
     val opened:        i64   = os.open(root.dirfd, leaf, os.O_RDONLY | os.O_DIRECTORY, 0, ?opened_handle);
     if (opened < 0) { ret 1; }
@@ -5684,8 +6033,8 @@ fun journal_directory_states(a: *A.Allocator, session: *Session) i32 {
     var name: [766]u8;
     journal_max_leaf(?name[0]);
     val leaf: str = (?name[0])::str;
-    if (journal_empty_directory(a, session, leaf) != 0)    { ret 4; }
-    if (journal_child_write(a, root, leaf, "before") != 0) { ret 5; }
+    if (journal_empty_directory(a, session, leaf) != 0) { ret 4; }
+    if (journal_child_write(root, leaf, "before") != 0) { ret 5; }
     val res_opened: res[usize, Error] = open_backup_container(root.dirfd, true);
     if (sel res_opened.err) { ret 6; }
     var backup: Root;
@@ -5695,14 +6044,14 @@ fun journal_directory_states(a: *A.Allocator, session: *Session) i32 {
     }
     var bad: i32 = 0;
     if (os.make_dir(backup.dirfd, "other", 0o755) < 0)                       { bad = 7; }
-    if (bad == 0 && journal_child_write(a, ?backup, "other", "keep") != 0)   { bad = 8; }
+    if (bad == 0 && journal_child_write(?backup, "other", "keep") != 0)      { bad = 8; }
     if (bad == 0 && os.rename(root.dirfd, leaf, backup.dirfd, leaf) < 0)     { bad = 9; }
     if (bad == 0 && res_failed[usize](end_batch_and_recover(session, leaf))) { bad = 10; }
     if (bad == 0 && !journal_child_has(root, leaf, "before"))                { bad = 11; }
     if (bad == 0 && !journal_child_has(?backup, "other", "keep"))            { bad = 12; }
     if (bad == 0 && os.rename(root.dirfd, leaf, backup.dirfd, leaf) < 0)     { bad = 13; }
     if (bad == 0 && journal_empty_directory(a, session, leaf) != 0)          { bad = 14; }
-    if (bad == 0 && journal_child_write(a, root, leaf, "after") != 0)        { bad = 15; }
+    if (bad == 0 && journal_child_write(root, leaf, "after") != 0)           { bad = 15; }
     if (bad == 0 && res_failed[usize](end_batch_and_recover(session, leaf))) { bad = 16; }
     if (bad == 0 && !entry_absent(backup.dirfd, leaf))                       { bad = 17; }
     if (bad == 0 && !journal_child_has(root, leaf, "after"))                 { bad = 18; }
@@ -5743,7 +6092,7 @@ fun journal_renamed_root(a: *A.Allocator, session: *Session, base: str) i32 {
     var bad: i32 = 0;
     if (failed(entry_rename(reserve(session, "original"), reserve(session, "moved"))))     { bad = 6; }
     if (bad == 0 && res_failed[bool](entry_make_dir(reserve(session, "original"), 0o755))) { bad = 7; }
-    if (bad == 0 && journal_child_write(a, root, "original", "untouched") != 0)            { bad = 8; }
+    if (bad == 0 && journal_child_write(root, "original", "untouched") != 0)               { bad = 8; }
     if (bad == 0) {
         var held_session: Session;
         if (failed(session_init(?held_session, a, held))) { ret 90; }
@@ -5774,13 +6123,13 @@ fun journal_reserved_and_sweep(a: *A.Allocator, session: *Session, base: str) i3
         if (error_of(err_claim).kind != CONTAINMENT) { ret 5; }
         i = i + 1;
     }
-    if (payload_entry_count(a, base) != 0)                               { ret 8; }
-    if (!mkfile(base, a, ".machtxn.0011223344556677", "staging one"))    { ret 9; }
-    if (!mkfile(base, a, ".machtxn.8899aabbccddeeff", "staging two"))    { ret 10; }
-    if (!mkfile(base, a, ".machtxn.not-a-nonce", "foreign"))             { ret 11; }
-    if (!mkfile(base, a, ".machtxn.unrecognized", "foreign"))            { ret 12; }
-    if (os.make_dir(root.dirfd, "other-backup-guard", 0o755) < 0)        { ret 13; }
-    if (journal_child_write(a, root, "other-backup-guard", "keep") != 0) { ret 14; }
+    if (payload_entry_count(a, base) != 0)                            { ret 8; }
+    if (!mkfile(base, a, ".machtxn.0011223344556677", "staging one")) { ret 9; }
+    if (!mkfile(base, a, ".machtxn.8899aabbccddeeff", "staging two")) { ret 10; }
+    if (!mkfile(base, a, ".machtxn.not-a-nonce", "foreign"))          { ret 11; }
+    if (!mkfile(base, a, ".machtxn.unrecognized", "foreign"))         { ret 12; }
+    if (os.make_dir(root.dirfd, "other-backup-guard", 0o755) < 0)     { ret 13; }
+    if (journal_child_write(root, "other-backup-guard", "keep") != 0) { ret 14; }
     val res_recovered: res[usize, Error] = end_batch_and_recover(session, "chosen");
     if (sel res_recovered.err)                                                                       { ret 15; }
     if (res_value[usize](res_recovered) != 2)                                                        { ret 16; }
@@ -5989,7 +6338,7 @@ fun scan_entries(fd: usize) i32 {
             ret 0;
         }
         val name: str = entry.name;
-        if (!dot_entry[u8](name)) {
+        if (!entry_name.is_dot[u8](name)) {
             if (entry.length != 7 || str_len(name) != entry.length || name[0] != 'i' || name[1] != 't'
                 || name[2] != 'e' || name[3] != 'm' || name[4] != '-'
                 || name[5] < 'a' || name[5] > 'd' || name[6] < 'a' || name[6] > 'p') { ret 4; }
@@ -6003,7 +6352,7 @@ fun scan_entries(fd: usize) i32 {
 }
 
 #[testing]
-fun fill_and_scan(a: *A.Allocator, root: *Root) i32 {
+fun fill_and_scan(root: *Root) i32 {
     var name: [8]u8 = [8]u8{'i', 't', 'e', 'm', '-', 'a', 'a', 0};
     var i:    u8    = 0;
     for (i < 64) {
@@ -6013,8 +6362,7 @@ fun fill_and_scan(a: *A.Allocator, root: *Root) i32 {
         i = i + 1;
     }
     val first: i32 = scan_entries(root.dirfd);
-    if (first != 0)                              { ret first + 10; }
-    if (os.seek(root.dirfd, 0, os.SEEK_SET) < 0) { ret 2; }
+    if (first != 0) { ret first + 10; }
     val again: i32 = scan_entries(root.dirfd);
     if (again != 0) { ret again + 20; }
     ret 0;
@@ -6052,7 +6400,7 @@ test transaction__directory_batches_retain_every_entry_and_rewind_before_cleanup
                     os.close(child_raw_handle);
                     ret 99;
                 }
-                bad = fill_and_scan(?a, ?child);
+                bad = fill_and_scan(?child);
                 root_dnit(?child);
             }
         }
@@ -6126,7 +6474,7 @@ $if ($mach.build.sys == $mach.sys.windows) {
             }
             val name: str = entry.name;
             if (entry.length != str_len(name)) { ret 4; }
-            if (!dot_entry[u8](name) && !str_equals(name, LOCK_LEAF) && !str_equals(name, ownership.CLAIMS_LEAF)) {
+            if (!entry_name.is_dot[u8](name) && !str_equals(name, LOCK_LEAF) && !str_equals(name, ownership.CLAIMS_LEAF)) {
                 var bit: u8 = 0;
                 if (str_equals(name, expected)) { bit = 1; }
                 or (str_equals(name, "x"))      { bit = 2; }
@@ -6172,11 +6520,9 @@ $if ($mach.build.sys == $mach.sys.windows) {
             if (publish(?a, ?root_session, "y", "wide") != 0)                                    { bad = 4; }
             or (failed(entry_rename(reserve(?root_session, "y"), reserve(?root_session, leaf)))) { bad = 9; }
             or (publish(?a, ?root_session, "x", "short") != 0)                                   { bad = 5; }
-            or (os.seek(root.dirfd, 0, os.SEEK_SET) < 0)                                         { bad = 30; }
             or {
                 val first: i32 = scan_wide_component(root.dirfd, leaf);
-                if (first != 0)                              { bad = 10 + first; }
-                or (os.seek(root.dirfd, 0, os.SEEK_SET) < 0) { bad = 6; }
+                if (first != 0) { bad = 10 + first; }
                 or {
                     val again: i32 = scan_wide_component(root.dirfd, leaf);
                     if (again != 0) { bad = 20 + again; }
@@ -6355,47 +6701,44 @@ fun listing_allocation_ordinals(a: *A.Allocator, session: *Session, base: str) i
         val err_made: err[A.Error] = testing.init(?tracker);
         if (sel err_made.err) { ret 7; }
         testing.fail_at_ordinal(?tracker, ordinal);
-        val owned: *A.Allocator  = testing.allocator_of(?tracker);
-        var names: Vector[*Unit] = vector.init[*Unit](owned);
-        if (os.seek(root.dirfd, 0, os.SEEK_SET) < 0) { bad = 8; }
-        or {
-            val err_listed: err[Error] = list_entries(owned, root.dirfd, ?names);
-            if (ordinal == 0) {
-                allocations = tracker.attempts;
-                if (allocations <= 9) { bad = 9; }
-            }
-            if (ordinal != 0 && ordinal <= allocations) {
-                if (sel err_listed.ok) { bad = 10; }
-                or {
-                    val listing_error: Error = error_of(err_listed);
-                    if (listing_error.kind != MEMORY || listing_error.op != OP_RECOVER) { bad = 11; }
-                }
-                if (tracker.attempts != ordinal) { bad = 12; }
-            }
+        val owned:      *A.Allocator  = testing.allocator_of(?tracker);
+        var names:      Vector[*Unit] = vector.init[*Unit](owned);
+        val err_listed: err[Error]    = list_entries(owned, root.dirfd, ?names);
+        if (ordinal == 0) {
+            allocations = tracker.attempts;
+            if (allocations <= 9) { bad = 9; }
+        }
+        if (ordinal != 0 && ordinal <= allocations) {
+            if (sel err_listed.ok) { bad = 10; }
             or {
-                if (sel err_listed.err) { bad = 13; }
-                if (names.len != 9)     { bad = 14; }
+                val listing_error: Error = error_of(err_listed);
+                if (listing_error.kind != MEMORY || listing_error.op != OP_RECOVER) { bad = 11; }
             }
-            i = 0;
-            for (i < names.len && bad == 0) {
-                val name: *Unit = names.data[i];
-                if (name_units[Unit](name) != 7) { bad = 15; }
-                or {
-                    val prefix: str   = "entry-";
-                    var j:      usize = 0;
-                    for (j < 6) {
-                        if (name[j] != prefix[j]::Unit) { bad = 15; }
-                        j = j + 1;
-                    }
-                    if (name[6] < '0'::Unit || name[6] > '8'::Unit) { bad = 15; }
+            if (tracker.attempts != ordinal) { bad = 12; }
+        }
+        or {
+            if (sel err_listed.err) { bad = 13; }
+            if (names.len != 9)     { bad = 14; }
+        }
+        i = 0;
+        for (i < names.len && bad == 0) {
+            val name: *Unit = names.data[i];
+            if (path.native_len(name) != 7) { bad = 15; }
+            or {
+                val prefix: str   = "entry-";
+                var j:      usize = 0;
+                for (j < 6) {
+                    if (name[j] != prefix[j]::Unit) { bad = 15; }
+                    j = j + 1;
                 }
-                var earlier: usize = 0;
-                for (earlier < i) {
-                    if (units_equal[Unit](name, names.data[earlier])) { bad = 16; }
-                    earlier = earlier + 1;
-                }
-                i = i + 1;
+                if (name[6] < '0'::Unit || name[6] > '8'::Unit) { bad = 15; }
             }
+            var earlier: usize = 0;
+            for (earlier < i) {
+                if (units_equal[Unit](name, names.data[earlier])) { bad = 16; }
+                earlier = earlier + 1;
+            }
+            i = i + 1;
         }
         unit_names_dnit(owned, ?names);
         if (testing.leaked(?tracker))                 { bad = 17; }
@@ -6681,11 +7024,11 @@ test lifecycle__recovery_refuses_live_claims_and_closes_failed_admission {
     fin {
         if (prepared(?transaction)) { abort(?transaction); }
     }
-    val res_refused: res[usize, Error] = recover(?alloc, ?session.held, "out");
+    val res_refused: res[usize, Error] = recover(?session.held, "out");
     if (sel res_refused.ok || res_error[usize](res_refused).kind != INVALID)                      { ret 7; }
     if (!prepared(?transaction) || !destination.active || payload_entry_count(?alloc, base) != 1) { ret 8; }
     if (failed(abort(?transaction)))                                                              { ret 9; }
-    if (!res_failed[usize](recover(?alloc, ?session.held, "out")))                                { ret 10; }
+    if (!res_failed[usize](recover(?session.held, "out")))                                        { ret 10; }
     if (failed(session_release_claims(?session)))                                                 { ret 11; }
     val res_opened: res[usize, Error] = open_backup_container(root.dirfd, true);
     if (sel res_opened.err) { ret 12; }
@@ -6695,7 +7038,7 @@ test lifecycle__recovery_refuses_live_claims_and_closes_failed_admission {
     val foreign:        i64   = os.open(backup, "out", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, ?foreign_handle);
     if (foreign < 0) { ret 13; }
     os.close(foreign_handle);
-    val res_conflicted: res[usize, Error] = recover(?alloc, ?session.held, "out");
+    val res_conflicted: res[usize, Error] = recover(?session.held, "out");
     if (sel res_conflicted.ok || res_error[usize](res_conflicted).kind != CONFLICT) { ret 14; }
     var claimant:    Claim;
     val err_blocked: err[Error] = claim(?claimant, ?alloc, ?session.held, "next");
@@ -6705,7 +7048,7 @@ test lifecycle__recovery_refuses_live_claims_and_closes_failed_admission {
     }
     if (error_of(err_blocked).kind != INVALID || session.held.initialized) { ret 16; }
     if (os.unlink(backup, "out", 0) < 0)                                   { ret 17; }
-    if (res_failed[usize](recover(?alloc, ?session.held, "out")))          { ret 18; }
+    if (res_failed[usize](recover(?session.held, "out")))                  { ret 18; }
     if (failed(claim(?claimant, ?alloc, ?session.held, "next")))           { ret 19; }
     if (failed(claim_dnit(?claimant)))                                     { ret 20; }
     ret 0;
@@ -6745,7 +7088,7 @@ test durability__final_private_modes_remain_abortable_after_subtree_barriers {
     if (!transaction.content_flushed) { ret 10; }
     var st: os.stat_t;
     if (os.stat(transaction.staging_fd, ?st) < 0)                                         { ret 11; }
-    if ((fsnative.stat_mode(?st) & 0o777) != 0)                                           { ret 12; }
+    if ((os.stat_mode(?st) & 0o777) != 0)                                                 { ret 12; }
     if (failed(abort(?transaction)))                                                      { ret 13; }
     if (payload_entry_count(?alloc, base) != 0 || destination.active)                     { ret 14; }
     if (failed(prepare_subtree(?transaction, ?alloc, destination, ?inv, 0o000, options))) { ret 15; }
@@ -6766,7 +7109,7 @@ fun alias_spelling(alloc: *A.Allocator, root: *Root) i32 {
     var held:   Lock;
     if (failed(lock(?held, root))) { ret 3; }
     fin { unlock(?held); }
-    if (res_failed[usize](recover(alloc, ?held, ""))) { ret 4; }
+    if (res_failed[usize](recover(?held, ""))) { ret 4; }
     var destination: Claim;
     if (failed(claim(?destination, alloc, ?held, "Leaf"))) { ret 5; }
     fin { claim_dnit(?destination); }
@@ -6860,7 +7203,7 @@ test claim__distinct_rename_releases_its_first_borrow_when_the_second_is_busy {
     var held: Lock;
     if (failed(lock(?held, ?root))) { ret 4; }
     fin { unlock(?held); }
-    if (res_failed[usize](recover(?alloc, ?held, ""))) { ret 5; }
+    if (res_failed[usize](recover(?held, ""))) { ret 5; }
     var from: Claim;
     var to:   Claim;
     if (failed(claim(?from, ?alloc, ?held, "source"))) { ret 6; }
@@ -7030,8 +7373,8 @@ fun backup_commit_case(which: u8) i32 {
         }
     }
     if (which == 5) {
-        if (!sel out.cleanup_failure.err || out.staging_residue == nil || !staging_residue[u8](out.staging_residue)) { ret 32; }
-        if (os.unlink(root.dirfd, out.staging_residue, os.AT_REMOVEDIR) < 0)                                         { ret 33; }
+        if (!sel out.cleanup_failure.err || out.staging_residue == nil || !entry_name.is_temporary[u8](out.staging_residue, STAGING_TAG)) { ret 32; }
+        if (os.unlink(root.dirfd, out.staging_residue, os.AT_REMOVEDIR) < 0)                                                              { ret 33; }
     }
     or {
         if (sel out.cleanup_failure.err || out.staging_residue != nil) { ret 34; }
@@ -7220,7 +7563,7 @@ test exact_mode__file_permissions_finalize_before_publication_or_refuse {
     $or {
         if (sel err_prepared.err) { ret 9; }
         var staged: os.stat_t;
-        if (os.stat(transaction.staging_fd, ?staged) < 0 || (fsnative.stat_mode(?staged) & 0o7777) != 0o774) {
+        if (os.stat(transaction.staging_fd, ?staged) < 0 || (os.stat_mode(?staged) & 0o7777) != 0o774) {
             abort(?transaction);
             ret 10;
         }
@@ -7231,8 +7574,8 @@ test exact_mode__file_permissions_finalize_before_publication_or_refuse {
         val res_committed: res[Outcome, Error] = commit(?transaction);
         if (sel res_committed.err) { ret 12; }
         var published: os.stat_t;
-        if (os.stat_path(root.dirfd, "out", ?published, os.AT_SYMLINK_NOFOLLOW) < 0 || (fsnative.stat_mode(?published) & 0o7777) != 0o774) { ret 13; }
-        if (!backup_contents(?root, "out", "exact") || destination.active)                                                                 { ret 14; }
+        if (os.stat_path(root.dirfd, "out", ?published, os.AT_SYMLINK_NOFOLLOW) < 0 || (os.stat_mode(?published) & 0o7777) != 0o774) { ret 13; }
+        if (!backup_contents(?root, "out", "exact") || destination.active)                                                           { ret 14; }
         ret 0;
     }
 }
@@ -7277,7 +7620,7 @@ fun native_name(prefix: str, tail: *Unit, tail_length: usize, out: *Unit) {
 # append prefix then tail to the native name in out
 #[testing]
 fun native_append(out: *Unit, prefix: str, tail: *Unit, tail_length: usize) {
-    native_name(prefix, tail, tail_length, ?out[name_units[Unit](out)]);
+    native_name(prefix, tail, tail_length, ?out[path.native_len(out)]);
 }
 
 #[testing]
@@ -7331,7 +7674,7 @@ fun native_reach(tail: *Unit, tail_length: usize, spelling: str) i32 {
     fin { fs.scratch_remove(?scratch); }
     var base: os.ScratchNative;
     if (os.scratch_dir_native(?scratch, ?base) < 0) { ret 71; }
-    val base_end: usize = name_units[Unit](?base[0]);
+    val base_end: usize = path.native_len(?base[0]);
     base[base_end]     = path.separator()::Unit;
     base[base_end + 1] = 0;
     native_append(?base[0], "native_", tail, tail_length);
@@ -7367,7 +7710,7 @@ fun native_reach(tail: *Unit, tail_length: usize, spelling: str) i32 {
     var held: Lock = Lock{};
     if (failed(lock(?held, ?root))) { ret 6; }
     fin { unlock(?held); }
-    if (res_failed[usize](recover_native(?alloc, ?held, nil))) { ret 7; }
+    if (res_failed[usize](recover_native(?held, nil))) { ret 7; }
     var claimed: Claim = Claim{};
     if (failed(claim_native(?claimed, ?alloc, ?held, ?leaf[0]))) { ret 8; }
     fin { claim_dnit(?claimed); }
@@ -7467,12 +7810,12 @@ $if ($mach.build.sys == $mach.sys.windows) {
         fin { fs.scratch_remove(?scratch); }
         if (failed(root_open(?r, os.scratch_dir(?scratch), ""))) { ret 3; }
         fin { root_dnit(?r); }
-        if (!conversion_refused(res_error[EntryProbe](entry_probe(?r, "\xff")), IO, OP_ROOT_OPEN)) { ret 4; }
+        if (!conversion_refused(res_error[EntryProbe](entry_probe(?r, "\xff")), IO, OP_PROBE)) { ret 4; }
         var held: Lock = Lock{};
         if (failed(lock(?held, ?r))) { ret 5; }
         fin { unlock(?held); }
-        if (res_failed[usize](recover(?alloc, ?held, "")))                                                              { ret 6; }
-        if (!conversion_refused(res_error[usize](recover(?alloc, ?held, "\xff")), IO, OP_RECOVER) || !held.initialized) { ret 7; }
+        if (res_failed[usize](recover(?held, "")))                                                              { ret 6; }
+        if (!conversion_refused(res_error[usize](recover(?held, "\xff")), IO, OP_RECOVER) || !held.initialized) { ret 7; }
         var claimed: Claim = Claim{};
         if (!conversion_refused(error_of(claim(?claimed, ?alloc, ?held, "\xff")), INVALID, OP_PREPARE)) { ret 8; }
         var inv: Inventory = inventory_init(?alloc);
@@ -7594,7 +7937,7 @@ fun owned_replace(tail: *Unit, tail_length: usize, spelling: str) i32 {
     fin { fs.scratch_remove(?scratch); }
     var base: os.ScratchNative;
     if (os.scratch_dir_native(?scratch, ?base) < 0) { ret 71; }
-    val base_end: usize = name_units[Unit](?base[0]);
+    val base_end: usize = path.native_len(?base[0]);
     base[base_end]     = path.separator()::Unit;
     base[base_end + 1] = 0;
     native_append(?base[0], "owned_", tail, tail_length);
@@ -7619,7 +7962,7 @@ fun owned_replace(tail: *Unit, tail_length: usize, spelling: str) i32 {
     var held: Lock = Lock{};
     if (failed(lock(?held, ?root))) { ret 4; }
     fin { unlock(?held); }
-    if (res_failed[usize](recover_native(?alloc, ?held, nil))) { ret 5; }
+    if (res_failed[usize](recover_native(?held, nil))) { ret 5; }
     var claimed: Claim = Claim{};
     if (failed(claim_native(?claimed, ?alloc, ?held, ?site[0]))) { ret 6; }
     fin { claim_dnit(?claimed); }

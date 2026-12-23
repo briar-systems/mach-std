@@ -149,12 +149,13 @@ pub fun next_pow2(v: u64) u64
 
 round up to the next power of two
 
-returns v if already a power of two, 1 if v is 0.
+returns v if already a power of two, 1 if v is 0. no u64 power of two is at
+or above a v past 2^63, and the result there is 0.
 
 | Parameter | |
 | :--- | :--- |
 | `v` | value to round up |
-| **returns** | next power of two >= v |
+| **returns** | next power of two >= v, or 0 when v is above 2^63 |
 
 ### log2
 

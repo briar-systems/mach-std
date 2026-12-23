@@ -2,15 +2,18 @@
 
 # std.allocator.bump
 
-brk-based bump allocator
+bump allocator over page mappings of its own
 
-monotonically advances a brk pointer for small allocations (\< 128KB),
-falls back to mmap for large allocations. a mapping is only page aligned, so
-a large request aligned past the page size is bumped from the brk region
-like a small one. deallocate is a no-op for brk-backed memory, individual
-brk allocations cannot be freed, only reclaimed on program exit. use an arena allocator for bulk-freeable
-allocation patterns, or a real heap allocator for general-purpose use.
-the Allocator it makes sets retains, since freed brk memory is never reused.
+monotonically advances a pointer through chunks the state maps for itself, so
+two states never share a byte. a chunk that runs out is left for a fresh one,
+and what remains of the chunk with more room serves the requests after it. a
+large request (128 KiB or more) gets a mapping of its own, except one aligned
+past the page size, which is bumped like a small one since a mapping is only
+page aligned. deallocate releases a mapping of its own and is a no-op for a
+bumped block: the chunks are reclaimed only on program exit. use an arena
+allocator for bulk-freeable allocation patterns, or a real heap allocator for
+general-purpose use. the Allocator it makes sets retains, since bumped memory
+is never reused.
 
 Source: [`src/allocator/bump.mach`](../../../src/allocator/bump.mach)
 
@@ -18,7 +21,7 @@ Uses types from [`std.allocator`](../allocator.md).
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`BumpState`](#bumpstate) | `rec` | brk bump allocator tracking state |
+| [`BumpState`](#bumpstate) | `rec` | bump allocator tracking state, both zero before the first chunk |
 
 | Functions | |
 | :--- | :--- |
@@ -37,12 +40,12 @@ pub rec BumpState {
 }
 ```
 
-brk bump allocator tracking state
+bump allocator tracking state, both zero before the first chunk
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `current` | `usize` | current bump pointer position |
-| `end` | `usize` | current end of the brk region |
+| `current` | `usize` | first byte of the current chunk not yet handed out |
+| `end` | `usize` | one past the current chunk's last byte |
 
 ## Functions
 

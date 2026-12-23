@@ -210,7 +210,7 @@ why parse refused the user's command line. describe writes its message
 | :--- | :--- | :--- |
 | `unknown_flag` | `Refused` | an option names no flag of the command it was read against |
 | `missing_value` | `Refused` | a flag that takes a value ends the line with no value after it |
-| `unknown_command` | `Refused` | a word in a command's operand place names none of its nested commands |
+| `unknown_command` | `Refused` | a word in a command's operand place names none of its nested commands. it is refused once: the words after it are read as neither commands nor operands |
 | `operands` | `usize` | the matched command's operand count is outside its bounds, by the count given |
 
 ### Parsed
@@ -305,7 +305,12 @@ pub rec Walk {
 ```
 
 a walk over a parsed line's operands and options in argument order, for a program whose options
-apply where they stand among its operands. command words and refused tokens are skipped
+apply where they stand among its operands. command words, refused tokens and the words after an
+unknown command are skipped
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scan` | `Scan` | the scan of the parsed line |
 
 ## Functions
 
@@ -330,6 +335,11 @@ pub fun count(a: Args) usize
 ```
 
 the number of arguments, the program name included
+
+| Parameter | |
+| :--- | :--- |
+| `a` | the arguments |
+| **returns** | the count |
 
 ### get
 
@@ -380,6 +390,11 @@ pub fun takes_value(f: *Flag) bool
 
 whether a flag takes a value
 
+| Parameter | |
+| :--- | :--- |
+| `f` | the flag |
+| **returns** | true when it names a placeholder for one |
+
 ### subcommand
 
 ```mach
@@ -403,8 +418,10 @@ pub fun parse(spec: *Command, a: Args) Parsed
 read a command line against a root command. from argument 1 on, an option is read against the
 flags of the command matched so far, and while that command has nested commands a word in the
 operand place names one of them, which becomes the command matched. every other word is an
-operand of the command matched, and `--` ends the flags. parse judges the user's line alone:
-the commands are taken as the program wrote them
+operand of the command matched, and `--` ends the flags. a word that names no command leaves
+the one matched so far matched: the options after it are still read against that command, so
+a program reports the refusal under the flags the line gave, and the words after it are
+skipped. parse judges the user's line alone: the commands are taken as the program wrote them
 
 | Parameter | |
 | :--- | :--- |
@@ -434,6 +451,12 @@ pub fun occurrences(p: *Parsed, flag: *Flag) usize
 
 how many times a flag occurred, under either spelling
 
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| `flag` | the flag |
+| **returns** | the count, negated and bare occurrences among them |
+
 ### given
 
 ```mach
@@ -441,6 +464,12 @@ pub fun given(p: *Parsed, flag: *Flag) bool
 ```
 
 whether a flag occurred, negated or not
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| `flag` | the flag |
+| **returns** | true when it did |
 
 ### latest
 
@@ -464,6 +493,12 @@ pub fun on(p: *Parsed, flag: *Flag) bool
 
 whether a flag is on: it occurred and its last occurrence was not negated
 
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| `flag` | the flag |
+| **returns** | true when it is on |
+
 ### value
 
 ```mach
@@ -472,6 +507,12 @@ pub fun value(p: *Parsed, flag: *Flag) str
 
 the value of a flag's last occurrence, nil when it had none or the flag did not occur
 
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| `flag` | the flag |
+| **returns** | the value, borrowed from the arguments |
+
 ### values
 
 ```mach
@@ -479,6 +520,12 @@ pub fun values(p: *Parsed, flag: *Flag) Values
 ```
 
 walk a flag's occurrences, each as the line gave it, a negated or bare one with a nil value
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| `flag` | the flag |
+| **returns** | the walk, which next_value steps |
 
 ### next_value
 
@@ -501,6 +548,11 @@ pub fun walk(p: *Parsed) Walk
 
 walk a parsed line
 
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| **returns** | the walk, which step steps |
+
 ### step
 
 ```mach
@@ -509,6 +561,11 @@ pub fun step(w: *Walk) Event
 
 take the next event of a walk
 
+| Parameter | |
+| :--- | :--- |
+| `w` | the walk |
+| **returns** | the event, `done` once no arguments remain |
+
 ### operand_count
 
 ```mach
@@ -516,6 +573,11 @@ pub fun operand_count(p: *Parsed) usize
 ```
 
 the number of operands the line gave
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| **returns** | the count |
 
 ### operand
 
@@ -539,6 +601,11 @@ pub fun rest(p: *Parsed) Slice[str]
 
 the arguments after a passthrough command's `--`, as given, empty when there are none
 
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| **returns** | the arguments, borrowed from the line |
+
 ### separator
 
 ```mach
@@ -546,6 +613,11 @@ pub fun separator(p: *Parsed) usize
 ```
 
 the index of the `--` that ended the flags, or the argument count when none did
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the parsed line |
+| **returns** | the index |
 
 ### describe
 

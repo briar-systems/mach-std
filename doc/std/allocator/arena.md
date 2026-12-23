@@ -8,7 +8,9 @@ bump allocator with chunked growth. allocation is O(1) amortized.
 deallocate is a no-op except for the most recent allocation which
 can be rolled back. reallocate is in-place for the most recent
 allocation when space permits, otherwise alloc+copy. grows
-automatically by allocating new chunks from the backing allocator.
+automatically by allocating new chunks from the backing allocator,
+each twice the last and never under a page where the backing has that
+much, else as large as the request needs.
 the Allocator it makes sets retains, since only a rollback is reused.
 
 Source: [`src/allocator/arena.mach`](../../../src/allocator/arena.mach)
@@ -78,7 +80,7 @@ bump allocator state with chunked growth
 | `last_size` | `usize` | size of most recent allocation (for rollback/resize) |
 | `chunk` | `*Chunk` | current chunk header |
 | `first_chunk` | `*Chunk` | first chunk (for reset/dnit) |
-| `default_cap` | `usize` | minimum chunk capacity for growth |
+| `default_cap` | `usize` | chunk capacity growth prefers at least |
 
 ## Functions
 

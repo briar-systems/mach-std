@@ -46,6 +46,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 | Functions | |
 | :--- | :--- |
 | [`code`](#code) | the portable status code of an error, for diagnostics that keep an i64 |
+| [`message`](#message) | a static description of a refused thread operation |
 | [`config_default`](#config_default) | initialize a thread configuration with portable defaults |
 | [`at_exit`](#at_exit) | register a routine every thread std starts runs once its entry has returned and its context was destroyed, after the routines registered before it, for a module that keeps per-thread state to give it back |
 | [`any_started`](#any_started) | whether std has started a thread in this process, without reading a thread-local |
@@ -96,7 +97,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 ### ThreadError
 
 ```mach
-pub tag ThreadError: u8 { invalid; exhausted; unsupported; native: i64; }
+pub tag ThreadError: u8 { invalid; exhausted; unsupported; native: std.io.error.Error; }
 ```
 
 a refused thread operation
@@ -106,7 +107,7 @@ a refused thread operation
 | `invalid` |  | a configuration outside the portable policy, or a handle that is not joinable (never spawned, already joined or detached) |
 | `exhausted` |  | the owner record could not be allocated |
 | `unsupported` |  | the target refused a policy it does not implement (stack commit), or a loader-hosted linux process has no thread backend installed |
-| `native` | `i64` | the target refused with its negative code, kept whole |
+| `native` | `std.io.error.Error` | the target refused, its operation being OP_CREATE for a spawn, OP_WAIT for a join and OP_CLOSE for a detach |
 
 ### Operation
 
@@ -215,6 +216,19 @@ the portable status code of an error, for diagnostics that keep an i64
 | :--- | :--- |
 | `e` | error to convert |
 | **returns** | a negative code, the native code itself for ThreadError.native |
+
+### message
+
+```mach
+pub fun message(e: ThreadError) str
+```
+
+a static description of a refused thread operation
+
+| Parameter | |
+| :--- | :--- |
+| `e` | the error |
+| **returns** | static text |
 
 ### config_default
 

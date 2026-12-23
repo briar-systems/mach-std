@@ -29,12 +29,12 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_u256_exact`](#parse_u256_exact) | parse an unsigned 256-bit integer from a string, requiring full consumption, as parse_u64_exact does |
 | [`parse_u512`](#parse_u512) | parse an unsigned 512-bit integer prefix from a string, as parse_u64 does |
 | [`parse_u512_exact`](#parse_u512_exact) | parse an unsigned 512-bit integer from a string, requiring full consumption, as parse_u64_exact does |
-| [`parse_i128`](#parse_i128) | parse an signed 128-bit integer prefix from a string, as parse_i64 does |
-| [`parse_i128_exact`](#parse_i128_exact) | parse an signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does |
-| [`parse_i256`](#parse_i256) | parse an signed 256-bit integer prefix from a string, as parse_i64 does |
-| [`parse_i256_exact`](#parse_i256_exact) | parse an signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does |
-| [`parse_i512`](#parse_i512) | parse an signed 512-bit integer prefix from a string, as parse_i64 does |
-| [`parse_i512_exact`](#parse_i512_exact) | parse an signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_i128`](#parse_i128) | parse a signed 128-bit integer prefix from a string, as parse_i64 does |
+| [`parse_i128_exact`](#parse_i128_exact) | parse a signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_i256`](#parse_i256) | parse a signed 256-bit integer prefix from a string, as parse_i64 does |
+| [`parse_i256_exact`](#parse_i256_exact) | parse a signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_i512`](#parse_i512) | parse a signed 512-bit integer prefix from a string, as parse_i64 does |
+| [`parse_i512_exact`](#parse_i512_exact) | parse a signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does |
 | [`parse_float_work`](#parse_float_work) | the u32 words of work storage parse_float needs for format f |
 | [`parse_float`](#parse_float) | parse a float of any ieee.Format row from the first `len` bytes of `s` |
 | [`parse_f64`](#parse_f64) | parse a 64-bit floating point number prefix from a string |
@@ -140,15 +140,15 @@ pub fun parse_u64(s: str, base: u8) res[u64, ParseError]
 
 parse an unsigned 64-bit integer prefix from a string
 
-stops at the first character that is not a valid digit for the given base,
-returning the value parsed so far. use parse_u64_exact to require full
-input consumption.
+leading whitespace is skipped, and the parse stops at the first character that
+is not a digit of the base. underscores are skipped. use
+parse_u64_exact to require full input consumption.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_u64_exact
 
@@ -158,14 +158,13 @@ pub fun parse_u64_exact(s: str, base: u8) res[u64, ParseError]
 
 parse an unsigned 64-bit integer from a string, requiring full consumption
 
-returns an error if there are any characters remaining after the number.
-leading whitespace is also rejected.
+leading whitespace and any character after the number are refused.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_i64
 
@@ -176,14 +175,14 @@ pub fun parse_i64(s: str, base: u8) res[i64, ParseError]
 parse a signed 64-bit integer prefix from a string
 
 leading whitespace is skipped before the sign, and the digits after the sign
-are parsed as parse_u64 parses them, with no whitespace allowed between. use parse_i64_exact to require full input
-consumption.
+are parsed as parse_u64 parses them, with no whitespace allowed between. use
+parse_i64_exact to require full input consumption.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_i64_exact
 
@@ -193,14 +192,13 @@ pub fun parse_i64_exact(s: str, base: u8) res[i64, ParseError]
 
 parse a signed 64-bit integer from a string, requiring full consumption
 
-returns an error if there are any characters remaining after the number.
-leading whitespace is also rejected.
+leading whitespace and any character after the number are refused.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_u128
 
@@ -292,7 +290,7 @@ parse an unsigned 512-bit integer from a string, requiring full consumption, as 
 pub fun parse_i128(s: str, base: u8) res[i128, ParseError]
 ```
 
-parse an signed 128-bit integer prefix from a string, as parse_i64 does
+parse a signed 128-bit integer prefix from a string, as parse_i64 does
 
 | Parameter | |
 | :--- | :--- |
@@ -306,7 +304,7 @@ parse an signed 128-bit integer prefix from a string, as parse_i64 does
 pub fun parse_i128_exact(s: str, base: u8) res[i128, ParseError]
 ```
 
-parse an signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does
+parse a signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does
 
 | Parameter | |
 | :--- | :--- |
@@ -320,7 +318,7 @@ parse an signed 128-bit integer from a string, requiring full consumption, as pa
 pub fun parse_i256(s: str, base: u8) res[i256, ParseError]
 ```
 
-parse an signed 256-bit integer prefix from a string, as parse_i64 does
+parse a signed 256-bit integer prefix from a string, as parse_i64 does
 
 | Parameter | |
 | :--- | :--- |
@@ -334,7 +332,7 @@ parse an signed 256-bit integer prefix from a string, as parse_i64 does
 pub fun parse_i256_exact(s: str, base: u8) res[i256, ParseError]
 ```
 
-parse an signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does
+parse a signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does
 
 | Parameter | |
 | :--- | :--- |
@@ -348,7 +346,7 @@ parse an signed 256-bit integer from a string, requiring full consumption, as pa
 pub fun parse_i512(s: str, base: u8) res[i512, ParseError]
 ```
 
-parse an signed 512-bit integer prefix from a string, as parse_i64 does
+parse a signed 512-bit integer prefix from a string, as parse_i64 does
 
 | Parameter | |
 | :--- | :--- |
@@ -362,7 +360,7 @@ parse an signed 512-bit integer prefix from a string, as parse_i64 does
 pub fun parse_i512_exact(s: str, base: u8) res[i512, ParseError]
 ```
 
-parse an signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does
+parse a signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does
 
 | Parameter | |
 | :--- | :--- |

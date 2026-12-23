@@ -10,11 +10,11 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`TaskFun`](#taskfun) | `def` |  |
+| [`TaskFun`](#taskfun) | `def` | a task's work, given the task's context, false when the task failed |
 | [`Task`](#task) | `rec` | context is borrowed after acceptance and returned by completion or abort |
 | [`Status`](#status) | `tag` | the outcome of a pool operation, and the pool's lifecycle state |
 | [`StateError`](#stateerror) | `tag` | a refused pool destruction |
-| [`Operation`](#operation) | `def` |  |
+| [`Operation`](#operation) | `def` | nothing on success, or why the call was refused |
 | [`Worker`](#worker) | `rec` | the argument one worker thread starts with |
 | [`Pool`](#pool) | `rec` | all backing arrays and task contexts are caller-owned |
 | [`Stats`](#stats) | `rec` | a snapshot of pool counters |
@@ -27,6 +27,7 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | [`submit`](#submit) | queue a task, sleeping until a slot is free or the pool closes |
 | [`submit_until`](#submit_until) | queue a task, sleeping no later than an absolute monotonic deadline |
 | [`submit_scoped`](#submit_scoped) | queue a task, sleeping until a slot is free or the scope is cancelled or times out |
+| [`withdraw`](#withdraw) | take an accepted task back before a worker runs it, without blocking |
 | [`close_drain`](#close_drain) | drain rejects new work while workers finish every accepted task |
 | [`close_abort`](#close_abort) | abort returns every task still owned by the queue in fifo order a task already owned by a worker runs to completion before join returns |
 | [`join`](#join) | join is valid after drain or abort and releases every worker resource callbacks must not join their own pool |
@@ -46,6 +47,8 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 ```mach
 pub def TaskFun: fun(ptr) bool
 ```
+
+a task's work, given the task's context, false when the task failed
 
 ### Task
 
@@ -94,9 +97,9 @@ the outcome of a pool operation, and the pool's lifecycle state
 | `cancelled` |  | the scope was cancelled first |
 | `spawn_failed` | `std.sync.thread.ThreadError` | a worker could not be spawned, the started workers were joined and the pool holds the refusal, ready for dnit unless one of those joins was refused |
 | `draining` |  | new work is refused while workers finish accepted tasks |
-| `aborting` |  | queued tasks were returned; in-flight tasks finish |
+| `aborting` |  | queued tasks were returned. in-flight tasks finish |
 | `joined` |  | every worker resource is released |
-| `join_failed` | `std.sync.thread.ThreadError` | a worker join was refused; the first refusal is carried |
+| `join_failed` | `std.sync.thread.ThreadError` | a worker join was refused. the first refusal is carried |
 | `joining` |  | another caller is joining |
 
 ### StateError
@@ -119,6 +122,8 @@ a refused pool destruction
 ```mach
 pub def Operation: err[StateError]
 ```
+
+nothing on success, or why the call was refused
 
 ### Worker
 
@@ -293,6 +298,22 @@ queue a task, sleeping until a slot is free or the scope is cancelled or times o
 | `task` | task to queue |
 | **returns** | accepted, pool_closed, cancelled, timed_out, or invalid |
 
+### withdraw
+
+```mach
+pub fun withdraw(pool: *Pool, task: Task) bool
+```
+
+take an accepted task back before a worker runs it, without blocking
+
+the queue is searched for the oldest task with the same context and fn_run
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | pool the task was submitted to, in any state |
+| `task` | task to take back |
+| **returns** | true when the task was still queued. it will not run, and its context is the caller's again. false when a worker has taken it, or for a nil or unmade pool |
+
 ### close_drain
 
 ```mach
@@ -320,7 +341,7 @@ a task already owned by a worker runs to completion before join returns
 | `pool` | pool to abort, open or draining |
 | `rejected` | caller array that receives the queued tasks |
 | `rejected_capacity` | number of slots in rejected |
-| `rejected_len` | receives the number of tasks returned |
+| `rejected_len` | receives the number of tasks returned, 0 unless this call aborted the pool |
 | **returns** | aborting, the current state when already aborting or joined, or invalid, including a rejected array too small |
 
 ### join
@@ -363,7 +384,7 @@ close_abort then join
 | `pool` | pool to shut down |
 | `rejected` | caller array that receives the queued tasks |
 | `rejected_capacity` | number of slots in rejected |
-| `rejected_len` | receives the number of tasks returned |
+| `rejected_len` | receives the number of tasks returned, as close_abort writes it |
 | **returns** | the join's status, or close_abort's when it refused |
 
 ### state
@@ -415,5 +436,6 @@ destruction is valid only after join and does not own caller storage
 
 | Parameter | |
 | :--- | :--- |
+| `pool` | joined pool |
 | **returns** | ok once destroyed, invalid for a nil or unmade pool, unjoined before join completed, busy while joiners wait, or the queue's own refusal |
 

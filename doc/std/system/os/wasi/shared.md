@@ -51,6 +51,7 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | `AT_FDCWD` | `i32` | `-100` | the preview has no working directory, so this names the root the preopens hang off |
 | `AT_SYMLINK_NOFOLLOW` | `i32` | `0x100` |  |
 | `AT_REMOVEDIR` | `i32` | `0x200` |  |
+| `X_OK` | `i32` | `1` | the access mode that asks whether a file may be executed |
 | `LOCK_SH` | `i32` | `1` |  |
 | `LOCK_EX` | `i32` | `2` |  |
 | `LOCK_NB` | `i32` | `4` |  |

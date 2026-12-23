@@ -8,22 +8,24 @@
 # the link's offset, so the core never owns or moves an operation
 
 use std.allocator;
+use openings: std.io.opening;
 use std.io.runtime;
 use std.memory;
 use std.memory.table;
-use std.net.async.retired;
 use std.net.async.types;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-#[testing]
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 
+# no record or operation index
 pub val NONE: u32 = 0xffffffff;
 
-pub val FREE:   u8 = 0;
+# an operation record not in use
+pub val FREE: u8 = 0;
+# an operation whose native request is outstanding
 pub val ACTIVE: u8 = 1;
 # a driver cancel that waits for the operation's packet itself
 pub val CANCELLED: u8 = 2;
@@ -36,10 +38,13 @@ pub val CONTROL_READY: u8 = 5;
 # a read-lane request held back so it posts in submission order
 pub val DEFERRED: u8 = 6;
 
+# acquire found the record of this opening
 pub val ACQUIRED: u8 = 0;
-pub val CREATED:  u8 = 1;
+# acquire made a record
+pub val CREATED: u8 = 1;
 # the handle's socket was closed and its value reused by a newer opening
-pub val STALE:     u8 = 2;
+pub val STALE: u8 = 2;
+# acquire could not back a record
 pub val EXHAUSTED: u8 = 3;
 
 val LANE_OTHER:    u8 = 0;
@@ -228,13 +233,19 @@ fun map_allocate(core: *Core, capacity: usize) *u32 {
     ret map;
 }
 
-fun map_release(core: *Core, map: *u32, capacity: usize) {
+fun map_release(core: *Core, map: *u32, capacity: usize) err[allocator.Error] {
     var bytes: usize = 0;
-    if (map == nil || !map_bytes(capacity, ?bytes)) { ret; }
-    allocator.deallocate_raw(?core.allocator, map::ptr, bytes, $align_of(u32));
+    if (map == nil || !map_bytes(capacity, ?bytes)) { ret err[allocator.Error].ok{}; }
+    ret allocator.deallocate_raw(?core.allocator, map::ptr, bytes, $align_of(u32));
 }
 
 # the socket table starts at initial records and grows on demand
+# ---
+# core:        the core
+# a:           where the tables come from, whose context outlives the core
+# link_offset: where an operation record keeps its Link
+# initial:     the records the socket table starts with
+# ret:         false when there is no memory
 pub fun init(core: *Core, a: *allocator.Allocator, link_offset: usize, initial: usize) bool {
     if (core == nil || a == nil || initial == 0) { ret false; }
     core.allocator    = @a;
@@ -247,7 +258,8 @@ pub fun init(core: *Core, a: *allocator.Allocator, link_offset: usize, initial: 
     core.pending_tail = NONE;
     core.socket_map   = nil;
     core.map_capacity = 0;
-    if (!table.init(?core.sockets, ?core.allocator, $size_of(Socket), initial)) { ret false; }
+    val made: err[allocator.Error] = table.init(?core.sockets, ?core.allocator, $size_of(Socket), initial);
+    if (sel made.err) { ret false; }
     table.pool_make(?core.socket_pool, $offset_of(Socket, next_free));
     table.pool_adopt(?core.socket_pool, ?core.sockets);
     val capacity: usize = required_map_capacity(core.sockets.capacity);
@@ -263,10 +275,12 @@ pub fun init(core: *Core, a: *allocator.Allocator, link_offset: usize, initial: 
 # release the socket table and map. operations still joined are not touched
 # ---
 # core: the core, nil is ignored
-pub fun dnit(core: *Core) {
-    if (core == nil) { ret; }
-    map_release(core, core.socket_map, core.map_capacity);
-    table.dnit(?core.sockets);
+# ret:  ok, or the first refusal the allocator reported, with the core empty
+#       either way
+pub fun dnit(core: *Core) err[allocator.Error] {
+    if (core == nil) { ret err[allocator.Error].ok{}; }
+    val map:     err[allocator.Error] = map_release(core, core.socket_map, core.map_capacity);
+    val sockets: err[allocator.Error] = table.dnit(?core.sockets);
     core.socket_map   = nil;
     core.map_capacity = 0;
     core.mapped_count = 0;
@@ -275,6 +289,7 @@ pub fun dnit(core: *Core) {
     core.ready_tail   = NONE;
     core.pending_head = NONE;
     core.pending_tail = NONE;
+    ret allocator.first_refusal(map, sockets);
 }
 
 # whether a caller range overlaps the socket table or the map
@@ -291,6 +306,10 @@ pub fun aliases(core: *Core, data: *u8, len: usize) bool {
 }
 
 # the mapped record for a socket value, or NONE
+# ---
+# core:   the core
+# socket: the native socket
+# ret:    the record's index, or NONE
 pub fun lookup(core: *Core, socket: usize) u32 {
     val mask:    usize = core.map_capacity - 1;
     var slot:    usize = socket_hash(socket) & mask;
@@ -394,6 +413,8 @@ fun free_record(core: *Core, index: u32) {
 # give back the socket records a peak grew: a chunk goes once it and the chunk
 # below it hold no record in use, and the map is rehashed to the smaller table.
 # only free records are released, so no operation's socket moves
+# ---
+# core: the core
 pub fun trim(core: *Core) {
     if (table.pool_trim(?core.socket_pool, ?core.sockets, table.NO_INDEX) != 0) {
         # a refused rehash keeps the larger map, which still fits
@@ -404,13 +425,22 @@ pub fun trim(core: *Core) {
 # the record a submit for socket under opening joins. an older opening is a
 # handle whose socket was closed outside the driver and reused, and a retired
 # record's own opening is a handle whose socket was detached, here or on any
-# other driver; a newer one drops the stale record, whose operations settle in
-# the background
+# other driver. a record whose value another socket has taken over since, known
+# from the value's opening or from this one being newer, is dropped, and its
+# operations settle in the background
 # ---
-# index: receives the record on ACQUIRED or CREATED
-# ret:   ACQUIRED, CREATED, STALE or EXHAUSTED
+# core:    the core
+# ops:     the operation table
+# socket:  the native socket
+# opening: the handle's opening
+# index:   receives the record on ACQUIRED or CREATED
+# ret:     ACQUIRED, CREATED, STALE or EXHAUSTED
 pub fun acquire(core: *Core, ops: *table.Table, socket: usize, opening: u64, index: *u32) u8 {
-    val existing: u32 = lookup(core, socket);
+    var existing: u32 = lookup(core, socket);
+    if (existing != NONE && openings.stale(socket, socket_at(core, existing).opening)) {
+        drop_stale(core, ops, existing);
+        existing = NONE;
+    }
     if (existing != NONE) {
         val found: *Socket = socket_at(core, existing);
         # openings only grow, so the older of two openings is the socket that was closed
@@ -420,7 +450,7 @@ pub fun acquire(core: *Core, ops: *table.Table, socket: usize, opening: u64, ind
             ret ACQUIRED;
         }
     }
-    if (retired.stale(socket, opening))                                                             { ret STALE; }
+    if (openings.stale(socket, opening))                                                            { ret STALE; }
     if (existing != NONE)                                                                           { drop_stale(core, ops, existing); }
     if (table.pool_peek(?core.socket_pool, ?core.sockets) == table.NO_INDEX && !grow_sockets(core)) { ret EXHAUSTED; }
     var first:  bool    = false;
@@ -470,7 +500,12 @@ fun drop_stale(core: *Core, ops: *table.Table, index: u32) {
 # request once its aborted packet arrives, a held request at once, and a
 # pending control too when controls is set
 # ---
-# ret: whether the request was active, so the caller must abort it natively
+# core:     the core
+# ops:      the operation table
+# index:    the operation's index
+# controls: settle a pending shutdown or close too
+# status:   the status it completes with
+# ret:      whether the request was active, so the caller must abort it natively
 pub fun abort(core: *Core, ops: *table.Table, index: u32, controls: bool, status: i64) bool {
     val state: u8 = link(core, ops, index).state;
     if (state == ACTIVE) {
@@ -485,6 +520,9 @@ pub fun abort(core: *Core, ops: *table.Table, index: u32, controls: bool, status
 
 # a submit no longer finds the record, so a reused socket value attaches fresh.
 # the record is recycled once its last operation leaves
+# ---
+# core:  the core
+# index: the socket record's index
 pub fun unmap(core: *Core, index: u32) {
     val record: *Socket = socket_at(core, index);
     if (!record.mapped) { ret; }
@@ -515,6 +553,12 @@ fun lane_unlink(core: *Core, ops: *table.Table, head: *u32, tail: *u32, index: u
 
 # every state change goes through here, so the lane lists and the socket's in
 # flight counts always agree with the states
+# ---
+# core:   the core
+# ops:    the operation table
+# index:  the operation's index
+# state:  the state to enter
+# result: the status a control-ready operation completes with
 pub fun transition(core: *Core, ops: *table.Table, index: u32, state: u8, result: i64) {
     val entry:    *Link   = link(core, ops, index);
     val record:   *Socket = socket_at(core, entry.socket);
@@ -554,6 +598,11 @@ pub fun transition(core: *Core, ops: *table.Table, index: u32, state: u8, result
 # earlier ones: a readiness wait and the reads around it settle in submission
 # order, since a zero-byte receive posted beside a read could find the read's
 # bytes already taken and report a false end of stream. other reads post at once
+# ---
+# core: the core
+# sock: the socket record's index
+# kind: the operation kind
+# ret:  true when it must wait
 pub fun must_defer(core: *Core, sock: u32, kind: runtime.Kind) bool {
     val lane: u8 = lane_of(kind);
     if (!read_lane(lane)) { ret false; }
@@ -562,7 +611,29 @@ pub fun must_defer(core: *Core, sock: u32, kind: runtime.Kind) bool {
     ret record.inflight_reads > 0 && (record.inflight_readable > 0 || lane == LANE_READABLE);
 }
 
+# whether the socket's control refuses a new request of kind. a close refuses
+# every request, and a shutdown refuses writes and a second shutdown
+# ---
+# core: the core
+# ops:  the backend's operation table
+# sock: the socket record
+# kind: the kind asking to join
+# ret:  whether the request must be refused
+pub fun forbids(core: *Core, ops: *table.Table, sock: u32, kind: runtime.Kind) bool {
+    val control: u32 = socket_at(core, sock).control;
+    if (control == NONE)                                { ret false; }
+    if (link(core, ops, control).kind == runtime.CLOSE) { ret true; }
+    ret lane_of(kind) == LANE_WRITE || kind == runtime.SHUTDOWN;
+}
+
 # a free operation joins the socket record in state
+# ---
+# core:  the core
+# ops:   the operation table
+# sock:  the socket record's index
+# index: the operation's index
+# kind:  the operation kind
+# state: the state it starts in
 pub fun join(core: *Core, ops: *table.Table, sock: u32, index: u32, kind: runtime.Kind, state: u8) {
     val record: *Socket = socket_at(core, sock);
     val entry:  *Link   = link(core, ops, index);
@@ -586,7 +657,10 @@ pub fun join(core: *Core, ops: *table.Table, sock: u32, index: u32, kind: runtim
 
 # the operation leaves its socket and becomes free
 # ---
-# ret: the socket record, or NONE once the record was recycled
+# core:  the core
+# ops:   the operation table
+# index: the operation's index
+# ret:   the socket record, or NONE once the record was recycled
 pub fun release(core: *Core, ops: *table.Table, index: u32) u32 {
     val entry:  *Link   = link(core, ops, index);
     val sock:   u32     = entry.socket;
@@ -611,7 +685,10 @@ pub fun release(core: *Core, ops: *table.Table, index: u32) u32 {
 # the oldest held read-lane request, now active, once nothing in flight holds
 # it back. the caller posts it
 # ---
-# ret: the operation to post, or NONE
+# core: the core
+# ops:  the operation table
+# sock: the socket record's index
+# ret:  the operation to post, or NONE
 pub fun take_deferred(core: *Core, ops: *table.Table, sock: u32) u32 {
     val record: *Socket = socket_at(core, sock);
     val head:   u32     = record.deferred_head;
@@ -626,7 +703,10 @@ pub fun take_deferred(core: *Core, ops: *table.Table, sock: u32) u32 {
 # once it is the socket's last operation. a shutdown is due once no write is
 # left, and the caller shuts the socket down and moves it to ready
 # ---
-# ret: a shutdown that is due, or NONE
+# core: the core
+# ops:  the operation table
+# sock: the socket record's index
+# ret:  a shutdown that is due, or NONE
 pub fun progress(core: *Core, ops: *table.Table, sock: u32) u32 {
     val record:  *Socket = socket_at(core, sock);
     val control: u32     = record.control;
@@ -660,13 +740,15 @@ rec Bed {
     slots:     usize;
 }
 
+# a core over an operation table of four records and four sockets
 #[testing]
-fun bed_init(bed: *Bed, operations: usize, sockets: usize) bool {
+fun bed_init(bed: *Bed) bool {
     val err_paged: err[allocator.Error] = page.make(?bed.allocator);
-    if (sel err_paged.err)                                                      { ret false; }
-    if (!table.init(?bed.ops, ?bed.allocator, $size_of(Operation), operations)) { ret false; }
+    if (sel err_paged.err) { ret false; }
+    val made: err[allocator.Error] = table.init(?bed.ops, ?bed.allocator, $size_of(Operation), 4);
+    if (sel made.err) { ret false; }
     bed.slots = 0;
-    ret init(?bed.core, ?bed.allocator, $offset_of(Operation, link), sockets);
+    ret init(?bed.core, ?bed.allocator, $offset_of(Operation, link), 4);
 }
 
 #[testing]
@@ -746,7 +828,7 @@ fun socket_homed(mask: usize, home: usize, skip: usize) usize {
 # record is reused before the table grows, and a growth's rehash keeps them all
 test async_iocp__the_socket_map_keeps_every_survivor_reachable_after_mass_removal {
     var bed: Bed;
-    if (!bed_init(?bed, 4, 4)) { ret 1; }
+    if (!bed_init(?bed)) { ret 1; }
     fin { bed_dnit(?bed); }
     val mask: usize = bed.core.map_capacity - 1;
     # a and b both start at the last slot, so b wraps to slot 0, which pushes
@@ -786,7 +868,7 @@ test async_iocp__the_socket_map_keeps_every_survivor_reachable_after_mass_remova
 
 test async_iocp__held_reads_post_in_submission_order {
     var bed: Bed;
-    if (!bed_init(?bed, 4, 4)) { ret 1; }
+    if (!bed_init(?bed)) { ret 1; }
     fin { bed_dnit(?bed); }
     val sock: u32 = bed_acquire(?bed, socket(1), 1);
     if (sock == NONE) { ret 2; }
@@ -828,7 +910,7 @@ test async_iocp__held_reads_post_in_submission_order {
 
 test async_iocp__controls_progress_on_the_state_changes_they_wait_for {
     var bed: Bed;
-    if (!bed_init(?bed, 4, 4)) { ret 1; }
+    if (!bed_init(?bed)) { ret 1; }
     fin { bed_dnit(?bed); }
     val sock:     u32     = bed_acquire(?bed, socket(1), 1);
     val write:    u32     = bed_join(?bed, sock, runtime.SEND_TO, ACTIVE);
@@ -860,9 +942,33 @@ test async_iocp__controls_progress_on_the_state_changes_they_wait_for {
     ret 0;
 }
 
+test async_iocp__a_pending_shutdown_refuses_only_writes {
+    var bed: Bed;
+    if (!bed_init(?bed)) { ret 1; }
+    fin { bed_dnit(?bed); }
+    val sock: u32 = bed_acquire(?bed, socket(1), 1);
+    if (sock == NONE)                                      { ret 2; }
+    if (forbids(?bed.core, ?bed.ops, sock, runtime.WRITE)) { ret 3; }
+
+    val shutdown: u32 = bed_join(?bed, sock, runtime.SHUTDOWN, CONTROL_PENDING);
+    if (!forbids(?bed.core, ?bed.ops, sock, runtime.WRITE))    { ret 4; }
+    if (!forbids(?bed.core, ?bed.ops, sock, runtime.SEND_TO))  { ret 5; }
+    if (!forbids(?bed.core, ?bed.ops, sock, runtime.SHUTDOWN)) { ret 6; }
+    if (forbids(?bed.core, ?bed.ops, sock, runtime.READ))      { ret 7; }
+    if (forbids(?bed.core, ?bed.ops, sock, runtime.CLOSE))     { ret 8; }
+
+    # a close takes the control over and the shutdown leaving does not clear it
+    val close: u32 = bed_join(?bed, sock, runtime.CLOSE, CONTROL_PENDING);
+    release(?bed.core, ?bed.ops, shutdown);
+    if (socket_at(?bed.core, sock).control != close)        { ret 9; }
+    if (!forbids(?bed.core, ?bed.ops, sock, runtime.READ))  { ret 10; }
+    if (!forbids(?bed.core, ?bed.ops, sock, runtime.CLOSE)) { ret 11; }
+    ret 0;
+}
+
 test async_iocp__a_newer_opening_drops_the_stale_record {
     var bed: Bed;
-    if (!bed_init(?bed, 4, 4)) { ret 1; }
+    if (!bed_init(?bed)) { ret 1; }
     fin { bed_dnit(?bed); }
     val old:      u32 = bed_acquire(?bed, socket(1), 2);
     val active:   u32 = bed_join(?bed, old, runtime.READ, ACTIVE);
@@ -894,7 +1000,8 @@ fun footprint(n: usize, idle: *usize, peak: *usize, after: *usize) i32 {
     testing.counting_make(?counting, ?a);
     var ops:  table.Table;
     var core: Core;
-    if (!table.init(?ops, ?a, $size_of(Operation), 4))     { ret 1; }
+    val made: err[allocator.Error] = table.init(?ops, ?a, $size_of(Operation), 4);
+    if (sel made.err)                                      { ret 1; }
     if (!init(?core, ?a, $offset_of(Operation, link), 64)) { ret 1; }
     @idle = counting.live;
     var i: usize = 0;
@@ -942,7 +1049,7 @@ test async_iocp__a_drained_peak_returns_the_socket_table_to_idle {
 # operations, its map entry and its address across a trim
 test async_iocp__a_trim_keeps_every_record_in_use_where_it_was {
     var bed: Bed;
-    if (!bed_init(?bed, 4, 4)) { ret 1; }
+    if (!bed_init(?bed)) { ret 1; }
     fin { bed_dnit(?bed); }
     var i: usize = 0;
     for (i < 64) {

@@ -1,10 +1,10 @@
 # bounded worker-backed file completion adapter
 
-use std.filesystem;
 use io_error:    std.io.error;
 use secret_file: std.io.file.secret;
 use io_handle:   std.io.handle;
 use io_runtime:  std.io.runtime;
+use std.io.stream;
 use std.memory;
 use std.memory.secret;
 use std.sync.atomic;
@@ -50,18 +50,34 @@ val ADAPTER_RETIRED:        u8 = 5;
 val ADAPTER_POOL_DESTROYED: u8 = 6;
 val ADAPTER_RELEASING:      u8 = 7;
 
+# one transfer in flight, a slot of the caller's storage
+#
 # a secret request names its scratch span and read destination by borrow
 # handle only: no welded pointer is stored here, so the request stays a `ptr`
 # context the worker pool and the runtime can carry. a secret request is
 # retired by the later of two arrivals, its resolution (PUBLISHED, not FREE)
-# and the runtime dequeuing its completion; the dequeue is when the delivered
+# and the runtime dequeuing its completion. the dequeue is when the delivered
 # prefix lands in the caller's welded storage, and the retire is when the
 # scratch span is wiped and the borrow ends
+# ---
+# adapter:        the adapter the slot belongs to
+# state:          a REQUEST_ value, atomic. every other field belongs to whoever
+#                 the state names
+# kind:           FILE_READ or FILE_WRITE
+# file:           the file, its handle borrowed
+# length:         the length asked for in bytes
+# offset:         the file offset the transfer starts at
+# scratch:        the slot's span of public scratch
+# token:          the runtime operation the slot completes
+# secret:         whether the transfer goes through the secret scratch
+# scratch_offset: where the slot's span starts, in either scratch
+# arrivals:       how many of a secret request's two ends have come
+# borrow:         the welded destination of a secret read longer than 0
 pub rec Request {
     adapter:        *Adapter;
     state:          i64;
     kind:           io_runtime.Kind;
-    file:           filesystem.File;
+    file:           stream.File;
     length:         usize;
     offset:         u64;
     scratch:        *u8;
@@ -72,9 +88,32 @@ pub rec Request {
     borrow:         secret.Borrow;
 }
 
-# request, task, abort, worker, thread, and scratch storage are caller-owned
+# positioned file transfers run by a pool of workers and completed on a runtime
+#
+# request, task, abort, worker, thread, and scratch storage are caller-owned.
 # the adapter is initialized in place by init: the runtime source and the
 # worker pool hold its address until dnit
+# ---
+# runtime:          the runtime completions are published to
+# source:           the adapter's registration with it
+# requests:         the request slots
+# request_capacity: how many there are, the most requests in flight
+# scratch:          the public staging storage, one span per request
+# scratch_length:   its size in bytes
+# max_transfer:     the largest single transfer, the size of a span
+# secret_scratch:   the borrowed welded staging storage, spanned the same way
+# secret_attached:  whether attach_secret_scratch lent it
+# tasks:            the pool's queue storage
+# abort_tasks:      where an abort receives the queued tasks
+# threads:          the pool's thread slots
+# workers:          the pool's worker slots
+# worker_count:     how many workers there are
+# pool:             the worker pool
+# next_request:     the slot the next claim looks at first
+# active:           slots claimed and not yet given back
+# state:            an ADAPTER_ value, how far a shutdown or dnit has come
+# initialized:      true between init and dnit
+# lock:             guards every field that changes after init and the slots' claims
 pub rec Adapter {
     runtime:          *io_runtime.Runtime;
     source:           io_runtime.SourceToken;
@@ -114,6 +153,11 @@ fun source_dispatch(context: ptr, native_context: u64, events: u32, status: i64,
 fun source_release(context: ptr, completion: *io_runtime.Completion) {
     val adapter: *Adapter = context::*Adapter;
     mutex.lock(?adapter.lock);
+    # no request is secret without the scratch, so a public adapter has nothing to deliver
+    if (!adapter.secret_attached) {
+        mutex.unlock(?adapter.lock);
+        ret;
+    }
     var i: usize = 0;
     for (i < adapter.request_capacity) {
         val request: *Request = ?adapter.requests[i];
@@ -133,7 +177,7 @@ fun source_release(context: ptr, completion: *io_runtime.Completion) {
     mutex.unlock(?adapter.lock);
 }
 
-# wipe the scratch span and end the borrow; every terminal path of a secret
+# wipe the scratch span and end the borrow. every terminal path of a secret
 # request comes through here exactly once
 fun retire_secret_request(adapter: *Adapter, request: *Request) {
     var err_wiped: err[io_error.Error] = err[io_error.Error].ok{};
@@ -153,7 +197,12 @@ fun secret_arrive_locked(adapter: *Adapter, request: *Request) {
         atomic.store(?request.state, REQUEST_PUBLISHED);
         ret;
     }
-    retire_secret_request(adapter, request);
+    free_request_locked(adapter, request);
+}
+
+# end what a claimed request holds and give its slot back, under the adapter's lock
+fun free_request_locked(adapter: *Adapter, request: *Request) {
+    if (request.secret) { retire_secret_request(adapter, request); }
     atomic.store(?request.state, REQUEST_FREE);
     adapter.active = adapter.active - 1;
 }
@@ -184,23 +233,19 @@ fun source_cancel(context: ptr, token: io_runtime.Token, reason: io_error.Error)
     ret 0;
 }
 
-# a public request is free once resolved; a secret one also needs its
+# a public request is free once resolved. a secret one also needs its
 # completion dequeued
 fun release_request(request: *Request) {
     val adapter: *Adapter = request.adapter;
     mutex.lock(?adapter.lock);
-    if (request.secret) {
-        secret_arrive_locked(adapter, request);
-        mutex.unlock(?adapter.lock);
-        ret;
-    }
-    atomic.store(?request.state, REQUEST_FREE);
-    adapter.active = adapter.active - 1;
+    if (request.secret) { secret_arrive_locked(adapter, request); }
+    or                  { free_request_locked(adapter, request); }
     mutex.unlock(?adapter.lock);
 }
 
-fun request_operation(request: *Request) io_error.Operation {
-    if (request.kind == io_runtime.FILE_READ) { ret io_error.OP_READ; }
+# the operation an error of a request of this kind names
+fun kind_operation(kind: io_runtime.Kind) io_error.Operation {
+    if (kind == io_runtime.FILE_READ) { ret io_error.OP_READ; }
     ret io_error.OP_WRITE;
 }
 
@@ -234,7 +279,7 @@ fun execute_request(context: ptr) bool {
     if (!atomic.cas(?request.state, ?expected, REQUEST_RUNNING)) {
         if (expected == REQUEST_CANCELLED) { complete_pending_cancellation(request); }
         or {
-            val err_resolved: err[io_error.Error] = io_runtime.fail(request.adapter.runtime, request.token, io_error.make(io_error.CANCELLED, request_operation(request)));
+            val err_resolved: err[io_error.Error] = io_runtime.fail(request.adapter.runtime, request.token, io_error.make(io_error.CANCELLED, kind_operation(request.kind)));
             settle_resolution(request, err_resolved);
             ret true;
         }
@@ -262,7 +307,7 @@ fun execute_request(context: ptr) bool {
         if (sel res_transfer.err) { opt_failed = opt[io_error.Error].some{res_transfer.err}; }
     }
     or (result < 0) {
-        opt_failed = opt[io_error.Error].some{failure(result, request_operation(request))};
+        opt_failed = opt[io_error.Error].some{failure(result, kind_operation(request.kind))};
     }
     var err_resolved: err[io_error.Error];
     if (sel opt_failed.some) {
@@ -382,79 +427,154 @@ pub fun init(
     ret err[io_error.Error].ok{};
 }
 
-fun submit_operation(adapter: *Adapter, scope: *cancel.Scope, file: *filesystem.File, buffer: *u8, length: usize, offset: u64, context: usize, kind: io_runtime.Kind) res[io_runtime.Token, io_error.Error] {
-    val operation_kind:  io_error.Operation = io_error.OP_READ;
-    var normalized_kind: io_error.Operation = operation_kind;
-    if (kind == io_runtime.FILE_WRITE) { normalized_kind = io_error.OP_WRITE; }
-    if (adapter == nil || scope == nil || file == nil || !io_handle.file_is_valid(file.handle) || (buffer == nil && length != 0)) {
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, normalized_kind)};
+# whether a submission names an adapter, a scope and an open file, before the lock is taken
+fun submission_named(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File) bool {
+    ret adapter != nil && scope != nil && file != nil && io_handle.file_is_valid(file.handle);
+}
+
+# claim a slot for a transfer, under the adapter's lock
+#
+# the slot is claimed as public. a secret submission marks it once its storage
+# is staged, so a slot freed before then has no borrow to end
+# ---
+# adapter: the adapter
+# file:    the file the transfer is on
+# length:  its length in bytes
+# offset:  the file offset it starts at
+# kind:    FILE_READ or FILE_WRITE
+# secret:  whether it needs the attached secret scratch
+# ret:     the claimed slot, or the refusal. CLOSED once a shutdown began,
+#          UNSUPPORTED without the scratch a secret transfer needs, and
+#          RESOURCE_EXHAUSTED for a length above max_transfer or no free slot
+fun claim_locked(adapter: *Adapter, file: *stream.File, length: usize, offset: u64, kind: io_runtime.Kind, secret: bool) res[*Request, io_error.Error] {
+    val operation: io_error.Operation = kind_operation(kind);
+    if (adapter.initialized && adapter.state != ADAPTER_OPEN) {
+        ret res[*Request, io_error.Error].err{io_error.make(io_error.CLOSED, operation)};
     }
-    mutex.lock(?adapter.lock);
-    if (!adapter.initialized || adapter.state != ADAPTER_OPEN || length > adapter.max_transfer) {
-        mutex.unlock(?adapter.lock);
-        var kind: io_error.Kind = io_error.RESOURCE_EXHAUSTED;
-        if (adapter.initialized && adapter.state != ADAPTER_OPEN) { kind = io_error.CLOSED; }
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(kind, normalized_kind)};
+    if (adapter.initialized && secret && !adapter.secret_attached) {
+        ret res[*Request, io_error.Error].err{io_error.make(io_error.UNSUPPORTED, operation)};
     }
+    if (!adapter.initialized || length > adapter.max_transfer) {
+        ret res[*Request, io_error.Error].err{io_error.make(io_error.RESOURCE_EXHAUSTED, operation)};
+    }
+
     val request: *Request = claim_request(adapter);
-    if (request == nil) {
-        mutex.unlock(?adapter.lock);
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.RESOURCE_EXHAUSTED, normalized_kind)};
-    }
+    if (request == nil) { ret res[*Request, io_error.Error].err{io_error.make(io_error.RESOURCE_EXHAUSTED, operation)}; }
     request.kind   = kind;
     request.file   = @file;
     request.length = length;
     request.offset = offset;
     request.secret = false;
-    if (kind == io_runtime.FILE_WRITE && length > 0) { memory.raw_copy(request.scratch::ptr, buffer::ptr, length); }
+    ret res[*Request, io_error.Error].ok{request};
+}
+
+# hand a staged request to the runtime and the pool
+#
+# called with the adapter's lock held, which it releases on every path. a
+# request the runtime refuses is freed here. one the pool refuses is already
+# the runtime's, so it is submitted and completes as BUSY
+# ---
+# adapter: the adapter
+# scope:   the cancellation scope the operation joins
+# request: the staged slot
+# buffer:  where the runtime delivers a public read, or nil
+# context: the caller's value, carried to the completion
+# ret:     the operation's token, or the runtime's refusal
+fun enqueue_unlock(adapter: *Adapter, scope: *cancel.Scope, request: *Request, buffer: *u8, context: usize) res[io_runtime.Token, io_error.Error] {
     atomic.store(?request.state, REQUEST_QUEUED);
-    var runtime_buffer: *u8 = buffer;
-    if (kind == io_runtime.FILE_WRITE) { runtime_buffer = nil; }
     val operation: io_runtime.Operation = io_runtime.Operation{
-        kind:     kind,
-        resource: file.handle.value,
-        buffer:   runtime_buffer,
-        length:   length,
-        offset:   offset,
+        kind:     request.kind,
+        resource: request.file.handle.value,
+        buffer:   buffer,
+        length:   request.length,
+        offset:   request.offset,
         context:  context,
     };
     val res_submitted: res[io_runtime.Token, io_error.Error] = io_runtime.submit_scoped_owned(adapter.runtime, adapter.source, scope, operation);
     if (sel res_submitted.err) {
-        request.state  = REQUEST_FREE;
-        adapter.active = adapter.active - 1;
+        free_request_locked(adapter, request);
         mutex.unlock(?adapter.lock);
-        ret res[io_runtime.Token, io_error.Error].err{res_submitted.err};
+        ret res_submitted;
     }
     request.token = res_submitted.ok;
+
     val queued: worker_pool.Status = worker_pool.try_submit(?adapter.pool, worker_pool.Task{context: request::ptr, fn_run: execute_request});
-    if (!sel queued.accepted) {
-        atomic.store(?request.state, REQUEST_ABORTED);
+    if (sel queued.accepted) {
         mutex.unlock(?adapter.lock);
-        val err_resolved: err[io_error.Error] = io_runtime.fail(adapter.runtime, request.token, io_error.make(io_error.BUSY, io_error.OP_SUBMIT));
-        settle_resolution(request, err_resolved);
-        ret res[io_runtime.Token, io_error.Error].ok{request.token};
+        ret res_submitted;
     }
-    val token: io_runtime.Token = request.token;
+
+    # the slot may be claimed again once settled, so nothing reads it after that
+    atomic.store(?request.state, REQUEST_ABORTED);
     mutex.unlock(?adapter.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    val err_resolved: err[io_error.Error] = io_runtime.fail(adapter.runtime, res_submitted.ok, io_error.make(io_error.BUSY, io_error.OP_SUBMIT));
+    settle_resolution(request, err_resolved);
+    ret res_submitted;
 }
 
-# file handles and cancellation scopes remain borrowed until the request retires
-# read buffers remain borrowed until their runtime completion is dequeued
-pub fun submit_read(adapter: *Adapter, scope: *cancel.Scope, file: *filesystem.File, buffer: *u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
+fun submit_operation(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File, buffer: *u8, length: usize, offset: u64, context: usize, kind: io_runtime.Kind) res[io_runtime.Token, io_error.Error] {
+    if (!submission_named(adapter, scope, file) || (buffer == nil && length != 0)) {
+        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, kind_operation(kind))};
+    }
+
+    mutex.lock(?adapter.lock);
+    val res_claimed: res[*Request, io_error.Error] = claim_locked(adapter, file, length, offset, kind, false);
+    if (sel res_claimed.err) {
+        mutex.unlock(?adapter.lock);
+        ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
+    }
+    val request: *Request = res_claimed.ok;
+
+    # only a read is delivered to the caller's buffer, a write is staged whole
+    if (kind == io_runtime.FILE_READ) { ret enqueue_unlock(adapter, scope, request, buffer, context); }
+    if (length > 0)                   { memory.raw_copy(request.scratch::ptr, buffer::ptr, length); }
+    ret enqueue_unlock(adapter, scope, request, nil, context);
+}
+
+# read from a file at an offset on a worker
+# ---
+# adapter: the adapter, open
+# scope:   the cancellation scope, borrowed until the request retires
+# file:    the open file, its handle borrowed until the request retires
+# buffer:  receives the bytes, borrowed until the completion is dequeued
+# length:  the most bytes to read, at most the adapter's max_transfer
+# offset:  the file offset to read from
+# context: the caller's value, carried to the completion
+# ret:     the operation's token, or the refusal. INVALID for a nil argument or a
+#          closed file, CLOSED once a shutdown began, RESOURCE_EXHAUSTED for a
+#          length above max_transfer or no free slot, or the runtime's own
+pub fun submit_read(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File, buffer: *u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
     ret submit_operation(adapter, scope, file, buffer, length, offset, context, io_runtime.FILE_READ);
 }
 
-# write bytes are copied into bounded adapter storage before this call succeeds
-pub fun submit_write(adapter: *Adapter, scope: *cancel.Scope, file: *filesystem.File, buffer: *u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
+# write to a file at an offset on a worker
+#
+# the bytes are copied into the adapter's scratch before this call succeeds
+# ---
+# adapter: the adapter, open
+# scope:   the cancellation scope, borrowed until the request retires
+# file:    the open file, its handle borrowed until the request retires
+# buffer:  the bytes to write, not used after the return
+# length:  how many there are, at most the adapter's max_transfer
+# offset:  the file offset to write at
+# context: the caller's value, carried to the completion
+# ret:     the operation's token, or the refusal, as submit_read's
+pub fun submit_write(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File, buffer: *u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
     ret submit_operation(adapter, scope, file, buffer, length, offset, context, io_runtime.FILE_WRITE);
 }
 
 # lend welded scratch to the adapter for secret requests: one span of
 # max_transfer bytes per request, the same geometry as the public scratch.
-# the storage stays the caller's; the adapter wipes each span after its
+# the storage stays the caller's. the adapter wipes each span after its
 # request's terminal completion is dequeued, wipes the whole of it and ends
 # the borrow in dnit, and the caller releases it after that
+# ---
+# adapter:        the adapter, open and with no secret scratch yet
+# scratch:        the welded storage
+# scratch_length: its size in bytes, at least request_capacity * max_transfer
+# ret:            the failure. INVALID for a nil argument, CLOSED unless the
+#                 adapter is open, BUSY when scratch is already attached,
+#                 RESOURCE_EXHAUSTED when it is too small, or the borrow's own
 pub fun attach_secret_scratch(adapter: *Adapter, scratch: *^u8, scratch_length: usize) err[io_error.Error] {
     if (adapter == nil || scratch == nil) { ret err[io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_CREATE)}; }
     mutex.lock(?adapter.lock);
@@ -480,94 +600,87 @@ pub fun attach_secret_scratch(adapter: *Adapter, scratch: *^u8, scratch_length: 
     ret err[io_error.Error].ok{};
 }
 
-fun submit_secret_operation(adapter: *Adapter, scope: *cancel.Scope, file: *filesystem.File, buffer: *^u8, length: usize, offset: u64, context: usize, kind: io_runtime.Kind) res[io_runtime.Token, io_error.Error] {
-    var normalized_kind: io_error.Operation = io_error.OP_READ;
-    if (kind == io_runtime.FILE_WRITE) { normalized_kind = io_error.OP_WRITE; }
-    if (adapter == nil || scope == nil || file == nil || !io_handle.file_is_valid(file.handle) || (buffer == nil && length != 0)) {
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, normalized_kind)};
-    }
-    mutex.lock(?adapter.lock);
-    if (!adapter.initialized || adapter.state != ADAPTER_OPEN || !adapter.secret_attached || length > adapter.max_transfer) {
-        mutex.unlock(?adapter.lock);
-        var kind: io_error.Kind = io_error.RESOURCE_EXHAUSTED;
-        if (adapter.initialized && adapter.state != ADAPTER_OPEN) { kind = io_error.CLOSED; }
-        or (adapter.initialized && !adapter.secret_attached)      { kind = io_error.UNSUPPORTED; }
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(kind, normalized_kind)};
-    }
-    val request: *Request = claim_request(adapter);
-    if (request == nil) {
-        mutex.unlock(?adapter.lock);
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.RESOURCE_EXHAUSTED, normalized_kind)};
-    }
-    request.kind     = kind;
-    request.file     = @file;
-    request.length   = length;
-    request.offset   = offset;
-    request.secret   = true;
-    request.arrivals = 0;
-    if (kind == io_runtime.FILE_READ && length > 0) {
-        val err_borrowed: err[io_error.Error] = secret.borrow_acquire(buffer, length, ?request.borrow);
+# borrow a secret read's destination, or copy a secret write's bytes into the
+# secret scratch, and mark the claimed slot secret
+# ---
+# adapter: the adapter, its lock held
+# request: the claimed slot
+# buffer:  the caller's welded storage, request.length bytes
+# ret:     none on success, or the failure with the slot still public. the
+#          borrow's own failure for a read, or CLOSED when the scratch is gone
+fun stage_secret_locked(adapter: *Adapter, request: *Request, buffer: *^u8) err[io_error.Error] {
+    val operation: io_error.Operation = kind_operation(request.kind);
+    if (request.length > 0 && request.kind == io_runtime.FILE_READ) {
+        val err_borrowed: err[io_error.Error] = secret.borrow_acquire(buffer, request.length, ?request.borrow);
         if (sel err_borrowed.err) {
-            request.secret = false;
-            request.state  = REQUEST_FREE;
-            adapter.active = adapter.active - 1;
-            mutex.unlock(?adapter.lock);
-            ret res[io_runtime.Token, io_error.Error].err{io_error.Error{kind: err_borrowed.err.kind, code: err_borrowed.err.code, operation: normalized_kind}};
+            ret err[io_error.Error].err{io_error.Error{kind: err_borrowed.err.kind, code: err_borrowed.err.code, operation: operation}};
         }
     }
-    or (kind == io_runtime.FILE_READ) {
-        request.borrow = secret.Borrow{index: 0, generation: 0};
+    or (request.length > 0) {
+        val err_staged: err[io_error.Error] = secret.borrow_fill(adapter.secret_scratch, request.scratch_offset, buffer, request.length);
+        if (sel err_staged.err) { ret err[io_error.Error].err{io_error.make(io_error.CLOSED, operation)}; }
     }
-    var err_staged: err[io_error.Error] = err[io_error.Error].ok{};
-    if (kind == io_runtime.FILE_WRITE && length > 0) { err_staged = secret.borrow_fill(adapter.secret_scratch, request.scratch_offset, buffer, length); }
-    if (sel err_staged.err) {
-        request.secret = false;
-        request.state  = REQUEST_FREE;
-        adapter.active = adapter.active - 1;
-        mutex.unlock(?adapter.lock);
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.CLOSED, normalized_kind)};
-    }
-    atomic.store(?request.state, REQUEST_QUEUED);
-    val operation: io_runtime.Operation = io_runtime.Operation{
-        kind:     kind,
-        resource: file.handle.value,
-        buffer:   nil,
-        length:   length,
-        offset:   offset,
-        context:  context,
-    };
-    val res_submitted: res[io_runtime.Token, io_error.Error] = io_runtime.submit_scoped_owned(adapter.runtime, adapter.source, scope, operation);
-    if (sel res_submitted.err) {
-        retire_secret_request(adapter, request);
-        request.state  = REQUEST_FREE;
-        adapter.active = adapter.active - 1;
-        mutex.unlock(?adapter.lock);
-        ret res[io_runtime.Token, io_error.Error].err{res_submitted.err};
-    }
-    request.token = res_submitted.ok;
-    val queued: worker_pool.Status = worker_pool.try_submit(?adapter.pool, worker_pool.Task{context: request::ptr, fn_run: execute_request});
-    if (!sel queued.accepted) {
-        atomic.store(?request.state, REQUEST_ABORTED);
-        mutex.unlock(?adapter.lock);
-        val err_resolved: err[io_error.Error] = io_runtime.fail(adapter.runtime, request.token, io_error.make(io_error.BUSY, io_error.OP_SUBMIT));
-        settle_resolution(request, err_resolved);
-        ret res[io_runtime.Token, io_error.Error].ok{request.token};
-    }
-    val token: io_runtime.Token = request.token;
-    mutex.unlock(?adapter.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{token};
+    request.secret   = true;
+    request.arrivals = 0;
+    ret err[io_error.Error].ok{};
 }
 
+fun submit_secret_operation(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File, buffer: *^u8, length: usize, offset: u64, context: usize, kind: io_runtime.Kind) res[io_runtime.Token, io_error.Error] {
+    if (!submission_named(adapter, scope, file) || (buffer == nil && length != 0)) {
+        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, kind_operation(kind))};
+    }
+
+    mutex.lock(?adapter.lock);
+    val res_claimed: res[*Request, io_error.Error] = claim_locked(adapter, file, length, offset, kind, true);
+    if (sel res_claimed.err) {
+        mutex.unlock(?adapter.lock);
+        ret res[io_runtime.Token, io_error.Error].err{res_claimed.err};
+    }
+    val request: *Request = res_claimed.ok;
+
+    val err_staged: err[io_error.Error] = stage_secret_locked(adapter, request, buffer);
+    if (sel err_staged.err) {
+        free_request_locked(adapter, request);
+        mutex.unlock(?adapter.lock);
+        ret res[io_runtime.Token, io_error.Error].err{err_staged.err};
+    }
+    ret enqueue_unlock(adapter, scope, request, nil, context);
+}
+
+# read from a file at an offset into welded storage
+#
 # the welded destination is borrowed until the completion is dequeued, and is
-# written exactly then with exactly the delivered prefix; on any error or
+# written exactly then with exactly the delivered prefix. on any error or
 # cancellation it is unchanged
-pub fun submit_secret_read(adapter: *Adapter, scope: *cancel.Scope, file: *filesystem.File, buffer: *^u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
+# ---
+# adapter: the adapter, open
+# scope:   the cancellation scope, borrowed until the request retires
+# file:    the open file, its handle borrowed until the request retires
+# buffer:  the welded destination
+# length:  the most bytes to read, at most the adapter's max_transfer
+# offset:  the file offset to read from
+# context: the caller's value, carried to the completion
+# ret:     the operation's token, or the refusal. submit_read's, or UNSUPPORTED
+#          with no secret scratch attached, or the failure to borrow buffer
+pub fun submit_secret_read(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File, buffer: *^u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
     ret submit_secret_operation(adapter, scope, file, buffer, length, offset, context, io_runtime.FILE_READ);
 }
 
-# welded bytes are copied into the attached secret scratch before this call
-# succeeds; the caller's storage is not borrowed past the return
-pub fun submit_secret_write(adapter: *Adapter, scope: *cancel.Scope, file: *filesystem.File, buffer: *^u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
+# write welded bytes to a file at an offset
+#
+# they are copied into the attached secret scratch before this call
+# succeeds. the caller's storage is not borrowed past the return
+# ---
+# adapter: the adapter, open
+# scope:   the cancellation scope, borrowed until the request retires
+# file:    the open file, its handle borrowed until the request retires
+# buffer:  the welded bytes to write
+# length:  how many there are, at most the adapter's max_transfer
+# offset:  the file offset to write at
+# context: the caller's value, carried to the completion
+# ret:     the operation's token, or the refusal. submit_read's, or UNSUPPORTED
+#          with no secret scratch attached
+pub fun submit_secret_write(adapter: *Adapter, scope: *cancel.Scope, file: *stream.File, buffer: *^u8, length: usize, offset: u64, context: usize) res[io_runtime.Token, io_error.Error] {
     ret submit_secret_operation(adapter, scope, file, buffer, length, offset, context, io_runtime.FILE_WRITE);
 }
 
@@ -725,9 +838,10 @@ pub fun dnit(adapter: *Adapter) err[io_error.Error] {
         ret err[io_error.Error].err{err_released.err};
     }
     mutex.lock(?adapter.lock);
+    var released: err[io_error.Error] = err[io_error.Error].ok{};
     if (adapter.secret_attached) {
         secret.borrow_wipe(adapter.secret_scratch, 0, secret.borrow_size(adapter.secret_scratch));
-        secret.borrow_release(adapter.secret_scratch);
+        released                = secret.borrow_release(adapter.secret_scratch);
         adapter.secret_attached = false;
     }
     adapter.runtime     = nil;
@@ -739,5 +853,5 @@ pub fun dnit(adapter: *Adapter) err[io_error.Error] {
     adapter.workers     = nil;
     adapter.initialized = false;
     mutex.unlock(?adapter.lock);
-    ret err[io_error.Error].ok{};
+    ret released;
 }

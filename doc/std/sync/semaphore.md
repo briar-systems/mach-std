@@ -50,7 +50,7 @@ pub def Operation: err[StateError]
 pub rec Semaphore {
     permits:    i64;
     limit:      i64;
-    generation: i64;
+    generation: u32;
     waiters:    i64;
 }
 ```
@@ -61,7 +61,7 @@ a counting semaphore with an upper bound, made with make
 | :--- | :--- | :--- |
 | `permits` | `i64` | permits currently available |
 | `limit` | `i64` | the most permits the semaphore may hold |
-| `generation` | `i64` | bumped by every release, the word waiters sleep on |
+| `generation` | `u32` | bumped by every release, the word waiters sleep on |
 | `waiters` | `i64` | threads sleeping in wait |
 
 ## Functions

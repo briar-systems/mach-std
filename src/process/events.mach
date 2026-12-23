@@ -18,39 +18,37 @@ $if (capability.HAS_IO_QUEUE && capability.HAS_PROCESS) {
     use std.allocator.page;
     use std.io.lifecycle;
     use io_runtime: std.io.runtime;
+    #[testing]
+    use std.sync.thread;
     use std.system.os;
 
-    $if ($mach.build.sys == $mach.sys.linux) {
-        use std.system.os.linux;
-        use native_os: std.system.os.linux;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        use native_os: std.system.os.darwin;
+    $if ($mach.build.sys == $mach.sys.darwin) {
+        #[testing]
         use std.system.os.darwin.libsystem;
     }
     $or ($mach.build.sys == $mach.sys.windows) {
-        use std.system.os.windows;
-        use native_os: std.system.os.windows;
         use std.types.size.isize;
         #[library("kernel32")]
-        ext fun SetConsoleCtrlHandler(handler: usize, add: i32) i32;
-        #[library("kernel32")]
         ext fun WaitForSingleObject(handle: isize, timeout_ms: u32) u32;
-    }
-    $or {
-        $error("std.process.events: unsupported target");
     }
 }
 $or {
     $error("std.process.events needs the io queue and process capabilities (std.system.capability.HAS_IO_QUEUE, HAS_PROCESS)");
 }
 
+# what an event reports, one of the kinds below
 pub def Kind: u8;
-pub val SERVICE_STOP:  Kind = 0;
+# the service manager asked for a stop, which the program reports through notify_service_stop
+pub val SERVICE_STOP: Kind = 0;
+# the console window closed, the user logged off or the system shuts down. windows ends the
+# process some seconds later, 5 by default, so the program cleans up and exits before that
 pub val CONSOLE_CLOSE: Kind = 1;
-pub val TERMINATE:     Kind = 2;
-pub val INTERRUPT:     Kind = 3;
-pub val RELOAD:        Kind = 4;
+# SIGTERM on posix, Ctrl-Break on windows
+pub val TERMINATE: Kind = 2;
+# SIGINT on posix, Ctrl-C on windows. a posix process started ignoring it never delivers it
+pub val INTERRUPT: Kind = 3;
+# SIGHUP, on posix alone. a process started ignoring it, as nohup starts one, never delivers it
+pub val RELOAD: Kind = 4;
 # the terminal was resized, delivered only once watch_resize asks for it
 pub val RESIZE: Kind = 5;
 
@@ -106,26 +104,45 @@ val BIT_RELOAD:        usize = 16;
 val BIT_RESIZE:        usize = 32;
 
 # the posix signal a terminal resize raises, the same number on linux and darwin
-val SIGWINCH: usize = 28;
+val SIGWINCH: i32 = 28;
+
+$if ($mach.build.sys != $mach.sys.windows) {
+    # terminate, interrupt and reload, and the set of the three
+    val SIGNALS:      [3]i32 = [3]i32{15, 2, 1};
+    val SIGNALS_MASK: u64    = (1 << (15 - 1)) | (1 << (2 - 1)) | (1 << (1 - 1));
+
+    # whether a process that ignores the signal goes on ignoring it while a source is open.
+    # nohup and a shell's background job ignore SIGHUP and SIGINT for a program the terminal
+    # is not to end, and an ignore reaches the children it starts. SIGTERM is sent to one
+    # process on purpose, so it is always delivered
+    val SIGNALS_KEPT: [3]bool = [3]bool{false, true, true};
+}
 
 # the signal handler reads and writes these, so they are words, whose atomics
 # take no lock on any target (std.sync.atomic)
-var global_state:       usize = STATE_IDLE;
-var global_generation:  usize = 0;
-var global_pending:     usize = 0;
-var global_handlers:    usize = 0;
+var global_state:      usize = STATE_IDLE;
+var global_generation: usize = 0;
+var global_pending:    usize = 0;
+var global_handlers:   usize = 0;
+# a windows close event was taken, so its handler stays blocked until the process ends
+var global_ending:      usize = 0;
 var global_queue:       usize = 0;
 var global_owned_queue: os.IoQueue;
-var global_native:      [12]usize;
+# the actions terminate, interrupt and reload had before the source was opened
+var global_native: [3]os.SignalAction;
+# which of the three the source replaced, false for one left ignored
+var global_replaced: [3]bool;
 # the action SIGWINCH had before watch_resize, and whether it is watched
-var global_resize_native: [4]usize;
+var global_resize_native: os.SignalAction;
 var global_resize:        usize = 0;
 
+# whether source is the open owner of the process's events
 fun source_open(source: *Source) bool {
     if (source == nil || atomic.load_word(?global_state) != STATE_OPEN) { ret false; }
     ret source.generation == atomic.load_word(?global_generation);
 }
 
+# the pending bit a posix signal number or a CTRL_*_EVENT code sets, 0 for one no event stands for
 fun event_bit(code: i32) usize {
     $if ($mach.build.sys == $mach.sys.windows) {
         if (code == 0)                           { ret BIT_INTERRUPT; }
@@ -142,6 +159,10 @@ fun event_bit(code: i32) usize {
     }
 }
 
+# mark an event pending
+# ---
+# bit: the event's bit
+# ret: true when nothing was pending before, so the waiters need a wake
 fun publish_bit(bit: usize) bool {
     var current: usize = atomic.load_word(?global_pending);
     for ((current & bit) == 0) {
@@ -159,8 +180,15 @@ fun wake_waiters() i64 {
     ret 0;
 }
 
-# native handlers only publish bits and wake the configured wait queue. the kernel or kernel32 calls it, so it is called
-# by the platform's convention
+# publish the event a signal or console control code stands for and wake the configured wait
+# queue. the kernel or kernel32 calls it, so it is called by the platform's convention
+#
+# windows ends the process as soon as the handler returns from a close, logoff or shutdown
+# event, so for these it never returns: the program takes CONSOLE_CLOSE and exits, or the
+# system ends it at its own time limit
+# ---
+# code: the signal number, or the CTRL_*_EVENT code on windows
+# ret:  1 when the event was taken, 0 to pass a console event to the next handler
 #[convention("platform")]
 fun native_event(code: i32) i32 {
     if (atomic.load_word(?global_state) != STATE_OPEN) { ret 0; }
@@ -169,11 +197,16 @@ fun native_event(code: i32) i32 {
         atomic.fetch_sub_word(?global_handlers, 1);
         ret 0;
     }
+
     val bit: usize = event_bit(code);
-    if (bit != 0) {
-        if (publish_bit(bit)) { wake_waiters(); }
-    }
+    if (bit == BIT_CONSOLE_CLOSE)     { atomic.store_word(?global_ending, 1); }
+    if (bit != 0 && publish_bit(bit)) { wake_waiters(); }
+
+    # close waits for this count, so a handler that is about to block leaves it first
     atomic.fetch_sub_word(?global_handlers, 1);
+    $if ($mach.build.sys == $mach.sys.windows) {
+        for (bit == BIT_CONSOLE_CLOSE) { os.sleep(0x7FFF_FFFF_FFFF_FFFF); }
+    }
     if (bit != 0) { ret 1; }
     ret 0;
 }
@@ -189,143 +222,110 @@ fun ok_bool(r: res[bool, io_error.Error]) bool {
     ret sel r.ok;
 }
 
-$if ($mach.build.sys == $mach.sys.linux && $mach.build.arch == $mach.arch.x86_64) {
-    #[symbol("_std_process_rt_sigreturn")]
-    fun linux_sigreturn() {
-        asm x86-64 {
-            mov rax, 15
-            syscall
+# whether the console handler can no longer be added or removed. kernel32 may hold its handler
+# list while a handler runs, so once one blocks on a close event a change to the list could
+# wait for it until the process ends. the handler then stays installed, and passes on every
+# event while no source is open
+fun handler_pinned() bool {
+    ret atomic.load_word(?global_ending) != 0;
+}
+
+$if ($mach.build.sys != $mach.sys.windows) {
+    # install native_event for one of SIGNALS, unless the process is to go on ignoring it
+    # ---
+    # i:   the signal's place in SIGNALS
+    # ret: 0, or the native refusal with the action as it was
+    fun signal_replace(i: usize) i64 {
+        global_replaced[i] = false;
+        if (SIGNALS_KEPT[i]) {
+            val ignored: i64 = os.signal_ignored(SIGNALS[i]);
+            if (ignored < 0)  { ret ignored; }
+            if (ignored != 0) { ret 0; }
         }
+
+        val result: i64 = os.signal_install(SIGNALS[i], native_event::usize, SIGNALS_MASK, false, ?global_native[i]);
+        if (result < 0) { ret result; }
+        global_replaced[i] = true;
+        ret 0;
+    }
+
+    # put back the action signal_replace replaced, if it did
+    # ---
+    # i:   the signal's place in SIGNALS
+    # ret: 0, or the native refusal
+    fun signal_return(i: usize) i64 {
+        if (!global_replaced[i]) { ret 0; }
+        ret os.signal_restore(SIGNALS[i], ?global_native[i]);
     }
 }
 
+# install native_event for terminate, interrupt and reload, keeping the actions it replaces
+# ---
+# ret: 0, or the native refusal with every action as it was
 fun native_install() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        var mask_index:     usize = 2;
-        var flags:          usize = 0;
-        var restorer:       usize = 0;
-        $if ($mach.build.arch == $mach.arch.x86_64) {
-            syscall_number = 13;
-            mask_index     = 3;
-            flags          = 0x04000000;
-            restorer       = linux_sigreturn::usize;
-        }
-        $or ($mach.build.arch == $mach.arch.aarch64) {
-            mask_index = 3;
-        }
-        var action: [4]usize;
-        action[0]          = native_event::usize;
-        action[1]          = flags;
-        action[2]          = restorer;
-        action[3]          = 0;
-        action[mask_index] = (1 << (1 - 1)) | (1 << (2 - 1)) | (1 << (15 - 1));
-        var installed: usize = 0;
-        var signals:   [3]usize;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var i: usize = 0;
-        for (i < 3) {
-            val result: i64 = linux.syscall4(syscall_number, signals[i], (?action[0])::usize, (?global_native[i * 4])::usize, 8);
-            if (result < 0) {
-                for (installed > 0) {
-                    installed = installed - 1;
-                    linux.syscall4(syscall_number, signals[installed], (?global_native[installed * 4])::usize, 0, 8);
-                }
-                ret result;
-            }
-            installed = installed + 1;
-            i         = i + 1;
-        }
-        ret 0;
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        var action: [2]usize;
-        action[0] = native_event::usize;
-        action[1] = ((1 << (1 - 1)) | (1 << (2 - 1)) | (1 << (15 - 1)))::usize;
-        var signals: [3]i32;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var installed: usize = 0;
-        var i:         usize = 0;
-        for (i < 3) {
-            if (libsystem.sigaction(signals[i], ?action[0], ?global_native[i * 2]) != 0) {
-                val result: i64 = libsystem.fail_errno();
-                for (installed > 0) {
-                    installed = installed - 1;
-                    libsystem.sigaction(signals[installed], ?global_native[installed * 2], nil);
-                }
-                ret result;
-            }
-            installed = installed + 1;
-            i         = i + 1;
-        }
-        ret 0;
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (handler_pinned()) { ret 0; }
+        ret os.console_watch(native_event::usize);
     }
     $or {
-        if (SetConsoleCtrlHandler(native_event::usize, 1) == 0) { ret windows.last_error(); }
+        var i: usize = 0;
+        for (i < 3) {
+            val result: i64 = signal_replace(i);
+            if (result < 0) {
+                for (i > 0) {
+                    i = i - 1;
+                    signal_return(i);
+                }
+                ret result;
+            }
+            i = i + 1;
+        }
         ret 0;
     }
 }
 
+# put back what native_install replaced
+# ---
+# ret: 0, or the first native refusal, after every action was tried
 fun native_restore() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 13; }
-        var signals: [3]usize;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (handler_pinned()) { ret 0; }
+        ret os.console_unwatch(native_event::usize);
+    }
+    $or {
         var result: i64   = 0;
         var i:      usize = 3;
         for (i > 0) {
             i = i - 1;
-            val restored: i64 = linux.syscall4(syscall_number, signals[i], (?global_native[i * 4])::usize, 0, 8);
+            val restored: i64 = signal_return(i);
             if (restored < 0 && result == 0) { result = restored; }
         }
         ret result;
     }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        var signals: [3]i32;
-        signals[0] = 15;
-        signals[1] = 2;
-        signals[2] = 1;
-        var result: i64   = 0;
-        var i:      usize = 3;
-        for (i > 0) {
-            i = i - 1;
-            if (libsystem.sigaction(signals[i], ?global_native[i * 2], nil) != 0 && result == 0) { result = libsystem.fail_errno(); }
-        }
-        ret result;
-    }
-    $or {
-        if (SetConsoleCtrlHandler(native_event::usize, 0) == 0) { ret windows.last_error(); }
-        ret 0;
-    }
 }
 
+# deliver a signal, or run the console handler for a CTRL_*_EVENT code
 #[testing]
 fun native_raise(code: i32) i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 129;
-        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 62; }
-        ret linux.syscall2(syscall_number, os.getpid()::usize, code::usize);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        if (libsystem.raise(code) != 0) { ret libsystem.fail_errno(); }
-        ret 0;
-    }
-    $or {
-        ret native_event(code)::i64 - 1;
-    }
+    $if ($mach.build.sys == $mach.sys.windows) { ret native_event(code)::i64 - 1; }
+    $or                                        { ret os.signal_raise(code); }
 }
 
-# source and queue are non-nil: every caller has checked them
+# wait for every handler that saw the source open to be done with it. the state is no longer
+# STATE_OPEN, so one that starts from here on touches nothing
+fun drain_handlers() {
+    for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
+}
+
+# open the claimed source on its queue and install the native handlers. source and queue are
+# non-nil: every caller has checked them
+# ---
+# source: the source to open
+# queue:  the wait queue an event wakes
+# owned:  the source owns queue
+# ret:    0, or the native refusal with the process unclaimed again
 fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
     atomic.store_word(?global_pending, 0);
-    atomic.store_word(?global_handlers, 0);
     atomic.store_word(?global_queue, queue::usize);
     val generation: usize = atomic.fetch_add_word(?global_generation, 1) + 1;
     source.generation = generation;
@@ -335,7 +335,7 @@ fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
     val installed: i64 = native_install();
     if (installed < 0) {
         atomic.store_word(?global_state, STATE_CLOSING);
-        for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
+        drain_handlers();
         atomic.store_word(?global_queue, 0);
         atomic.store_word(?global_state, STATE_IDLE);
         ret installed;
@@ -346,61 +346,23 @@ fun configure_claimed(source: *Source, queue: *os.IoQueue, owned: bool) i64 {
 # the action SIGWINCH takes while it is watched: the event handler, restarting what it
 # interrupts, since a resize is no reason for a read to fail
 fun resize_install() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        var mask_index:     usize = 2;
-        var flags:          usize = 0x10000000;
-        var restorer:       usize = 0;
-        $if ($mach.build.arch == $mach.arch.x86_64) {
-            syscall_number = 13;
-            mask_index     = 3;
-            flags          = 0x10000000 | 0x04000000;
-            restorer       = linux_sigreturn::usize;
-        }
-        $or ($mach.build.arch == $mach.arch.aarch64) {
-            mask_index = 3;
-        }
-        var action: [4]usize;
-        action[0]          = native_event::usize;
-        action[1]          = flags;
-        action[2]          = restorer;
-        action[3]          = 0;
-        action[mask_index] = 1 << (SIGWINCH - 1);
-        ret linux.syscall4(syscall_number, SIGWINCH, (?action[0])::usize, (?global_resize_native[0])::usize, 8);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        # struct sigaction: the handler, then a 32-bit mask and 32-bit flags, SA_RESTART 2
-        var action: [2]usize;
-        action[0] = native_event::usize;
-        action[1] = (1 << (SIGWINCH - 1)) | (2 << 32);
-        if (libsystem.sigaction(SIGWINCH::i32, ?action[0], ?global_resize_native[0]) != 0) { ret libsystem.fail_errno(); }
-        ret 0;
-    }
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
     $or {
-        ret 0;
+        ret os.signal_install(SIGWINCH, native_event::usize, 1 << (SIGWINCH - 1)::u64, true, ?global_resize_native);
     }
 }
 
+# put back the action resize_install replaced
 fun resize_restore() i64 {
-    $if ($mach.build.sys == $mach.sys.linux) {
-        var syscall_number: usize = 134;
-        $if ($mach.build.arch == $mach.arch.x86_64) { syscall_number = 13; }
-        ret linux.syscall4(syscall_number, SIGWINCH, (?global_resize_native[0])::usize, 0, 8);
-    }
-    $or ($mach.build.sys == $mach.sys.darwin) {
-        if (libsystem.sigaction(SIGWINCH::i32, ?global_resize_native[0], nil) != 0) { ret libsystem.fail_errno(); }
-        ret 0;
-    }
-    $or {
-        ret 0;
-    }
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or                                        { ret os.signal_restore(SIGWINCH, ?global_resize_native); }
 }
 
 # deliver RESIZE when the terminal is resized, from now until close. a source delivers it only
 # once asked, since a caller that ends on any event would otherwise end on a resize
 # ---
 # source: the open source
-# ret:    ok, also when already watched; CLOSED for a source that is not the open owner,
+# ret:    ok, also when already watched. CLOSED for a source that is not the open owner,
 #         UNSUPPORTED where capabilities says resize is not delivered, or the native failure
 pub fun watch_resize(source: *Source) err[io_error.Error] {
     if (!source_open(source))                  { ret refusal(io_error.CLOSED, io_error.OP_CREATE); }
@@ -424,15 +386,21 @@ pub fun waitable(source: *Source) res[os.Waitable, io_error.Error] {
     ret res[os.Waitable, io_error.Error].ok{os.Waitable{native: queue.handle}};
 }
 
+# a native refusal as an outcome
 fun failure(code: i64, operation: io_error.Operation) err[io_error.Error] {
     ret err[io_error.Error].err{os.error(code, operation)};
 }
 
+# a refusal of this module's own as an outcome
 fun refusal(kind: io_error.Kind, operation: io_error.Operation) err[io_error.Error] {
     ret err[io_error.Error].err{io_error.make(kind, operation)};
 }
 
 # claim the process's event source with its own wait queue
+#
+# a SIGINT or SIGHUP the process ignores when the source opens stays ignored, for it and
+# for the children it starts, so a program run under nohup or as a shell's background job
+# is not ended by its terminal
 # ---
 # source: the source to fill, which close releases
 # ret:    BUSY when another source owns the process, or the native failure
@@ -459,24 +427,33 @@ pub fun make(source: *Source) err[io_error.Error] {
 # handler published a bit, so the waiter is ended through a caller wake and
 # drains it with next. the wake is never consumed, other sources see it too
 fun runtime_dispatch(context: ptr, native_context: u64, events: u32, status: i64, flags: u64) bool {
-    if ((events & native_os.IO_EVENT_WAKE) == 0) { ret false; }
+    if ((events & os.IO_EVENT_WAKE) == 0) { ret false; }
     val source: *Source = context::*Source;
     if (!source_open(source) || atomic.load_word(?global_pending) == 0) { ret false; }
     io_runtime.wake(source.runtime);
     ret false;
 }
 
+# the runtime's source holds no operation to cancel and no completion to release
 fun runtime_cancel(context: ptr, token: io_runtime.Token, reason: io_error.Error) i64 {
     ret 0;
 }
 
 fun runtime_release(context: ptr, completion: *io_runtime.Completion) {}
 
-# the source must close before the runtime whose queue it borrows
+# claim the process's event source on a runtime's wait queue. the source must
+# close before the runtime whose queue it borrows
+#
+# an ignored SIGINT or SIGHUP stays ignored, as make leaves it
 #
 # an event that becomes pending ends the runtime's wait with zero completions,
 # as a caller wake does: the caller drains with next after every wait return,
 # the same as after the standalone wait
+# ---
+# source:  the source to fill, which close releases
+# runtime: the open runtime to attach to
+# ret:     BUSY when another source owns the process, CLOSED for a runtime that
+#          is not open, or the native failure
 pub fun make_runtime(source: *Source, runtime: *io_runtime.Runtime) err[io_error.Error] {
     if (source == nil || runtime == nil)                       { ret refusal(io_error.INVALID, io_error.OP_CREATE); }
     if (io_runtime.snapshot(runtime).state != io_runtime.OPEN) { ret refusal(io_error.CLOSED, io_error.OP_CREATE); }
@@ -523,6 +500,10 @@ pub fun capabilities() Capabilities {
 }
 
 # windows service handlers call this for stop, shutdown, or preshutdown control
+# ---
+# source: the open source to deliver SERVICE_STOP through
+# ret:    CLOSED for a source that is not the open owner, UNSUPPORTED off
+#         windows, or the native failure to wake the waiter
 pub fun notify_service_stop(source: *Source) err[io_error.Error] {
     $if ($mach.build.sys == $mach.sys.windows) {
         if (!source_open(source)) { ret refusal(io_error.CLOSED, io_error.OP_WAKE); }
@@ -537,6 +518,7 @@ pub fun notify_service_stop(source: *Source) err[io_error.Error] {
     }
 }
 
+# clear a pending event, and answer whether it was pending
 fun take_bit(bit: usize) bool {
     var current: usize = atomic.load_word(?global_pending);
     for ((current & bit) != 0) {
@@ -547,14 +529,16 @@ fun take_bit(bit: usize) bool {
     ret false;
 }
 
+# an event as next delivers it
 fun taken(kind: Kind) res[opt[Event], io_error.Error] {
     ret res[opt[Event], io_error.Error].ok{opt[Event].some{Event{kind: kind}}};
 }
 
 # events are coalesced by kind and drained in service-to-resize priority order
 # ---
-# ret: the next pending event, absent when none is pending, or CLOSED for a
-#      source that is not the open owner
+# source: the open source
+# ret:    the next pending event, absent when none is pending, or CLOSED for a
+#         source that is not the open owner
 pub fun next(source: *Source) res[opt[Event], io_error.Error] {
     if (!source_open(source)) {
         ret res[opt[Event], io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_READ)};
@@ -589,7 +573,11 @@ pub fun begin_runtime_drain(
 # standalone sources may wait directly, runtime-attached sources use runtime wait.
 # the wait also returns when anything else watched on the source's queue is ready
 # ---
-# ret: whether an event is pending after the wait, or the failure
+# source:     the open source, made by make
+# timeout_ms: how long to wait, 0 to only look and -1 without limit
+# ret:        whether an event is pending after the wait, INVALID for a source
+#             that is not the open owner or is attached to a runtime, or the
+#             native failure
 pub fun wait(source: *Source, timeout_ms: i32) res[bool, io_error.Error] {
     if (!source_open(source) || !source.owns_queue || timeout_ms < -1) {
         ret res[bool, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_WAIT)};
@@ -604,27 +592,39 @@ pub fun wait(source: *Source, timeout_ms: i32) res[bool, io_error.Error] {
 # can watch more on it (a child's end, std.process.exec.watch_exit) and have
 # `wait` return for either
 # ---
-# ret: the queue, borrowed until close, or nil for a source that is not the
-#      open owner or is attached to a runtime
+# source: the open source
+# ret:    the queue, borrowed until close, or nil for a source that is not the
+#         open owner or is attached to a runtime
 pub fun queue(source: *Source) *os.IoQueue {
     if (!source_open(source) || !source.owns_queue) { ret nil; }
     ret ?global_owned_queue;
 }
 
 # release the process's event source: the native handlers are restored, the
-# owned queue closed and the runtime registration released; the first
+# owned queue closed and the runtime registration released. the first
 # refusal is reported after every step has run
+#
+# after CONSOLE_CLOSE the process is still ended by the system's time limit, so a
+# close leaves the program running to finish its cleanup
+# ---
+# source: the open source
+# ret:    CLOSED for a source that is not the open owner, BUSY while another
+#         close runs, or the first refusal
 pub fun close(source: *Source) err[io_error.Error] {
     if (!source_open(source)) { ret refusal(io_error.CLOSED, io_error.OP_CLOSE); }
     var expected: usize = STATE_OPEN;
     if (!atomic.cas_word(?global_state, ?expected, STATE_CLOSING)) { ret refusal(io_error.BUSY, io_error.OP_CLOSE); }
+
+    # a handler that takes a close event says so before it leaves the count, so the restore
+    # that follows the drain knows whether one is blocked
+    drain_handlers();
     var restored: i64 = native_restore();
     if (atomic.load_word(?global_resize) != 0) {
         val unwatched: i64 = resize_restore();
         if (unwatched < 0 && restored == 0) { restored = unwatched; }
         atomic.store_word(?global_resize, 0);
     }
-    for (atomic.load_word(?global_handlers) != 0) { atomic.spin_hint(); }
+
     atomic.store_word(?global_queue, 0);
     atomic.store_word(?global_pending, 0);
     var queue_result: i64 = 0;
@@ -728,6 +728,10 @@ test process_events__coalescing_and_priority_are_deterministic {
 }
 
 test process_events__native_delivery_wakes_a_standalone_source {
+    # a test run may itself ignore these, which an open source would respect
+    $if ($mach.build.sys != $mach.sys.windows) {
+        if (os.signal_install(2, 0, 0, false, nil) < 0 || os.signal_install(1, 0, 0, false, nil) < 0) { ret 8; }
+    }
     var source: Source;
     if (!ok_err(make(?source))) { ret 1; }
     var signals: [3]i32;
@@ -775,6 +779,130 @@ test process_events__native_delivery_wakes_a_standalone_source {
     ret 0;
 }
 
+$if ($mach.build.sys != $mach.sys.windows) {
+    # an ignored SIGINT or SIGHUP is neither delivered nor changed by an open source, and an
+    # ignored SIGTERM is delivered and ignored again after the close
+    test process_events__an_ignored_interrupt_or_hangup_stays_ignored {
+        var i: usize = 0;
+        for (i < 3) {
+            if (os.signal_install(SIGNALS[i], 1, 0, false, nil) < 0) { ret 1; }
+            i = i + 1;
+        }
+        var source: Source;
+        if (!ok_err(make(?source)))                                 { ret 2; }
+        if (os.signal_ignored(1) != 1 || os.signal_ignored(2) != 1) { ret 3; }
+        if (native_raise(1) < 0 || native_raise(2) < 0)             { ret 4; }
+        if (!next_is_absent(?source))                               { ret 5; }
+        if (native_raise(15) < 0 || !waited_pending(?source, -1))   { ret 6; }
+        if (!next_is(?source, TERMINATE))                           { ret 7; }
+        if (!closed(?source))                                       { ret 8; }
+        i = 0;
+        for (i < 3) {
+            if (os.signal_ignored(SIGNALS[i]) != 1) { ret 9; }
+            i = i + 1;
+        }
+        ret 0;
+    }
+}
+
+# asks the process to terminate once the test's thread is blocked. the request
+# is the process's and not this thread's, so the blocked thread takes it
+#[testing]
+fun terminate_shortly() {
+    os.sleep(50000000);
+    $if ($mach.build.sys == $mach.sys.linux)  { native_raise(15); }
+    $or ($mach.build.sys == $mach.sys.darwin) { libsystem.kill(os.getpid()::i32, 15); }
+    $or                                       { native_raise(1); }
+}
+
+# starts a thread that raises a termination while the caller blocks
+#[testing]
+fun terminate_later(t: *thread.Thread) bool {
+    val started: thread.Operation = thread.spawn(terminate_shortly, t);
+    ret sel started.ok;
+}
+
+# whether at least nsec nanoseconds passed since start
+#[testing]
+fun passed(start: os.Timespec, nsec: i64) bool {
+    var now: os.Timespec;
+    if (os.monotonic(?now) < 0) { ret false; }
+    ret (now.sec - start.sec) * 1000000000 + (now.nsec - start.nsec) >= nsec;
+}
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    #[testing]
+    var close_handler_returned: usize = 0;
+
+    # stands in for the thread the system runs the handler on when the console closes
+    #[testing]
+    fun close_console() {
+        native_event(2);
+        atomic.store_word(?close_handler_returned, 1);
+    }
+
+    # the system ends the process once the handler returns from a close event, so it does not
+    # return, neither while the event is taken nor after the source closed, and a blocked
+    # handler holds up neither a close nor a later make
+    test process_events__a_console_close_leaves_time_to_clean_up {
+        var source: Source;
+        if (!ok_err(make(?source))) { ret 1; }
+        var closing:     thread.Thread;
+        val err_started: thread.Operation = thread.spawn(close_console, ?closing);
+        if (sel err_started.err)              { ret 2; }
+        if (!waited_pending(?source, -1))     { ret 3; }
+        if (!next_is(?source, CONSOLE_CLOSE)) { ret 4; }
+        if (!closed(?source))                 { ret 5; }
+
+        os.sleep(50000000);
+        if (atomic.load_word(?close_handler_returned) != 0) { ret 6; }
+        if (!ok_err(make(?source)))                         { ret 7; }
+        if (!closed(?source))                               { ret 8; }
+        ret 0;
+    }
+}
+
+test process_events__an_event_during_the_wait_ends_it {
+    var source: Source;
+    if (!ok_err(make(?source))) { ret 1; }
+    fin { close(?source); }
+    var raiser: thread.Thread;
+    if (!terminate_later(?raiser)) { ret 2; }
+    fin { thread.join(?raiser); }
+    if (!waited_pending(?source, -1)) { ret 3; }
+    if (!next_is(?source, TERMINATE)) { ret 4; }
+    ret 0;
+}
+
+# a signal is no reason for a sleep, or for a wait on a queue its handler does not wake, to end early
+test process_events__a_signal_ends_no_sleep_and_no_other_wait {
+    var source: Source;
+    if (!ok_err(make(?source))) { ret 1; }
+    fin { close(?source); }
+    var start: os.Timespec;
+    var first: thread.Thread;
+    if (os.monotonic(?start) < 0 || !terminate_later(?first)) { ret 2; }
+    os.sleep(200000000);
+    thread.join(?first);
+    if (!passed(start, 200000000))    { ret 3; }
+    if (!next_is(?source, TERMINATE)) { ret 4; }
+
+    var idle: os.IoQueue;
+    if (os.io_queue_create(?idle) < 0) { ret 5; }
+    fin { os.io_queue_close(?idle); }
+    var second: thread.Thread;
+    if (os.monotonic(?start) < 0 || !terminate_later(?second)) { ret 6; }
+    val waited: i64 = os.io_queue_wait(?idle, 200);
+    thread.join(?second);
+    if (waited != 0) { ret 7; }
+    # windows times the wait on its tick, which may end one early
+    $if ($mach.build.sys != $mach.sys.windows) {
+        if (!passed(start, 200000000)) { ret 8; }
+    }
+    if (!next_is(?source, TERMINATE)) { ret 9; }
+    ret 0;
+}
+
 test process_events__resize_is_delivered_only_once_watched {
     $if ($mach.build.sys == $mach.sys.windows) {
         ret 0;
@@ -812,7 +940,7 @@ fun waitable_ok(source: *Source) bool {
     ret sel res_waitable.ok;
 }
 
-# whether w is signalled within timeout_ms; windows only, as a posix waitable is the queue itself
+# whether w is signalled within timeout_ms. windows only, as a posix waitable is the queue itself
 #[testing]
 fun signalled_within(w: os.Waitable, timeout_ms: u32) bool {
     $if ($mach.build.sys == $mach.sys.windows) {

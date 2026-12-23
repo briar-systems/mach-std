@@ -109,14 +109,13 @@ inside each free element, so the pool allocates nothing
 ### init
 
 ```mach
-pub fun init(table: *Table, a: *std.allocator.Allocator, element_size: usize, initial: usize) bool
+pub fun init(table: *Table, a: *std.allocator.Allocator, element_size: usize, initial: usize) err[std.allocator.Error]
 ```
 
 a table whose chunks come from a
 
 the table keeps a copy of a, so the allocator's context must outlive the
-table. the only failure is a refused or unrepresentable allocation, so the
-result carries no cause
+table
 
 | Parameter | |
 | :--- | :--- |
@@ -124,7 +123,7 @@ result carries no cause
 | `a` | the allocator every chunk is taken from and returned to |
 | `element_size` | bytes per element, whose alignment is at most ELEMENT_ALIGN |
 | `initial` | the first chunk's element count, rounded up to a power of two |
-| **returns** | whether the table was made |
+| **returns** | ok, invalid for a nil or zero argument, overflow for a first chunk that cannot be sized, or the allocator's refusal |
 
 ### grow
 

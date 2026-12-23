@@ -17,10 +17,11 @@
 #   misuse     a stale ref, a foreign chunk, a held or in-flight violation, or
 #              a concurrent entry
 # an account refused as exhausted or memory is registered, when it asks, at most
-# once and in FIFO order. each release wakes the oldest waiter: it moves to the
-# ready list, `ready` drains ready handles oldest first, and the optional notify
-# callback runs once per account woken. without notify a release makes no
-# callbacks and never allocates.
+# once and in FIFO order. the oldest waiter is woken by each release, by a close
+# that returns a reservation and by the close of a woken account that has not
+# asked again: it moves to the ready list, `ready` drains ready handles oldest
+# first, and the optional notify callback runs once per account woken. without
+# notify a release makes no callbacks and never allocates.
 #
 # a secret class is backed by welded storage from std.memory.secret, held as a
 # borrow so the pool itself carries no welded pointer: its chunks carry no plain
@@ -89,9 +90,12 @@ $if (capability.HAS_PAGES) {
     use io_error: std.io.error;
 }
 
+# the most size classes a pool declares
 pub val MAX_CLASSES: usize = 32;
-pub val MAX_LANES:   usize = 8;
-pub val OVERSIZE:    u16   = 0xffff;
+# the most budget lanes per account
+pub val MAX_LANES: usize = 8;
+# the class of a chunk larger than every declared class
+pub val OVERSIZE: u16 = 0xffff;
 
 val NONE:                  u32   = 0xffffffff;
 val SLOT_EMPTY:            u8    = 0;
@@ -120,6 +124,9 @@ pub rec Request {
 }
 
 # a chunk's identity: an index and a generation, stale once released
+# ---
+# index:      the slot index
+# generation: the slot generation the chunk was acquired under
 pub rec Ref {
     index:      u32;
     generation: u32;
@@ -194,6 +201,21 @@ pub rec Budgets {
 # an owner of chunks and budgets, embedded by the caller
 #
 # the fields belong to the source that opened it. it must not move while open.
+# ---
+# pool:           the pool that opened it
+# handle:         the caller's identity, reported by ready and notify
+# budgets:        byte budget per lane
+# used:           bytes charged per lane
+# reserve:        bytes reserved out of the global budget
+# reserved_slots: slot records backed for the reservation
+# held:           bytes held over all lanes
+# chunks:         chunks held
+# open:           whether the account is open
+# waiting:        queued for a wake-up
+# is_ready:       woken and not yet drained
+# woken:          woken and not asked again since
+# prev:           earlier account on the waiting or ready list
+# next:           later account on the same list
 pub rec Account {
     pool:           *Pool;
     handle:         u64;
@@ -206,6 +228,7 @@ pub rec Account {
     open:           bool;
     waiting:        bool;
     is_ready:       bool;
+    woken:          bool;
     prev:           *Account;
     next:           *Account;
 }
@@ -274,6 +297,7 @@ pub rec Source {
 # fn_lanes:         budget lanes per account, 0 when undeclared
 # fn_measure:       the bytes an acquisition would charge, 0 when refused
 # fn_bind:          bind a held secret chunk to a typed shape, as `secret_bind`
+# fn_ready:         drain woken account handles, oldest first, returning the count
 pub rec SecretSource {
     ctx:              ptr;
     fn_open_account:  fun(ptr, *Account, u64, Budgets, usize) Reason;
@@ -284,6 +308,7 @@ pub rec SecretSource {
     fn_lanes:         fun(ptr) usize;
     fn_measure:       fun(ptr, Request) usize;
     fn_bind:          fun(ptr, Chunk, Shape) *^u8;
+    fn_ready:         fun(ptr, *u64, usize) usize;
 }
 
 # one declared size class
@@ -333,14 +358,16 @@ rec SecretSlab {
 }
 
 rec ClassState {
-    size:          usize;
-    align:         usize;
-    secret:        bool;
-    high_water:    usize;
-    slab_stride:   usize;
-    slab_slots:    u8;
-    slab_bytes:    usize;
-    slabs:         *SecretSlab;
+    size:        usize;
+    align:       usize;
+    secret:      bool;
+    high_water:  usize;
+    slab_stride: usize;
+    slab_slots:  u8;
+    slab_bytes:  usize;
+    slabs:       *SecretSlab;
+    # headers kept for the next slab, over a backing that does not reclaim
+    spare_slabs:   *SecretSlab;
     slab_count:    usize;
     retained_head: u32;
     retained:      usize;
@@ -398,6 +425,26 @@ pub rec ClassCounters {
 }
 
 # a point-in-time view of a pool
+# ---
+# classes:             counters per class
+# class_count:         classes declared
+# bytes_live:          bytes held
+# bytes_peak:          the most bytes held at once
+# reserved:            bytes reserved by open accounts
+# overflow:            bytes held past reservations
+# accounts:            open accounts
+# waiters:             accounts queued for a wake-up
+# ready:               woken accounts not yet drained
+# misuse:              calls refused as misuse
+# oversize_live:       oversize chunks held
+# oversize_bytes:      bytes in them
+# acquisitions:        chunks acquired
+# oversize_acquired:   oversize chunks acquired
+# oversize_returned:   oversize chunks released
+# refusals:            acquisitions refused
+# budget_refusals:     those refused by a lane budget
+# backing_allocations: chunks taken from the backing
+# release_failures:    releases a backing refused
 pub rec Snapshot {
     classes:             [32]ClassCounters;
     class_count:         usize;
@@ -421,6 +468,45 @@ pub rec Snapshot {
 }
 
 # std's buffer source
+# ---
+# entrant:             claimed while a call is inside
+# misuse:              calls refused as misuse
+# made:                whether init succeeded and dnit has not run
+# classes:             the declared classes
+# class_count:         how many
+# lanes:               budget lanes per account
+# global_budget:       total bytes the pool may hand out
+# reserved_total:      bytes reserved by open accounts
+# overflow_used:       bytes held past reservations
+# bytes_live:          bytes held
+# bytes_peak:          the most bytes held at once
+# slots:               the slot metadata
+# slot_pool:           free slots
+# retained_in:         retained chunks per slot table chunk
+# slots_in_use:        slots of held chunks
+# slots_retained:      slots of retained chunks
+# slots_reserved:      unused reserved slots
+# plain:               backing for plain chunks and metadata
+# notify:              called once per account woken, or nil
+# notify_context:      first argument to notify
+# trap:                called on every misuse, or nil
+# trap_context:        first argument to trap
+# wait_head:           oldest waiting account
+# wait_tail:           newest waiting account
+# ready_head:          oldest woken account
+# ready_tail:          newest woken account
+# accounts:            open accounts
+# waiters:             waiting accounts
+# ready_count:         woken accounts not yet drained
+# oversize_live:       oversize chunks held
+# oversize_bytes:      bytes in them
+# acquisitions:        chunks acquired
+# oversize_acquired:   oversize chunks acquired
+# oversize_returned:   oversize chunks released
+# refusals:            acquisitions refused
+# budget_refusals:     those refused by a lane budget
+# backing_allocations: chunks taken from the backing
+# release_failures:    backing releases the backing refused
 pub rec Pool {
     entrant:             i64;
     misuse:              i64;
@@ -459,8 +545,7 @@ pub rec Pool {
     refusals:            u64;
     budget_refusals:     u64;
     backing_allocations: u64;
-    # backing releases the backing refused
-    release_failures: u64;
+    release_failures:    u64;
 }
 
 fun enter(pool: *Pool) bool {
@@ -664,10 +749,11 @@ fun plain_allocate(pool: *Pool, bytes: usize, align: usize) usize {
     ret res_allocate_raw.ok::usize;
 }
 
-# the backing keeps the memory it refused, which the pool can only report
-fun plain_release(pool: *Pool, address: usize, bytes: usize, align: usize) {
-    val err_released: err[A.Error] = A.deallocate_raw(?pool.plain, address::ptr, bytes, align);
-    if (sel err_released.err) { pool.release_failures = pool.release_failures + 1; }
+# the backing keeps the memory it refused, which the pool counts
+fun plain_release(pool: *Pool, address: usize, bytes: usize, align: usize) err[A.Error] {
+    val released: err[A.Error] = A.deallocate_raw(?pool.plain, address::ptr, bytes, align);
+    if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
+    ret released;
 }
 
 fun secret_slab_mask(slots: u8) u64 {
@@ -700,6 +786,38 @@ fun slab_link_head(cls: *ClassState, slab: *SecretSlab) {
     cls.slabs = slab;
 }
 
+# a zeroed slab header, a kept one first, nil when the backing refuses
+fun header_take(pool: *Pool, cls: *ClassState) *SecretSlab {
+    if (cls.spare_slabs != nil) {
+        val kept:  *SecretSlab = cls.spare_slabs;
+        var blank: SecretSlab;
+        cls.spare_slabs = kept.next;
+        @kept           = blank;
+        ret kept;
+    }
+    val res_node: res[*SecretSlab, A.Error] = A.zallocate[SecretSlab](?pool.plain, 1);
+    if (sel res_node.err) { ret nil; }
+    ret res_node.ok;
+}
+
+# return a slab header to the backing, counting a refusal
+fun header_free(pool: *Pool, slab: *SecretSlab) err[A.Error] {
+    val released: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
+    if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
+    ret released;
+}
+
+# a header goes back to the backing, or stays with its class when the backing
+# would never hand the bytes out again
+fun header_put(pool: *Pool, cls: *ClassState, slab: *SecretSlab) err[A.Error] {
+    if (!A.reclaims(?pool.plain)) {
+        slab.next       = cls.spare_slabs;
+        cls.spare_slabs = slab;
+        ret err[A.Error].ok{};
+    }
+    ret header_free(pool, slab);
+}
+
 fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot: *u8) bool {
     var cursor: *SecretSlab = cls.slabs;
     for (cursor != nil) {
@@ -713,12 +831,10 @@ fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot
         }
         cursor = cursor.next;
     }
-    val res_node: res[*SecretSlab, A.Error] = A.zallocate[SecretSlab](?pool.plain, 1);
-    if (sel res_node.err) { ret false; }
-    val slab: *SecretSlab = res_node.ok;
+    val slab: *SecretSlab = header_take(pool, cls);
+    if (slab == nil) { ret false; }
     if (!welded_allocate(pool, cls.slab_bytes, ?slab.welded, ?slab.welded_gen)) {
-        val err_freed: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
-        if (sel err_freed.err) { pool.release_failures = pool.release_failures + 1; }
+        header_put(pool, cls, slab);
         ret false;
     }
     slab.free_mask = secret_slab_mask(cls.slab_slots) & ~1u64;
@@ -730,44 +846,48 @@ fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot
     ret true;
 }
 
-fun slab_release(pool: *Pool, cls: *ClassState, slab: *SecretSlab, slot_bit: u8) {
+fun slab_release(pool: *Pool, cls: *ClassState, slab: *SecretSlab, slot_bit: u8) err[A.Error] {
     slab.free_mask = slab.free_mask | (1u64 << slot_bit::u64);
     slab.live      = slab.live - 1;
     if (slab.live == 0) {
         slab_unlink(cls, slab);
         cls.slab_count = cls.slab_count - 1;
-        secret_release(pool, slab.welded, slab.welded_gen, cls.slab_bytes);
-        val err_freed: err[A.Error] = A.deallocate[SecretSlab](?pool.plain, slab, 1);
-        if (sel err_freed.err) { pool.release_failures = pool.release_failures + 1; }
-        ret;
+        val welded: err[A.Error] = secret_release(pool, slab.welded, slab.welded_gen, cls.slab_bytes);
+        val header: err[A.Error] = header_put(pool, cls, slab);
+        ret A.first_refusal(welded, header);
     }
     if (slab != cls.slabs) {
         slab_unlink(cls, slab);
         slab_link_head(cls, slab);
     }
+    ret err[A.Error].ok{};
 }
 
-fun secret_release(pool: *Pool, index: u32, generation: u32, bytes: usize) {
-    if (!welded_release(index, generation, bytes)) { pool.release_failures = pool.release_failures + 1; }
+fun secret_release(pool: *Pool, index: u32, generation: u32, bytes: usize) err[A.Error] {
+    val released: err[A.Error] = welded_release(index, generation, bytes);
+    if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
+    ret released;
 }
 
-fun slot_release(pool: *Pool, slot: *Slot, bytes: usize, align: usize) {
+fun slot_release(pool: *Pool, slot: *Slot, bytes: usize, align: usize) err[A.Error] {
     if (slot.secret) {
+        var released: err[A.Error] = err[A.Error].ok{};
         if (slot.slab != nil) {
-            slab_release(pool, ?pool.classes[slot.class::usize], slot.slab, slot.slab_slot);
+            released         = slab_release(pool, ?pool.classes[slot.class::usize], slot.slab, slot.slab_slot);
             slot.slab        = nil;
             slot.slab_offset = 0;
             slot.slab_slot   = 0;
         }
         or {
-            secret_release(pool, slot.welded, slot.welded_gen, bytes);
+            released = secret_release(pool, slot.welded, slot.welded_gen, bytes);
         }
         slot.welded     = 0;
         slot.welded_gen = 0;
-        ret;
+        ret released;
     }
-    plain_release(pool, slot.address, bytes, align);
+    val released: err[A.Error] = plain_release(pool, slot.address, bytes, align);
     slot.address = 0;
+    ret released;
 }
 
 # the smallest class serving the request, OVERSIZE when none does
@@ -849,6 +969,7 @@ fun wake_one(pool: *Pool) {
     or                          { pool.ready_head = account; }
     pool.ready_tail  = account;
     account.is_ready = true;
+    account.woken    = true;
     pool.ready_count = pool.ready_count + 1;
     if (pool.notify != nil) { pool.notify(pool.notify_context, account.handle); }
 }
@@ -893,6 +1014,8 @@ fun acquire_locked(pool: *Pool, account: *Account, request: Request, register: b
     if (account == nil || account.pool != pool || !account.open || !request_valid(pool, request)) {
         ret refusal(Status.error{}, misused(pool));
     }
+    # asking again is what a wake-up was for
+    account.woken = false;
     val class_index: u16   = select_class(pool, request);
     val align:       usize = effective_align(request.align);
     var bytes:       usize = 0;
@@ -1154,8 +1277,9 @@ pub fun init(pool: *Pool, config: Config, plain: *A.Allocator) bool {
         i = i + 1;
     }
     var initial: usize = config.initial_slots;
-    if (initial == 0)                                             { initial = DEFAULT_SLOTS; }
-    if (!table.init(?pool.slots, plain, $size_of(Slot), initial)) { ret false; }
+    if (initial == 0) { initial = DEFAULT_SLOTS; }
+    val made: err[A.Error] = table.init(?pool.slots, plain, $size_of(Slot), initial);
+    if (sel made.err) { ret false; }
     table.pool_make(?pool.slot_pool, $offset_of(Slot, link));
     table.pool_adopt(?pool.slot_pool, ?pool.slots);
     pool.class_count    = config.class_count;
@@ -1172,32 +1296,45 @@ pub fun init(pool: *Pool, config: Config, plain: *A.Allocator) bool {
 # release every retained chunk and the slot metadata
 #
 # refused while any account is open, so no held chunk is ever leaked or freed
-# under its owner
-pub fun dnit(pool: *Pool) bool {
-    if (pool == nil || !pool.made || !enter(pool)) { ret false; }
+# under its owner. a release the backing refuses does not stop the teardown
+# ---
+# pool: the pool, nil or one never made is ok
+# ret:  ok, invalid with the pool untouched while an account is open or another
+#       entry is inside, or the first refused release with the pool torn down
+pub fun dnit(pool: *Pool) err[A.Error] {
+    if (pool == nil || !pool.made) { ret err[A.Error].ok{}; }
+    if (!enter(pool))              { ret err[A.Error].err{A.Error.invalid{}}; }
     if (pool.accounts != 0) {
         misused(pool);
         leave(pool);
-        ret false;
+        ret err[A.Error].err{A.Error.invalid{}};
     }
-    var c: usize = 0;
+    var released: err[A.Error] = err[A.Error].ok{};
+    var c:        usize        = 0;
     for (c < pool.class_count) {
         val cls:   *ClassState = ?pool.classes[c];
         var index: u32         = cls.retained_head;
         for (index != NONE) {
             val slot: *Slot = slot_at(pool, index);
-            slot_release(pool, slot, cls.size, cls.align);
-            index = slot.next;
+            released = A.first_refusal(released, slot_release(pool, slot, cls.size, cls.align));
+            index    = slot.next;
         }
         pool.slots_retained = pool.slots_retained - cls.retained;
         cls.retained_head   = NONE;
         cls.retained        = 0;
-        c                   = c + 1;
+
+        # the pool is gone, so kept headers go back to any backing
+        for (cls.spare_slabs != nil) {
+            val spare: *SecretSlab = cls.spare_slabs;
+            cls.spare_slabs = spare.next;
+            released        = A.first_refusal(released, header_free(pool, spare));
+        }
+        c = c + 1;
     }
-    table.dnit(?pool.slots);
+    released  = A.first_refusal(released, table.dnit(?pool.slots));
     pool.made = false;
     leave(pool);
-    ret true;
+    ret released;
 }
 
 # open an account
@@ -1262,6 +1399,13 @@ pub fun account_init(pool: *Pool, account: *Account, handle: u64, budgets: Budge
 }
 
 # close an account holding no chunks, unlinking any registration
+#
+# the oldest waiter is woken when the account returns a reservation, and again
+# when it was woken and closes without having asked again
+# ---
+# pool:    the pool
+# account: an open account of this pool
+# ret:     none, or misuse
 pub fun account_dnit(pool: *Pool, account: *Account) Reason {
     if (pool == nil || !enter(pool)) { ret Reason.misuse{}; }
     if (account == nil || account.pool != pool || !account.open || account.chunks != 0) {
@@ -1271,12 +1415,19 @@ pub fun account_dnit(pool: *Pool, account: *Account) Reason {
     }
     if (account.waiting)  { unlink_wait(pool, account); }
     if (account.is_ready) { unlink_ready(pool, account); }
+
+    val unused_wake: bool = account.woken;
+    val returned:    bool = account.reserve != 0;
     pool.reserved_total = pool.reserved_total - account.reserve;
     pool.slots_reserved = pool.slots_reserved - account.reserved_slots;
     pool.accounts       = pool.accounts - 1;
     account.open        = false;
     account.pool        = nil;
     trim_locked(pool);
+
+    # a returned reservation and a wake nobody used each serve the next waiter
+    if (returned)    { wake_one(pool); }
+    if (unused_wake) { wake_one(pool); }
     leave(pool);
     ret Reason.none{};
 }
@@ -1297,6 +1448,14 @@ pub fun acquire(pool: *Pool, account: *Account, request: Request, register: bool
 #
 # a partial set is released inside the pool, without waking anyone, before the
 # refusal is reported. `out` holds count chunks on success
+# ---
+# pool:     the pool
+# account:  an open account of this pool
+# requests: count requests
+# count:    how many chunks
+# out:      receives count chunks on success
+# register: on exhausted or memory, register the account for one wake-up
+# ret:      the outcome, with the first chunk on success
 pub fun acquire_n(pool: *Pool, account: *Account, requests: *Request, count: usize, out: *Chunk, register: bool) Acquired {
     if (pool == nil || !pool.made) { ret refusal(Status.error{}, Reason.misuse{}); }
     if (!enter(pool))              { ret refusal(Status.error{}, Reason.misuse{}); }
@@ -1334,6 +1493,11 @@ pub fun acquire_n(pool: *Pool, account: *Account, requests: *Request, count: usi
 #
 # a secret chunk is wiped in full. the oldest waiter, if any, is woken. a
 # refused release leaves the chunk held by its caller
+# ---
+# pool:    the pool
+# account: the account holding the chunk
+# chunk:   the chunk
+# ret:     none, or misuse
 pub fun release(pool: *Pool, account: *Account, chunk: Chunk) Reason {
     if (pool == nil || !pool.made) { ret Reason.misuse{}; }
     if (!enter(pool))              { ret Reason.misuse{}; }
@@ -1345,6 +1509,10 @@ pub fun release(pool: *Pool, account: *Account, chunk: Chunk) Reason {
 
 # the welded view of a held secret chunk, nil for a plain or stale one, or one
 # this hold already views as a type
+# ---
+# pool:  the pool
+# chunk: a held chunk
+# ret:   the welded view, or nil
 pub fun secret(pool: *Pool, chunk: Chunk) *^u8 {
     if (pool == nil || !pool.made || chunk.data != nil) { ret nil; }
     if (!enter(pool))                                   { ret nil; }
@@ -1416,6 +1584,10 @@ pub fun secret_typed[T](pool: *Pool, chunk: Chunk, count: usize) *T {
 }
 
 # the address of a held plain chunk, nil when the ref is stale or secret
+# ---
+# pool: the pool
+# ref:  a held chunk
+# ret:  the address, or nil
 pub fun data(pool: *Pool, ref: Ref) *u8 {
     if (pool == nil || !pool.made || !enter(pool)) { ret nil; }
     val slot:    *Slot = held_slot(pool, ref);
@@ -1428,6 +1600,10 @@ pub fun data(pool: *Pool, ref: Ref) *u8 {
 }
 
 # count an in-flight user, such as an operation the chunk was handed to
+# ---
+# pool: the pool
+# ref:  a held chunk
+# ret:  none, or misuse
 pub fun retain(pool: *Pool, ref: Ref) Reason {
     if (pool == nil || !pool.made || !enter(pool)) { ret Reason.misuse{}; }
     val slot: *Slot = held_slot(pool, ref);
@@ -1442,6 +1618,10 @@ pub fun retain(pool: *Pool, ref: Ref) Reason {
 }
 
 # end one in-flight use
+# ---
+# pool: the pool
+# ref:  a held chunk
+# ret:  none, or misuse for a chunk with no use in flight
 pub fun settle(pool: *Pool, ref: Ref) Reason {
     if (pool == nil || !pool.made || !enter(pool)) { ret Reason.misuse{}; }
     val slot: *Slot = held_slot(pool, ref);
@@ -1456,6 +1636,10 @@ pub fun settle(pool: *Pool, ref: Ref) Reason {
 }
 
 # whether a held chunk has in-flight users
+# ---
+# pool: the pool
+# ref:  a held chunk
+# ret:  false for a stale ref too
 pub fun in_flight(pool: *Pool, ref: Ref) bool {
     if (pool == nil || !pool.made || !enter(pool)) { ret false; }
     val slot:   *Slot = held_slot(pool, ref);
@@ -1505,6 +1689,10 @@ pub fun ready(pool: *Pool, output: *u64, capacity: usize) usize {
 }
 
 # a point-in-time view of the pool's counters
+# ---
+# pool:   the pool
+# output: receives the counters
+# ret:    whether it was written
 pub fun snapshot(pool: *Pool, output: *Snapshot) bool {
     if (pool == nil || output == nil || !pool.made || !enter(pool)) { ret false; }
     var blank: Snapshot;
@@ -1629,6 +1817,9 @@ fun pool_measure(context: ptr, request: Request) usize {
 }
 
 # the pool as a Source, borrowing the pool
+# ---
+# pool: the pool
+# ret:  the source, valid while the pool is
 pub fun source(pool: *Pool) Source {
     ret Source{
         ctx:              pool::ptr,
@@ -1648,6 +1839,9 @@ pub fun source(pool: *Pool) Source {
 }
 
 # the pool as a SecretSource, borrowing the pool
+# ---
+# pool: the pool
+# ret:  the source, valid while the pool is
 pub fun secret_source(pool: *Pool) SecretSource {
     ret SecretSource{
         ctx:              pool::ptr,
@@ -1659,6 +1853,7 @@ pub fun secret_source(pool: *Pool) SecretSource {
         fn_lanes:         pool_lanes,
         fn_measure:       pool_measure,
         fn_bind:          pool_secret_bind,
+        fn_ready:         pool_ready,
     };
 }
 
@@ -1676,6 +1871,10 @@ pub fun source_account_init(s: *Source, account: *Account, handle: u64, budgets:
 }
 
 # close an account, dropping any registration it holds
+# ---
+# s:       the source
+# account: the account
+# ret:     none, or the refusal
 pub fun source_account_dnit(s: *Source, account: *Account) Reason {
     if (s == nil || s.fn_close_account == nil) { ret Reason.misuse{}; }
     ret s.fn_close_account(s.ctx, account);
@@ -1690,36 +1889,65 @@ pub fun source_acquire(s: *Source, account: *Account, request: Request, register
 }
 
 # acquire every requested chunk, or none of them
+# ---
+# s:        the source
+# account:  the account
+# requests: count requests
+# count:    how many chunks
+# out:      receives count chunks on success
+# register: whether an exhausted or memory refusal registers the account
+# ret:      the outcome, with the first chunk on success
 pub fun source_acquire_n(s: *Source, account: *Account, requests: *Request, count: usize, out: *Chunk, register: bool) Acquired {
     if (s == nil || s.fn_acquire_n == nil) { ret refusal(Status.error{}, Reason.misuse{}); }
     ret s.fn_acquire_n(s.ctx, account, requests, count, out, register);
 }
 
 # release a chunk to its source
+# ---
+# s:       the source
+# account: the account
+# chunk:   the chunk
+# ret:     none, or the refusal
 pub fun source_release(s: *Source, account: *Account, chunk: Chunk) Reason {
     if (s == nil || s.fn_release == nil) { ret Reason.misuse{}; }
     ret s.fn_release(s.ctx, account, chunk);
 }
 
 # the address of a held plain chunk, nil when the ref is stale
+# ---
+# s:   the source
+# ref: a held chunk
+# ret: the address, or nil
 pub fun source_data(s: *Source, ref: Ref) *u8 {
     if (s == nil || s.fn_data == nil) { ret nil; }
     ret s.fn_data(s.ctx, ref);
 }
 
 # count one more in-flight user of a held chunk
+# ---
+# s:   the source
+# ref: a held chunk
+# ret: none, or the refusal
 pub fun source_retain(s: *Source, ref: Ref) Reason {
     if (s == nil || s.fn_retain == nil) { ret Reason.misuse{}; }
     ret s.fn_retain(s.ctx, ref);
 }
 
 # count one in-flight user of a held chunk finished
+# ---
+# s:   the source
+# ref: a held chunk
+# ret: none, or the refusal
 pub fun source_settle(s: *Source, ref: Ref) Reason {
     if (s == nil || s.fn_settle == nil) { ret Reason.misuse{}; }
     ret s.fn_settle(s.ctx, ref);
 }
 
 # whether a held chunk has in-flight users
+# ---
+# s:   the source
+# ref: a held chunk
+# ret: false for a stale ref too
 pub fun source_in_flight(s: *Source, ref: Ref) bool {
     if (s == nil || s.fn_in_flight == nil) { ret false; }
     ret s.fn_in_flight(s.ctx, ref);
@@ -1754,25 +1982,54 @@ pub fun source_measure(s: *Source, request: Request) usize {
     ret s.fn_measure(s.ctx, request);
 }
 
+# drain woken account handles from a secret source, as `source_ready`
+# ---
+# s:        the source
+# output:   receives the handles
+# capacity: handles output holds
+# ret:      how many handles were written, at most capacity
+pub fun secret_source_ready(s: *SecretSource, output: *u64, capacity: usize) usize {
+    if (s == nil || s.fn_ready == nil) { ret 0; }
+    ret s.fn_ready(s.ctx, output, capacity);
+}
+
 # budget lanes per account a secret source declares, as `source_lanes`
+# ---
+# s:   the secret source
+# ret: the lane count, 0 when the source declares none
 pub fun secret_source_lanes(s: *SecretSource) usize {
     if (s == nil || s.fn_lanes == nil) { ret 0; }
     ret s.fn_lanes(s.ctx);
 }
 
 # the bytes an acquisition would charge on a secret source, as `source_measure`
+# ---
+# s:       the secret source
+# request: the request to measure
+# ret:     the charge, 0 when refused
 pub fun secret_source_measure(s: *SecretSource, request: Request) usize {
     if (s == nil || s.fn_measure == nil) { ret 0; }
     ret s.fn_measure(s.ctx, request);
 }
 
 # open an account on a secret source, as `source_account_init`
+# ---
+# s:       the secret source
+# account: caller-embedded account
+# handle:  the value secret_source_ready reports
+# budgets: one byte budget per lane
+# reserve: bytes reserved for the account
+# ret:     none, or the refusal
 pub fun secret_source_account_init(s: *SecretSource, account: *Account, handle: u64, budgets: Budgets, reserve: usize) Reason {
     if (s == nil || s.fn_open_account == nil) { ret Reason.misuse{}; }
     ret s.fn_open_account(s.ctx, account, handle, budgets, reserve);
 }
 
 # close an account on a secret source
+# ---
+# s:       the secret source
+# account: the account
+# ret:     none, or the refusal
 pub fun secret_source_account_dnit(s: *SecretSource, account: *Account) Reason {
     if (s == nil || s.fn_close_account == nil) { ret Reason.misuse{}; }
     ret s.fn_close_account(s.ctx, account);
@@ -1787,12 +2044,21 @@ pub fun secret_source_acquire(s: *SecretSource, account: *Account, request: Requ
 }
 
 # release a secret chunk, wiping it in full
+# ---
+# s:       the secret source
+# account: the account
+# chunk:   the chunk
+# ret:     none, or the refusal
 pub fun secret_source_release(s: *SecretSource, account: *Account, chunk: Chunk) Reason {
     if (s == nil || s.fn_release == nil) { ret Reason.misuse{}; }
     ret s.fn_release(s.ctx, account, chunk);
 }
 
 # the welded view of a held secret chunk, nil when stale, as `secret`
+# ---
+# s:     the secret source
+# chunk: a held chunk
+# ret:   the welded view, or nil
 pub fun secret_source_view(s: *SecretSource, chunk: Chunk) *^u8 {
     if (s == nil || s.fn_view == nil) { ret nil; }
     ret s.fn_view(s.ctx, chunk);
@@ -1802,13 +2068,20 @@ pub fun secret_source_view(s: *SecretSource, chunk: Chunk) *^u8 {
 #
 # nil as well for a source without `fn_bind`, or storage it returns that is not
 # aligned for T
+# ---
+# [T]:   the element type
+# s:     the secret source
+# chunk: a held chunk
+# count: elements wanted
+# ret:   the typed view, or nil
 pub fun secret_source_view_typed[T](s: *SecretSource, chunk: Chunk, count: usize) *T {
     if (s == nil || s.fn_bind == nil) { ret nil; }
     ret welded_as[T](s.fn_bind(s.ctx, chunk, shape_of[T](count)));
 }
 
-# bytes an allocator.fixed arena needs to hold a pool's slot metadata and the
-# given number of plain chunks of every class, for embedded use
+# bytes an allocator.fixed arena needs to hold a pool's slot metadata, its
+# secret slab headers and the given number of plain chunks of every class, for
+# embedded use
 #
 # a fixed arena does not reclaim, so the slot table never gives back what a
 # peak grew and the metadata part of the bound holds however often a peak
@@ -1836,6 +2109,14 @@ pub fun arena_bytes(config: Config, chunks: *usize) res[usize, A.Error] {
             !memory.range_scaled(chunks[c], round + align, ?bytes) ||
             bytes > ~(0::usize) - total) { ret res[usize, A.Error].err{A.Error.overflow{}}; }
         total = total + bytes;
+
+        # a secret class also keeps a slab header, at most one a chunk
+        if (config.classes[c].secret) {
+            var headers: usize = 0;
+            if (!memory.range_scaled(chunks[c], $size_of(SecretSlab) + table.ELEMENT_ALIGN, ?headers) ||
+                headers > ~(0::usize) - total) { ret res[usize, A.Error].err{A.Error.overflow{}}; }
+            total = total + headers;
+        }
         if (chunks[c] > ~(0::usize) - slots) { ret res[usize, A.Error].err{A.Error.overflow{}}; }
         slots = slots + chunks[c];
         c     = c + 1;
@@ -1868,6 +2149,7 @@ pub fun arena_bytes(config: Config, chunks: *usize) res[usize, A.Error] {
 $if (capability.HAS_PAGES) {
     use secret_memory: std.memory.secret;
 
+    # whether this target has welded storage, so secret classes work
     pub val WELDED: bool = true;
 
     # the largest alignment a secret class or request may declare: every welded
@@ -1946,22 +2228,24 @@ $if (capability.HAS_PAGES) {
         ret out;
     }
 
-    # whether the borrow closed and the storage went back
-    fun welded_release(index: u32, generation: u32, size: usize) bool {
+    # close the borrow and give the storage back, invalid for a stale borrow
+    fun welded_release(index: u32, generation: u32, size: usize) err[A.Error] {
         val borrow:     secret_memory.Borrow = secret_memory.Borrow{index: index, generation: generation};
         val data:       *^u8                 = secret_memory.borrow_data(borrow);
         val err_closed: err[io_error.Error]  = secret_memory.borrow_release(borrow);
-        var clean:      bool                 = !sel err_closed.err && data != nil;
-        if (data != nil) {
-            val err_freed: err[io_error.Error] = secret_memory.deallocate(data, size);
-            if (sel err_freed.err) { clean = false; }
-        }
-        ret clean;
+        if (data == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+        val err_freed: err[io_error.Error] = secret_memory.deallocate(data, size);
+        if (sel err_freed.err)  { ret err[A.Error].err{A.Error.release{err_freed.err}}; }
+        if (sel err_closed.err) { ret err[A.Error].err{A.Error.invalid{}}; }
+        ret err[A.Error].ok{};
     }
 }
 $or {
+    # whether this target has welded storage, so secret classes work
     pub val WELDED: bool = false;
 
+    # the largest alignment of a secret class, 0 without welded storage
     pub val SECRET_ALIGN_MAX: usize = 0;
 
     fun welded_allocate(pool: *Pool, size: usize, index: *u32, generation: *u32) bool {
@@ -1982,8 +2266,8 @@ $or {
         ret nil;
     }
 
-    fun welded_release(index: u32, generation: u32, size: usize) bool {
-        ret false;
+    fun welded_release(index: u32, generation: u32, size: usize) err[A.Error] {
+        ret err[A.Error].err{A.Error.invalid{}};
     }
 }
 
@@ -1992,24 +2276,9 @@ $if (capability.HOSTED) {
     fun status_ok(a: Acquired) bool {
         ret sel a.status.ok;
     }
-    fun status_error(a: Acquired) bool {
-        ret sel a.status.error;
-    }
-    fun status_blocked(a: Acquired) bool {
-        ret sel a.status.blocked;
-    }
-    fun reason_budget(a: Acquired) bool {
-        ret sel a.reason.budget;
-    }
     #[testing]
     fun reason_exhausted(a: Acquired) bool {
         ret sel a.reason.exhausted;
-    }
-    fun reason_memory(a: Acquired) bool {
-        ret sel a.reason.memory;
-    }
-    fun reason_misuse(a: Acquired) bool {
-        ret sel a.reason.misuse;
     }
     #[testing]
     fun is_none(r: Reason) bool {
@@ -2051,9 +2320,9 @@ $if (capability.HOSTED) {
     }
 
     #[testing]
-    fun counting_deallocate(context: ptr, p: ptr, size: usize, align: usize) i64 {
+    fun counting_deallocate(context: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
         val c: *Counting = context::*Counting;
-        if (c.refuse_free) { ret -5; }
+        if (c.refuse_free) { ret err[A.Error].err{A.Error.release{io_error.Error{kind: io_error.IO, code: -5, operation: io_error.OP_RELEASE}}}; }
         c.frees = c.frees + 1;
         c.live  = c.live - size;
         ret c.inner.fn_deallocate(c.inner.ctx, p, size, align);
@@ -2094,9 +2363,10 @@ $if (capability.HOSTED) {
         ret true;
     }
 
+    # a reclaiming arena over 4 MiB
     #[testing]
-    fun arena_reclaiming_init(arena: *Arena, bytes: usize) bool {
-        if (!arena_init(arena, bytes)) { ret false; }
+    fun arena_reclaiming_init(arena: *Arena) bool {
+        if (!arena_init(arena, 4 << 20)) { ret false; }
         arena.fixed = arena.count.inner;
         heap.allocator_source(?arena.source, ?arena.fixed);
         if (failed(heap.init(?arena.heap, ?arena.source, 0))) { ret false; }
@@ -2111,8 +2381,6 @@ $if (capability.HOSTED) {
         if (arena.heaped) { heap.dnit(?arena.heap); }
         A.deallocate_raw(?arena.page, arena.base, arena.bytes, 16);
     }
-
-    fun no_notify(context: ptr, handle: u64) {}
 
     #[testing]
     fun no_trap(context: ptr) {}
@@ -2879,6 +3147,141 @@ $if (capability.HOSTED) {
         ret 0;
     }
 
+    test buffers__a_close_that_frees_budget_or_drops_a_wake_wakes_the_next_waiter {
+        var arena: Arena;
+        if (!arena_init(?arena, 1 << 20)) { ret 1; }
+        fin { arena_dnit(?arena); }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 512, align: 0, secret: false, high_water: 0},
+        };
+        var pool: Pool;
+        if (!init(?pool, config(?classes[0], 1, 512), ?arena.counted)) { ret 2; }
+        fin { dnit(?pool); }
+        var holder:  Account;
+        var waiters: [3]Account;
+        if (!is_none(account_init(?pool, ?holder, 100, budgets_of(4096), 512))) { ret 3; }
+        var i: usize = 0;
+        for (i < 3) {
+            if (!is_none(account_init(?pool, ?waiters[i], i::u64, budgets_of(4096), 0))) { ret 4; }
+            val refused: Acquired = acquire(?pool, ?waiters[i], ask(1), true);
+            if (!sel refused.reason.exhausted) { ret 5; }
+            i = i + 1;
+        }
+
+        # the returned reservation wakes the oldest
+        if (!is_none(account_dnit(?pool, ?holder)))     { ret 6; }
+        if (pool.waiters != 2 || pool.ready_count != 1) { ret 7; }
+
+        # closed while still on the ready list
+        if (!is_none(account_dnit(?pool, ?waiters[0]))) { ret 8; }
+        if (pool.waiters != 1 || pool.ready_count != 1) { ret 9; }
+
+        # drained and then closed without asking again
+        var handles: [4]u64;
+        if (ready(?pool, ?handles[0], 4) != 1 || handles[0] != 1) { ret 10; }
+        if (!is_none(account_dnit(?pool, ?waiters[1])))           { ret 11; }
+        if (ready(?pool, ?handles[0], 4) != 1 || handles[0] != 2) { ret 12; }
+        if (!is_none(account_dnit(?pool, ?waiters[2])))           { ret 13; }
+        ret 0;
+    }
+
+    test buffers__a_secret_source_drains_its_own_wake_ups {
+        $if (!WELDED) { ret 77; }
+        secret_memory.accept_unlocked();
+        var backing: A.Allocator;
+        val made:    err[A.Error] = page.make(?backing);
+        if (sel made.err) { ret 1; }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 64, align: 0, secret: true, high_water: 1},
+        };
+        var pool: Pool;
+        if (!init(?pool, config(?classes[0], 1, 64), ?backing)) { ret 2; }
+        fin { dnit(?pool); }
+        var secrets: SecretSource = secret_source(?pool);
+        var holder:  Account;
+        var waiter:  Account;
+        if (!is_none(secret_source_account_init(?secrets, ?holder, 1, budgets_of(4096), 0))) { ret 3; }
+        if (!is_none(secret_source_account_init(?secrets, ?waiter, 2, budgets_of(4096), 0))) { ret 4; }
+        var request: Request = ask(64);
+        request.secret = true;
+        val held: Acquired = secret_source_acquire(?secrets, ?holder, request, false);
+        if (!sel held.status.ok) { ret 5; }
+        val refused: Acquired = secret_source_acquire(?secrets, ?waiter, request, true);
+        if (!sel refused.reason.exhausted) { ret 6; }
+        var handles: [2]u64;
+        if (secret_source_ready(?secrets, ?handles[0], 2) != 0)                    { ret 7; }
+        if (!is_none(secret_source_release(?secrets, ?holder, held.chunk)))        { ret 8; }
+        if (secret_source_ready(?secrets, ?handles[0], 2) != 1 || handles[0] != 2) { ret 9; }
+        if (!is_none(secret_source_account_dnit(?secrets, ?waiter)))               { ret 10; }
+        if (!is_none(secret_source_account_dnit(?secrets, ?holder)))               { ret 11; }
+        ret 0;
+    }
+
+    # a fixed arena never hands bytes out twice, so a slab header must be reused
+    test buffers__secret_slab_churn_over_a_fixed_arena_takes_no_new_bytes {
+        $if (!WELDED) { ret 77; }
+        secret_memory.accept_unlocked();
+        var arena: Arena;
+        if (!arena_init(?arena, 1 << 16)) { ret 1; }
+        fin { arena_dnit(?arena); }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 64, align: 0, secret: true, high_water: 0},
+        };
+        var pool: Pool;
+        if (!init(?pool, config(?classes[0], 1, 4096), ?arena.counted)) { ret 2; }
+        var account: Account;
+        if (!is_none(account_init(?pool, ?account, 1, budgets_of(4096), 0))) { ret 3; }
+        var request: Request = ask(64);
+        request.secret = true;
+        var allocs: usize = 0;
+        var i:      usize = 0;
+        for (i < 64) {
+            val got: Acquired = acquire(?pool, ?account, request, false);
+            if (!sel got.status.ok)                            { ret 4; }
+            if (!is_none(release(?pool, ?account, got.chunk))) { ret 5; }
+            if (i == 0)                                        { allocs = arena.count.allocs; }
+            i = i + 1;
+        }
+        if (arena.count.allocs != allocs)            { ret 6; }
+        if (!is_none(account_dnit(?pool, ?account))) { ret 7; }
+
+        # teardown hands the kept header back too
+        val torn: err[A.Error] = dnit(?pool);
+        if (sel torn.err || arena.count.live != 0) { ret 8; }
+        ret 0;
+    }
+
+    test buffers__dnit_reports_a_refused_release_and_still_tears_down {
+        var arena: Arena;
+        if (!arena_init(?arena, 1 << 16)) { ret 1; }
+        fin { arena_dnit(?arena); }
+        var classes: [1]ClassConfig = [1]ClassConfig{
+            ClassConfig{size: 64, align: 0, secret: false, high_water: 1},
+        };
+        var pool:       Pool;
+        val blank_torn: err[A.Error] = dnit(?pool);
+        if (!sel blank_torn.ok)                                         { ret 2; }
+        if (!init(?pool, config(?classes[0], 1, 4096), ?arena.counted)) { ret 3; }
+        var account: Account;
+        if (!is_none(account_init(?pool, ?account, 1, budgets_of(4096), 0))) { ret 4; }
+        val got: Acquired = acquire(?pool, ?account, ask(64), false);
+        if (!sel got.status.ok)                            { ret 5; }
+        if (!is_none(release(?pool, ?account, got.chunk))) { ret 6; }
+        val open: err[A.Error] = dnit(?pool);
+        if (!sel open.err)                           { ret 7; }
+        if (!is_none(account_dnit(?pool, ?account))) { ret 8; }
+
+        arena.count.refuse_free = true;
+        val refused: err[A.Error] = dnit(?pool);
+        if (!sel refused.err) { ret 9; }
+        val cause: A.Error = refused.err;
+        if (!sel cause.release)       { ret 10; }
+        if (cause.release.code != -5) { ret 12; }
+        val again: err[A.Error] = dnit(?pool);
+        if (!sel again.ok || pool.made) { ret 11; }
+        ret 0;
+    }
+
     # a secret consumer written only against SecretSource
     #[testing]
     fun consume_secret(s: *SecretSource) i32 {
@@ -2963,7 +3366,7 @@ $if (capability.HOSTED) {
     # chunk is refused once the table grows again
     test buffers__held_slots_survive_a_shrink_and_stale_refs_stay_refused_after_regrowth {
         var arena: Arena;
-        if (!arena_reclaiming_init(?arena, 4 << 20)) { ret 1; }
+        if (!arena_reclaiming_init(?arena)) { ret 1; }
         fin { arena_dnit(?arena); }
         var classes: [1]ClassConfig = [1]ClassConfig{
             ClassConfig{size: 64, align: 0, secret: false, high_water: 0},
@@ -3024,7 +3427,7 @@ $if (capability.HOSTED) {
     # the backing
     test buffers__retained_chunks_move_below_a_drained_peak_and_are_reused {
         var arena: Arena;
-        if (!arena_reclaiming_init(?arena, 4 << 20)) { ret 1; }
+        if (!arena_reclaiming_init(?arena)) { ret 1; }
         fin { arena_dnit(?arena); }
         var classes: [1]ClassConfig = [1]ClassConfig{
             ClassConfig{size: 64, align: 0, secret: false, high_water: 4},
@@ -3084,7 +3487,7 @@ $if (capability.HOSTED) {
     # two crossings each way: a second one would grow or trim if the first left it wrong
     test buffers__a_load_oscillating_across_a_slot_chunk_boundary_keeps_one_chunk_of_slack {
         var arena: Arena;
-        if (!arena_reclaiming_init(?arena, 4 << 20)) { ret 1; }
+        if (!arena_reclaiming_init(?arena)) { ret 1; }
         fin { arena_dnit(?arena); }
         var classes: [1]ClassConfig = [1]ClassConfig{
             ClassConfig{size: 64, align: 0, secret: false, high_water: 0},

@@ -2,7 +2,8 @@
 
 # std.net.resolve.lines
 
-bounded line iteration over resolver configuration files
+bounded line iteration over resolver configuration files, and the tokens of
+a line: blank separated, ending where the file's comments start
 
 Source: [`src/net/resolve/lines.mach`](../../../../src/net/resolve/lines.mach)
 
@@ -14,6 +15,11 @@ Uses types from [`std.io.error`](../../io/error.md).
 
 | Functions | |
 | :--- | :--- |
+| [`ends_line`](#ends_line) | whether nothing more is read of a line from position |
+| [`token_end`](#token_end) | one past the token at position, which a blank, a comment or the end closes |
+| [`skip_blanks`](#skip_blanks) | the first position at or after position that is not a blank |
+| [`token_is_caseless`](#token_is_caseless) | whether a token is word, ignoring ASCII case |
+| [`decimal`](#decimal) | read a span of decimal digits |
 | [`open`](#open) | open path for reading and reset the reader |
 | [`close`](#close) | release the descriptor |
 | [`next`](#next) | copy the next line into output without its LF or CRLF ending, nul-terminated |
@@ -24,7 +30,7 @@ Uses types from [`std.io.error`](../../io/error.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MAX_LINE` | `usize` | `512` |  |
+| `MAX_LINE` | `usize` | `512` | the bytes a configuration line buffer holds |
 
 ## Types
 
@@ -52,6 +58,83 @@ a buffered reader yielding one nul-terminated line at a time
 
 ## Functions
 
+### ends_line
+
+```mach
+pub fun ends_line(line: *u8, position: usize, comments: str) bool
+```
+
+whether nothing more is read of a line from position
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the nul-terminated line |
+| `position` | a position in it |
+| `comments` | the bytes that start a comment, empty for none |
+| **returns** | true at the terminator or a comment |
+
+### token_end
+
+```mach
+pub fun token_end(line: *u8, position: usize, comments: str) usize
+```
+
+one past the token at position, which a blank, a comment or the end closes
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the nul-terminated line |
+| `position` | where the token starts |
+| `comments` | the bytes that start a comment, empty for none |
+| **returns** | the position after the token, position itself where there is none |
+
+### skip_blanks
+
+```mach
+pub fun skip_blanks(line: *u8, position: usize) usize
+```
+
+the first position at or after position that is not a blank
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the nul-terminated line |
+| `position` | a position in it |
+| **returns** | the position of the next token, comment or terminator |
+
+### token_is_caseless
+
+```mach
+pub fun token_is_caseless(line: *u8, start: usize, end: usize, word: str) bool
+```
+
+whether a token is word, ignoring ASCII case
+
+| Parameter | |
+| :--- | :--- |
+| `line` | the line holding the token |
+| `start` | the token's first byte |
+| `end` | one past its last |
+| `word` | the nul-terminated word |
+| **returns** | true when the two are the same length and letters |
+
+### decimal
+
+```mach
+pub fun decimal(text: *u8, start: usize, end: usize, maximum: u64, output: *u64) bool
+```
+
+read a span of decimal digits
+
+| Parameter | |
+| :--- | :--- |
+| `text` | the line holding the digits |
+| `start` | the first digit |
+| `end` | one past the last |
+| `maximum` | the largest value taken |
+| `output` | receives the value, left untouched on refusal |
+| **returns** | false for an empty span, a byte that is no digit or a value past maximum |
+
 ### open
 
 ```mach
@@ -77,6 +160,11 @@ pub fun close(reader: *Reader) err[std.io.error.Error]
 release the descriptor. a reader that is already closed (its fd is
 os.INVALID_HANDLE) closes as a success, a refused native close is the failure
 
+| Parameter | |
+| :--- | :--- |
+| `reader` | the reader |
+| **returns** | ok, or the close failure |
+
 ### next
 
 ```mach
@@ -86,7 +174,7 @@ pub fun next(reader: *Reader, output: *u8, capacity: usize) res[opt[usize], std.
 copy the next line into output without its LF or CRLF ending, nul-terminated
 
 a line longer than capacity - 1 bytes is consumed whole but truncated in
-output; the returned length is the untruncated length so the caller can
+output. the returned length is the untruncated length so the caller can
 detect and skip it. the end of the file is absence, a read failure is the
 error, and a zero capacity is invalid use.
 

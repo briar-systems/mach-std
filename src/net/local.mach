@@ -52,10 +52,11 @@ use std.types.string.str;
 
 $if (capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_SOCKETS) {
     #[testing]
-    use fs:       std.filesystem;
-    #[testing]
-    use fsnative: std.filesystem.native;
+    use fs: std.filesystem;
     use std.io.lifecycle;
+    use std.io.opening;
+    use std.net.local.raw;
+    use std.net.socket;
     use std.system.os;
 
     $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
@@ -126,6 +127,9 @@ pub fun filesystem_bytes(data: *u8, length: usize) res[endpoint.Endpoint, io_err
 }
 
 # a filesystem endpoint from a path in native units (see endpoint.filesystem_native)
+# ---
+# name: the path in native units, copied
+# ret:  the endpoint, or the refusal
 pub fun filesystem_native(name: *Unit) res[endpoint.Endpoint, io_error.Error] {
     ret endpoint.filesystem_native(name);
 }
@@ -185,11 +189,13 @@ fun invalid(operation: io_error.Operation) io_error.Error {
     ret io_error.make(io_error.INVALID, operation);
 }
 
+# only a filesystem endpoint has a file to replace or to set a mode on
 fun valid_bind(bound: endpoint.Endpoint, options: types.BindOptions) bool {
     ret endpoint.supported(bound)
         && (options.ownership == BORROWED || options.ownership == OWNED)
         && (options.stale == REJECT_STALE || options.stale == REMOVE_STALE_SOCKET)
-        && (bound.kind == endpoint.FILESYSTEM || options.stale == REJECT_STALE);
+        && (bound.kind == endpoint.FILESYSTEM
+        || (options.stale == REJECT_STALE && options.permissions == INHERIT_PERMISSIONS));
 }
 
 # filesystem ownership is race-free when the caller controls mutations in the parent directory
@@ -198,7 +204,7 @@ fun valid_bind(bound: endpoint.Endpoint, options: types.BindOptions) bool {
 # options: ownership, stale policy and permissions
 # ret:     the bound listener, not yet listening, which the caller closes with
 #          listener_close, INVALID for an unsupported endpoint or bad options,
-#          or the bind failure
+#          ADDRESS_IN_USE when a server answers at the path, or the bind failure
 pub fun bind(bound: endpoint.Endpoint, options: types.BindOptions) res[types.Listener, io_error.Error] {
     if (!valid_bind(bound, options)) {
         ret res[types.Listener, io_error.Error].err{invalid(io_error.OP_BIND)};
@@ -210,8 +216,21 @@ pub fun bind(bound: endpoint.Endpoint, options: types.BindOptions) res[types.Lis
     listener.node_device       = 0;
     listener.node_file         = 0;
     listener.has_node_identity = false;
-    val code: i64 = impl.bind(?listener, bound, options);
+
+    var handle: usize = (-1)::isize::usize;
+    var code:   i64   = impl.prepare_bind(bound, options);
+    if (code >= 0) { code = raw.create_stream(true, ?handle); }
+    if (code < 0)  { ret res[types.Listener, io_error.Error].err{os.error(code, io_error.OP_BIND)}; }
+
+    code = raw.bind_address(handle, bound);
+    val made: bool = code >= 0;
+    listener.handle = handle;
+    if (code >= 0) { code = impl.capture_identity(?listener); }
+    if (code >= 0) { code = impl.apply_permissions(bound, options.permissions); }
     if (code < 0) {
+        os.sock_close(handle);
+        # a socket file the failed bind made goes with it
+        if (made) { impl.cleanup_listener(?listener); }
         ret res[types.Listener, io_error.Error].err{os.error(code, io_error.OP_BIND)};
     }
     ret res[types.Listener, io_error.Error].ok{listener};
@@ -227,7 +246,7 @@ pub fun listener_start(listener: *types.Listener, backlog: i32) err[io_error.Err
     if (listener == nil || listener.handle == (-1)::isize::usize || backlog <= 0) {
         ret err[io_error.Error].err{invalid(io_error.OP_LISTEN)};
     }
-    val code: i64 = impl.start_listener(listener, backlog);
+    val code: i64 = os.sock_listen(listener.handle, backlog);
     if (code < 0) { ret err[io_error.Error].err{os.error(code, io_error.OP_LISTEN)}; }
     ret err[io_error.Error].ok{};
 }
@@ -277,11 +296,21 @@ pub fun connect(remote: endpoint.Endpoint) res[types.Stream, io_error.Error] {
     var stream: types.Stream;
     stream.handle      = (-1)::isize::usize;
     stream.server_side = false;
-    val code: i64 = impl.connect(?stream, remote, false);
+    val code: i64 = raw.connect(remote, false, ?stream.handle);
     if (code < 0) {
         ret res[types.Stream, io_error.Error].err{os.error(code, io_error.OP_CONNECT)};
     }
     ret res[types.Stream, io_error.Error].ok{stream};
+}
+
+# accept one blocking connection, leaving handle untouched on failure
+fun accept_handle(listener: *types.Listener, handle: *usize) i64 {
+    val flags:   socket.Flags = socket.blocking_flags();
+    var address: [128]u8;
+    var length:  u32          = 128;
+    val code:    i64          = os.sock_accept_flags(listener.handle, ?address[0], ?length, flags.nonblocking, flags.non_inheritable, handle);
+    if (code >= 0) { opening.next(@handle); }
+    ret code;
 }
 
 # wait for and accept one connection as a blocking stream
@@ -296,7 +325,7 @@ pub fun accept(listener: *types.Listener) res[types.Stream, io_error.Error] {
     var stream: types.Stream;
     stream.handle      = (-1)::isize::usize;
     stream.server_side = true;
-    val code: i64 = impl.accept(listener, ?stream, false);
+    val code: i64 = accept_handle(listener, ?stream.handle);
     if (code < 0) {
         ret res[types.Stream, io_error.Error].err{os.error(code, io_error.OP_ACCEPT)};
     }
@@ -305,6 +334,11 @@ pub fun accept(listener: *types.Listener) res[types.Stream, io_error.Error] {
 
 # exclusively borrow the stream receive queue and close state, including raw aliases.
 # darwin rejects ancillary input without consuming it and leaves the stream owned.
+# ---
+# stream: the stream
+# buffer: where the bytes go
+# length: the buffer size in bytes
+# ret:    bytes read, 0 at end of stream, or the failure
 pub fun stream_read(stream: *types.Stream, buffer: *u8, length: usize) res[usize, io_error.Error] {
     if (stream == nil || stream.handle == (-1)::isize::usize || (buffer == nil && length != 0)) {
         ret res[usize, io_error.Error].err{invalid(io_error.OP_READ)};
@@ -325,7 +359,7 @@ pub fun stream_write(stream: *types.Stream, buffer: *u8, length: usize) res[usiz
     if (stream == nil || stream.handle == (-1)::isize::usize || (buffer == nil && length != 0)) {
         ret res[usize, io_error.Error].err{invalid(io_error.OP_WRITE)};
     }
-    val count: i64 = impl.write(stream.handle, buffer, length);
+    val count: i64 = os.sock_send(stream.handle, buffer, length);
     if (count < 0) { ret res[usize, io_error.Error].err{os.error(count, io_error.OP_WRITE)}; }
     ret res[usize, io_error.Error].ok{count::usize};
 }
@@ -338,7 +372,7 @@ pub fun stream_shutdown_write(stream: *types.Stream) err[io_error.Error] {
     if (stream == nil || stream.handle == (-1)::isize::usize) {
         ret err[io_error.Error].err{invalid(io_error.OP_SHUTDOWN)};
     }
-    val code: i64 = impl.shutdown_write(stream.handle);
+    val code: i64 = os.sock_shutdown(stream.handle, os.SHUT_WR);
     if (code < 0) { ret err[io_error.Error].err{os.error(code, io_error.OP_SHUTDOWN)}; }
     ret err[io_error.Error].ok{};
 }
@@ -357,13 +391,17 @@ pub fun peer_identity(stream: *types.Stream) res[types.PeerIdentity, io_error.Er
     identity.has_process = false;
     identity.has_user    = false;
     identity.has_group   = false;
-    val code: i64 = impl.peer_identity(stream.handle, stream.server_side, ?identity);
+    val code: i64 = impl.peer_identity(stream.handle, ?identity);
     if (code < 0) { ret res[types.PeerIdentity, io_error.Error].err{os.error(code, io_error.OP_OPTION)}; }
     ret res[types.PeerIdentity, io_error.Error].ok{identity};
 }
 
 # rename never knowingly replaces an occupied path
 # callers must serialize parent directory mutation where atomic no-replace rename is unavailable
+# ---
+# listener:    the listener to move
+# replacement: the new filesystem endpoint
+# ret:         ok, or the refusal or native failure
 pub fun listener_rename(listener: *types.Listener, replacement: endpoint.Endpoint) err[io_error.Error] {
     val target_capabilities: endpoint.Capabilities = endpoint.capabilities();
     if (!target_capabilities.listener_rename) {
@@ -395,11 +433,11 @@ pub fun stream_close(stream: *types.Stream, mode: lifecycle.Mode) err[io_error.E
     if (stream == nil || stream.handle == (-1)::isize::usize || mode > lifecycle.ABORTIVE) {
         ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
     }
-    val raw: usize = stream.handle;
+    val closing: usize = stream.handle;
     stream.handle = (-1)::isize::usize;
     var shutdown_code: i64 = 0;
-    if (mode == lifecycle.GRACEFUL) { shutdown_code = impl.shutdown_write(raw); }
-    val code: i64 = impl.close_stream(raw, stream.server_side);
+    if (mode == lifecycle.GRACEFUL) { shutdown_code = os.sock_shutdown(closing, os.SHUT_WR); }
+    val code: i64 = os.sock_close(closing);
     if (shutdown_code < 0) { ret err[io_error.Error].err{os.error(shutdown_code, io_error.OP_SHUTDOWN)}; }
     if (code < 0)          { ret err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)}; }
     ret err[io_error.Error].ok{};
@@ -417,12 +455,14 @@ pub fun listener_close(listener: *types.Listener) err[io_error.Error] {
     if (listener == nil || listener.handle == (-1)::isize::usize) {
         ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
     }
-    val raw:     usize          = listener.handle;
     var closing: types.Listener = @listener;
     listener.handle = (-1)::isize::usize;
-    closing.handle  = raw;
-    val code: i64 = impl.close_listener(?closing);
-    if (code < 0) { ret err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)}; }
+
+    val closed:  i64 = os.sock_close(closing.handle);
+    var removed: i64 = 0;
+    if (closing.ownership == OWNED) { removed = impl.cleanup_listener(?closing); }
+    if (closed < 0)                 { ret err[io_error.Error].err{os.error(closed, io_error.OP_CLOSE)}; }
+    if (removed < 0)                { ret err[io_error.Error].err{os.error(removed, io_error.OP_CLOSE)}; }
     ret err[io_error.Error].ok{};
 }
 
@@ -436,12 +476,7 @@ $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) 
     #[testing]
     fun absent(value: endpoint.Endpoint) bool {
         var path: [108]u8;
-        var i:    usize = 0;
-        for (i < value.length) {
-            path[i] = value.name[i];
-            i       = i + 1;
-        }
-        path[value.length] = 0;
+        endpoint.path_bytes(value, ?path[0]);
         var status: os.stat_t;
         ret os.error_kind(os.stat_path(os.working_dir(), ?path[0], ?status, os.AT_SYMLINK_NOFOLLOW)) == io_error.NOT_FOUND;
     }
@@ -465,7 +500,7 @@ $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) 
         if (os.sock_inheritable(listener.handle, ?inheritable) < 0 || inheritable) { ret 3; }
         var status: os.stat_t;
         if (os.stat_path(os.working_dir(), ?path[0], ?status, os.AT_SYMLINK_NOFOLLOW) < 0
-            || (fsnative.stat_mode(?status) & 0x01ff) != 0x180) {
+            || (os.stat_mode(?status) & 0x01ff) != 0x180) {
             ret 4;
         }
 
@@ -639,6 +674,48 @@ $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) 
         ret 0;
     }
 
+    test local_stream__stale_removal_leaves_a_served_socket_in_place {
+        var scratch: os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 90; }
+        fin { fs.scratch_remove(?scratch); }
+        var path:         os.ScratchPath;
+        val res_endpoint: res[endpoint.Endpoint, io_error.Error] = endpoint.scratch_endpoint(?scratch, "s.sock", ?path);
+        if (sel res_endpoint.err) { ret 1; }
+        val bound:    endpoint.Endpoint                   = res_endpoint.ok;
+        val res_live: res[types.Listener, io_error.Error] = listen(bound, default_listen_options());
+        if (sel res_live.err) { ret 2; }
+        var live: types.Listener = res_live.ok;
+        fin { listener_close(?live); }
+
+        var replacing: types.ListenOptions = default_listen_options();
+        replacing.stale = REMOVE_STALE_SOCKET;
+        val res_second: res[types.Listener, io_error.Error] = listen(bound, replacing);
+        if (!(sel res_second.err && res_second.err.kind == io_error.ADDRESS_IN_USE)) { ret 3; }
+        if (absent(bound))                                                           { ret 4; }
+
+        # a full backlog is still a server, which only linux can tell
+        $if ($mach.build.sys == $mach.sys.linux) {
+            var queued:  [8]types.Stream;
+            var count:   usize = 0;
+            var refusal: i64   = 0;
+            if (refused(listener_start(?live, 1))) { ret 5; }
+            for (count < 8 && refusal >= 0) {
+                queued[count].server_side = false;
+                refusal                   = raw.connect(bound, true, ?queued[count].handle);
+                if (refusal >= 0) { count = count + 1; }
+            }
+            val res_saturated: res[types.Listener, io_error.Error] = listen(bound, replacing);
+            var i:             usize                               = 0;
+            for (i < count) {
+                stream_close(?queued[i], lifecycle.ABORTIVE);
+                i = i + 1;
+            }
+            if (refusal >= 0)                                                                  { ret 6; }
+            if (!(sel res_saturated.err && res_saturated.err.kind == io_error.ADDRESS_IN_USE)) { ret 7; }
+        }
+        ret 0;
+    }
+
     $if ($mach.build.sys == $mach.sys.linux) {
         test local_stream__linux_abstract_endpoints_round_trip {
             var scratch: os.Scratch;
@@ -647,7 +724,14 @@ $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) 
             # the scratch directory's path is a name no other process holds
             val res_endpoint: res[endpoint.Endpoint, io_error.Error] = abstract(os.scratch_dir(?scratch), scratch.length);
             if (sel res_endpoint.err) { ret 1; }
-            val bound:        endpoint.Endpoint                   = res_endpoint.ok;
+            val bound: endpoint.Endpoint = res_endpoint.ok;
+
+            # an abstract name has no file to set a mode on
+            var restricted: types.ListenOptions = default_listen_options();
+            restricted.permissions = 0x180;
+            val res_restricted: res[types.Listener, io_error.Error] = listen(bound, restricted);
+            if (!(sel res_restricted.err && res_restricted.err.kind == io_error.INVALID)) { ret 7; }
+
             val res_listener: res[types.Listener, io_error.Error] = listen(bound, default_listen_options());
             if (sel res_listener.err) { ret 2; }
             var listener:   types.Listener                    = res_listener.ok;
@@ -834,7 +918,7 @@ $if ($mach.build.sys == $mach.sys.linux) {
     }
 
     #[testing]
-    fun rights_pair(scratch: *os.Scratch, nonblocking_client: bool, listener: *types.Listener, client: *types.Stream, server: *types.Stream) i64 {
+    fun rights_pair(scratch: *os.Scratch, listener: *types.Listener, client: *types.Stream, server: *types.Stream) i64 {
         var path:         os.ScratchPath;
         val res_endpoint: res[endpoint.Endpoint, io_error.Error] = endpoint.scratch_endpoint(scratch, "rights.sock", ?path);
         if (sel res_endpoint.err) { ret 1; }
@@ -846,17 +930,17 @@ $if ($mach.build.sys == $mach.sys.linux) {
         @listener          = res_listener.ok;
         client.handle      = (-1)::isize::usize;
         client.server_side = false;
-        if (impl.connect(client, bound, nonblocking_client) < 0) {
+        if (raw.connect(bound, false, ?client.handle) < 0) {
             listener_close(listener);
             ret 3;
         }
-        server.handle      = (-1)::isize::usize;
-        server.server_side = true;
-        if (impl.accept(listener, server, false) < 0) {
+        val res_accepted: res[types.Stream, io_error.Error] = accept(listener);
+        if (sel res_accepted.err) {
             stream_close(client, lifecycle.ABORTIVE);
             listener_close(listener);
             ret 4;
         }
+        @server = res_accepted.ok;
         ret 0;
     }
 
@@ -881,7 +965,7 @@ $if ($mach.build.sys == $mach.sys.linux) {
         var scratch:  os.Scratch;
         if (os.scratch_make(?scratch) < 0) { ret 90; }
         fin { fs.scratch_remove(?scratch); }
-        if (rights_pair(?scratch, false, ?listener, ?client, ?server) != 0) { ret 2; }
+        if (rights_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
         fin {
             stream_close(?client, lifecycle.ABORTIVE);
             stream_close(?server, lifecycle.ABORTIVE);
@@ -922,7 +1006,7 @@ $if ($mach.build.sys == $mach.sys.linux) {
         var scratch:  os.Scratch;
         if (os.scratch_make(?scratch) < 0) { ret 90; }
         fin { fs.scratch_remove(?scratch); }
-        if (rights_pair(?scratch, false, ?listener, ?client, ?server) != 0) { ret 2; }
+        if (rights_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
         fin {
             stream_close(?client, lifecycle.ABORTIVE);
             stream_close(?server, lifecycle.ABORTIVE);
@@ -965,7 +1049,7 @@ $if ($mach.build.sys == $mach.sys.linux) {
         var scratch:  os.Scratch;
         if (os.scratch_make(?scratch) < 0) { ret 90; }
         fin { fs.scratch_remove(?scratch); }
-        if (rights_pair(?scratch, false, ?listener, ?client, ?server) != 0) { ret 2; }
+        if (rights_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
         fin {
             stream_close(?client, lifecycle.ABORTIVE);
             stream_close(?server, lifecycle.ABORTIVE);
@@ -1010,7 +1094,7 @@ $if ($mach.build.sys == $mach.sys.linux) {
         var scratch:  os.Scratch;
         if (os.scratch_make(?scratch) < 0) { ret 90; }
         fin { fs.scratch_remove(?scratch); }
-        if (rights_pair(?scratch, false, ?listener, ?client, ?server) != 0) { ret 2; }
+        if (rights_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
         fin {
             stream_close(?client, lifecycle.ABORTIVE);
             stream_close(?server, lifecycle.ABORTIVE);
@@ -1028,7 +1112,7 @@ $if ($mach.build.sys == $mach.sys.linux) {
         if (failed != linux.EFAULT)       { ret 5; }
         if (descriptor_count() != before) { ret 6; }
         # an emulator that rejects the destination before the native call installs nothing and
-        # leaves the message queued; a native kernel consumed it with its record written
+        # leaves the message queued. a native kernel consumed it with its record written
         val externalized: bool = @((?control[0])::*usize) == 28;
         if (!externalized && @((?control[0])::*usize) != 0)      { ret 7; }
         if (send_rights(server.handle, "z", 1, pipe[0], 2) != 1) { ret 8; }

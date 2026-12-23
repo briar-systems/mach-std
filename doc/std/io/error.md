@@ -73,6 +73,7 @@ Source: [`src/io/error.mach`](../../../src/io/error.mach)
 | `OP_WAIT` | `Operation` | `17` |  |
 | `OP_WAKE` | `Operation` | `18` |  |
 | `OP_LOCK` | `Operation` | `19` | pinning memory resident, refused when the host will not lock it |
+| `OP_RELEASE` | `Operation` | `20` | giving memory back to the allocator or the system it came from |
 
 ## Types
 
@@ -128,10 +129,18 @@ an error std raised itself, with no native code behind it
 ### kind_name
 
 ```mach
-pub fun kind_name(kind: Kind) str
+pub fun kind_name(kind: Kind) *char
 ```
 
 the name of a kind, for messages about an error with no native code
+
+the result is a str, spelled as the type it names: std.types.string allocates,
+and the allocator's own error holds one of this module's
+
+| Parameter | |
+| :--- | :--- |
+| `kind` | the kind |
+| **returns** | static text |
 
 ### retryable
 

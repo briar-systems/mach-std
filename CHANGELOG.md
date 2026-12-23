@@ -5,7 +5,133 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [11.0.0] - 2026-12-22
+
+std 11.0.0 comes out of a review of the whole library. It breaks the public API in the places listed first, and it changes some behaviour where no signature changes: opened files and pipes are no longer inherited by child programs, `wait_within` kills a process group that ignores the stop request, and several calls now refuse input they used to accept. `[project] mach` stays `^8.23.0`.
+
+### Breaking
+
+- The open file and its stream operations moved from `std.filesystem` to the new `std.io.stream`: `File`, `STDIN`, `STDOUT`, `STDERR`, `IoVector`, `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `close`, `sync`, `read`, `write`, `write_vector`, `seek`, `reader` and `writer`. Add `use std.io.stream;` and write `stream.X` for `filesystem.X`. `std.filesystem` keeps `open`, `create`, `open_append` and everything that works by path, which take and return `std.io.stream.File`, as `std.log.sink.file`, `std.log.sink.pipe` and `std.io.file` now do.
+- `is_empty`, `length` and `capacity`, with their `_by` and `_keyed` forms, in `std.collections.map`, `set`, `deque` and `heap` take a pointer to the collection, as do `is_empty`, `get` and `set` in `std.collections.slice`. Write `map.length[K, V](?m)` for `map.length[K, V](m)`, and drop the `@` where you already hold a pointer.
+- Teardowns that can fail to release memory now return the failure. `std.filesystem.entries_dnit`, `listed_dnit` and `native_names_dnit`, `std.process.env.environ_dnit` and `std.io.writer.memory_dnit` return `err[std.allocator.Error]` where they returned nothing. `std.memory.buffers.dnit` and `std.memory.table.init` return `err[std.allocator.Error]` where they returned `bool`, so test `sel r.ok` or `sel r.err`.
+- Native failures are `std.io.error.Error` where they were a bare `i64`: `std.process.env.EnvError.native` and `DirError.native`, `std.sync.thread.ThreadError.native`, `std.sync.condition.WaitStatus.failed` and `std.allocator.Error.release`. Read the old number as `.code`, call `std.system.os.message(e.native)` where you called `os.error_message(e.native)`, and build a literal with `os.error(code, io_error.OP_*)`.
+- `std.filesystem.FsError.alloc`, `read` and `write` hold `WithCleanup[E]{error, cleanup_code}`, so that a failed close or removal after the first failure is kept. Write `e.alloc.error`, `e.read.error` and `e.write.error` for `e.alloc`, `e.read` and `e.write`.
+- An allocator backend's `fn_deallocate` and `std.allocator.heap.Source.fn_release` return `err[std.allocator.Error]` in place of `i64`. Return `err[Error].ok{}` for 0, `Error.release{os.error(code, io_error.OP_RELEASE)}` for a failed system call and `Error.invalid{}` for a block that is not the backend's. A foreign or already freed pointer given to `std.allocator.heap` or `std.allocator.testing` is now `invalid`.
+- `std.allocator.Allocator` has a new field `fn_zallocate` and `std.memory.buffers.SecretSource` a new field `fn_ready`. Set them in a record you build by hand. Leave `fn_zallocate` nil for a backend that cannot tell which of its memory is already zero.
+- `std.filesystem.read_bytes` and `read_bytes_native` report a refused allocation as `FsError.alloc`, as `read_string` does, in place of `FsError.read{ReadError.alloc}`.
+- `std.filesystem.transaction.recover` and `recover_native` take `(held, leaf)`. Drop the leading allocator.
+- `std.io.file.transfer` fails with `TransferError{bytes, error}`, where `bytes` is what the destination already holds. Write `r.err.error` for `r.err`.
+- `std.encoding.hex.encode`, `encode_upper` and `decode` return `res[usize, hex.Error]` in place of a count that was 0 for every failure. Test `sel r.err`. Empty input succeeds with 0.
+- `std.system.os.map_file` returns 0 or a negative native code and writes the mapping through a new last argument. Write `var p: ptr = nil` and then `os.map_file(handle, offset, size, prot, ?p)`, and test the result for `< 0`. `std.io.file.map` keeps its signature and now reports the system's kind and code.
+- `thread_wait`, `thread_wait_until` and `thread_wake` in `std.system.os` take `*u32` and `u32`, and `thread_spawn` and `thread_join` take `reclaimable: *u32`. Make the word a thread sleeps on a `u32` and use the new `std.sync.atomic` `_u32` operations on it. `std.sync.mutex.Mutex` is a `u32`, as are `std.sync.once.Once.state` and its `PENDING`, `RUNNING`, `COMPLETE` and `FAILED` values.
+- `std.net.socket.BindOptions` has a new first field `flags`. Start from `socket.bind_options()` and set the fields you need, since a literal that leaves `flags` out asks for a blocking socket that child processes inherit.
+- `std.net.tcp.listen_with_flags` and `listen_with_options` and `std.net.udp.bind_with_flags` and `bind_with_options` are removed. Set `options.bind.flags` and call `tcp.listen_with`, or `options.flags` and call `udp.bind_with`.
+- In `std.net.udp`, `socket_set_recv_timeout`, `local_endpoint` and `remote_endpoint` are now `socket_set_read_timeout`, `socket_local_endpoint` and `socket_remote_endpoint`.
+- `std.net.async.listen_with` and `bind_datagram_with` always ask for a nonblocking socket. `non_inheritable` is now the caller's to set.
+- `std.net.local.unix` and `std.net.local.windows` are now only the system layer under `std.net.local`. Call `std.net.local` for `listen`, `connect`, `accept`, `bind`, `listener_start`, `stream_read`, `stream_write`, `stream_shutdown_write`, `stream_close` and `listener_close`, and `std.net.local.raw` for `create_stream(async, out)`, `connect_start` and `connect_begin`. `peer_identity` takes `(handle, out)`. `unix.read` stays.
+- `std.net.async.Driver` and `std.net.async.local.Driver` keep their shared state in `core`. Write `driver.core.runtime` for `driver.runtime`, and likewise for `source`, `backend`, `slots`, `slot_live`, `backend_destroyed` and `lock`. `Driver.allocator` is now `driver.core.runtime.allocator` and `cleanup_code` is `driver.core.teardown`.
+- `std.net.async.retired` is removed. Use `std.io.opening`.
+- `std.net.ip.ipv4_format`, and `addr_format` for an IPv4 address, return the length of the full text when the buffer is too short, where they returned the bytes written. Test `n >= cap` before using the result as a length.
+- `std.process.exec.error_message` and `std.filesystem.transaction.error_message` are renamed `message`.
+- `std.process.exec.Error.unsupported`, which nothing could return, is removed. `std.process.env.DirError` has a new case `unsupported` for a host with no user folders, which was `native{ENOTSUP}`.
+- `std.types.string.str_copy` is removed. Use `std.text.string.str_dup`, whose failure is the `std.allocator.Error` itself.
+- `std.encoding.binary.Cursor` and `cursor` are removed. Use `Decoder` and `decoder`.
+- `std.io.runtime.NativeEvent` is now `std.system.os.IoCompletion`, with the same fields.
+- `std.filesystem.native` is removed. Its names are in `std.system.os`.
+- `std.system.os.darwin.libsystem.signal` is removed. Use `std.system.os.signal_install(signal, handler, 0, false, nil)`.
+- `std.system.os.darwin.x86_64`, `darwin.aarch64`, `windows.x86_64` and `windows.aarch64` are removed. Import `std.system.os.darwin` or `std.system.os.windows`, or their `shared` module for `_envp` and `thread_exit_wipe`.
+- The `std.system.os.linux` architecture modules now hold only `TLS_LAYOUT`, `thread_pointer`, `thread_pointer_set`, `thread_clone` and `thread_leave`. `thread_spawn`, `thread_block`, `thread_block_enter`, `main_thread_block`, `thread_exit_wipe` and `stack_bounds` are in `std.system.os.linux.thread`, and everything else is in `std.system.os.linux` or `std.system.os.linux.shared`. `linux.shared.page_size_unpublished` is private, so call `page_size`.
+- `std.system.os.linux.hosted.thread_spawn` takes a `*std.system.os.linux.handoff.Task` in place of its seven thread parameters.
+- `std.system.os.windows.local_endpoint_path` is removed. Use `std.system.os.native_spelling`, or `std.net.local.endpoint.filesystem_native` for an endpoint.
+- `std.runtime.windows.x86_64` and `aarch64` are removed. Use `std.runtime`, or `std.runtime.windows.start`.
+- On windows, the grouped and detached spawns in `std.system.os.windows` no longer take `job_out`. The returned pid names the group, so pass it to `terminate_group` and `probe_group`.
+- A process that is gone reads as `io_error.NOT_FOUND` from `os.error_kind`, where it read as `OTHER`.
+- `std.system.os.open` and `pipe` handles, and so the files std opens, are no longer inherited across `exec`. Call `std.system.os.set_inheritable` on a handle a child must keep.
+- A user-supplied or forwarding OS module must export the new shapes of `map_file` and the wait and thread calls above, and these new members: `O_NOFOLLOW`, `O_NONBLOCK`, `X_OK`, `stat_mode`, `stat_birth`, `temp_dir`, `temp_dir_native`, `read_link`, `read_link_native`, `set_inheritable`, `unlink_force`, `unlink_force_native`, `terminate_group`, `kill_group`, `probe_group`, `spawn_redirected_in_grouped`, `spawn_redirected_in_detached` and `spawn_redirected_in_foreground` with their `_native` forms, `spawn_command_line`, `terminal_reclaim`, `environment_name_compare`, `environment_name_compare_native`, `known_folder`, `SignalAction`, `signal_install`, `signal_restore`, `signal_raise`, `signal_ignored`, `console_watch`, `console_unwatch`, `process_watch`, `process_unwatch`, `IoCompletion`, `io_queue_poll`, the `IO_EVENT_*` values and `thread_wake_all`.
+
+### Added
+
+- `std.types.string.str_view` views a whole `str`, and `std.types.view` has `view_eq`, `view_compare`, `view_starts_with` and `view_starts_with_str`.
+- `std.collections.set.SetKeyed` is a set hashed under a SipHash key, for elements a peer chooses.
+- `std.filesystem.resolve_link` follows a chain of symbolic links to the name it ends at.
+- `std.filesystem.write_bytes_sparse` and `replace_bytes_atomic_sparse`, with their `_native` forms, leave long runs of zeros as holes where the filesystem supports it (`capability.HAS_FILE_HOLES`). `std.memory.raw_is_zero` tests a block for zeros.
+- `std.filesystem.metadata_link_at_native` and `identity_link_at_native`.
+- `SpawnOptions.foreground` gives a grouped child the terminal, so it can read it and receives Ctrl-C. The wait that reaps the child takes the terminal back, and `std.process.exec.reclaim_terminal` does so after `wait_any`.
+- `std.sync.cancel.registration_wait` waits until a cancel has finished with a registration, so its storage can be reused. `cancel.dnit_wait` destroys a scope once the callbacks using it have returned, and `cancel.retain` and `release` hold a scope.
+- `std.sync.channel` has `send_with`, `try_send_with` and `receive_with`, which work on the queued slot in place, and `remove`, which takes one queued value back. `std.sync.worker_pool.withdraw` returns a task no worker has started.
+- `message(e)` gives the text of a failure in `std.allocator`, `std.filesystem`, `std.io.reader`, `std.io.writer`, `std.process.env` (with `dir_message`), `std.sync.thread`, `std.log.sink`, `std.format`, `std.input` and `std.terminal`.
+- `std.allocator.page.release` and `std.io.error.OP_RELEASE`. Filesystem entry operations have their own operation codes and messages.
+- `std.memory.buffers.secret_source_ready` drains the wake-ups of a `SecretSource`.
+- `std.system.os.set_inheritable`, `std.system.capability.HAS_FILE_MAPPING` and `capability.UNALIGNED_ACCESS`.
+
+### Changed
+
+- `std.process.exec.wait_within` kills what is left of a grouped child's process group two seconds (`STOP_GRACE`) after asking it to stop. A child that ignores the request no longer outlives its deadline.
+- `wait_within` sleeps until the child ends or the scope is cancelled, in place of polling every 2 ms, where the system can watch a process.
+- A spawned child no longer starts with SIGPIPE ignored because the parent called `ignore_sigpipe`. An ignore the parent itself started with is still passed on.
+- `std.process.events` leaves a SIGINT or SIGHUP that the process ignores ignored, so a program under `nohup` is no longer ended by its terminal.
+- An abortive close drops pending writes on every system.
+- `REMOVE_STALE_SOCKET` removes a socket file only when nothing answers at it, and reports `ADDRESS_IN_USE` when something does.
+- Custom permissions on an abstract local endpoint are refused. They were accepted and ignored.
+- `set_linger` on darwin refuses more than 327 seconds.
+- `std.filesystem.read_bytes` and `read_string` read a file to its end rather than to its reported size, so `sysfs` attributes and files that shrink while being read now succeed.
+- `std.filesystem.read_secret` refuses a source that is not a regular file as `UNSUPPORTED`, and reads a file that reports size 0 to its end.
+- `std.args` reads to the end of the line after an unknown command, both in `parse` and in every query. Flags of the command matched so far are honoured and the words after the unknown one are skipped.
+- `std.chrono` `rfc2822` refuses a datetime that names no instant, such as an unknown offset that is not zero or a leap second where none can fall.
+- `hmin_f32x4` and `hmax_f32x4` follow IEEE 754 `minimumNumber` and `maximumNumber`, so the result no longer depends on the order of the lanes.
+- `std.types.view.view_eq_str` reads a nil `str` as the empty string.
+- Error log fields are written as `<key>.kind`, `<key>.code`, `<key>.operation` and `<key>.message` pairs.
+- A windows process may hold any number of unreaped children. A spawn no longer returns `EAGAIN` past 64.
+- Windows errors such as a file in use, a refused name or a rename across volumes are reported as themselves, where they were `EIO`.
+- A windows file lock is converted in place when the handle already holds one, as `flock` does, and released by one unlock.
+- Windows paths below a directory handle accept `./`, `..`, doubled and trailing separators and links as other hosts do.
+- Faster: growth of a lazy arena, resizing the newest bump block, `deque` indexing, filling and comparing memory, fixed-width integer reads and writes in `std.encoding.binary`, large zeroed allocations from the heap and page allocators, `str_replace` with many matches, substring search, building a subtree publication with many entries, queued log records, waking several waiters, reallocation on darwin and windows, path conversion on windows and spawn on darwin.
+
+### Fixed
+
+- A second free of a heap block is refused.
+- Two bump allocators no longer hand out the same memory, and a bump allocator no longer moves the program break under other users of it.
+- An arena over a backing near its limit grows by the size requested when doubling is refused.
+- `str_replace` and `str_dup_range` refuse a length that does not fit, and console input conversion on windows stays within its buffer.
+- `std.collections` bitset keeps its storage when releasing it is refused.
+- Hashing integers wider than 64 bits uses every bit.
+- `asin_f32` and `acos_f32` are within their stated precision, and `sin_f32` keeps the sign of zero.
+- The typed memory helpers accept a zero-sized type.
+- `path.extension` and `path.stem` never split a name at its leading dots.
+- Socket sends report a failure as an error and never raise SIGPIPE.
+- A signal no longer ends a queue wait or a sleep early.
+- Blocked socket writes and local connects no longer spin.
+- An old socket handle is refused before it can reach a new socket that reuses its value, and closing an idle local socket no longer makes the next socket fail.
+- A windows read after a shutdown that is still waiting on writes no longer fails.
+- A received IPv4 packet can be sent back unchanged on darwin, and darwin's linger time is in seconds.
+- DNS lookups handle truncated and repeated records and a `resolv.conf` timeout or attempt count of zero, duplicates no longer count against the endpoint limit, and `std.net.dns.resolve` answers a numeric address without a lookup. A scoped IPv6 literal and an absent passive host resolve under `NUMERIC_HOST`.
+- Cancelling a scope with queued name lookups no longer blocks on a free worker or hangs.
+- A closed or woken `buffers` account no longer leaves another waiter waiting, and secret slabs no longer drain a backing that cannot reclaim.
+- `std.sync.cancel.dnit` no longer refuses a scope because a callback of another scope in its tree is running, and a lookup made at such a moment no longer leaves a destroyed scope linked in the caller's. A scope is held while the runtime times it out.
+- An asynchronous source that completes its cancellation at once no longer panics the runtime.
+- `close_abort` on a channel or worker pool always writes the count it returns.
+- A second add of a watch is refused.
+- Watching a file no longer opens it, so a named pipe does not block and a file without read permission can be watched. Linux change notices that follow a full read are no longer held back, and on windows starting one watch keeps another's finished read.
+- A held directory is listed from its first entry, and `directory_refused_native` refuses a closed cursor on every system.
+- `replace_bytes_atomic` accepts any destination name the host does, owned replacement removes a tree that denies its owner writing, and `root_remove_tree` succeeds below a missing directory.
+- A spawn redirecting one standard stream to another takes each source before overwriting any.
+- `exec.resolve` passes over a file it may not execute, and a `PATHEXT` search releases all its memory.
+- `cpu_count` is correct on a kernel built for more than 1024 CPUs.
+- Linux `thread_wait` reports a wait that ended early as success, as other hosts do.
+- Writes before a thread's reclaim word are ordered on aarch64 and riscv64.
+- `std.system.dit.read` no longer goes through a process-wide global.
+- Growing wasm linear memory joins a free span at the end of memory.
+- `std.io.file.map` reports `UNSUPPORTED` where files cannot be mapped, and `bounded_workers` follows `HAS_THREADS`.
+- `sprint` releases exactly what it allocated when a hole writes a NUL.
+- `error_message` has text for every classified code on darwin and windows.
+- `wait_input` reports a hung-up terminal as `EIO` instead of ready forever.
+- On windows, arrows and non-ASCII keys decode as on other hosts, a character split across two console writes is written whole, and closing the console waits for the program to act.
+- On windows, opening a file for reading respects its sharing mode and its permissions in a process that holds the backup privilege. The open asked for backup access, which that privilege lets past both.
+- On windows, unlink and rename through the working directory tell files from directories and refuse a `.` entry.
+- The freestanding and uefi entries enable the vector state the target was built for, so an image built for RISC-V V or AVX no longer traps on its first vector instruction.
+- A uefi panic after `ExitBootServices` goes to the installed sink instead of faulting.
+- The windows entry point has unwind data, and thread and process entries are marked as never returning, so stack walks end correctly.
+- A freestanding aarch64 image no longer makes unaligned accesses in the memory, string, hash and number parsing routines.
 
 ## [10.24.0] - 2026-12-22
 

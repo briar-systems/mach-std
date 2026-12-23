@@ -37,6 +37,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `AT_FDCWD` | `val` | [`std.system.os.wasi.shared.AT_FDCWD`](wasi/shared.md#constants) | the preview has no working directory, so this names the root the preopens hang off |
 | `AT_SYMLINK_NOFOLLOW` | `val` | [`std.system.os.wasi.shared.AT_SYMLINK_NOFOLLOW`](wasi/shared.md#constants) |  |
 | `AT_REMOVEDIR` | `val` | [`std.system.os.wasi.shared.AT_REMOVEDIR`](wasi/shared.md#constants) |  |
+| `X_OK` | `val` | [`std.system.os.wasi.shared.X_OK`](wasi/shared.md#constants) | the access mode that asks whether a file may be executed |
 | `LOCK_SH` | `val` | [`std.system.os.wasi.shared.LOCK_SH`](wasi/shared.md#constants) |  |
 | `LOCK_EX` | `val` | [`std.system.os.wasi.shared.LOCK_EX`](wasi/shared.md#constants) |  |
 | `LOCK_NB` | `val` | [`std.system.os.wasi.shared.LOCK_NB`](wasi/shared.md#constants) |  |
@@ -120,20 +121,26 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `stat_birth` | `fun` | [`std.system.os.wasi.preview1.stat_birth`](wasi/preview1.md#stat_birth) | the birth time of a stat record, which preview1 filestat does not carry |
 | `unlink` | `fun` | [`std.system.os.wasi.preview1.unlink`](wasi/preview1.md#unlink) | remove a file or directory, an absolute or AT_FDCWD path resolved onto a preopen |
 | `unlink_native` | `fun` | [`std.system.os.wasi.preview1.unlink`](wasi/preview1.md#unlink) | remove a file or directory, an absolute or AT_FDCWD path resolved onto a preopen |
+| `unlink_force` | `fun` | [`std.system.os.wasi.preview1.unlink_force`](wasi/preview1.md#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
+| `unlink_force_native` | `fun` | [`std.system.os.wasi.preview1.unlink_force`](wasi/preview1.md#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
 | `rename` | `fun` | [`std.system.os.wasi.preview1.rename`](wasi/preview1.md#rename) | rename a file, an absolute or AT_FDCWD path resolved onto a preopen |
 | `rename_native` | `fun` | [`std.system.os.wasi.preview1.rename`](wasi/preview1.md#rename) | rename a file, an absolute or AT_FDCWD path resolved onto a preopen |
 | `symlink` | `fun` | [`std.system.os.wasi.preview1.symlink`](wasi/preview1.md#symlink) | create a symbolic link at linkpath pointing to target |
 | `symlink_native` | `fun` | [`std.system.os.wasi.preview1.symlink`](wasi/preview1.md#symlink) | create a symbolic link at linkpath pointing to target |
+| `read_link` | `fun` | [`std.system.os.wasi.preview1.read_link`](wasi/preview1.md#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
+| `read_link_native` | `fun` | [`std.system.os.wasi.preview1.read_link`](wasi/preview1.md#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
 | `make_dir` | `fun` | [`std.system.os.wasi.preview1.make_dir`](wasi/preview1.md#make_dir) | create a directory, an absolute or AT_FDCWD path resolved onto a preopen |
 | `make_dir_native` | `fun` | [`std.system.os.wasi.preview1.make_dir`](wasi/preview1.md#make_dir) | create a directory, an absolute or AT_FDCWD path resolved onto a preopen |
 | `directory_init` | `fun` | [`std.system.os.wasi.preview1.directory_init`](wasi/preview1.md#directory_init) | start enumerating a directory descriptor |
 | `directory_next` | `fun` | [`std.system.os.wasi.preview1.directory_next`](wasi/preview1.md#directory_next) | read the next entry of a directory |
+| `directory_refused_native` | `fun` | [`std.system.os.wasi.preview1.directory_refused_native`](wasi/preview1.md#directory_refused_native) | the name the last directory_next refused, of which this system has none, since its names are UTF-8 |
 | `directory_dnit` | `fun` | [`std.system.os.wasi.preview1.directory_dnit`](wasi/preview1.md#directory_dnit) | end an enumeration and release the cursor's buffer |
 | `access` | `fun` | [`std.system.os.wasi.preview1.access`](wasi/preview1.md#access) | check that a path exists, as the preview has no permission bits to test mode against |
 | `access_native` | `fun` | [`std.system.os.wasi.preview1.access`](wasi/preview1.md#access) | check that a path exists, as the preview has no permission bits to test mode against |
 | `seek` | `fun` | [`std.system.os.wasi.preview1.seek`](wasi/preview1.md#seek) | a directory has no position here: each cursor reads from cookie zero, so rewinding one moves nothing and any other seek on it is unsupported |
 | `lock_fd` | `fun` | [`std.system.os.wasi.preview1.lock_fd`](wasi/preview1.md#lock_fd) | the preview has no advisory locks, so locking always fails |
 | `pipe` | `fun` | [`std.system.os.wasi.preview1.pipe`](wasi/preview1.md#pipe) | the preview cannot create pipes, so this always fails |
+| `set_inheritable` | `fun` | [`std.system.os.wasi.preview1.set_inheritable`](wasi/preview1.md#set_inheritable) | the preview has no exec and so no inheritance to choose |
 | `getcwd` | `fun` | [`std.system.os.wasi.preview1.getcwd`](wasi/preview1.md#getcwd) | the preview has one directory the program starts in, the root |
 | `getcwd_native` | `fun` | [`std.system.os.wasi.preview1.getcwd`](wasi/preview1.md#getcwd) | the preview has one directory the program starts in, the root |
 | `executable_path` | `fun` | [`std.system.os.wasi.preview1.executable_path`](wasi/preview1.md#executable_path) | the preview names no file the program was loaded from |
@@ -144,21 +151,42 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `terminate` | `fun` | [`std.system.os.wasi.preview1.terminate`](wasi/preview1.md#terminate) | exit the process with the given code |
 | `abort` | `fun` | [`std.system.os.wasi.preview1.abort`](wasi/preview1.md#abort) | abort the process immediately with exit code 255 |
 | `terminate_child` | `fun` | [`std.system.os.wasi.preview1.terminate_child`](wasi/preview1.md#terminate_child) | the preview has no child processes, so this always fails |
+| `terminate_group` | `fun` | [`std.system.os.wasi.preview1.terminate_group`](wasi/preview1.md#terminate_group) | the preview has no process groups, so signalling one always fails |
+| `kill_group` | `fun` | [`std.system.os.wasi.preview1.kill_group`](wasi/preview1.md#kill_group) | the preview has no process groups, so stopping one always fails |
+| `probe_group` | `fun` | [`std.system.os.wasi.preview1.probe_group`](wasi/preview1.md#probe_group) | the preview has no process groups, so looking for one always fails |
 | `spawn` | `fun` | [`std.system.os.wasi.preview1.spawn`](wasi/preview1.md#spawn) | the preview cannot start processes, so this always fails |
 | `spawn_in` | `fun` | [`std.system.os.wasi.preview1.spawn_in`](wasi/preview1.md#spawn_in) | the preview cannot start processes, so this always fails |
 | `spawn_redirected` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected`](wasi/preview1.md#spawn_redirected) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in`](wasi/preview1.md#spawn_redirected_in) | the preview cannot start processes, so this always fails |
+| `spawn_redirected_in_grouped` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_grouped`](wasi/preview1.md#spawn_redirected_in_grouped) | the preview cannot start processes, so this always fails |
+| `spawn_redirected_in_detached` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_detached`](wasi/preview1.md#spawn_redirected_in_detached) | the preview cannot start processes, so this always fails |
+| `spawn_redirected_in_foreground` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_foreground`](wasi/preview1.md#spawn_redirected_in_foreground) | the preview cannot start processes, so this always fails |
+| `terminal_reclaim` | `fun` | [`std.system.os.wasi.preview1.terminal_reclaim`](wasi/preview1.md#terminal_reclaim) | the preview has no process groups, so taking a terminal from one always fails |
 | `spawn_native` | `fun` | [`std.system.os.wasi.preview1.spawn`](wasi/preview1.md#spawn) | the preview cannot start processes, so this always fails |
 | `spawn_in_native` | `fun` | [`std.system.os.wasi.preview1.spawn_in`](wasi/preview1.md#spawn_in) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected`](wasi/preview1.md#spawn_redirected) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in`](wasi/preview1.md#spawn_redirected_in) | the preview cannot start processes, so this always fails |
+| `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_grouped`](wasi/preview1.md#spawn_redirected_in_grouped) | the preview cannot start processes, so this always fails |
+| `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_detached`](wasi/preview1.md#spawn_redirected_in_detached) | the preview cannot start processes, so this always fails |
+| `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_foreground`](wasi/preview1.md#spawn_redirected_in_foreground) | the preview cannot start processes, so this always fails |
+| `spawn_command_line` | `fun` | [`std.system.os.wasi.preview1.spawn_command_line`](wasi/preview1.md#spawn_command_line) | the preview cannot start processes, so this always fails |
 | `getpid` | `fun` | [`std.system.os.wasi.preview1.getpid`](wasi/preview1.md#getpid) | the preview runs one process and knows no other |
 | `ignore_sigpipe` | `fun` | [`std.system.os.wasi.preview1.ignore_sigpipe`](wasi/preview1.md#ignore_sigpipe) | the preview delivers no signals, so there is nothing to ignore |
+| `SignalAction` | `rec` | [`std.system.os.wasi.preview1.SignalAction`](wasi/preview1.md#signalaction) | a signal's disposition, which wasi has none of |
+| `signal_install` | `fun` | [`std.system.os.wasi.preview1.signal_install`](wasi/preview1.md#signal_install) | wasi delivers no signals |
+| `signal_restore` | `fun` | [`std.system.os.wasi.preview1.signal_restore`](wasi/preview1.md#signal_restore) | wasi delivers no signals |
+| `signal_ignored` | `fun` | [`std.system.os.wasi.preview1.signal_ignored`](wasi/preview1.md#signal_ignored) | wasi delivers no signals |
+| `console_watch` | `fun` | [`std.system.os.wasi.preview1.console_watch`](wasi/preview1.md#console_watch) | wasi has no console events |
+| `console_unwatch` | `fun` | [`std.system.os.wasi.preview1.console_unwatch`](wasi/preview1.md#console_unwatch) | wasi has no console events |
 | `getenv` | `fun` | [`std.system.os.wasi.preview1.getenv`](wasi/preview1.md#getenv) | look up an environment variable by name |
 | `environ` | `fun` | [`std.system.os.wasi.preview1.environ`](wasi/preview1.md#environ) | the program's environment |
 | `getenv_native` | `fun` | [`std.system.os.wasi.preview1.getenv`](wasi/preview1.md#getenv) | look up an environment variable by name |
 | `environ_native` | `fun` | [`std.system.os.wasi.preview1.environ`](wasi/preview1.md#environ) | the program's environment |
 | `temp_dir` | `fun` | [`std.system.os.wasi.preview1.temp_dir`](wasi/preview1.md#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| `temp_dir_native` | `fun` | [`std.system.os.wasi.preview1.temp_dir`](wasi/preview1.md#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| `environment_name_compare` | `fun` | [`std.system.os.wasi.preview1.environment_name_compare`](wasi/preview1.md#environment_name_compare) | compare complete variable names, byte by byte |
+| `environment_name_compare_native` | `fun` | [`std.system.os.wasi.preview1.environment_name_compare_native`](wasi/preview1.md#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
+| `known_folder` | `fun` | [`std.system.os.wasi.preview1.known_folder`](wasi/preview1.md#known_folder) | this host registers no folders by id, so naming one always fails |
 | `wait` | `fun` | [`std.system.os.wasi.preview1.wait`](wasi/preview1.md#wait) | the preview has no child processes, so waiting always fails |
 | `wait_pid` | `fun` | [`std.system.os.wasi.preview1.wait_pid`](wasi/preview1.md#wait_pid) | the preview has no child processes, so waiting always fails |
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](shared.md#processstatus) | one observed change in a child's state |
@@ -169,7 +197,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `set_open_file_limit` | `fun` | [`std.system.os.wasi.preview1.set_open_file_limit`](wasi/preview1.md#set_open_file_limit) | the preview states no open-file limit, so setting it always fails |
 | `locked_memory_limit` | `fun` | [`std.system.os.wasi.preview1.locked_memory_limit`](wasi/preview1.md#locked_memory_limit) | the preview states no locked-memory limit, so reading it always fails |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
-| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | pid is positive for an observation, zero for no event or an error |
+| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |
 | `PROCESS_OP_STATUS` | `val` | [`std.system.os.shared.PROCESS_OP_STATUS`](shared.md#constants) |  |
 | `PROCESS_OP_CLOSE` | `val` | [`std.system.os.shared.PROCESS_OP_CLOSE`](shared.md#constants) |  |

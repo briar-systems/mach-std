@@ -20,8 +20,12 @@ A record field that holds a function for callers to invoke is named `fn_<action>
 
 ## Compiler and CI
 
-CI builds the mach commit named by `MACH_REF` in `.github/workflows/ci.yml` and runs `mach fmt --check .` and `mach test . --all` on linux. A release tag runs `.github/workflows/cd.yml`, which tests every host std ships to and publishes the release. The suites under `test/` run locally, not in CI. std and compiler version numbers are independent.
+CI installs a mach release `[project].mach` in `mach.toml` accepts and runs `mach fmt --check .`, a check that `doc/` is what `mach doc .` writes, and `mach test . --all` on linux. A release tag runs `.github/workflows/cd.yml`, which tests every host std ships to and publishes the release. std and compiler version numbers are independent.
+
+`doc/std` is the API reference `mach doc .` writes, with the version of `mach.toml` in it. Regenerate it and commit it with every change to a public declaration, to its documentation or to the version.
 
 ## Tests
 
 `mach test .` runs the tests of every module the library reaches. `mach test . -a tests` runs the rest, from the modules `src/lib/tests.mach` reaches. `mach test . --all` runs both. A new module that holds tests and that the library does not reach on some target goes in `src/lib/tests.mach`. `test/selections/verify.sh` fails until it does.
+
+The suites under `test/` run locally, not in CI. `python3 test/run.py <mach>` runs every one the host can and lists what it skipped and why, and naming suites after the compiler runs only those. Run it before tagging a release, on each host at hand. A new suite takes a row in `test/run.py`, which fails until it has one.

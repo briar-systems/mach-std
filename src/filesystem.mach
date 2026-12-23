@@ -1,13 +1,17 @@
 # filesystem access over the platform namespace
 #
-# three layers: handle operations on an open File; whole-file convenience
+# two layers over the open File of std.io.stream: whole-file convenience
 # composing std.io (a File adapts to a Reader/Writer, so content flows through
-# io.read_all/read_exact/write_all rather than hand-rolled loops); and
-# namespace operations on a Path.
+# io.read_all/read_exact/write_all rather than hand-rolled loops), and
+# namespace operations on a Path, opening a File among them.
 #
-# outcomes are the canonical tags. a handle operation and a single native
-# namespace effect report io_error.Error; a composite operation reports
-# FsError, which names the step that refused; the existence queries answer
+# a file std opens here is not inherited across exec. a caller that passes one
+# to a program asks with std.system.os.set_inheritable. on linux and darwin one
+# that takes the number of a closed standard stream is inherited as that stream.
+#
+# outcomes are the canonical tags. a single native
+# namespace effect report io_error.Error. a composite operation reports
+# FsError, which names the step that refused. the existence queries answer
 # res[bool, io_error.Error], where a missing path is a successful false.
 #
 # a Path is UTF-8. the *_native calls take a name in std.runtime.native units
@@ -19,8 +23,10 @@
 # call's path to the kernel.
 
 use std.chrono.time.Time;
+use std.collections.slice.Slice;
 use std.collections.vector.Vector;
 use identities: std.system.file_identity;
+use std.text.string.str_dup;
 use std.text.string.str_free;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -30,9 +36,7 @@ use std.types.option.opt;
 use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
-use std.types.string.StrError;
 use std.types.string.str;
-use std.types.string.str_copy;
 #[testing]
 use std.types.string.str_equals;
 use std.types.string.str_len;
@@ -43,6 +47,8 @@ use std.chrono.time;
 use std.collections.vector;
 use io_error:  std.io.error;
 use io_handle: std.io.handle;
+use std.io.stream;
+use std.io.stream.File;
 use std.memory;
 use std.runtime.native.view.NativeName;
 use std.runtime.native.view.Unit;
@@ -62,7 +68,7 @@ $if (capability.HAS_FILES) {
     #[testing]
     use alloc_testing: std.allocator.testing;
     use std.crypto.rand;
-    use fsnative: std.filesystem.native;
+    use std.filesystem.entry_name;
     use std.filesystem.removal;
     use std.system.os;
 }
@@ -70,32 +76,70 @@ $or {
     $error("std.filesystem needs the files capability (std.system.capability.HAS_FILES)");
 }
 
-# an open file with a native-width opaque handle
-pub rec File {
-    handle: io_handle.FileHandle;
+# a failure whose own type has no cleanup slot, with the cleanup that failed after it
+# ---
+# [E]:          the failure's type
+# error:        the primary failure
+# cleanup_code: first secondary cleanup failure, zero when none was observed
+pub rec WithCleanup[E] {
+    error:        E;
+    cleanup_code: i64;
 }
 
 # why a composite filesystem operation refused
+#
+# whatever refused first is the outcome. a close or removal that failed after it
+# is the payload's cleanup_code
 # ---
-# io:        a native refusal, with its operation and any cleanup failure
+# io:        a native refusal, with its operation
 # alloc:     the allocator refused
-# read:      the content read failed; eof is a file shorter than its size said
-# write:     the content write failed; the payload is the persisted prefix
+# read:      the content read failed. a refused allocation is alloc instead
+# write:     the content write failed. the error holds the persisted prefix
 # removal:   a recursive removal refused, by containment or natively
 # exhausted: every candidate temporary name was taken
 # published: the replacement is visible, but the directory flush after it failed
 pub tag FsError: u8 {
     io:      io_error.Error;
-    alloc:   A.Error;
-    read:    ReadError;
-    write:   WriteError;
+    alloc:   WithCleanup[A.Error];
+    read:    WithCleanup[ReadError];
+    write:   WithCleanup[WriteError];
     removal: removal.Error;
     exhausted;
     published: io_error.Error;
 }
 
+# a static description of a filesystem failure
+# ---
+# e:   the error
+# ret: static text
+pub fun message(e: FsError) str {
+    if (sel e.io)        { ret os.message(e.io); }
+    or (sel e.alloc)     { ret A.message(e.alloc.error); }
+    or (sel e.read)      { ret m_reader.message(e.read.error); }
+    or (sel e.write)     { ret m_writer.message(e.write.error); }
+    or (sel e.removal)   { ret removal.message(e.removal); }
+    or (sel e.exhausted) { ret "every temporary name tried is taken"; }
+    ret os.message(e.published);
+}
+
+# the refusal of a native call, as FsError.io
 fun native(code: i64, operation: io_error.Operation) FsError {
     ret FsError.io{os.error(code, operation)};
+}
+
+# the refusal of the allocator, as FsError.alloc
+fun alloc_error(error: A.Error) FsError {
+    ret FsError.alloc{WithCleanup[A.Error]{error: error}};
+}
+
+# a failed content read, as FsError.read
+fun read_error(error: ReadError) FsError {
+    ret FsError.read{WithCleanup[ReadError]{error: error}};
+}
+
+# a failed content write, as FsError.write
+fun write_error(error: WriteError) FsError {
+    ret FsError.write{WithCleanup[WriteError]{error: error}};
 }
 
 # a request this module refuses on its own, with no native code behind it
@@ -110,6 +154,30 @@ fun with_cleanup(primary: io_error.Error, code: i64) io_error.Error {
     ret result;
 }
 
+# with_cleanup for a failure that has no cleanup slot of its own
+fun beside[E](primary: WithCleanup[E], code: i64) WithCleanup[E] {
+    var result: WithCleanup[E] = primary;
+    if (code < 0 && result.cleanup_code == 0) { result.cleanup_code = code; }
+    ret result;
+}
+
+# with_cleanup for any failure. running out of names is the one case nothing is
+# cleaned up after
+fun cleaned(primary: FsError, code: i64) FsError {
+    if (sel primary.io)        { ret FsError.io{with_cleanup(primary.io, code)}; }
+    or (sel primary.alloc)     { ret FsError.alloc{beside[A.Error](primary.alloc, code)}; }
+    or (sel primary.read)      { ret FsError.read{beside[ReadError](primary.read, code)}; }
+    or (sel primary.write)     { ret FsError.write{beside[WriteError](primary.write, code)}; }
+    or (sel primary.published) { ret FsError.published{with_cleanup(primary.published, code)}; }
+    or (sel primary.removal) {
+        var refused: removal.Error = primary.removal;
+        if (code < 0 && refused.cleanup_code == 0) { refused.cleanup_code = code; }
+        ret FsError.removal{refused};
+    }
+    ret primary;
+}
+
+# the native code a cleanup failed with, 0 when it succeeded
 fun cleanup_code(cleaned: err[io_error.Error]) i64 {
     if (sel cleaned.err) { ret cleaned.err.code; }
     ret 0;
@@ -117,9 +185,13 @@ fun cleanup_code(cleaned: err[io_error.Error]) i64 {
 
 # what a path resolves to
 pub def Kind: u8;
-pub val KIND_OTHER:   Kind = 0;
-pub val KIND_FILE:    Kind = 1;
-pub val KIND_DIR:     Kind = 2;
+# anything the other kinds do not name
+pub val KIND_OTHER: Kind = 0;
+# a regular file
+pub val KIND_FILE: Kind = 1;
+# a directory
+pub val KIND_DIR: Kind = 2;
+# a symbolic link
 pub val KIND_SYMLINK: Kind = 3;
 
 # portable file metadata
@@ -140,22 +212,10 @@ pub rec Metadata {
     created:  opt[Time];
 }
 
-# the standard streams, as already-open files
-pub val STDIN:  File = File{handle: io_handle.FileHandle{value: 0}};
-pub val STDOUT: File = File{handle: io_handle.FileHandle{value: 1}};
-pub val STDERR: File = File{handle: io_handle.FileHandle{value: 2}};
-
-# one buffer of write_vector's gather list
-fwd os.IoVector;
-
-# seek anchors for `seek`
-fwd os.SEEK_SET;
-fwd os.SEEK_CUR;
-fwd os.SEEK_END;
-
 val CREATE_FLAGS: i32 = os.O_CREAT | os.O_TRUNC | os.O_WRONLY;
 val APPEND_FLAGS: i32 = os.O_CREAT | os.O_APPEND | os.O_WRONLY;
 
+# the File for an os open's status and handle, or the refusal under operation
 fun opened_file(raw: i64, raw_handle: usize, operation: io_error.Operation) res[File, io_error.Error] {
     if (raw < 0) { ret res[File, io_error.Error].err{os.error(raw, operation)}; }
     ret res[File, io_error.Error].ok{File{handle: io_handle.FileHandle{value: raw_handle}}};
@@ -228,6 +288,10 @@ pub fun open_append(p: Path, mode: i32) res[File, io_error.Error] {
 }
 
 # open_append for a name in native units
+# ---
+# name: the name in native units
+# mode: permission bits for a created file
+# ret:  the file positioned to append, or the failure
 pub fun open_append_native(name: *Unit, mode: i32) res[File, io_error.Error] {
     if (name == nil) { ret res[File, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_OPEN)}; }
 
@@ -236,163 +300,35 @@ pub fun open_append_native(name: *Unit, mode: i32) res[File, io_error.Error] {
     ret opened_file(raw, raw_handle, io_error.OP_OPEN);
 }
 
-# close an open file; the handle is invalid afterwards whatever the outcome
-# ---
-# f:   file to close
-# ret: ok, or the native refusal (a closed handle is EBADF)
-pub fun close(f: *File) err[io_error.Error] {
-    if (f == nil || !io_handle.file_is_valid(f.handle)) {
-        ret err[io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_CLOSE)};
-    }
-    val value: usize = f.handle.value;
-    f.handle = io_handle.invalid_file();
-    val raw: i64 = os.close(value);
-    if (raw < 0) { ret err[io_error.Error].err{os.error(raw, io_error.OP_CLOSE)}; }
-
-    ret err[io_error.Error].ok{};
-}
-
-# flush an open file's data and metadata to its backing storage
-# ---
-# f:   file to flush
-# ret: ok, or the native refusal
-pub fun sync(f: File) err[io_error.Error] {
-    val raw: i64 = os.sync_fd(f.handle.value);
-    if (raw < 0) { ret err[io_error.Error].err{os.error(raw, io_error.OP_SYNC)}; }
-
-    ret err[io_error.Error].ok{};
-}
-
-# read up to len bytes into buf
-# ---
-# f:   file to read from
-# buf: destination buffer
-# len: maximum bytes to read
-# ret: bytes read (0 at end of file), or the native refusal
-pub fun read(f: File, buf: *u8, len: usize) res[usize, io_error.Error] {
-    val n: i64 = os.read(f.handle.value, buf, len);
-    if (n < 0) { ret res[usize, io_error.Error].err{os.error(n, io_error.OP_READ)}; }
-
-    ret res[usize, io_error.Error].ok{n::usize};
-}
-
-# write up to len bytes from buf
-# ---
-# f:   file to write to
-# buf: source buffer
-# len: bytes to write
-# ret: bytes written, or the native refusal
-pub fun write(f: File, buf: *u8, len: usize) res[usize, io_error.Error] {
-    val n: i64 = os.write(f.handle.value, buf, len);
-    if (n < 0) { ret res[usize, io_error.Error].err{os.error(n, io_error.OP_WRITE)}; }
-
-    ret res[usize, io_error.Error].ok{n::usize};
-}
-
-# write several buffers in order, in one call where the OS has a gather write
-# ---
-# f:       file to write to
-# vectors: the buffers, in order
-# count:   number of buffers
-# ret:     bytes written, which may stop short of the whole, or the native refusal
-pub fun write_vector(f: File, vectors: *IoVector, count: usize) res[usize, io_error.Error] {
-    val n: i64 = os.write_vector(f.handle.value, vectors, count);
-    if (n < 0) { ret res[usize, io_error.Error].err{os.error(n, io_error.OP_WRITE)}; }
-
-    ret res[usize, io_error.Error].ok{n::usize};
-}
-
-# reposition the file offset
-# ---
-# f:      file to seek
-# offset: byte offset relative to whence
-# whence: SEEK_SET, SEEK_CUR, or SEEK_END
-# ret:    the resulting absolute offset, or the native refusal
-pub fun seek(f: File, offset: i64, whence: i32) res[i64, io_error.Error] {
-    val n: i64 = os.seek(f.handle.value, offset, whence);
-    if (n < 0) { ret res[i64, io_error.Error].err{os.error(n, io_error.OP_SEEK)}; }
-
-    ret res[i64, io_error.Error].ok{n};
-}
-
-# io read callback; the file's fd rides in the ctx slot. zero bytes is the end
-# of the stream and the reader classifies it
-fun file_read_cb(ctx: ptr, buf: *u8, len: usize) res[usize, ReadError] {
-    val file:     File                       = File{handle: io_handle.FileHandle{value: ctx::usize}};
-    val res_read: res[usize, io_error.Error] = read(file, buf, len);
-    if (sel res_read.err) { ret res[usize, ReadError].err{m_reader.native_failure(0, res_read.err)}; }
-    ret res[usize, ReadError].ok{res_read.ok};
-}
-
-# io write callback; the file's fd rides in the ctx slot
-fun file_write_cb(ctx: ptr, buf: *u8, len: usize) res[usize, WriteError] {
-    val file:      File                       = File{handle: io_handle.FileHandle{value: ctx::usize}};
-    val res_write: res[usize, io_error.Error] = write(file, buf, len);
-    if (sel res_write.err) { ret res[usize, WriteError].err{m_writer.native_failure(0, res_write.err)}; }
-    ret res[usize, WriteError].ok{res_write.ok};
-}
-
-# adapt a file to an io.Reader (the file must outlive the reader)
-# ---
-# f:   file to read from
-# ret: a Reader drawing from f
-pub fun reader(f: File) m_reader.Reader {
-    var r: m_reader.Reader;
-    r.ctx     = f.handle.value::ptr;
-    r.fn_read = file_read_cb;
-    ret r;
-}
-
-# adapt a file to an io.Writer (the file must outlive the writer)
-# ---
-# f:   file to write to
-# ret: a Writer feeding f
-pub fun writer(f: File) m_writer.Writer {
-    var w: m_writer.Writer;
-    w.ctx      = f.handle.value::ptr;
-    w.fn_write = file_write_cb;
-    ret w;
-}
-
 # read an entire file into an allocated byte buffer
 #
-# a regular file with a nonzero size is stat'ed and read through io.read_exact
-# into one buffer of exactly that size, keeping embedded NUL bytes and the
-# length. a file that shrinks between the stat and the read is reported as
-# read{eof} with the bytes that were delivered, and nothing stays allocated.
-# anything else (pipes, special files, files that report no size) composes
-# io.read_all, which grows as it reads. a refused allocation is read{alloc}
-# on either path. the caller owns the returned vector; on failure nothing is
-# owned.
+# the content is everything read up to the end of the file, embedded NUL bytes
+# included. a regular file's stat'ed size only sizes the first buffer, so a
+# file of that size takes one allocation, one that holds fewer bytes (sysfs
+# reports a page, or a file shrinks under the read) yields what it holds, and
+# one that holds more grows the buffer. anything else (pipes, special files,
+# files that report no size) grows as it reads. a refused allocation is alloc.
+# the caller owns the returned vector. on failure nothing is owned.
 # ---
 # a:   allocator for the result
 # p:   file path
 # ret: the file contents, or why they could not be read
 pub fun read_bytes(a: *A.Allocator, p: Path) res[Vector[u8], FsError] {
     if (a == nil) { ret res[Vector[u8], FsError].err{refusal(io_error.INVALID, io_error.OP_OPEN)}; }
-    ret read_bytes_of(a, open(p));
+    ret read_whole_of(a, open(p), 0);
 }
 
 # read_bytes for a name in native units
+# ---
+# a:    allocator that owns the result
+# name: the name in native units
+# ret:  the content, or why it could not be read
 pub fun read_bytes_native(a: *A.Allocator, name: *Unit) res[Vector[u8], FsError] {
     if (a == nil) { ret res[Vector[u8], FsError].err{refusal(io_error.INVALID, io_error.OP_OPEN)}; }
-    ret read_bytes_of(a, open_native(name));
-}
-
-fun read_bytes_of(a: *A.Allocator, ro: res[File, io_error.Error]) res[Vector[u8], FsError] {
-    val res_whole: res[Vector[u8], FsError] = read_whole_of(a, ro, 0);
-    if (sel res_whole.err) {
-        # read_bytes reports a refused allocation as read{alloc}, on either path
-        if (sel res_whole.err.alloc) { ret res[Vector[u8], FsError].err{FsError.read{ReadError.alloc{res_whole.err.alloc}}}; }
-    }
-    ret res_whole;
+    ret read_whole_of(a, open_native(name), 0);
 }
 
 # read an open file to its end into one vector with spare capacity after the content
-#
-# a regular file with a nonzero size is read exactly into a buffer of its size
-# plus extra. anything else (pipes, special files, files that report no size)
-# composes io.read_all, then reserves extra.
 # ---
 # a:     allocator for the result
 # ro:    the open's outcome, closed on every outcome
@@ -408,47 +344,92 @@ fun read_whole_of(a: *A.Allocator, ro: res[File, io_error.Error], extra: usize) 
     val err_sized: err[FsError] = stat_size_of(?f, ?size, ?regular);
     if (sel err_sized.err) { ret res[Vector[u8], FsError].err{err_sized.err}; }
 
-    if (regular && size != 0) {
-        val res_exact: res[*u8, FsError] = read_exact_of(a, ?f, size, extra);
-        if (sel res_exact.err) { ret res[Vector[u8], FsError].err{res_exact.err}; }
-        var v: Vector[u8] = vector.init[u8](a);
-        v.data = res_exact.ok;
-        v.len  = size;
-        v.cap  = size + extra;
-        ret res[Vector[u8], FsError].ok{v};
-    }
+    var hint: usize = 0;
+    if (regular) { hint = size; }
 
-    var rd:          m_reader.Reader            = reader(f);
-    val res_content: res[Vector[u8], ReadError] = m_reader.read_all(a, ?rd);
-    val err_closed:  err[io_error.Error]        = close(?f);
-
-    if (sel res_content.err) {
-        if (sel res_content.err.alloc) { ret res[Vector[u8], FsError].err{FsError.alloc{res_content.err.alloc}}; }
-        ret res[Vector[u8], FsError].err{FsError.read{res_content.err}};
-    }
-    var owned: Vector[u8] = res_content.ok;
-    if (sel err_closed.err) {
+    var owned:    Vector[u8]          = vector.init[u8](a);
+    val err_read: err[FsError]        = read_to_end(?f, ?owned, hint, extra);
+    val err_shut: err[io_error.Error] = stream.close(?f);
+    if (sel err_read.err) {
         vector.dnit[u8](?owned);
-        ret res[Vector[u8], FsError].err{FsError.io{err_closed.err}};
+        ret res[Vector[u8], FsError].err{cleaned(err_read.err, cleanup_code(err_shut))};
     }
+    if (sel err_shut.err) {
+        vector.dnit[u8](?owned);
+        ret res[Vector[u8], FsError].err{FsError.io{err_shut.err}};
+    }
+
     val res_room: res[usize, A.Error] = vector.reserve[u8](?owned, extra);
     if (sel res_room.err) {
         vector.dnit[u8](?owned);
-        ret res[Vector[u8], FsError].err{FsError.alloc{res_room.err}};
+        ret res[Vector[u8], FsError].err{alloc_error(res_room.err)};
     }
     ret res[Vector[u8], FsError].ok{owned};
 }
 
+# fill an empty vector with everything an open file holds from its position
+#
+# a nonzero hint allocates hint + extra bytes up front and reads straight into
+# them. what lies past the hint is found by reading into a local chunk, so a
+# file of exactly the hinted size allocates once. with no hint io.read_all
+# grows the vector.
+# ---
+# f:     open file, left open
+# out:   empty vector receiving the content, the caller's to release on failure
+# hint:  expected byte count, or zero for unknown
+# extra: spare capacity to allocate along with the hinted size
+# ret:   ok, alloc for a refused allocation, or read with the bytes delivered
+fun read_to_end(f: *File, out: *Vector[u8], hint: usize, extra: usize) err[FsError] {
+    var rd: m_reader.Reader = stream.reader(@f);
+    if (hint == 0) {
+        val res_all: res[Vector[u8], ReadError] = m_reader.read_all(out.a, ?rd);
+        if (sel res_all.err) {
+            if (sel res_all.err.alloc) { ret err[FsError].err{alloc_error(res_all.err.alloc)}; }
+            ret err[FsError].err{read_error(res_all.err)};
+        }
+        @out = res_all.ok;
+        ret err[FsError].ok{};
+    }
+
+    val res_first: res[*u8, A.Error] = A.allocate[u8](out.a, hint + extra);
+    if (sel res_first.err) { ret err[FsError].err{alloc_error(res_first.err)}; }
+    out.data = res_first.ok;
+    out.cap  = hint + extra;
+
+    var chunk: [4096]u8;
+    for {
+        # read into the hinted space while any is left, else into the chunk
+        val direct: bool  = out.len < hint;
+        var into:   *u8   = ?chunk[0];
+        var room:   usize = 4096;
+        if (direct) {
+            into = ?out.data[out.len];
+            room = hint - out.len;
+        }
+
+        val res_read: res[usize, ReadError] = m_reader.read(?rd, into, room);
+        if (sel res_read.err) {
+            if (sel res_read.err.eof) { brk; }
+            ret err[FsError].err{read_error(m_reader.advance(res_read.err, out.len))};
+        }
+
+        if (direct) {
+            out.len = out.len + res_read.ok;
+            cnt;
+        }
+        val res_grown: res[usize, A.Error] = vector.extend[u8](out, Slice[u8]{data: into, size: res_read.ok});
+        if (sel res_grown.err) { ret err[FsError].err{alloc_error(res_grown.err)}; }
+    }
+    ret err[FsError].ok{};
+}
+
 # read an entire file into an allocated, null-terminated string
 #
-# a regular file with a nonzero size is stat'ed and read through io.read_exact
-# into an exact buffer, allocating once with no growth. anything else (pipes,
-# special files, files that report no size) composes io.read_all and is cut
-# to the content and its terminator. for text; binary content with embedded
-# NUL bytes loses its length to the first NUL when read through str_len. a
-# file that shrinks between the stat and the read is reported as read{eof}
-# with the bytes that were delivered, and nothing stays allocated. a refused
-# allocation is alloc on either path.
+# the content is everything read up to the end of the file, as read_bytes reads
+# it, in a buffer of exactly the content and its terminator. a regular file of
+# its stat'ed size is allocated once. it is for text, since binary content with
+# embedded NUL bytes loses its length to the first NUL when read through
+# str_len. a refused allocation is alloc.
 # ---
 # a:   allocator for the result
 # p:   file path
@@ -459,11 +440,16 @@ pub fun read_string(a: *A.Allocator, p: Path) res[str, FsError] {
 }
 
 # read_string for a name in native units
+# ---
+# a:    allocator that owns the result
+# name: the name in native units
+# ret:  the content as a terminated string, or why it could not be read
 pub fun read_string_native(a: *A.Allocator, name: *Unit) res[str, FsError] {
     if (a == nil) { ret res[str, FsError].err{refusal(io_error.INVALID, io_error.OP_OPEN)}; }
     ret read_string_of(a, open_native(name));
 }
 
+# read_string over an open's outcome
 fun read_string_of(a: *A.Allocator, ro: res[File, io_error.Error]) res[str, FsError] {
     val res_whole: res[Vector[u8], FsError] = read_whole_of(a, ro, 1);
     if (sel res_whole.err) { ret res[str, FsError].err{res_whole.err}; }
@@ -477,7 +463,7 @@ fun read_string_of(a: *A.Allocator, ro: res[File, io_error.Error]) res[str, FsEr
     val res_fit: res[*u8, A.Error] = A.allocate[u8](a, v.len + 1);
     if (sel res_fit.err) {
         vector.dnit[u8](?v);
-        ret res[str, FsError].err{FsError.alloc{res_fit.err}};
+        ret res[str, FsError].err{alloc_error(res_fit.err)};
     }
     val buf: *u8 = res_fit.ok;
     memory.copy[u8](buf, v.data, v.len);
@@ -496,46 +482,16 @@ fun stat_size_of(f: *File, size: *usize, regular: *bool) err[FsError] {
     var st: os.stat_t;
     val sr: i64 = os.stat(f.handle.value, ?st);
     if (sr < 0) {
-        val err_closed: err[io_error.Error] = close(f);
+        val err_closed: err[io_error.Error] = stream.close(f);
         ret err[FsError].err{FsError.io{with_cleanup(os.error(sr, io_error.OP_OPTION), cleanup_code(err_closed))}};
     }
     if (st.st_size < 0 || st.st_size::u64 >= (-1)::usize::u64) {
-        val err_closed: err[io_error.Error] = close(f);
+        val err_closed: err[io_error.Error] = stream.close(f);
         ret err[FsError].err{FsError.io{with_cleanup(io_error.make(io_error.RANGE, io_error.OP_READ), cleanup_code(err_closed))}};
     }
     @size    = st.st_size::usize;
-    @regular = (fsnative.stat_mode(?st) & os.S_IFMT) == os.S_IFREG;
+    @regular = (os.stat_mode(?st) & os.S_IFMT) == os.S_IFREG;
     ret err[FsError].ok{};
-}
-
-# read exactly size bytes of an open file into one buffer of size + extra
-# bytes, and close the file
-# ---
-# f:     the open file, closed on every outcome
-# size:  bytes to read
-# extra: spare bytes after the content, left for the caller to fill
-# ret:   the buffer of size + extra bytes, or why it could not be filled, with
-#        nothing allocated
-fun read_exact_of(a: *A.Allocator, f: *File, size: usize, extra: usize) res[*u8, FsError] {
-    val res_allocate: res[*u8, A.Error] = A.allocate[u8](a, size + extra);
-    if (sel res_allocate.err) {
-        close(f);
-        ret res[*u8, FsError].err{FsError.alloc{res_allocate.err}};
-    }
-    val buf: *u8 = res_allocate.ok;
-
-    var rd:             m_reader.Reader     = reader(@f);
-    val err_read_exact: err[ReadError]      = m_reader.read_exact(?rd, buf, size);
-    val err_closed:     err[io_error.Error] = close(f);
-    if (sel err_read_exact.err) {
-        A.deallocate[u8](a, buf, size + extra);
-        ret res[*u8, FsError].err{FsError.read{err_read_exact.err}};
-    }
-    if (sel err_closed.err) {
-        A.deallocate[u8](a, buf, size + extra);
-        ret res[*u8, FsError].err{FsError.io{err_closed.err}};
-    }
-    ret res[*u8, FsError].ok{buf};
 }
 
 # welded storage from std.memory.secret needs pages beside files
@@ -554,16 +510,20 @@ $if (capability.HAS_PAGES) {
 
     # read an entire open file straight into secret-welded storage
     #
-    # stats the handle for its size, allocates welded storage once, and has the
-    # kernel read into it through std.io.file.secret.read_at, so the bytes never
-    # pass through public memory. reads are positioned from offset zero, so the
-    # handle's position neither matters nor moves, and the handle stays open
-    # for the caller to close. a caller that checks the file before trusting it
-    # checks and reads this one handle. the caller owns the result and releases
-    # it with std.memory.secret.deallocate(data, size). the file must support
-    # positioned reads. a file that shrinks between the stat and the read is
-    # reported as read{eof} with the bytes that were delivered, and the storage
-    # is wiped and released before any error returns.
+    # has the kernel read into welded storage through std.io.file.secret.read_at,
+    # so the bytes never pass through public memory. reads are positioned from
+    # offset zero, so the handle's position neither matters nor moves, and the
+    # handle stays open for the caller to close. a caller that checks the file
+    # before trusting it checks and reads this one handle.
+    #
+    # only a regular file is read, anything else is io UNSUPPORTED. a nonzero
+    # stat'ed size is allocated once and read up to that size, so bytes appended
+    # after the stat are not read, and a file holding fewer (sysfs reports a
+    # page) yields what it holds. a file that reports no size, as procfs files
+    # do, is read to its end into storage that grows, so an empty file also needs
+    # storage the host can lock. the caller owns the result and releases it with
+    # std.memory.secret.deallocate(data, size). the storage is wiped and
+    # released before any error returns.
     # ---
     # f:   open file to read
     # ret: the file contents in welded storage, or why they could not be read
@@ -571,37 +531,84 @@ $if (capability.HAS_PAGES) {
         var st: os.stat_t;
         val sr: i64 = os.stat(f.handle.value, ?st);
         if (sr < 0) { ret res[SecretBytes, FsError].err{FsError.io{os.error(sr, io_error.OP_OPTION)}}; }
+        if ((os.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) {
+            ret res[SecretBytes, FsError].err{FsError.io{io_error.make(io_error.UNSUPPORTED, io_error.OP_READ)}};
+        }
         if (st.st_size < 0 || st.st_size::u64 > (-1)::usize::u64) {
             ret res[SecretBytes, FsError].err{FsError.io{io_error.make(io_error.RANGE, io_error.OP_READ)}};
         }
-        val size: usize = st.st_size::usize;
-        if (size == 0) { ret res[SecretBytes, FsError].ok{SecretBytes{data: nil, size: 0}}; }
 
         # a host that refuses to lock the storage surfaces as io with OP_LOCK
+        val hint: usize = st.st_size::usize;
+        var cap:  usize = hint;
+        if (hint == 0) { cap = SECRET_UNSIZED_BYTES; }
         var data:     *^u8                = nil;
-        val err_made: err[io_error.Error] = secret_memory.allocate(size, ?data);
+        val err_made: err[io_error.Error] = secret_memory.allocate(cap, ?data);
         if (sel err_made.err) { ret res[SecretBytes, FsError].err{FsError.io{err_made.err}}; }
 
         var total: usize = 0;
-        for (total < size) {
-            val res_read_at: res[usize, io_error.Error] = secret_file.read_at(f.handle, ?data[total], size - total, total::u64);
+        for {
+            if (total == cap) {
+                if (hint != 0) { brk; }
+                if (cap > (-1)::usize / 2) {
+                    secret_memory.deallocate(data, cap);
+                    ret res[SecretBytes, FsError].err{FsError.io{io_error.make(io_error.RANGE, io_error.OP_READ)}};
+                }
+                val err_grown: err[io_error.Error] = secret_resize(?data, cap, cap * 2);
+                if (sel err_grown.err) {
+                    secret_memory.deallocate(data, cap);
+                    ret res[SecretBytes, FsError].err{FsError.io{err_grown.err}};
+                }
+                cap = cap * 2;
+            }
+
+            val res_read_at: res[usize, io_error.Error] = secret_file.read_at(f.handle, ?data[total], cap - total, total::u64);
             if (sel res_read_at.err) {
-                secret_memory.deallocate(data, size);
-                ret res[SecretBytes, FsError].err{FsError.read{m_reader.native_failure(total, res_read_at.err)}};
+                secret_memory.deallocate(data, cap);
+                ret res[SecretBytes, FsError].err{read_error(m_reader.native_failure(total, res_read_at.err))};
             }
-            if (res_read_at.ok == 0) {
-                secret_memory.deallocate(data, size);
-                ret res[SecretBytes, FsError].err{FsError.read{ReadError.eof{total}}};
-            }
+            if (res_read_at.ok == 0) { brk; }
             total = total + res_read_at.ok;
         }
-        ret res[SecretBytes, FsError].ok{SecretBytes{data: data, size: size}};
+
+        # the owner releases by size, so the storage holds exactly the content
+        if (total != cap) {
+            val err_fit: err[io_error.Error] = secret_resize(?data, cap, total);
+            if (sel err_fit.err) {
+                secret_memory.deallocate(data, cap);
+                ret res[SecretBytes, FsError].err{FsError.io{err_fit.err}};
+            }
+        }
+        ret res[SecretBytes, FsError].ok{SecretBytes{data: data, size: total}};
+    }
+
+    # the first storage for a file that reports no size, doubled as it fills
+    val SECRET_UNSIZED_BYTES: usize = 4096;
+
+    # move welded bytes into storage of another size, releasing the old
+    # ---
+    # data: the storage, replaced on success and left as it was on failure
+    # size: its current byte count
+    # next: the new byte count, zero for none. the bytes that fit are kept
+    # ret:  ok, or why no new storage could be had
+    fun secret_resize(data: **^u8, size: usize, next: usize) err[io_error.Error] {
+        var moved:    *^u8                = nil;
+        val err_made: err[io_error.Error] = secret_memory.allocate(next, ?moved);
+        if (sel err_made.err) { ret err_made; }
+
+        var kept: usize = size;
+        if (next < size) { kept = next; }
+        memory.copy[^u8](moved, @data, kept);
+
+        secret_memory.deallocate(@data, size);
+        @data = moved;
+        ret err[io_error.Error].ok{};
     }
 
     # read an entire file by path straight into secret-welded storage
     #
-    # opens the path, reads it through read_secret_of and closes it. a native
-    # refusal carries any close failure beside it, and a close failure after a
+    # opens the path, reads it through read_secret_of and closes it. a refusal
+    # carries any close failure beside it, and a close failure after a
     # complete read releases the storage and is reported as io.
     # ---
     # p:   file path
@@ -611,20 +618,21 @@ $if (capability.HAS_PAGES) {
     }
 
     # read_secret for a name in native units
+    # ---
+    # name: the name in native units
+    # ret:  the file contents in welded storage, or why they could not be read
     pub fun read_secret_native(name: *Unit) res[SecretBytes, FsError] {
         ret read_secret_opened(open_native(name));
     }
 
+    # read_secret over an open's outcome, closing the file
     fun read_secret_opened(ro: res[File, io_error.Error]) res[SecretBytes, FsError] {
         if (sel ro.err) { ret res[SecretBytes, FsError].err{FsError.io{ro.err}}; }
         var f: File = ro.ok;
 
         val res_read:   res[SecretBytes, FsError] = read_secret_of(f);
-        val err_closed: err[io_error.Error]       = close(?f);
-        if (sel res_read.err) {
-            if (sel res_read.err.io) { ret res[SecretBytes, FsError].err{FsError.io{with_cleanup(res_read.err.io, cleanup_code(err_closed))}}; }
-            ret res_read;
-        }
+        val err_closed: err[io_error.Error]       = stream.close(?f);
+        if (sel res_read.err) { ret res[SecretBytes, FsError].err{cleaned(res_read.err, cleanup_code(err_closed))}; }
         if (sel err_closed.err) {
             if (res_read.ok.data != nil) { secret_memory.deallocate(res_read.ok.data, res_read.ok.size); }
             ret res[SecretBytes, FsError].err{FsError.io{err_closed.err}};
@@ -636,7 +644,7 @@ $if (capability.HAS_PAGES) {
 # write bytes to a file, creating or truncating it
 #
 # composes io.write_all over the file's Writer. a write failure carries the
-# persisted prefix; a close failure after a complete write is reported as io,
+# persisted prefix. a close failure after a complete write is reported as io,
 # because the bytes are not known to have reached the file.
 # ---
 # p:    file path
@@ -650,15 +658,50 @@ pub fun write_bytes(p: Path, data: *u8, len: usize, mode: i32) err[FsError] {
 }
 
 # write_bytes for a name in native units
+# ---
+# name: the name in native units
+# data: the bytes to write
+# len:  the number of bytes
+# mode: permission bits for a created file
+# ret:  nothing, or why the write failed
 pub fun write_bytes_native(name: *Unit, data: *u8, len: usize, mode: i32) err[FsError] {
     if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
     ret write_bytes_to(create_native(name, mode), data, len);
 }
 
+# write_bytes, leaving each long run of zeros as a hole
+#
+# the file reads the same either way. where std.system.capability.HAS_FILE_HOLES
+# reads true and the filesystem keeps holes, a hole takes no storage, so storage
+# that runs out later refuses a write into it. a path that is no regular file is
+# written whole.
+# ---
+# p:    file path
+# data: bytes to write
+# len:  number of bytes
+# mode: permission bits for a newly created file
+# ret:  ok, or why the bytes are not all in the file
+pub fun write_bytes_sparse(p: Path, data: *u8, len: usize, mode: i32) err[FsError] {
+    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    ret write_sparse_to(create(p, mode), data, len);
+}
+
+# write_bytes_sparse for a name in native units
+# ---
+# name: the name in native units
+# data: the bytes to write
+# len:  the number of bytes
+# mode: permission bits for a created file
+# ret:  nothing, or why the write failed
+pub fun write_bytes_sparse_native(name: *Unit, data: *u8, len: usize, mode: i32) err[FsError] {
+    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    ret write_sparse_to(create_native(name, mode), data, len);
+}
+
 # append bytes to the end of a file, creating it when missing
 #
 # composes io.write_all over the file's Writer, as write_bytes does. a write
-# failure carries the persisted prefix; a close failure after a complete write
+# failure carries the persisted prefix. a close failure after a complete write
 # is reported as io.
 # ---
 # p:    file path
@@ -672,22 +715,92 @@ pub fun append_bytes(p: Path, data: *u8, len: usize, mode: i32) err[FsError] {
 }
 
 # append_bytes for a name in native units
+# ---
+# name: the name in native units
+# data: the bytes to append
+# len:  the number of bytes
+# mode: permission bits for a created file
+# ret:  nothing, or why the append failed
 pub fun append_bytes_native(name: *Unit, data: *u8, len: usize, mode: i32) err[FsError] {
     if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
     ret write_bytes_to(open_append_native(name, mode), data, len);
 }
 
+# write every byte to the file an open produced and close it
 fun write_bytes_to(co: res[File, io_error.Error], data: *u8, len: usize) err[FsError] {
     if (sel co.err) { ret err[FsError].err{FsError.io{co.err}}; }
     var f: File = co.ok;
 
-    var w:             m_writer.Writer     = writer(f);
-    val err_write_all: err[WriteError]     = m_writer.write_all(?w, data, len);
-    val err_closed:    err[io_error.Error] = close(?f);
+    val err_written: err[FsError]        = write_whole(f, data, len);
+    val err_closed:  err[io_error.Error] = stream.close(?f);
 
-    if (sel err_write_all.err) { ret err[FsError].err{FsError.write{err_write_all.err}}; }
-    if (sel err_closed.err)    { ret err[FsError].err{FsError.io{err_closed.err}}; }
+    if (sel err_written.err) { ret err[FsError].err{cleaned(err_written.err, cleanup_code(err_closed))}; }
+    if (sel err_closed.err)  { ret err[FsError].err{FsError.io{err_closed.err}}; }
     ret err[FsError].ok{};
+}
+
+# write_bytes_to with holes, when the file an open produced is a regular one
+fun write_sparse_to(co: res[File, io_error.Error], data: *u8, len: usize) err[FsError] {
+    if (sel co.err) { ret err[FsError].err{FsError.io{co.err}}; }
+    var f: File = co.ok;
+
+    var err_written: err[FsError]                  = err[FsError].ok{};
+    val res_stat:    res[Metadata, io_error.Error] = stat_of(f);
+    if (sel res_stat.err)                                 { err_written = err[FsError].err{FsError.io{res_stat.err}}; }
+    or (sel res_stat.ok && res_stat.ok.kind == KIND_FILE) { err_written = write_holed(f, data, len); }
+    or                                                    { err_written = write_whole(f, data, len); }
+
+    val err_closed: err[io_error.Error] = stream.close(?f);
+    if (sel err_written.err) { ret err[FsError].err{cleaned(err_written.err, cleanup_code(err_closed))}; }
+    if (sel err_closed.err)  { ret err[FsError].err{FsError.io{err_closed.err}}; }
+    ret err[FsError].ok{};
+}
+
+# write every byte at the file's position
+fun write_whole(f: File, data: *u8, len: usize) err[FsError] {
+    var w:             m_writer.Writer = stream.writer(f);
+    val err_write_all: err[WriteError] = m_writer.write_all(?w, data, len);
+    if (sel err_write_all.err) { ret err[FsError].err{write_error(err_write_all.err)}; }
+    ret err[FsError].ok{};
+}
+
+# the block a hole is made of, each at a multiple of it in the file. at least the
+# allocation unit of the filesystems std's hosts use, and long enough that a
+# hole saves more than the seek it costs
+val HOLE_BLOCK: usize = 65536;
+
+# write the bytes into an empty regular file, seeking past every block of zeros
+# but the last, whose bytes give the file its length
+fun write_holed(f: File, data: *u8, len: usize) err[FsError] {
+    if (!capability.HAS_FILE_HOLES) { ret write_whole(f, data, len); }
+
+    var at: usize = 0;
+    for (at < len) {
+        # the blocks that hold a byte, or the last one
+        val from: usize = at;
+        for (at < len && !hole_at(data, len, at)) {
+            if (len - at < HOLE_BLOCK) { at = len; }
+            or                         { at = at + HOLE_BLOCK; }
+        }
+        if (at != from) {
+            val err_written: err[FsError] = write_whole(f, ?data[from], at - from);
+            if (sel err_written.err) { ret err_written; }
+        }
+
+        # the run of zeros after them
+        val hole: usize = at;
+        for (at < len && hole_at(data, len, at)) { at = at + HOLE_BLOCK; }
+        if (at != hole) {
+            val res_sought: res[i64, io_error.Error] = stream.seek(f, (at - hole)::i64, stream.SEEK_CUR);
+            if (sel res_sought.err) { ret err[FsError].err{FsError.io{res_sought.err}}; }
+        }
+    }
+    ret err[FsError].ok{};
+}
+
+# whether the block at `at` is all zeros with bytes of the file after it
+fun hole_at(data: *u8, len: usize, at: usize) bool {
+    ret len - at > HOLE_BLOCK && memory.raw_is_zero(?data[at], HOLE_BLOCK);
 }
 
 # replace a file with complete bytes through a durable sibling temporary
@@ -709,65 +822,109 @@ fun write_bytes_to(co: res[File, io_error.Error], data: *u8, len: usize) err[FsE
 # dir_mode:  permission bits for newly created parent directories
 # ret:       ok, or why the replacement is not complete and durable
 pub fun replace_bytes_atomic(a: *A.Allocator, p: Path, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
-    if (a == nil)               { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
-    if (path.is_empty(p))       { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
-    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
-    var name:      os.NativePath;
-    val converted: i64 = os.native_path(p, ?name);
-    if (converted < 0) { ret err[FsError].err{native(converted, io_error.OP_CREATE)}; }
-    val err_replace_native: err[FsError] = replace_native(a, name.units, data, len, file_mode, dir_mode);
-    os.native_path_dnit(?name);
-    ret err_replace_native;
+    ret replace_path(a, p, data, len, file_mode, dir_mode, write_whole);
+}
+
+# replace_bytes_atomic, leaving each long run of zeros as a hole, as
+# write_bytes_sparse does
+# ---
+# a:         allocator for temporary paths
+# p:         destination path
+# data:      bytes to write
+# len:       number of bytes
+# file_mode: permission bits for the replacement file
+# dir_mode:  permission bits for newly created parent directories
+# ret:       ok, or why the replacement is not complete and durable
+pub fun replace_bytes_atomic_sparse(a: *A.Allocator, p: Path, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
+    ret replace_path(a, p, data, len, file_mode, dir_mode, write_holed);
 }
 
 # replace_bytes_atomic for a name in native units. the parent walk and the
 # sibling temporary are in the same units, so the temporary sits beside a
 # destination whose name has no UTF-8 spelling
 # ---
-# name: nul-terminated destination name in native units
+# a:         allocator for the working names, released before returning
+# name:      nul-terminated destination name in native units
+# data:      the bytes to write
+# len:       the number of bytes
+# file_mode: permission bits for the new file
+# dir_mode:  permission bits for created parent directories
+# ret:       nothing, or why the replacement failed
 pub fun replace_bytes_atomic_native(a: *A.Allocator, name: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
     if (a == nil)                   { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
     if (path.native_is_empty(name)) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
     if (data == nil && len > 0)     { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
-    ret replace_native(a, name, data, len, file_mode, dir_mode);
+    ret replace_native(a, name, data, len, file_mode, dir_mode, write_whole);
 }
 
-fun replace_native(a: *A.Allocator, p: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
+# replace_bytes_atomic_sparse for a name in native units
+# ---
+# a:         allocator for the working names, released before returning
+# name:      nul-terminated destination name in native units
+# data:      the bytes to write
+# len:       the number of bytes
+# file_mode: permission bits for the new file
+# dir_mode:  permission bits for created parent directories
+# ret:       nothing, or why the replacement failed
+pub fun replace_bytes_atomic_sparse_native(a: *A.Allocator, name: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32) err[FsError] {
+    if (a == nil)                   { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (path.native_is_empty(name)) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (data == nil && len > 0)     { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    ret replace_native(a, name, data, len, file_mode, dir_mode, write_holed);
+}
+
+# how a replacement's bytes are written into its empty temporary
+def Fill: fun(File, *u8, usize) err[FsError];
+
+# replace the file at a path, its bytes written by `fill`
+fun replace_path(a: *A.Allocator, p: Path, data: *u8, len: usize, file_mode: i32, dir_mode: i32, fill: Fill) err[FsError] {
+    if (a == nil)               { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (path.is_empty(p))       { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
+    if (data == nil && len > 0) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_WRITE)}; }
+    var name:      os.NativePath;
+    val converted: i64 = os.native_path(p, ?name);
+    if (converted < 0) { ret err[FsError].err{native(converted, io_error.OP_CREATE)}; }
+    val err_replace_native: err[FsError] = replace_native(a, name.units, data, len, file_mode, dir_mode, fill);
+    os.native_path_dnit(?name);
+    ret err_replace_native;
+}
+
+# replace the file `p` through a durable sibling temporary `fill` writes
+fun replace_native(a: *A.Allocator, p: *Unit, data: *u8, len: usize, file_mode: i32, dir_mode: i32, fill: Fill) err[FsError] {
     val res_native_parent: res[*Unit, A.Error] = path.native_parent(a, p);
-    if (sel res_native_parent.err) { ret err[FsError].err{FsError.alloc{res_native_parent.err}}; }
+    if (sel res_native_parent.err) { ret err[FsError].err{alloc_error(res_native_parent.err)}; }
     val parent: *Unit = res_native_parent.ok;
 
     val err_make_dirs: err[FsError] = make_dirs(a, parent, dir_mode);
     if (sel err_make_dirs.err) {
-        native_free(a, parent);
+        path.native_free(a, parent);
         ret err_make_dirs;
     }
 
-    val res_sibling_temp_create: res[SiblingTemp, FsError] = sibling_temp_create(a, parent, path.native_filename(p), file_mode);
+    val res_sibling_temp_create: res[SiblingTemp, FsError] = sibling_temp_create(a, parent, file_mode);
     if (sel res_sibling_temp_create.err) {
-        native_free(a, parent);
+        path.native_free(a, parent);
         ret err[FsError].err{res_sibling_temp_create.err};
     }
     var temp: SiblingTemp = res_sibling_temp_create.ok;
 
-    var w:             m_writer.Writer = writer(temp.file);
-    val err_write_all: err[WriteError] = m_writer.write_all(?w, data, len);
-    if (sel err_write_all.err) {
-        close(?temp.file);
-        remove_file_native(temp.name);
+    val err_filled: err[FsError] = fill(temp.file, data, len);
+    if (sel err_filled.err) {
+        val err_closed:  err[io_error.Error] = stream.close(?temp.file);
+        val err_removed: err[io_error.Error] = remove_file_native(temp.name);
         atomic_paths_free(a, parent, temp.name);
-        ret err[FsError].err{FsError.write{err_write_all.err}};
+        ret err[FsError].err{cleaned(cleaned(err_filled.err, cleanup_code(err_closed)), cleanup_code(err_removed))};
     }
 
-    val err_sync: err[io_error.Error] = sync(temp.file);
+    val err_sync: err[io_error.Error] = stream.sync(temp.file);
     if (sel err_sync.err) {
-        val err_closed:  err[io_error.Error] = close(?temp.file);
+        val err_closed:  err[io_error.Error] = stream.close(?temp.file);
         val err_removed: err[io_error.Error] = remove_file_native(temp.name);
         atomic_paths_free(a, parent, temp.name);
         ret err[FsError].err{FsError.io{with_cleanup(with_cleanup(err_sync.err, cleanup_code(err_closed)), cleanup_code(err_removed))}};
     }
 
-    val err_close: err[io_error.Error] = close(?temp.file);
+    val err_close: err[io_error.Error] = stream.close(?temp.file);
     if (sel err_close.err) {
         val err_removed: err[io_error.Error] = remove_file_native(temp.name);
         atomic_paths_free(a, parent, temp.name);
@@ -812,12 +969,12 @@ fun meta_from_stat(st: *os.stat_t) Metadata {
     var created:    opt[Time] = opt[Time].none{};
     var birth_sec:  i64       = 0;
     var birth_nsec: i64       = 0;
-    if (fsnative.stat_birth(st, ?birth_sec, ?birth_nsec)) { created = opt[Time].some{time.unix(birth_sec, birth_nsec)}; }
+    if (os.stat_birth(st, ?birth_sec, ?birth_nsec)) { created = opt[Time].some{time.unix(birth_sec, birth_nsec)}; }
 
     ret Metadata{
-        kind:     kind_from_mode(fsnative.stat_mode(st)),
+        kind:     kind_from_mode(os.stat_mode(st)),
         size:     st.st_size::usize,
-        mode:     fsnative.stat_mode(st),
+        mode:     os.stat_mode(st),
         modified: time.unix(st.st_mtime, st.st_mtime_nsec),
         accessed: time.unix(st.st_atime, st.st_atime_nsec),
         created:  created,
@@ -844,6 +1001,9 @@ pub fun identity_lasting(value: Identity) bool {
 }
 
 # observations do not retain an object or imply unchanged contents
+# ---
+# f:   an open file
+# ret: its identity, or the native refusal
 pub fun identity_of(f: File) res[Identity, io_error.Error] {
     var identity: Identity;
     val observed: i64 = os.file_identity(f.handle.value, ?identity);
@@ -857,6 +1017,9 @@ fun identity_result(observed: i64, identity: Identity) res[Identity, io_error.Er
 }
 
 # the final symlink itself is observed and unsupported domains remain explicit
+# ---
+# p:   path to observe
+# ret: the identity, or the native refusal
 pub fun identity_link(p: Path) res[Identity, io_error.Error] {
     if (p == nil) { ret res[Identity, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_OPTION)}; }
     var identity: Identity;
@@ -865,6 +1028,9 @@ pub fun identity_link(p: Path) res[Identity, io_error.Error] {
 }
 
 # identity_link for a name in native units
+# ---
+# name: the name in native units
+# ret:  the identity, or the native refusal
 pub fun identity_link_native(name: *Unit) res[Identity, io_error.Error] {
     if (name == nil) { ret res[Identity, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_OPTION)}; }
     var identity: Identity;
@@ -872,7 +1038,35 @@ pub fun identity_link_native(name: *Unit) res[Identity, io_error.Error] {
     ret identity_result(observed, identity);
 }
 
+# metadata_link for a name in native units, resolved from an open directory
+# without opening what it names, so a pipe or an unreadable file answers too
+# ---
+# dir:  the open directory a relative name starts from
+# name: the name in native units
+# ret:  the metadata (a symlink reports itself), or the native refusal
+pub fun metadata_link_at_native(dir: File, name: *Unit) res[Metadata, io_error.Error] {
+    if (name == nil) { ret res[Metadata, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_OPTION)}; }
+    var st:  os.stat_t;
+    val raw: i64 = os.stat_path_native(dir.handle.value, name, ?st, os.AT_SYMLINK_NOFOLLOW);
+    ret stat_result(raw, ?st);
+}
+
+# identity_link for a name in native units, resolved from an open directory
+# ---
+# dir:  the open directory a relative name starts from
+# name: the name in native units
+# ret:  the identity (a symlink reports itself), or the native refusal
+pub fun identity_link_at_native(dir: File, name: *Unit) res[Identity, io_error.Error] {
+    if (name == nil) { ret res[Identity, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_OPTION)}; }
+    var identity: Identity;
+    val observed: i64 = os.identity_at_native(dir.handle.value, name, ?identity);
+    ret identity_result(observed, identity);
+}
+
 # metadata for an open file
+# ---
+# f:   an open file
+# ret: the metadata, or the native refusal
 pub fun stat_of(f: File) res[Metadata, io_error.Error] {
     var st:  os.stat_t;
     val raw: i64 = os.stat(f.handle.value, ?st);
@@ -909,6 +1103,9 @@ pub fun metadata(p: Path) res[Metadata, io_error.Error] {
 }
 
 # metadata for a name in native units, following a final symbolic link
+# ---
+# name: the name in native units
+# ret:  the metadata, or the native refusal
 pub fun metadata_native(name: *Unit) res[Metadata, io_error.Error] {
     ret stat_native(name, 0);
 }
@@ -922,21 +1119,33 @@ pub fun metadata_link(p: Path) res[Metadata, io_error.Error] {
 }
 
 # metadata_link for a name in native units
+# ---
+# name: the name in native units
+# ret:  the metadata, or the native refusal
 pub fun metadata_link_native(name: *Unit) res[Metadata, io_error.Error] {
     ret stat_native(name, os.AT_SYMLINK_NOFOLLOW);
 }
 
 # check whether metadata describes a directory
+# ---
+# m:   metadata to check
+# ret: true when it describes a directory
 pub fun meta_is_dir(m: *Metadata) bool {
     ret m.kind == KIND_DIR;
 }
 
 # check whether metadata describes a regular file
+# ---
+# m:   metadata to check
+# ret: true when it describes a regular file
 pub fun meta_is_file(m: *Metadata) bool {
     ret m.kind == KIND_FILE;
 }
 
 # check whether metadata describes a symbolic link
+# ---
+# m:   metadata to check
+# ret: true when it describes a symbolic link
 pub fun meta_is_symlink(m: *Metadata) bool {
     ret m.kind == KIND_SYMLINK;
 }
@@ -959,6 +1168,7 @@ fun query_kind(observed: res[Metadata, io_error.Error], kind: Kind) res[bool, io
 
 # check whether a path exists (as any entry, including a broken symlink)
 # ---
+# p:   path to query
 # ret: true or false when the question could be answered, or the native
 #      refusal (permission denied, a symlink loop) when it could not
 pub fun exists(p: Path) res[bool, io_error.Error] {
@@ -966,6 +1176,9 @@ pub fun exists(p: Path) res[bool, io_error.Error] {
 }
 
 # exists for a name in native units
+# ---
+# name: the name in native units
+# ret:  whether the name exists, or the native refusal
 pub fun exists_native(name: *Unit) res[bool, io_error.Error] {
     ret query_exists(metadata_link_native(name));
 }
@@ -977,31 +1190,49 @@ fun query_exists(observed: res[Metadata, io_error.Error]) res[bool, io_error.Err
 }
 
 # check whether a path is an existing regular file (following symlinks)
+# ---
+# p:   path to query
+# ret: whether it is, or the native refusal
 pub fun is_file(p: Path) res[bool, io_error.Error] {
     ret query_kind(metadata(p), KIND_FILE);
 }
 
 # is_file for a name in native units
+# ---
+# name: the name in native units
+# ret:  whether it is, or the native refusal
 pub fun is_file_native(name: *Unit) res[bool, io_error.Error] {
     ret query_kind(metadata_native(name), KIND_FILE);
 }
 
 # check whether a path is an existing directory (following symlinks)
+# ---
+# p:   path to query
+# ret: whether it is, or the native refusal
 pub fun is_dir(p: Path) res[bool, io_error.Error] {
     ret query_kind(metadata(p), KIND_DIR);
 }
 
 # is_dir for a name in native units
+# ---
+# name: the name in native units
+# ret:  whether it is, or the native refusal
 pub fun is_dir_native(name: *Unit) res[bool, io_error.Error] {
     ret query_kind(metadata_native(name), KIND_DIR);
 }
 
 # check whether a path is a symbolic link (not following it)
+# ---
+# p:   path to query
+# ret: whether it is, or the native refusal
 pub fun is_symlink(p: Path) res[bool, io_error.Error] {
     ret query_kind(metadata_link(p), KIND_SYMLINK);
 }
 
 # is_symlink for a name in native units
+# ---
+# name: the name in native units
+# ret:  whether it is, or the native refusal
 pub fun is_symlink_native(name: *Unit) res[bool, io_error.Error] {
     ret query_kind(metadata_link_native(name), KIND_SYMLINK);
 }
@@ -1115,14 +1346,101 @@ pub fun symlink_native(target: *Unit, linkpath: *Unit) err[io_error.Error] {
     ret effect(os.symlink_native(target, linkpath), io_error.OP_CREATE);
 }
 
+# the most links resolve_link follows, what linux allows a path to pass through
+val LINK_MAX_DEPTH: usize = 40;
+
+# follow a symbolic link to the name its chain ends at
+#
+# only p itself is followed. a link among the directories it is reached through stays
+# in the result, which names the same entry either way. the chain ends at the first name
+# that is no link, whether or not anything exists there, so a dangling link gives the
+# name a write through it would create. a caller that replaces a file by renaming over it
+# resolves the name first, so the file changes and the link stays
+# ---
+# a:   allocator that owns the result
+# p:   the path, a link or not
+# ret: the final name, a copy of p when p is no link, released with str_free, or why it
+#      could not be found, LOOP for a chain past 40 links
+pub fun resolve_link(a: *A.Allocator, p: Path) res[str, FsError] {
+    if (a == nil || p == nil) { ret res[str, FsError].err{refusal(io_error.INVALID, io_error.OP_OPTION)}; }
+    val res_start: res[Path, A.Error] = path.clone(a, p);
+    if (sel res_start.err) { ret res[str, FsError].err{alloc_error(res_start.err)}; }
+
+    var name:     str   = res_start.ok;
+    var followed: usize = 0;
+    for {
+        val res_target: res[opt[str], FsError] = link_target(a, name);
+        if (sel res_target.err) {
+            str_free(a, name);
+            ret res[str, FsError].err{res_target.err};
+        }
+        if (sel res_target.ok.none) { ret res[str, FsError].ok{name}; }
+
+        val res_next: res[str, FsError] = link_follow(a, name, res_target.ok.some);
+        str_free(a, res_target.ok.some);
+        str_free(a, name);
+        if (sel res_next.err) { ret res_next; }
+        name     = res_next.ok;
+        followed = followed + 1;
+        if (followed > LINK_MAX_DEPTH) {
+            str_free(a, name);
+            ret res[str, FsError].err{refusal(io_error.LOOP, io_error.OP_OPTION)};
+        }
+    }
+}
+
+# the target a link holds
+# ---
+# a:    allocator that owns the result
+# name: the path that may be a link
+# ret:  the target as stored, none when name is no link or nothing is there, or the refusal
+fun link_target(a: *A.Allocator, name: Path) res[opt[str], FsError] {
+    var capacity: usize = 256;
+    for {
+        val res_buffer: res[*u8, A.Error] = A.allocate[u8](a, capacity);
+        if (sel res_buffer.err) { ret res[opt[str], FsError].err{alloc_error(res_buffer.err)}; }
+        val buffer: *u8 = res_buffer.ok;
+
+        val length: i64 = os.read_link(name, buffer, capacity);
+        if (length >= 0) {
+            # the copy is exactly the target and its terminator, which is what str_free releases
+            val res_copy: res[Path, A.Error] = path.clone(a, buffer);
+            A.deallocate[u8](a, buffer, capacity);
+            if (sel res_copy.err) { ret res[opt[str], FsError].err{alloc_error(res_copy.err)}; }
+            ret res[opt[str], FsError].ok{opt[str].some{res_copy.ok}};
+        }
+        A.deallocate[u8](a, buffer, capacity);
+
+        val kind: io_error.Kind = os.error_kind(length);
+        if (kind == io_error.INVALID || kind == io_error.NOT_FOUND) { ret res[opt[str], FsError].ok{opt[str].none{}}; }
+        if (kind != io_error.RANGE)                                 { ret res[opt[str], FsError].err{native(length, io_error.OP_OPTION)}; }
+        capacity = capacity * 2;
+    }
+}
+
+# the path a link's target names, a relative one read from the directory that holds the link
+fun link_follow(a: *A.Allocator, link: Path, target: str) res[str, FsError] {
+    val res_parent: res[Path, A.Error] = path.parent(a, link);
+    if (sel res_parent.err) { ret res[str, FsError].err{alloc_error(res_parent.err)}; }
+    val res_joined: res[Path, A.Error] = path.resolve(a, res_parent.ok, target);
+    str_free(a, res_parent.ok);
+    if (sel res_joined.err) { ret res[str, FsError].err{alloc_error(res_joined.err)}; }
+    ret res[str, FsError].ok{res_joined.ok};
+}
+
 val REMOVE_MAX_DEPTH:  usize = 1024;
 val TEMP_MAX_ATTEMPTS: usize = 100;
-val HEX_CHARS:         str   = "0123456789abcdef";
+
+# the text in front of a sibling temporary's digits
+val SIBLING_TAG: str = ".tmp-";
 
 # one read_dir entry: its name in UTF-8, or, for an entry with no UTF-8
 # spelling, which only a windows directory can hold, its name in native units
 # (std.runtime.native.view.NativeName) so the native forms can reach it. each
 # is owned by the caller's allocator
+# ---
+# name:        the name in UTF-8
+# unspellable: the name in native units
 pub tag Listed: u8 {
     name:        str;
     unspellable: NativeName;
@@ -1193,6 +1511,8 @@ pub fun read_dir_entries(a: *A.Allocator, p: Path) res[Vector[Entry], FsError] {
 
 # read_dir for a directory named in native units, every entry named in them
 # ---
+# a:   allocator that owns the result
+# p:   the directory in native units
 # ret: the child names, released with native_names_dnit
 pub fun read_dir_native(a: *A.Allocator, p: *Unit) res[Vector[NativeName], FsError] {
     if (a == nil || p == nil) { ret res[Vector[NativeName], FsError].err{refusal(io_error.INVALID, io_error.OP_OPEN)}; }
@@ -1206,47 +1526,77 @@ pub fun read_dir_native(a: *A.Allocator, p: *Unit) res[Vector[NativeName], FsErr
 }
 
 # release a read_dir result: every name, then the vector
-pub fun listed_dnit(entries: *Vector[Listed]) {
-    var i: usize = 0;
+# ---
+# entries: a read_dir result
+# ret:     ok, or the first refusal the allocator reported, with the listing
+#          emptied either way
+pub fun listed_dnit(entries: *Vector[Listed]) err[A.Error] {
+    var released: err[A.Error] = err[A.Error].ok{};
+    var i:        usize        = 0;
     for (i < entries.len) {
-        listed_free(entries.a, entries.data[i]);
-        i = i + 1;
+        val freed: err[A.Error] = listed_free(entries.a, entries.data[i]);
+        released = A.first_refusal(released, freed);
+        i        = i + 1;
     }
-    vector.dnit[Listed](entries);
+
+    # emptied first, so a repeat after a refusal frees no name twice
+    entries.len = 0;
+    val dropped: err[A.Error] = vector.dnit[Listed](entries);
+    ret A.first_refusal(released, dropped);
 }
 
 # release a read_dir_entries result: every name, then the vector
-pub fun entries_dnit(entries: *Vector[Entry]) {
-    var i: usize = 0;
+# ---
+# entries: a read_dir_entries result
+# ret:     ok, or the first refusal the allocator reported, with the listing
+#          emptied either way
+pub fun entries_dnit(entries: *Vector[Entry]) err[A.Error] {
+    var released: err[A.Error] = err[A.Error].ok{};
+    var i:        usize        = 0;
     for (i < entries.len) {
-        listed_free(entries.a, entries.data[i].listed);
-        i = i + 1;
+        val freed: err[A.Error] = listed_free(entries.a, entries.data[i].listed);
+        released = A.first_refusal(released, freed);
+        i        = i + 1;
     }
-    vector.dnit[Entry](entries);
+
+    # emptied first, so a repeat after a refusal frees no name twice
+    entries.len = 0;
+    val dropped: err[A.Error] = vector.dnit[Entry](entries);
+    ret A.first_refusal(released, dropped);
 }
 
-fun listed_free(a: *A.Allocator, entry: Listed) {
-    if (sel entry.name)        { str_free(a, entry.name); }
-    or (sel entry.unspellable) { native_name_free(a, entry.unspellable); }
+fun listed_free(a: *A.Allocator, entry: Listed) err[A.Error] {
+    if (sel entry.name) { ret str_free(a, entry.name); }
+    ret native_name_free(a, entry.unspellable);
 }
 
 # release a read_dir_native result: every name, then the vector
-pub fun native_names_dnit(names: *Vector[NativeName]) {
-    var i: usize = 0;
+# ---
+# names: a read_dir_native result
+# ret:   ok, or the first refusal the allocator reported, with the listing
+#        emptied either way
+pub fun native_names_dnit(names: *Vector[NativeName]) err[A.Error] {
+    var released: err[A.Error] = err[A.Error].ok{};
+    var i:        usize        = 0;
     for (i < names.len) {
-        native_name_free(names.a, names.data[i]);
-        i = i + 1;
+        val freed: err[A.Error] = native_name_free(names.a, names.data[i]);
+        released = A.first_refusal(released, freed);
+        i        = i + 1;
     }
-    vector.dnit[NativeName](names);
+
+    # emptied first, so a repeat after a refusal frees no name twice
+    names.len = 0;
+    val dropped: err[A.Error] = vector.dnit[NativeName](names);
+    ret A.first_refusal(released, dropped);
 }
 
-fun native_name_free(a: *A.Allocator, name: NativeName) {
-    A.deallocate[Unit](a, name.units, name.length + 1);
+fun native_name_free(a: *A.Allocator, name: NativeName) err[A.Error] {
+    ret A.deallocate[Unit](a, name.units, name.length + 1);
 }
 
 fun native_name_copy(a: *A.Allocator, entry: os.NativeEntry) res[NativeName, FsError] {
     val res_allocate: res[*Unit, A.Error] = A.allocate[Unit](a, entry.length + 1);
-    if (sel res_allocate.err) { ret res[NativeName, FsError].err{FsError.alloc{res_allocate.err}}; }
+    if (sel res_allocate.err) { ret res[NativeName, FsError].err{alloc_error(res_allocate.err)}; }
     memory.raw_copy(res_allocate.ok::ptr, entry.name::ptr, entry.length * $size_of(Unit));
     res_allocate.ok[entry.length] = 0;
     ret res[NativeName, FsError].ok{NativeName{units: res_allocate.ok, length: entry.length}};
@@ -1274,14 +1624,11 @@ fun directory_listing[T](a: *A.Allocator, p: *Unit, out: *Vector[T],
 }
 
 # a cleanup failure becomes the outcome when nothing else failed, and rides
-# in the native failure's cleanup slot otherwise
+# in the failure's cleanup slot otherwise
 fun directory_cleanup_error(result: err[FsError], code: i64) err[FsError] {
     if (code >= 0)     { ret result; }
     if (sel result.ok) { ret err[FsError].err{native(code, io_error.OP_CLOSE)}; }
-    if (sel result.err.io) {
-        ret err[FsError].err{FsError.io{with_cleanup(result.err.io, code)}};
-    }
-    ret result;
+    ret err[FsError].err{cleaned(result.err, code)};
 }
 
 # the UTF-8 cursor's entries as read_dir lists them
@@ -1313,17 +1660,17 @@ fun listed_walk[T](a: *A.Allocator, cursor: *os.DirectoryCursor, out: *Vector[T]
             listed    = Listed.unspellable{res_native.ok};
             type_hint = refused.type_hint;
         }
-        or (dot_name[u8](entry.name)) { cnt; }
+        or (entry_name.is_dot[u8](entry.name)) { cnt; }
         or {
-            val res_copied: res[str, StrError] = str_copy(a, entry.name);
-            if (sel res_copied.err) { ret err[FsError].err{str_error(res_copied.err)}; }
+            val res_copied: res[str, A.Error] = str_dup(a, entry.name);
+            if (sel res_copied.err) { ret err[FsError].err{alloc_error(res_copied.err)}; }
             listed = Listed.name{res_copied.ok};
         }
 
         val res_pushed: res[usize, A.Error] = vector.push[T](out, make(listed, type_hint));
         if (sel res_pushed.err) {
             listed_free(a, listed);
-            ret err[FsError].err{FsError.alloc{res_pushed.err}};
+            ret err[FsError].err{alloc_error(res_pushed.err)};
         }
     }
     ret err[FsError].ok{};
@@ -1341,33 +1688,18 @@ fun read_native(a: *A.Allocator, cursor: *os.DirectoryCursor, names: *Vector[Nat
     for {
         var entry: os.NativeEntry;
         val next:  i64 = os.directory_next_native(cursor, ?entry);
-        if (next < 0)                   { ret err[FsError].err{native(next, io_error.OP_READ)}; }
-        if (next == 0)                  { ret err[FsError].ok{}; }
-        if (dot_name[Unit](entry.name)) { cnt; }
+        if (next < 0)                            { ret err[FsError].err{native(next, io_error.OP_READ)}; }
+        if (next == 0)                           { ret err[FsError].ok{}; }
+        if (entry_name.is_dot[Unit](entry.name)) { cnt; }
         val res_copied: res[NativeName, FsError] = native_name_copy(a, entry);
         if (sel res_copied.err) { ret err[FsError].err{res_copied.err}; }
         val res_pushed: res[usize, A.Error] = vector.push[NativeName](names, res_copied.ok);
         if (sel res_pushed.err) {
             native_name_free(a, res_copied.ok);
-            ret err[FsError].err{FsError.alloc{res_pushed.err}};
+            ret err[FsError].err{alloc_error(res_pushed.err)};
         }
     }
     ret err[FsError].ok{};
-}
-
-# a string copy of a whole string can only fail at the allocator
-fun str_error(e: StrError) FsError {
-    if (sel e.alloc) { ret FsError.alloc{e.alloc}; }
-    ret refusal(io_error.INVALID, io_error.OP_UNKNOWN);
-}
-
-# check whether a directory entry name is "." or "..", in either unit
-fun dot_name[T](name: *T) bool {
-    if (name[0] != '.'::T)                 { ret false; }
-    if (name[1] == 0)                      { ret true; }
-    if (name[1] == '.'::T && name[2] == 0) { ret true; }
-
-    ret false;
 }
 
 # create a directory and every missing parent (mkdir -p)
@@ -1392,7 +1724,10 @@ pub fun create_dir_all(a: *A.Allocator, p: Path, mode: i32) err[FsError] {
 
 # create_dir_all for a name in native units, its parents walked in the same units
 # ---
+# a:    allocator for the working names, released before returning
 # name: nul-terminated directory name in native units
+# mode: permission bits for created directories
+# ret:  nothing, or why a directory could not be created
 pub fun create_dir_all_native(a: *A.Allocator, name: *Unit, mode: i32) err[FsError] {
     if (a == nil)                   { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
     if (path.native_is_empty(name)) { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_CREATE)}; }
@@ -1409,11 +1744,11 @@ fun make_dirs(a: *A.Allocator, p: *Unit, mode: i32) err[FsError] {
     if (sel err_first.ok) { ret err[FsError].ok{}; }
 
     val res_native_parent: res[*Unit, A.Error] = path.native_parent(a, p);
-    if (sel res_native_parent.err) { ret err[FsError].err{FsError.alloc{res_native_parent.err}}; }
+    if (sel res_native_parent.err) { ret err[FsError].err{alloc_error(res_native_parent.err)}; }
     val up: *Unit = res_native_parent.ok;
 
     val err_made: err[FsError] = make_dirs(a, up, mode);
-    native_free(a, up);
+    path.native_free(a, up);
     if (sel err_made.err) { ret err_made; }
 
     val err_second: err[io_error.Error] = create_dir_native(p, mode);
@@ -1423,11 +1758,6 @@ fun make_dirs(a: *A.Allocator, p: *Unit, mode: i32) err[FsError] {
     if (res_now.ok)      { ret err[FsError].ok{}; }
 
     ret err[FsError].err{FsError.io{err_second.err}};
-}
-
-# release a native name the path rules allocated
-fun native_free(a: *A.Allocator, name: *Unit) {
-    A.deallocate[Unit](a, name, path.native_len(name) + 1);
 }
 
 # recursively remove a file, directory tree, or symbolic link (rm -rf)
@@ -1459,7 +1789,9 @@ pub fun remove_all(a: *A.Allocator, p: Path) err[FsError] {
 # the entry are handled in native units, so a tree holding names with no UTF-8
 # spelling is removed whole
 # ---
+# a:    allocator for the walk, released before returning
 # name: nul-terminated name in native units of the child entry to remove
+# ret:  nothing, or why the tree was not removed
 pub fun remove_all_native(a: *A.Allocator, name: *Unit) err[FsError] {
     if (a == nil)                   { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_UNKNOWN)}; }
     if (name == nil)                { ret err[FsError].err{refusal(io_error.INVALID, io_error.OP_UNKNOWN)}; }
@@ -1469,7 +1801,7 @@ pub fun remove_all_native(a: *A.Allocator, name: *Unit) err[FsError] {
 
 fun remove_tree(a: *A.Allocator, p: *Unit) err[FsError] {
     val res_owned: res[*Unit, A.Error] = path.native_clone(a, p);
-    if (sel res_owned.err) { ret err[FsError].err{FsError.alloc{res_owned.err}}; }
+    if (sel res_owned.err) { ret err[FsError].err{alloc_error(res_owned.err)}; }
     val owned:  *Unit = res_owned.ok;
     val length: usize = path.native_len(owned);
     fin { A.deallocate[Unit](a, owned, length + 1); }
@@ -1478,13 +1810,13 @@ fun remove_tree(a: *A.Allocator, p: *Unit) err[FsError] {
     for (end > root_length && path.native_is_separator(owned[end - 1])) { end = end - 1; }
     owned[end] = 0;
     val name: *Unit = path.native_filename(owned);
-    if (name == nil || name[0] == 0 || dot_name[Unit](name)) {
+    if (name == nil || name[0] == 0 || entry_name.is_dot[Unit](name)) {
         ret err[FsError].err{FsError.removal{removal.contained()}};
     }
     val res_parent: res[*Unit, A.Error] = path.native_parent(a, owned);
-    if (sel res_parent.err) { ret err[FsError].err{FsError.alloc{res_parent.err}}; }
+    if (sel res_parent.err) { ret err[FsError].err{alloc_error(res_parent.err)}; }
     val parent: *Unit = res_parent.ok;
-    fin { native_free(a, parent); }
+    fin { path.native_free(a, parent); }
     var raw_handle: usize = os.INVALID_HANDLE;
     val raw:        i64   = os.open_native(os.working_dir(), parent, os.O_RDONLY | os.O_DIRECTORY, 0, ?raw_handle);
     if (os.error_kind(raw) == io_error.NOT_FOUND) { ret err[FsError].ok{}; }
@@ -1519,8 +1851,8 @@ pub fun temp_create(a: *A.Allocator, prefix: str) res[TempFile, FsError] {
 
     var attempt: usize = 0;
     for (attempt < TEMP_MAX_ATTEMPTS) {
-        var rnd:        [8]u8;
-        val err_filled: err[io_error.Error] = rand.fill(?rnd[0], 8);
+        var rnd:        [entry_name.RANDOM_BYTES]u8;
+        val err_filled: err[io_error.Error] = rand.fill(?rnd[0], entry_name.RANDOM_BYTES);
         if (sel err_filled.err) { ret res[TempFile, FsError].err{FsError.io{err_filled.err}}; }
 
         val res_built: res[Path, FsError] = temp_build_path(a, prefix, ?rnd[0]);
@@ -1546,7 +1878,7 @@ pub fun temp_create(a: *A.Allocator, prefix: str) res[TempFile, FsError] {
 # ---
 # file: the open handle
 # name: the allocated nul-terminated name, freed with the caller's allocator
-#       as path.native_len(name) + 1 units
+#       with path.native_free
 pub rec NativeTempFile {
     file: File;
     name: *Unit;
@@ -1564,12 +1896,12 @@ pub fun temp_create_native(a: *A.Allocator, prefix: str) res[NativeTempFile, FsE
 
     var attempt: usize = 0;
     for (attempt < TEMP_MAX_ATTEMPTS) {
-        var rnd:        [8]u8;
-        val err_filled: err[io_error.Error] = rand.fill(?rnd[0], 8);
+        var rnd:        [entry_name.RANDOM_BYTES]u8;
+        val err_filled: err[io_error.Error] = rand.fill(?rnd[0], entry_name.RANDOM_BYTES);
         if (sel err_filled.err) { ret res[NativeTempFile, FsError].err{FsError.io{err_filled.err}}; }
 
         var buf: [512]Unit;
-        val dir: i64 = fsnative.temp_dir_native(?buf[0], 512);
+        val dir: i64 = os.temp_dir_native(?buf[0], 512);
         if (dir < 0) { ret res[NativeTempFile, FsError].err{native(dir, io_error.OP_OPEN)}; }
         val res_built: res[*Unit, FsError] = temp_name_build[Unit](a, ?buf[0], dir::usize, prefix, ?rnd[0]);
         if (sel res_built.err) { ret res[NativeTempFile, FsError].err{res_built.err}; }
@@ -1582,7 +1914,7 @@ pub fun temp_create_native(a: *A.Allocator, prefix: str) res[NativeTempFile, FsE
             ret res[NativeTempFile, FsError].ok{NativeTempFile{file: File{handle: io_handle.FileHandle{value: raw_handle}}, name: name}};
         }
 
-        native_free(a, name);
+        path.native_free(a, name);
         if (os.error_kind(raw) != io_error.EXISTS) { ret res[NativeTempFile, FsError].err{native(raw, io_error.OP_CREATE)}; }
         attempt = attempt + 1;
     }
@@ -1591,13 +1923,19 @@ pub fun temp_create_native(a: *A.Allocator, prefix: str) res[NativeTempFile, FsE
 }
 
 # remove a native temporary file from disk
+# ---
+# tf:  the temporary file
+# ret: nothing, or the removal failure
 pub fun temp_remove_native(tf: *NativeTempFile) err[io_error.Error] {
     ret remove_file_native(tf.name);
 }
 
 # close and remove a native temporary file, as temp_close_and_remove does
+# ---
+# tf:  the temporary file
+# ret: nothing, or the failure
 pub fun temp_close_and_remove_native(tf: *NativeTempFile) err[io_error.Error] {
-    val err_closed: err[io_error.Error] = close(?tf.file);
+    val err_closed: err[io_error.Error] = stream.close(?tf.file);
     ret closed_then_removed(err_closed, remove_file_native(tf.name));
 }
 
@@ -1608,31 +1946,43 @@ fun closed_then_removed(closed: err[io_error.Error], removed: err[io_error.Error
 }
 
 # the path of a temporary file
+# ---
+# tf:  the temporary file
+# ret: its path, borrowed from tf
 pub fun temp_path(tf: *TempFile) Path {
     ret tf.path;
 }
 
 # close a temporary file without removing it
+# ---
+# tf:  the temporary file
+# ret: nothing, or the close failure
 pub fun temp_close(tf: *TempFile) err[io_error.Error] {
-    ret close(?tf.file);
+    ret stream.close(?tf.file);
 }
 
 # remove a temporary file from disk
+# ---
+# tf:  the temporary file
+# ret: nothing, or the removal failure
 pub fun temp_remove(tf: *TempFile) err[io_error.Error] {
     ret remove_file(tf.path);
 }
 
-# close and remove a temporary file; both effects run, and a close failure is
+# close and remove a temporary file. both effects run, and a close failure is
 # reported first with the removal's refusal beside it
+# ---
+# tf:  the temporary file
+# ret: nothing, or the failure
 pub fun temp_close_and_remove(tf: *TempFile) err[io_error.Error] {
-    val err_closed: err[io_error.Error] = close(?tf.file);
+    val err_closed: err[io_error.Error] = stream.close(?tf.file);
     ret closed_then_removed(err_closed, remove_file(tf.path));
 }
 
 # assemble "<tempdir>/<prefix>_<hex>" into a freshly allocated path
 fun temp_build_path(a: *A.Allocator, prefix: str, rnd: *u8) res[Path, FsError] {
     var buf: [512]u8;
-    val dir: i64 = fsnative.temp_dir(?buf[0], 512);
+    val dir: i64 = os.temp_dir(?buf[0], 512);
     if (dir < 0) { ret res[Path, FsError].err{native(dir, io_error.OP_OPEN)}; }
     ret temp_name_build[u8](a, ?buf[0], dir::usize, prefix, rnd);
 }
@@ -1643,7 +1993,7 @@ fun temp_name_build[T](a: *A.Allocator, buf: *T, dir: usize, prefix: str, rnd: *
     if (dir >= 512) { ret res[*T, FsError].err{refusal(io_error.NAME_TOO_LONG, io_error.OP_CREATE)}; }
     var off: usize = dir;
 
-    # some temp dirs end with a separator, some do not; insert exactly one
+    # some temp dirs end with a separator, some do not, so insert exactly one
     if (off == 0 || !path.unit_is_separator[T](buf[off - 1])) {
         buf[off] = path.unit_separator[T]();
         off      = off + 1;
@@ -1652,8 +2002,8 @@ fun temp_name_build[T](a: *A.Allocator, buf: *T, dir: usize, prefix: str, rnd: *
     var plen: usize = 0;
     if (prefix != nil) { plen = str_len(prefix); }
 
-    # dir + sep + prefix + '_' + 16 hex digits + NUL
-    if (off + plen + 1 + 16 + 1 > 512) { ret res[*T, FsError].err{refusal(io_error.NAME_TOO_LONG, io_error.OP_CREATE)}; }
+    # dir + sep + prefix + '_' + the digits + NUL
+    if (off + plen + 1 + entry_name.RANDOM_DIGITS + 1 > 512) { ret res[*T, FsError].err{refusal(io_error.NAME_TOO_LONG, io_error.OP_CREATE)}; }
 
     var i: usize = 0;
     for (i < plen) {
@@ -1665,18 +2015,12 @@ fun temp_name_build[T](a: *A.Allocator, buf: *T, dir: usize, prefix: str, rnd: *
     buf[off] = '_'::T;
     off      = off + 1;
 
-    val hex: *u8 = HEX_CHARS::*u8;
-    i = 0;
-    for (i < 8) {
-        buf[off]     = hex[rnd[i]::usize >> 4]::T;
-        buf[off + 1] = hex[rnd[i]::usize & 0x0F]::T;
-        off          = off + 2;
-        i            = i + 1;
-    }
+    entry_name.put_digits[T](?buf[off], rnd);
+    off      = off + entry_name.RANDOM_DIGITS;
     buf[off] = 0;
 
     val res_allocate: res[*T, A.Error] = A.allocate[T](a, off + 1);
-    if (sel res_allocate.err) { ret res[*T, FsError].err{FsError.alloc{res_allocate.err}}; }
+    if (sel res_allocate.err) { ret res[*T, FsError].err{alloc_error(res_allocate.err)}; }
     memory.raw_copy(res_allocate.ok::ptr, buf::ptr, (off + 1) * $size_of(T));
     ret res[*T, FsError].ok{res_allocate.ok};
 }
@@ -1687,21 +2031,21 @@ rec SiblingTemp {
     name: *Unit;
 }
 
-# create an exclusive temporary beside a destination
-fun sibling_temp_create(a: *A.Allocator, parent: *Unit, name: *Unit, mode: i32) res[SiblingTemp, FsError] {
+# create an exclusive temporary in a destination's parent directory
+fun sibling_temp_create(a: *A.Allocator, parent: *Unit, mode: i32) res[SiblingTemp, FsError] {
     var attempt: usize = 0;
     for (attempt < TEMP_MAX_ATTEMPTS) {
-        var rnd:        [8]u8;
-        val err_filled: err[io_error.Error] = rand.fill(?rnd[0], 8);
+        var rnd:        [entry_name.RANDOM_BYTES]u8;
+        val err_filled: err[io_error.Error] = rand.fill(?rnd[0], entry_name.RANDOM_BYTES);
         if (sel err_filled.err) { ret res[SiblingTemp, FsError].err{FsError.io{err_filled.err}}; }
 
-        val res_sibling_temp_name: res[*Unit, A.Error] = sibling_temp_name(a, name, ?rnd[0]);
-        if (sel res_sibling_temp_name.err) { ret res[SiblingTemp, FsError].err{FsError.alloc{res_sibling_temp_name.err}}; }
-        val temp_name: *Unit = res_sibling_temp_name.ok;
+        val res_temp_name: res[*Unit, A.Error] = entry_name.temporary[Unit](a, SIBLING_TAG, ?rnd[0]);
+        if (sel res_temp_name.err) { ret res[SiblingTemp, FsError].err{alloc_error(res_temp_name.err)}; }
+        val temp_name: *Unit = res_temp_name.ok;
 
         val res_native_join: res[*Unit, A.Error] = path.native_join(a, parent, temp_name);
-        native_free(a, temp_name);
-        if (sel res_native_join.err) { ret res[SiblingTemp, FsError].err{FsError.alloc{res_native_join.err}}; }
+        path.native_free(a, temp_name);
+        if (sel res_native_join.err) { ret res[SiblingTemp, FsError].err{alloc_error(res_native_join.err)}; }
         val temp_path: *Unit = res_native_join.ok;
 
         val flags:      i32   = os.O_CREAT | os.O_EXCL | os.O_WRONLY;
@@ -1711,7 +2055,7 @@ fun sibling_temp_create(a: *A.Allocator, parent: *Unit, name: *Unit, mode: i32) 
             ret res[SiblingTemp, FsError].ok{SiblingTemp{file: File{handle: io_handle.FileHandle{value: raw_handle}}, name: temp_path}};
         }
 
-        native_free(a, temp_path);
+        path.native_free(a, temp_path);
         if (os.error_kind(raw) != io_error.EXISTS) { ret res[SiblingTemp, FsError].err{native(raw, io_error.OP_CREATE)}; }
         attempt = attempt + 1;
     }
@@ -1719,60 +2063,51 @@ fun sibling_temp_create(a: *A.Allocator, parent: *Unit, name: *Unit, mode: i32) 
     ret res[SiblingTemp, FsError].err{FsError.exhausted{}};
 }
 
-# assemble ".<name>.tmp-<hex>" into an allocated native name
-fun sibling_temp_name(a: *A.Allocator, name: *Unit, rnd: *u8) res[*Unit, A.Error] {
-    var name_len: usize = 0;
-    if (name != nil) { name_len = path.native_len(name); }
-    val len: usize = 1 + name_len + 5 + 16;
-
-    val res_allocate: res[*Unit, A.Error] = A.allocate[Unit](a, len + 1);
-    if (sel res_allocate.err) { ret res[*Unit, A.Error].err{res_allocate.err}; }
-    val buf: *Unit = res_allocate.ok;
-
-    var off: usize = 0;
-    buf[off] = '.'::Unit;
-    off      = off + 1;
-    var i: usize = 0;
-    for (i < name_len) {
-        buf[off] = name[i];
-        off      = off + 1;
-        i        = i + 1;
-    }
-    val tag: str = ".tmp-";
-    i = 0;
-    for (i < 5) {
-        buf[off] = tag[i]::Unit;
-        off      = off + 1;
-        i        = i + 1;
-    }
-
-    val hex: *u8 = HEX_CHARS::*u8;
-    i = 0;
-    for (i < 8) {
-        buf[off]     = hex[rnd[i]::usize >> 4]::Unit;
-        buf[off + 1] = hex[rnd[i]::usize & 0x0F]::Unit;
-        off          = off + 2;
-        i            = i + 1;
-    }
-    buf[off] = 0;
-    ret res[*Unit, A.Error].ok{buf};
-}
-
-# flush a directory; the close failure rides beside a flush failure
+# flush a directory. the close failure rides beside a flush failure
 fun sync_directory(p: *Unit) err[io_error.Error] {
     var raw_handle: usize = os.INVALID_HANDLE;
     val raw:        i64   = os.open_native(os.working_dir(), p, os.O_RDONLY | os.O_DIRECTORY, 0, ?raw_handle);
     if (raw < 0) { ret err[io_error.Error].err{os.error(raw, io_error.OP_OPEN)}; }
     var f:         File                = File{handle: io_handle.FileHandle{value: raw_handle}};
-    val err_sync:  err[io_error.Error] = sync(f);
-    val err_close: err[io_error.Error] = close(?f);
+    val err_sync:  err[io_error.Error] = stream.sync(f);
+    val err_close: err[io_error.Error] = stream.close(?f);
     if (sel err_sync.err) { ret err[io_error.Error].err{with_cleanup(err_sync.err, cleanup_code(err_close))}; }
     ret err_close;
 }
 
 fun atomic_paths_free(a: *A.Allocator, parent: *Unit, temp: *Unit) {
-    native_free(a, temp);
-    native_free(a, parent);
+    path.native_free(a, temp);
+    path.native_free(a, parent);
+}
+
+# a failure keeps its cause and the first cleanup failure after it, whichever case
+# it is, and is described by that cause
+test fs_error__every_case_keeps_the_first_cleanup_failure {
+    val alloc: FsError = cleaned(cleaned(alloc_error(A.Error.exhausted{}), -5), -9);
+    if (!sel alloc.alloc)                                            { ret 1; }
+    if (alloc.alloc.cleanup_code != -5)                              { ret 2; }
+    if (!sel alloc.alloc.error.exhausted)                            { ret 3; }
+    if (!str_equals(message(alloc), A.message(A.Error.exhausted{}))) { ret 4; }
+
+    val read: FsError = cleaned(cleaned(read_error(ReadError.eof{3}), 0), -5);
+    if (!sel read.read)               { ret 5; }
+    if (read.read.cleanup_code != -5) { ret 6; }
+    if (!sel read.read.error.eof)     { ret 7; }
+
+    val write: FsError = cleaned(write_error(WriteError.stalled{3}), -5);
+    if (!sel write.write)               { ret 8; }
+    if (write.write.cleanup_code != -5) { ret 9; }
+
+    # a cleanup failure is the outcome only when nothing failed before it
+    val walked: err[FsError] = directory_cleanup_error(err[FsError].err{alloc}, -7);
+    if (!sel walked.err)                     { ret 10; }
+    if (!sel walked.err.alloc)               { ret 11; }
+    if (walked.err.alloc.cleanup_code != -5) { ret 12; }
+    val closed: err[FsError] = directory_cleanup_error(err[FsError].ok{}, -7);
+    if (!sel closed.err)          { ret 13; }
+    if (!sel closed.err.io)       { ret 14; }
+    if (closed.err.io.code != -7) { ret 15; }
+    ret 0;
 }
 
 # each test works in its own scratch directory under the temp directory and removes it
@@ -1816,6 +2151,8 @@ fun metadata_is(r: res[Metadata, io_error.Error], kind: Kind, mode: u32) bool {
 
 # remove a test's scratch directory and everything in it, the fin that
 # follows os.scratch_make in a test above the filesystem layer
+# ---
+# scratch: the scratch directory to remove
 #[testing]
 pub fun scratch_remove(scratch: *os.Scratch) {
     var a:        A.Allocator;
@@ -1827,6 +2164,11 @@ pub fun scratch_remove(scratch: *os.Scratch) {
 # leaf inside scratch named relative to the working directory, by climbing to
 # the root and descending, or false when no relative path reaches it, as from
 # another windows drive
+# ---
+# scratch: the scratch directory
+# leaf:    name inside it
+# out:     receives the relative path
+# ret:     true when out holds a relative path
 #[testing]
 pub fun scratch_relative(scratch: *os.Scratch, leaf: str, out: *os.ScratchPath) bool {
     var cwd:    [4096]u8;
@@ -1925,6 +2267,77 @@ test replace_bytes_atomic__create_replace_and_cleanup {
 
     remove_all(?a, d);
     ret bad;
+}
+
+# a file written with holes reads back byte for byte, with zeros at its start, in
+# its middle and at its end, and one of zeros alone keeps its length
+test replace_bytes_atomic_sparse__reads_back_what_it_was_given {
+    var a: A.Allocator;
+    page.make(?a);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 10; }
+    fin { scratch_remove(?scratch); }
+    var p_path: os.ScratchPath;
+    val p:      Path = os.scratch_path(?scratch, "holes", ?p_path);
+
+    val len:        usize             = HOLE_BLOCK * 9 + 5;
+    val res_zeroed: res[*u8, A.Error] = A.zallocate[u8](?a, len);
+    if (sel res_zeroed.err) { ret 1; }
+    val data: *u8 = res_zeroed.ok;
+    fin { A.deallocate[u8](?a, data, len); }
+
+    var round: usize = 0;
+    for (round < 4) {
+        # zeros alone, then a byte in a middle block, the last byte, and the first
+        if (round == 1) { data[HOLE_BLOCK * 4 + 17] = 1; }
+        if (round == 2) { data[len - 1] = 2; }
+        if (round == 3) { data[0] = 3; }
+
+        val err_replaced: err[FsError] = replace_bytes_atomic_sparse(?a, p, data, len, 0o600, 0o700);
+        if (unflushed(err_replaced))                             { ret 77; }
+        if (refused_fs(err_replaced))                            { ret 2; }
+        if (!sparse_test_holds(?a, p, data, len))                { ret 3; }
+        if (refused_fs(write_bytes_sparse(p, data, len, 0o600))) { ret 4; }
+        if (!sparse_test_holds(?a, p, data, len))                { ret 5; }
+        round = round + 1;
+    }
+}
+
+#[testing]
+fun sparse_test_holds(a: *A.Allocator, p: Path, data: *u8, len: usize) bool {
+    val res_read: res[Vector[u8], FsError] = read_bytes(a, p);
+    if (sel res_read.err) { ret false; }
+    var held: Vector[u8] = res_read.ok;
+    val same: bool       = held.len == len && memory.raw_equal(held.data, data, len);
+    vector.dnit[u8](?held);
+    ret same;
+}
+
+# the temporary is named apart from the destination, so the longest name the
+# host takes is replaced like any other
+test replace_bytes_atomic__replaces_a_name_as_long_as_the_host_takes {
+    var buf: [32768]u8;
+    var st:  fixed.FixedState;
+    var a:   A.Allocator;
+    fixed.make(?a, ?st, ?buf[0], 32768);
+
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 10; }
+    fin { scratch_remove(?scratch); }
+    var name: [241]u8;
+    var i:    usize = 0;
+    for (i < 240) {
+        name[i] = 'n';
+        i       = i + 1;
+    }
+    var p_path: os.ScratchPath;
+    val p:      Path = os.scratch_path(?scratch, ?name[0], ?p_path);
+    # a host whose path limit is shorter than this name has nothing to check
+    if (refused_fs(write_bytes(p, "first", 5, 0o600))) { ret 77; }
+    val err_replaced: err[FsError] = replace_bytes_atomic(?a, p, "second", 6, 0o600, 0o700);
+    remove_file(p);
+    if (unflushed(err_replaced))  { ret 77; }
+    if (refused_fs(err_replaced)) { ret 1; }
 }
 
 # a failed namespace replacement preserves the destination and removes the
@@ -2320,7 +2733,7 @@ fun native_remove_all_reach(tail: *Unit, tail_length: usize, spelling: str) i32 
 #[testing]
 fun native_temp_named(name: *Unit, prefix: str) bool {
     var dir:    [512]Unit;
-    val length: i64 = fsnative.temp_dir_native(?dir[0], 512);
+    val length: i64 = os.temp_dir_native(?dir[0], 512);
     if (length < 1 || length >= 512) { ret false; }
     var i: usize = 0;
     for (i < length::usize) {
@@ -2348,11 +2761,11 @@ fun native_temp_round_trip(a: *A.Allocator) i32 {
     var tf:  NativeTempFile = res_made.ok;
     var bad: i32            = 0;
     if (!native_temp_named(tf.name, "mach_std_native_temp")) { bad = 2; }
-    val res_wrote: res[usize, io_error.Error] = write(tf.file, "t", 1);
+    val res_wrote: res[usize, io_error.Error] = stream.write(tf.file, "t", 1);
     if (bad == 0 && !(sel res_wrote.ok && res_wrote.ok == 1))       { bad = 3; }
     if (refused(temp_close_and_remove_native(?tf)))                 { bad = 4; }
     if (bad == 0 && !native_test_is(exists_native(tf.name), false)) { bad = 5; }
-    native_free(a, tf.name);
+    path.native_free(a, tf.name);
     ret bad;
 }
 
@@ -2646,12 +3059,67 @@ $if ($mach.build.sys != $mach.sys.windows) {
     }
 }
 
+# whether resolve_link of p gives the name expected, whichever separators spell it, since a
+# windows link stores its target with its own
+#[testing]
+fun resolves_to(a: *A.Allocator, p: Path, expected: Path) bool {
+    val res_resolved: res[str, FsError] = resolve_link(a, p);
+    if (sel res_resolved.err) { ret false; }
+    fin { str_free(a, res_resolved.ok); }
+    val found: str = res_resolved.ok;
+    if (str_len(found) != str_len(expected)) { ret false; }
+    var i: usize = 0;
+    for (found[i] != 0) {
+        if (found[i] != expected[i] && !(path.is_separator(found[i]) && path.is_separator(expected[i]))) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a chain is followed to the name it ends at, there or not, a relative target from its own
+# link's directory, and a name that is no link comes back as it is
+test resolve_link__follows_a_chain_to_its_last_name {
+    var pa: A.Allocator;
+    page.make(?pa);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 1; }
+    fin { scratch_remove(?scratch); }
+    var file_path:  os.ScratchPath;
+    var dir_path:   os.ScratchPath;
+    var near_path:  os.ScratchPath;
+    var far_path:   os.ScratchPath;
+    var loop_path:  os.ScratchPath;
+    var gone_path:  os.ScratchPath;
+    var ended_path: os.ScratchPath;
+    val file:       Path = os.scratch_path(?scratch, "file", ?file_path);
+    val dir:        Path = os.scratch_path(?scratch, "dir", ?dir_path);
+    val near:       Path = os.scratch_path(?scratch, "dir/near", ?near_path);
+    val far:        Path = os.scratch_path(?scratch, "far", ?far_path);
+    val around:     Path = os.scratch_path(?scratch, "loop", ?loop_path);
+    val gone:       Path = os.scratch_path(?scratch, "gone", ?gone_path);
+    val ended:      Path = os.scratch_path(?scratch, "ended", ?ended_path);
+
+    if (refused_fs(write_bytes(file, "x", 1, 0o600)) || refused(create_dir(dir, 0o755))) { ret 2; }
+    if (refused(symlink(file, near)) || refused(symlink("dir/near", far)))               { ret 3; }
+    if (!resolves_to(?pa, file, file) || !resolves_to(?pa, near, file))                  { ret 4; }
+    if (!resolves_to(?pa, far, file) || !resolves_to(?pa, ended, ended))                 { ret 5; }
+
+    # a dangling link names what a write through it would make
+    if (refused(symlink(ended, gone)) || !resolves_to(?pa, gone, ended)) { ret 6; }
+    if (refused(symlink("loop", around)))                                { ret 7; }
+    val res_loop: res[str, FsError] = resolve_link(?pa, around);
+    if (sel res_loop.ok)                       { ret 8; }
+    if (!sel res_loop.err.io)                  { ret 9; }
+    if (res_loop.err.io.kind != io_error.LOOP) { ret 10; }
+    ret 0;
+}
+
 #[testing]
 fun rename_held_contents(file: File, expected: str) bool {
-    val res_sought: res[i64, io_error.Error] = seek(file, 0, os.SEEK_SET);
+    val res_sought: res[i64, io_error.Error] = stream.seek(file, 0, stream.SEEK_SET);
     if (sel res_sought.err) { ret false; }
     var bytes:    [3]u8;
-    val res_read: res[usize, io_error.Error] = read(file, ?bytes[0], 3);
+    val res_read: res[usize, io_error.Error] = stream.read(file, ?bytes[0], 3);
     if (sel res_read.err) { ret false; }
     if (res_read.ok != 3) { ret false; }
     ret bytes[0] == expected[0] && bytes[1] == expected[1] && bytes[2] == expected[2];
@@ -2666,11 +3134,11 @@ fun rename_held_pair(from: Path, to: Path) i32 {
     val res_source_opened: res[File, io_error.Error] = open(from);
     if (sel res_source_opened.err) { ret 3; }
     var source: File = res_source_opened.ok;
-    fin { close(?source); }
+    fin { stream.close(?source); }
     val res_target_opened: res[File, io_error.Error] = open(to);
     if (sel res_target_opened.err) { ret 4; }
     var destination: File = res_target_opened.ok;
-    fin { close(?destination); }
+    fin { stream.close(?destination); }
     if (refused(rename(from, to)))                 { ret 73; }
     if (answered(exists(from)))                    { ret 6; }
     if (!rename_held_contents(destination, "old")) { ret 7; }
@@ -2678,7 +3146,7 @@ fun rename_held_pair(from: Path, to: Path) i32 {
     val res_renamed_opened: res[File, io_error.Error] = open(to);
     if (sel res_renamed_opened.err) { ret 9; }
     var next: File = res_renamed_opened.ok;
-    fin { close(?next); }
+    fin { stream.close(?next); }
     if (!rename_held_contents(next, "new")) { ret 10; }
     ret 0;
 }
@@ -2741,7 +3209,7 @@ test rename__source_symlinks_move_without_moving_their_targets {
     val res_opened: res[File, io_error.Error] = open(to);
     if (sel res_opened.err) { ret 7; }
     var file: File = res_opened.ok;
-    fin { close(?file); }
+    fin { stream.close(?file); }
     if (!rename_held_contents(file, "old")) { ret 8; }
     ret 0;
 }
@@ -2778,7 +3246,7 @@ fun rename_type_conflicts(rooted: bool) i32 {
     val res_file_path_opened: res[File, io_error.Error] = open(file_path);
     if (sel res_file_path_opened.err) { ret 7; }
     var file: File = res_file_path_opened.ok;
-    fin { close(?file); }
+    fin { stream.close(?file); }
     if (!rename_held_contents(file, "old")) { ret 8; }
     ret 0;
 }
@@ -3051,7 +3519,7 @@ $if ($mach.build.sys == $mach.sys.windows) {
         val res_alias_opened: res[File, io_error.Error] = open(alias);
         if (sel res_alias_opened.err) { ret 12; }
         var held: File = res_alias_opened.ok;
-        fin { close(?held); }
+        fin { stream.close(?held); }
         if (!rename_held_contents(held, "kept"))                            { ret 13; }
         if (refused_fs(remove_all(?alloc, alias)))                          { ret 14; }
         if (answered(exists(alias)) || !rename_held_contents(held, "kept")) { ret 15; }
@@ -3086,15 +3554,14 @@ fun read_string_probe_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
 }
 
 #[testing]
-fun read_string_probe_deallocate(ctx: ptr, data: ptr, size: usize, align: usize) i64 {
+fun read_string_probe_deallocate(ctx: ptr, data: ptr, size: usize, align: usize) err[A.Error] {
     val probe: *ReadStringProbe = ctx::*ReadStringProbe;
     ret probe.backing.a.fn_deallocate(probe.backing.a.ctx, data, size, align);
 }
 
-# a file that shrinks between the stat and the read is read{eof} with the
-# delivered count, the exact allocation is released, an empty file is an
-# empty string, and the allocator's refusal is alloc with nothing retained
-test read_string__truncation_releases_the_exact_allocation_before_returning {
+# a file that holds less than its stat'ed size yields what it holds in an exact
+# buffer, and the allocator's refusal is alloc with nothing retained
+test read_string__a_file_shorter_than_its_size_yields_what_it_holds {
     var scratch: os.Scratch;
     if (os.scratch_make(?scratch) < 0) { ret 13; }
     fin { scratch_remove(?scratch); }
@@ -3108,21 +3575,15 @@ test read_string__truncation_releases_the_exact_allocation_before_returning {
     var probe: ReadStringProbe = ReadStringProbe{backing: ?tracking, path: name, truncate: true};
     var alloc: A.Allocator     = A.Allocator{ctx: (?probe)::ptr,
         fn_allocate: read_string_probe_allocate, fn_deallocate: read_string_probe_deallocate};
-    val res_failed: res[str, FsError] = read_string(?alloc, name);
-    if (probe.failed)                                                                                      { ret 3; }
-    if (sel res_failed.ok)                                                                                 { ret 3; }
-    if (!sel res_failed.err.read)                                                                          { ret 4; }
-    if (!sel res_failed.err.read.eof)                                                                      { ret 4; }
-    if (res_failed.err.read.eof != 0)                                                                      { ret 4; }
-    if (tracking.attempts != 1 || tracking.total != 1 || tracking.live != 0 || tracking.double_frees != 0) { ret 5; }
-    probe.truncate = false;
     val res_empty: res[str, FsError] = read_string(?alloc, name);
+    if (probe.failed)      { ret 3; }
     if (sel res_empty.err) { ret 6; }
     val data: str = res_empty.ok;
     if (data == nil || data[0] != 0 || tracking.live != 1) { ret 7; }
     val err_released: err[A.Error] = A.deallocate[u8](?alloc, data, 1);
     if (sel err_released.err)                             { ret 8; }
     if (tracking.live != 0 || tracking.double_frees != 0) { ret 9; }
+    probe.truncate   = false;
     tracking.fail_at = tracking.attempts + 1;
     val res_refused_alloc: res[str, FsError] = read_string(?alloc, name);
     if (sel res_refused_alloc.ok)         { ret 10; }
@@ -3131,8 +3592,8 @@ test read_string__truncation_releases_the_exact_allocation_before_returning {
     ret 0;
 }
 
-# read_bytes reports a missing file as the open's refusal and the allocator's
-# refusal through the reader, owning nothing either way
+# read_bytes reports a missing file as the open's refusal and a refused
+# allocation as alloc, owning nothing either way
 test read_bytes__refusals_own_nothing {
     var tracking:     alloc_testing.Testing;
     val err_tracking: err[A.Error] = alloc_testing.init(?tracking);
@@ -3152,10 +3613,9 @@ test read_bytes__refusals_own_nothing {
     if (refused_fs(write_bytes(p, "abc", 3, 0o600))) { ret 6; }
     tracking.fail_at = tracking.attempts + 1;
     val res_refused_alloc: res[Vector[u8], FsError] = read_bytes(?tracking.a, p);
-    if (sel res_refused_alloc.ok)              { ret 7; }
-    if (!sel res_refused_alloc.err.read)       { ret 8; }
-    if (!sel res_refused_alloc.err.read.alloc) { ret 9; }
-    if (tracking.live != 0)                    { ret 10; }
+    if (sel res_refused_alloc.ok)         { ret 7; }
+    if (!sel res_refused_alloc.err.alloc) { ret 8; }
+    if (tracking.live != 0)               { ret 10; }
     alloc_testing.clear_failure(?tracking);
     val res_whole: res[Vector[u8], FsError] = read_bytes(?tracking.a, p);
     if (sel res_whole.err) { ret 11; }
@@ -3458,18 +3918,67 @@ $if (capability.HAS_ENTROPY && capability.HAS_PAGES) {
         val res_opened: res[File, io_error.Error] = open(p);
         if (sel res_opened.err) { ret 3; }
         var f:         File                     = res_opened.ok;
-        val res_moved: res[i64, io_error.Error] = seek(f, 4, SEEK_SET);
+        val res_moved: res[i64, io_error.Error] = stream.seek(f, 4, stream.SEEK_SET);
         if (sel res_moved.err || !secret_is_key_material(read_secret_of(f))) {
-            close(?f);
+            stream.close(?f);
             ret 4;
         }
-        val err_closed: err[io_error.Error] = close(?f);
+        val err_closed: err[io_error.Error] = stream.close(?f);
         if (sel err_closed.err) { ret 5; }
 
         if (refused_fs(write_bytes(p, nil, 0, 0o600))) { ret 6; }
         val res_empty: res[SecretBytes, FsError] = read_secret(p);
         if (sel res_empty.err)                                  { ret 7; }
         if (res_empty.ok.data != nil || res_empty.ok.size != 0) { ret 8; }
+        ret 0;
+    }
+
+    $if ($mach.build.sys == $mach.sys.linux) {
+        # procfs reports no size and sysfs reports a page, and both are read to
+        # their end. a source that is not a regular file is refused
+        test read_secret__reads_files_whose_size_misleads {
+            secret_memory.accept_unlocked();
+
+            val res_proc: res[SecretBytes, FsError] = read_secret("/proc/version");
+            if (sel res_proc.err)      { ret 1; }
+            if (res_proc.ok.size == 0) { ret 2; }
+            secret_memory.deallocate(res_proc.ok.data, res_proc.ok.size);
+
+            val res_sys: res[SecretBytes, FsError] = read_secret("/sys/kernel/uevent_seqnum");
+            if (sel res_sys.err)                                 { ret 3; }
+            if (res_sys.ok.size == 0 || res_sys.ok.size >= 4096) { ret 4; }
+            secret_memory.deallocate(res_sys.ok.data, res_sys.ok.size);
+
+            val res_device: res[SecretBytes, FsError] = read_secret("/dev/null");
+            if (!sel res_device.err)                            { ret 5; }
+            if (!sel res_device.err.io)                         { ret 5; }
+            if (res_device.err.io.kind != io_error.UNSUPPORTED) { ret 6; }
+            ret 0;
+        }
+    }
+}
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    # sysfs reports a page for an attribute that holds a few bytes
+    test read_bytes__a_sysfs_attribute_reads_to_its_end {
+        var tracking:     alloc_testing.Testing;
+        val err_tracking: err[A.Error] = alloc_testing.init(?tracking);
+        if (sel err_tracking.err) { ret 1; }
+        fin { alloc_testing.dnit(?tracking); }
+
+        val res_text: res[str, FsError] = read_string(?tracking.a, "/sys/kernel/uevent_seqnum");
+        if (sel res_text.err) { ret 2; }
+        val text: str   = res_text.ok;
+        val size: usize = str_len(text);
+        if (size == 0 || size >= 4096) { ret 3; }
+        A.deallocate[u8](?tracking.a, text, size + 1);
+
+        val res_data: res[Vector[u8], FsError] = read_bytes(?tracking.a, "/sys/kernel/uevent_seqnum");
+        if (sel res_data.err) { ret 4; }
+        var data: Vector[u8] = res_data.ok;
+        if (data.len == 0 || data.len >= 4096) { ret 5; }
+        vector.dnit[u8](?data);
+        if (tracking.live != 0) { ret 6; }
         ret 0;
     }
 }

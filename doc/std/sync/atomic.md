@@ -21,6 +21,9 @@ operation on every target, so they never take a lock. state a signal handler
 touches must be word-sized and use them: a 64-bit operation that takes a lock
 its own thread already holds would spin forever.
 
+the 32-bit operations (load_u32 and the rest) are one native operation on every
+target too. a u32 is what a thread sleeps on (thread_wait of std.system.os).
+
 Source: [`src/sync/atomic.mach`](../../../src/sync/atomic.mach)
 
 | Functions | |
@@ -37,6 +40,12 @@ Source: [`src/sync/atomic.mach`](../../../src/sync/atomic.mach)
 | [`fetch_add_word`](#fetch_add_word) | atomic word fetch-and-add, wrapping |
 | [`fetch_sub_word`](#fetch_sub_word) | atomic word fetch-and-subtract, wrapping |
 | [`exchange_word`](#exchange_word) | atomic word exchange |
+| [`load_u32`](#load_u32) | atomic 32-bit load with sequential consistency |
+| [`store_u32`](#store_u32) | atomic 32-bit store with sequential consistency |
+| [`cas_u32`](#cas_u32) | atomic 32-bit compare-and-swap, as cas |
+| [`fetch_add_u32`](#fetch_add_u32) | atomic 32-bit fetch-and-add, wrapping |
+| [`fetch_sub_u32`](#fetch_sub_u32) | atomic 32-bit fetch-and-subtract, wrapping |
+| [`exchange_u32`](#exchange_u32) | atomic 32-bit exchange |
 | [`fence`](#fence) | full memory barrier |
 | [`spin_hint`](#spin_hint) | cpu yield hint for spin loops |
 
@@ -227,6 +236,95 @@ atomic word exchange. returns the old value
 | Parameter | |
 | :--- | :--- |
 | `ptr` | address of the atomic word |
+| `v` | new value |
+| **returns** | previous value |
+
+### load_u32
+
+```mach
+#[inline("always")]
+pub fun load_u32(ptr: *u32) u32
+```
+
+atomic 32-bit load with sequential consistency
+
+| Parameter | |
+| :--- | :--- |
+| `ptr` | address to load from |
+| **returns** | loaded value |
+
+### store_u32
+
+```mach
+#[inline("always")]
+pub fun store_u32(ptr: *u32, v: u32)
+```
+
+atomic 32-bit store with sequential consistency
+
+| Parameter | |
+| :--- | :--- |
+| `ptr` | address to store to |
+| `v` | value to store |
+
+### cas_u32
+
+```mach
+#[inline("always")]
+pub fun cas_u32(ptr: *u32, expected: *u32, desired: u32) bool
+```
+
+atomic 32-bit compare-and-swap, as cas
+
+| Parameter | |
+| :--- | :--- |
+| `ptr` | address of the atomic 32-bit |
+| `expected` | pointer to expected value (updated on failure) |
+| `desired` | value to store on success |
+| **returns** | true if the swap succeeded |
+
+### fetch_add_u32
+
+```mach
+#[inline("always")]
+pub fun fetch_add_u32(ptr: *u32, v: u32) u32
+```
+
+atomic 32-bit fetch-and-add, wrapping. returns the old value
+
+| Parameter | |
+| :--- | :--- |
+| `ptr` | address of the atomic 32-bit |
+| `v` | value to add |
+| **returns** | previous value |
+
+### fetch_sub_u32
+
+```mach
+#[inline("always")]
+pub fun fetch_sub_u32(ptr: *u32, v: u32) u32
+```
+
+atomic 32-bit fetch-and-subtract, wrapping. returns the old value
+
+| Parameter | |
+| :--- | :--- |
+| `ptr` | address of the atomic 32-bit |
+| `v` | value to subtract |
+| **returns** | previous value |
+
+### exchange_u32
+
+```mach
+#[inline("always")]
+pub fun exchange_u32(ptr: *u32, v: u32) u32
+```
+
+atomic 32-bit exchange. returns the old value
+
+| Parameter | |
+| :--- | :--- |
+| `ptr` | address of the atomic 32-bit |
 | `v` | new value |
 | **returns** | previous value |
 

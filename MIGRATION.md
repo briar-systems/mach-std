@@ -1,3 +1,124 @@
+# std 10.x to 11.0.0
+
+std 11.0.0 builds with mach 8.23.0 or later. Nothing here is rewritten by `mach migrate`. The compiler refuses every old form below except those under "changes the compiler does not report", so read that section first.
+
+## changes the compiler does not report
+
+| 10.x | 11.0.0 |
+| --- | --- |
+| files std opens, and handles from `std.system.os.open` and `pipe`, are inherited across `exec` | they are not. Call `std.system.os.set_inheritable` on a handle a child must keep |
+| `socket.BindOptions{reuse_address: a, reuse_port: b}` | the record has a new first field `flags`, and a literal that omits it asks for a blocking socket that children inherit. Start from `socket.bind_options()` and set fields |
+| `std.net.async.listen_with` and `bind_datagram_with` take blocking from the caller | they always ask for a nonblocking socket. `non_inheritable` is the caller's to set |
+| `std.net.ip.ipv4_format`, and `addr_format` of an IPv4 address, return the bytes written to a short buffer | they return the length of the full text. Test `n >= cap` before using it as a length |
+| `std.filesystem.read_bytes` reports a refused allocation as `FsError.read{ReadError.alloc}` | `FsError.alloc`, as `read_string` does |
+| `os.error_kind` of a process that is gone is `OTHER` | `NOT_FOUND` |
+| an `Allocator` or `SecretSource` record built by hand | set the new fields `Allocator.fn_zallocate` and `SecretSource.fn_ready`. `fn_zallocate` stays nil for a backend that cannot tell which of its memory is already zero |
+
+## the open file is std.io.stream's
+
+`File`, `STDIN`, `STDOUT`, `STDERR`, `IoVector`, `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `close`, `sync`, `read`, `write`, `write_vector`, `seek`, `reader` and `writer` moved from `std.filesystem` to `std.io.stream`. `std.filesystem` keeps what works by path, and its `open`, `create` and `open_append` return a `std.io.stream.File`.
+
+```mach
+# before
+val r: res[filesystem.File, io_error.Error] = filesystem.open(path);
+filesystem.close(?f);
+# after
+val r: res[stream.File, io_error.Error] = filesystem.open(path);
+stream.close(?f);
+```
+
+## collection queries take a pointer
+
+`is_empty`, `length` and `capacity`, with their `_by` and `_keyed` forms, in `std.collections.map`, `set`, `deque` and `heap`, and `is_empty`, `get` and `set` in `std.collections.slice`, take a pointer to the collection.
+
+| 10.x | 11.0.0 |
+| --- | --- |
+| `map.length[K, V](m)` | `map.length[K, V](?m)` |
+| `map.length[K, V](@p)` | `map.length[K, V](p)` |
+
+## failures say what failed
+
+A native failure is a `std.io.error.Error`, with a `kind`, a `code` and an `operation`, where it was a bare `i64`. A failure that a later close or removal followed keeps both.
+
+| 10.x | 11.0.0 |
+| --- | --- |
+| `EnvError.native`, `DirError.native`, `ThreadError.native`, `WaitStatus.failed`, `std.allocator.Error.release` hold an `i64` | an `io_error.Error`. The old number is `e.native.code` |
+| `os.error_message(e.native)`, `os.error_kind(e.native)` | `os.message(e.native)`, `e.native.kind` |
+| `EnvError.native{code}` | `EnvError.native{os.error(code, io_error.OP_READ)}`, naming the operation that failed |
+| `FsError`'s `e.alloc`, `e.read`, `e.write` | `e.alloc.error`, `e.read.error`, `e.write.error`. `cleanup_code` beside `error` is a close or removal that failed afterwards, 0 for none |
+| `DirError.native{ENOTSUP}` on a host with no user folders | `DirError.unsupported` |
+| `exec.Error.unsupported` | removed, as nothing returned it |
+| `exec.error_message`, `filesystem.transaction.error_message` | `exec.message`, `filesystem.transaction.message` |
+| `std.encoding.hex.encode`, `encode_upper` and `decode` return a count, 0 for every failure | `res[usize, hex.Error]`, `hex.Error` being `full`, `odd` or `digit`. Empty input is `ok{0}` |
+| `std.io.file.transfer` fails with an `io_error.Error` | `TransferError{bytes, error}`, so `r.err` becomes `r.err.error` |
+| `val p: ptr = os.map_file(h, off, n, prot);` with nil for a failure | `var p: ptr = nil;` and `os.map_file(h, off, n, prot, ?p)`, which returns 0 or a negative code |
+
+## teardown and allocator backends return their failure
+
+`filesystem.entries_dnit`, `listed_dnit` and `native_names_dnit`, `process.env.environ_dnit` and `io.writer.memory_dnit` return `err[std.allocator.Error]` where they returned nothing. `memory.buffers.dnit` and `memory.table.init` return it where they returned a `bool`.
+
+| 10.x, in an allocator backend | 11.0.0 |
+| --- | --- |
+| `fn_deallocate` and `heap.Source.fn_release` return `i64` | `err[std.allocator.Error]` |
+| `ret 0;` | `ret err[A.Error].ok{};` |
+| `ret code;` for a failed system call | `ret err[A.Error].err{A.Error.release{os.error(code, io_error.OP_RELEASE)}};` |
+| a code of its own for a block it does not hold | `ret err[A.Error].err{A.Error.invalid{}};` |
+| `if (a.fn_deallocate(..) == 0)` | `if (sel freed.ok)` on the result |
+
+`std.allocator.heap` and `std.allocator.testing` answer `invalid` for a foreign or already freed pointer, where they answered `release`.
+
+## wait words are u32
+
+`os.thread_wait`, `thread_wait_until` and `thread_wake` take a `*u32` and a `u32`, and `os.thread_spawn` and `thread_join` take `reclaimable: *u32`. The word a thread sleeps on becomes a `u32`, read and written by the new `atomic.load_u32`, `store_u32`, `cas_u32`, `exchange_u32`, `fetch_add_u32` and `fetch_sub_u32`. `std.sync.mutex.Mutex`, `std.sync.once.Once.state` and the `once` values `PENDING`, `RUNNING`, `COMPLETE` and `FAILED` are `u32`, which code that only calls their functions does not notice.
+
+## std.net
+
+| 10.x | 11.0.0 |
+| --- | --- |
+| `tcp.listen_with_flags(ep, backlog, flags)`, `tcp.listen_with_options(ep, options, flags)` | `options.bind.flags = flags;` and `tcp.listen_with(ep, options)` |
+| `udp.bind_with_flags(ep, flags)`, `udp.bind_with_options(ep, options, flags)` | `options.flags = flags;` and `udp.bind_with(ep, options)` |
+| `udp.socket_set_recv_timeout`, `udp.local_endpoint`, `udp.remote_endpoint` | `udp.socket_set_read_timeout`, `udp.socket_local_endpoint`, `udp.socket_remote_endpoint` |
+| `driver.runtime`, `source`, `backend`, `slots`, `slot_live`, `backend_destroyed`, `lock` of either async `Driver` | the same names under `driver.core` |
+| `Driver.allocator`, `net.async.local.Driver.cleanup_code` | `driver.core.runtime.allocator`, `driver.core.teardown` |
+| `std.net.async.retired` | `std.io.opening` |
+| `net.local.unix` and `net.local.windows` `listen`, `connect`, `accept`, `bind` | the same names in `std.net.local` |
+| their `start_listener`, `write`, `shutdown_write`, `close_stream`, `close_listener`, and `windows.read` | `net.local.listener_start`, `stream_write`, `stream_shutdown_write`, `stream_close`, `listener_close`, `stream_read` |
+| their `create_stream(value, async, out)`, `connect_start` and `connect_begin` | `net.local.raw.create_stream(async, out)`, `connect_start` and `connect_begin` |
+| their `peer_identity(handle, server_side, out)` | `peer_identity(handle, out)` |
+
+## other moved and removed names
+
+| 10.x | 11.0.0 |
+| --- | --- |
+| `types.string.str_copy(a, s)` | `text.string.str_dup(a, s)`, whose failure is the `std.allocator.Error` itself |
+| `encoding.binary.Cursor`, `cursor(data, len, order)` | `Decoder`, `decoder(data, len, order)` |
+| `filesystem.transaction.recover(alloc, held, leaf)`, `recover_native` | the same without `alloc` |
+| `std.filesystem.native` | `std.system.os`, same names |
+| `io.runtime.NativeEvent` | `system.os.IoCompletion`, same fields |
+| `std.runtime.windows.x86_64`, `aarch64` | `std.runtime`, or `std.runtime.windows.start` |
+
+## operating system modules
+
+Code that uses `std.system.os` alone is touched only by `map_file` and the wait and thread calls above.
+
+| 10.x | 11.0.0 |
+| --- | --- |
+| `system.os.darwin.x86_64`, `darwin.aarch64`, `windows.x86_64`, `windows.aarch64` | `system.os.darwin` or `system.os.windows`, with `_envp` and `thread_exit_wipe` in their `shared` module |
+| `thread_spawn`, `thread_block`, `thread_block_enter`, `main_thread_block`, `thread_exit_wipe`, `stack_bounds` in a linux architecture module | `system.os.linux.thread` |
+| any other name of a linux architecture module but `TLS_LAYOUT`, `thread_pointer`, `thread_pointer_set`, `thread_clone` and `thread_leave` | `system.os.linux` or `system.os.linux.shared` |
+| `linux.shared.page_size_unpublished` | `page_size` |
+| `linux.hosted.thread_spawn` with seven thread parameters | one `*std.system.os.linux.handoff.Task` |
+| `darwin.libsystem.signal` | `system.os.signal_install(signal, handler, 0, false, nil)` |
+| `windows.local_endpoint_path` | `system.os.native_spelling`, or `net.local.endpoint.filesystem_native` for an endpoint |
+| windows `spawn_grouped`, `spawn_redirected_grouped` and the grouped and detached `spawn_redirected_in` forms with `job_out` | the same without it. The returned pid names the group for `terminate_group` and `probe_group` |
+
+An operating system module of your own exports the new shapes of `map_file` and the wait and thread calls, and these new members:
+
+- files: `O_NOFOLLOW`, `O_NONBLOCK`, `X_OK`, `stat_mode`, `stat_birth`, `set_inheritable`, and `unlink_force`, `temp_dir` and `read_link`, each with its `_native` form
+- processes: `terminate_group`, `kill_group`, `probe_group`, `spawn_command_line`, `terminal_reclaim`, `known_folder`, `environment_name_compare`, `process_watch`, `process_unwatch`, and `spawn_redirected_in_grouped`, `spawn_redirected_in_detached` and `spawn_redirected_in_foreground`, the last three and `environment_name_compare` with their `_native` forms
+- signals and the console: `SignalAction`, `signal_install`, `signal_restore`, `signal_raise`, `signal_ignored`, `console_watch`, `console_unwatch`
+- threads and events: `thread_wake_all`, `IoCompletion`, `io_queue_poll` and the `IO_EVENT_*` values
+
 # std 9.x to 10.0.0
 
 std 10.0.0 pairs with mach 7.

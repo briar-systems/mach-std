@@ -2,12 +2,11 @@
 
 # std.system.os.darwin.shared
 
-code shared across all darwin ISA implementations
+every darwin OS primitive, for every architecture
 
 contains types, constants and every OS primitive, each a call into
 libSystem (std.system.os.darwin.libsystem): no darwin primitive issues a
-trap, because apple promises none. arch-specific modules provide only
-pipe.
+trap, because apple promises none.
 
 Source: [`src/system/os/darwin/shared.mach`](../../../../../src/system/os/darwin/shared.mach)
 
@@ -18,7 +17,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`stat_t`](#stat_t) | `rec` | darwin stat64 structure for file metadata |
 | [`timespec`](#timespec) | `rec` | time specification with seconds and nanoseconds |
 | [`DirectoryCursor`](#directorycursor) | `rec` | an open directory enumeration, which directory_init fills in place |
-| [`IoCompletion`](#iocompletion) | `rec` | context is opaque to the OS and zero is reserved for the runtime wake source source: the id of the source that registered the context, 0 for a wake |
+| [`SignalAction`](#signalaction) | `rec` | one signal's whole disposition, in libSystem's layout |
 | [`WatchSlot`](#watchslot) | `rec` | one watch, held by its caller at a fixed address from watch_add to watch_drop |
 | [`WatchPort`](#watchport) | `rec` | a watcher: a kqueue of its own and the slots watching through it, held by its caller at a fixed address from watch_open to watch_close |
 
@@ -63,28 +62,34 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`stat_mode`](#stat_mode) | read the type/permission bits from a filled stat buffer as a 32-bit word |
 | [`stat_birth`](#stat_birth) | the birth time of a stat record |
 | [`unlink`](#unlink) | remove a name relative to a directory |
+| [`unlink_force`](#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
 | [`lock_fd`](#lock_fd) | flock: take or release an advisory whole-file lock on an open descriptor |
 | [`rename`](#rename) | rename a path, each side relative to its own directory |
 | [`symlink`](#symlink) | create a symbolic link at linkpath pointing to target |
+| [`read_link`](#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
 | [`make_dir`](#make_dir) | create a directory relative to a directory |
-| [`directory_init`](#directory_init) | fd and its aliases lend exclusive enumeration and seek access until close |
+| [`directory_init`](#directory_init) | start enumerating a directory from its first entry, whatever the descriptor's position, so entries made since it was opened are listed too |
 | [`directory_next`](#directory_next) | read the next entry of a directory cursor |
+| [`directory_refused_native`](#directory_refused_native) | the name the last directory_next refused, of which this system has none, since its names are bytes |
 | [`directory_dnit`](#directory_dnit) | closedir consumes its stream even when the underlying close fails |
 | [`access`](#access) | check access to a path relative to a directory |
 | [`seek`](#seek) | reposition a descriptor's offset |
 | [`fd_flags`](#fd_flags) | read a descriptor's descriptor-level flags (FD_CLOEXEC) |
 | [`set_fd_flags`](#set_fd_flags) | set a descriptor's descriptor-level flags |
+| [`pipe`](#pipe) | create a unidirectional pipe, both ends close-on-exec (see set_inheritable) unless an end takes a standard stream's number (see keep_stream) |
+| [`set_inheritable`](#set_inheritable) | choose whether a descriptor stays open across exec |
 | [`file_flags`](#file_flags) | read a descriptor's file-status flags (access mode, O_APPEND, O_NONBLOCK) |
 | [`set_file_flags`](#set_file_flags) | set a descriptor's file-status flags |
 | [`fork`](#fork) | create a child process by duplicating the caller |
 | [`vfork`](#vfork) | create a child process |
-| [`exec`](#exec) | replace the calling process image; returns only on failure |
+| [`exec`](#exec) | replace the calling process image |
 | [`wait`](#wait) | failures and no-event results leave the caller's status unchanged |
 | [`wait_pid`](#wait_pid) | wait for a child to change state, as wait does without resource usage |
 | [`terminate_child`](#terminate_child) | forcefully stop a spawned child without reaping it |
 | [`setpgid`](#setpgid) | setpgid: set (or join) the process group ID of a process |
 | [`getpgid`](#getpgid) | getpgid: read the process group ID of a process |
 | [`getsid`](#getsid) | getsid: read the session ID of a process |
+| [`terminal_reclaim`](#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
 | [`terminate_group`](#terminate_group) | signal every process in a group without reaping any of them |
 | [`kill_group`](#kill_group) | forcefully stop every process in a group without reaping any of them |
 | [`probe_group`](#probe_group) | whether any process is left in a group, without signalling it |
@@ -98,10 +103,16 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`spawn_redirected_in`](#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
+| [`spawn_redirected_in_foreground`](#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
 | [`getpid`](#getpid) | return the current process ID |
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
 | [`set_open_file_limit`](#set_open_file_limit) | set this process's open-file limit |
 | [`locked_memory_limit`](#locked_memory_limit) | read this process's locked-memory limit in bytes |
+| [`signal_install`](#signal_install) | set the process's disposition of a signal |
+| [`signal_restore`](#signal_restore) | put back a disposition signal_install returned |
+| [`signal_ignored`](#signal_ignored) | whether the process ignores a signal, as one a parent started ignoring it does |
+| [`console_watch`](#console_watch) | darwin has no console events |
+| [`console_unwatch`](#console_unwatch) | darwin has no console events |
 | [`ignore_sigpipe`](#ignore_sigpipe) | ignore SIGPIPE for this process |
 | [`sleep`](#sleep) | suspend execution for the given number of nanoseconds |
 | [`cpu_count`](#cpu_count) | the currently active processor count reads hw.activecpu, with a minimum of one if the query fails |
@@ -115,6 +126,10 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`executable_path`](#executable_path) | get the absolute path of the running executable |
 | [`getenv`](#getenv) | look up an environment variable by name |
 | [`temp_dir`](#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| [`environment_name_compare`](#environment_name_compare) | compare complete variable names, byte by byte |
+| [`environment_name_compare_native`](#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
+| [`known_folder`](#known_folder) | this host registers no folders by id, so naming one always fails |
+| [`spawn_command_line`](#spawn_command_line) | a program takes an argument array here and no command line, so this always fails |
 | [`thread_block_enter`](#thread_block_enter) | install block as the calling thread's |
 | [`thread_block`](#thread_block) | the calling thread's block, read from its pthread TSD without a system call |
 | [`thread_exit_arm`](#thread_exit_arm) | run f(arg) when the calling thread ends, through a pthread key destructor |
@@ -128,6 +143,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`thread_wait`](#thread_wait) | block until the value at addr changes from expected |
 | [`thread_wait_until`](#thread_wait_until) | block until the word changes or an absolute monotonic deadline is reached |
 | [`thread_wake`](#thread_wake) | wake threads blocked in thread_wait on addr |
+| [`thread_wake_all`](#thread_wake_all) | wake every thread blocked in thread_wait on addr, which thread_wake already does |
 | [`io_queue_create`](#io_queue_create) | open a close-on-exec kqueue for queue, with the user event io_queue_wake posts already registered |
 | [`io_queue_watch`](#io_queue_watch) | register one-shot readiness interest in a descriptor |
 | [`duplicate_to`](#duplicate_to) | makes the descriptor to name what from names, closing whatever to named before, in one step |
@@ -156,11 +172,11 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sock_connect_poll`](#sock_connect_poll) | ask whether a connect sock_connect_begin started has settled, without waiting |
 | [`sock_close`](#sock_close) | close a socket |
 | [`sock_create`](#sock_create) | create a blocking, close-on-exec socket |
-| [`sock_create_flags`](#sock_create_flags) | create a socket with chosen blocking and inheritance |
+| [`sock_create_flags`](#sock_create_flags) | create a socket with chosen blocking and inheritance, whose sends raise no SIGPIPE |
 | [`sock_bind`](#sock_bind) | bind a socket to a local address |
 | [`sock_listen`](#sock_listen) | mark a socket as accepting connections |
 | [`sock_accept`](#sock_accept) | accept a connection as a blocking, close-on-exec socket |
-| [`sock_accept_flags`](#sock_accept_flags) | accept a connection with chosen blocking and inheritance |
+| [`sock_accept_flags`](#sock_accept_flags) | accept a connection with chosen blocking and inheritance, as a socket whose sends raise no SIGPIPE |
 | [`sock_connect`](#sock_connect) | connect a socket to a peer |
 | [`sock_sendto`](#sock_sendto) | send bytes to an address |
 | [`sock_peek_readable`](#sock_peek_readable) | peek at a stream socket without consuming or blocking |
@@ -206,6 +222,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `AT_FDCWD` | `i32` | `-2` |  |
 | `AT_SYMLINK_NOFOLLOW` | `i32` | `0x0020` |  |
 | `AT_REMOVEDIR` | `i32` | `0x0080` |  |
+| `X_OK` | `i32` | `1` | the access mode that asks whether a file may be executed or a directory searched |
 | `LOCK_SH` | `i32` | `1` | advisory whole-file lock operations, passed to lock_fd |
 | `LOCK_EX` | `i32` | `2` |  |
 | `LOCK_NB` | `i32` | `4` |  |
@@ -260,11 +277,6 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `EHOSTUNREACH` | `i64` | `-65` |  |
 | `ECANCELED` | `i64` | `-89` |  |
 | `EINTR_MAX_RETRIES` | `usize` | `8` |  |
-| `IO_EVENT_READ` | `u32` | `0x01` |  |
-| `IO_EVENT_WRITE` | `u32` | `0x02` |  |
-| `IO_EVENT_ERROR` | `u32` | `0x04` |  |
-| `IO_EVENT_HANGUP` | `u32` | `0x08` |  |
-| `IO_EVENT_WAKE` | `u32` | `0x10` |  |
 | `AF_INET` | `i32` | `2` |  |
 | `AF_INET6` | `i32` | `30` |  |
 | `SOCK_STREAM` | `i32` | `1` |  |
@@ -277,7 +289,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `SO_KEEPALIVE` | `i32` | `0x0008` |  |
 | `SO_SNDBUF` | `i32` | `0x1001` |  |
 | `SO_RCVBUF` | `i32` | `0x1002` |  |
-| `SO_LINGER` | `i32` | `0x0080` |  |
+| `SO_LINGER` | `i32` | `0x1080` | the header's SO_LINGER_SEC |
 | `SO_RCVTIMEO` | `i32` | `0x1006` |  |
 | `IPPROTO_IP` | `i32` | `0` |  |
 | `IPPROTO_TCP` | `i32` | `6` |  |
@@ -350,6 +362,11 @@ pub rec timespec {
 
 time specification with seconds and nanoseconds
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `tv_sec` | `i64` | whole seconds |
+| `tv_nsec` | `i64` | nanoseconds, below one second |
+
 ### DirectoryCursor
 
 ```mach
@@ -372,21 +389,19 @@ an open directory enumeration, which directory_init fills in place
 | `error` | `i64` | the sticky negative errno of a failed read, 0 before one |
 | `stream` | `std.system.os.darwin.libsystem.DirectoryStream` | the libSystem stream over a duplicate of the caller's descriptor |
 
-### IoCompletion
+### SignalAction
 
 ```mach
-pub rec IoCompletion {
-    context: u64;
-    events:  u32;
-    source:  u16;
-    status:  i64;
-    flags:   u64;
+pub rec SignalAction {
+    words: [2]usize;
 }
 ```
 
-context is opaque to the OS and zero is reserved for the runtime wake source
-source: the id of the source that registered the context, 0 for a wake. it
-        sits in the padding after events, so the record stays 32 bytes
+one signal's whole disposition, in libSystem's layout
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `words` | `[2]usize` | struct sigaction: the handler, then a 32-bit mask and 32-bit flags |
 
 ### WatchSlot
 
@@ -471,7 +486,7 @@ pub fun abort()
 
 abort the process immediately with exit code 255
 
-the process-wide SIGABRT is what a debugger or crash reporter sees; if it
+the process-wide SIGABRT is what a debugger or crash reporter sees. if it
 is ignored or handled, the exit below still ends the process.
 
 ### allocate
@@ -572,6 +587,13 @@ pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr
 
 darwin has no mremap, allocate new, copy, free old
 
+| Parameter | |
+| :--- | :--- |
+| `p` | the region |
+| `old_size` | its size in bytes |
+| `new_size` | the size it is to have |
+| **returns** | the new region, nil with p left as it was when there is no memory, or nil with p freed for a new_size of 0 |
+
 ### page_size
 
 ```mach
@@ -580,6 +602,10 @@ pub fun page_size() usize
 
 the size of a page, 16 KiB on apple silicon
 
+| Parameter | |
+| :--- | :--- |
+| **returns** | the size in bytes |
+
 ### map_alignment
 
 ```mach
@@ -587,6 +613,10 @@ pub fun map_alignment() usize
 ```
 
 the alignment map_file requires of an offset, the page size
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the alignment in bytes |
 
 ### heap_region_base
 
@@ -680,7 +710,7 @@ advise the kernel how a memory region will be accessed
 ### map_file
 
 ```mach
-pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32) ptr
+pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32, out: *ptr) i64
 ```
 
 map part of a file into memory, shared with the file
@@ -691,7 +721,8 @@ map part of a file into memory, shared with the file
 | `offset` | byte offset into the file, a multiple of map_alignment() |
 | `size` | bytes to map |
 | `prot` | PROT_* bits |
-| **returns** | the mapping, or nil when size is 0, offset is above i64 range or mmap fails |
+| `out` | the mapping, written only on success |
+| **returns** | 0 on success, or negative errno, EINVAL for a size of 0 or an offset above i64 range |
 
 ### sync_file
 
@@ -716,6 +747,10 @@ pub fun environ() **u8
 pointer to the environment captured by the runtime at program
 start (null-terminated array of "NAME=value" strings). nil before
 runtime init.
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the array, or nil |
 
 ### read
 
@@ -779,6 +814,14 @@ pub fun read_at(fd: i32, buf: *u8, count: usize, offset: u64) i64
 
 positioned file access does not mutate the descriptor offset
 
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open descriptor |
+| `buf` | receives the bytes |
+| `count` | bytes to read at most |
+| `offset` | where in the file to read |
+| **returns** | bytes read, 0 at the end, or a negative native code |
+
 ### write_at
 
 ```mach
@@ -811,13 +854,15 @@ passed in the variadic tail only in that case. the two forms are not
 interchangeable spellings of one call: apple arm64 passes the whole variadic
 tail on the stack, so the no-O_CREAT form genuinely passes nothing rather
 than passing an ignored register.
+the descriptor is opened close-on-exec (see set_inheritable), except one that
+takes a standard stream's number (see keep_stream).
 
 | Parameter | |
 | :--- | :--- |
 | `dirfd` | directory descriptor the path resolves against, or AT_FDCWD |
 | `path` | null-terminated path |
 | `flags` | O_* flags |
-| `mode` | permission bits for a created file; ignored without O_CREAT |
+| `mode` | permission bits for a created file. ignored without O_CREAT |
 | **returns** | the new descriptor, or negative errno |
 
 ### close
@@ -832,6 +877,11 @@ a failed close does NOT mean the descriptor is still open: darwin has already
 released it by the time an error is reported. callers must not retry, and
 none do - the return exists to surface a deferred write error.
 
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open descriptor |
+| **returns** | 0, or a negative native code |
+
 ### sync_fd
 
 ```mach
@@ -839,6 +889,11 @@ pub fun sync_fd(fd: i32) i64
 ```
 
 flush an open file's data and metadata to its backing storage
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open descriptor |
+| **returns** | 0, or a negative native code |
 
 ### set_mode
 
@@ -908,6 +963,12 @@ pub fun file_identity(fd: i32, out: *std.system.file_identity.Identity) i64
 
 observational ids do not retain an object after this call
 
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open descriptor |
+| `out` | receives the result |
+| **returns** | 0, or a negative native code |
+
 ### retain_identity_at
 
 ```mach
@@ -915,6 +976,14 @@ pub fun retain_identity_at(dirfd: i32, path: *u8, access: std.system.file_identi
 ```
 
 o_evtonly retains identity without data i/o after explicit read authorization
+
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | the directory descriptor that resolves the name |
+| `path` | the name |
+| `access` | what the retained descriptor may be used for |
+| `out` | receives the result |
+| **returns** | the descriptor, for the caller to close, or a negative native code |
 
 ### identity_at
 
@@ -958,7 +1027,7 @@ pub fun stat_mode(st: *stat_t) u32
 
 read the type/permission bits from a filled stat buffer as a 32-bit word
 
-st_mode is 16-bit in the darwin stat64 ABI (mode_t is __uint16_t); widen it
+st_mode is 16-bit in the darwin stat64 ABI (mode_t is __uint16_t). widen it
 so portable callers read the mode uniformly with the 32-bit platforms.
 
 | Parameter | |
@@ -996,6 +1065,22 @@ remove a name relative to a directory
 | `flags` | AT_REMOVEDIR to remove an empty directory, or 0 |
 | **returns** | 0 on success, or negative errno |
 
+### unlink_force
+
+```mach
+pub fun unlink_force(dirfd: i32, path: *u8, flags: i32) i64
+```
+
+unlink, for a rooted entry whose attributes may protect it: no attribute
+protects an entry here, so it is unlink with the working directory refused
+
+| Parameter | |
+| :--- | :--- |
+| `dirfd` | an open directory, never AT_FDCWD |
+| `path` | null-terminated path below it |
+| `flags` | AT_REMOVEDIR to remove a directory |
+| **returns** | 0, EINVAL for AT_FDCWD, or a negative native code |
+
 ### lock_fd
 
 ```mach
@@ -1006,7 +1091,7 @@ flock: take or release an advisory whole-file lock on an open descriptor
 
 the lock lives on the open file description, not on the directory entry, so
 darwin drops it when the last descriptor referring to that description is
-closed -- including the implicit close every exiting process performs, however
+closed, including the implicit close every exiting process performs, however
 it exits. a holder that crashes therefore leaves no lock behind, which is what
 makes a live holder distinguishable from a dead one's residue.
 
@@ -1018,7 +1103,7 @@ file inside it rather than the directory itself.
 | :--- | :--- |
 | `fd` | open descriptor to lock, which may refer to a directory |
 | `op` | LOCK_SH, LOCK_EX or LOCK_UN, optionally combined with LOCK_NB |
-| **returns** | 0 on success, or negative errno; EAGAIN when LOCK_NB was set and another holder has the lock |
+| **returns** | 0 on success, or negative errno. EAGAIN when LOCK_NB was set and another holder has the lock |
 
 ### rename
 
@@ -1053,6 +1138,24 @@ keeps resolving correctly after the containing tree is moved.
 | `linkpath` | path of the link to create |
 | **returns** | 0 on success, or negative errno |
 
+### read_link
+
+```mach
+pub fun read_link(path: *u8, buf: *u8, size: usize) i64
+```
+
+read the target a symbolic link holds, as it was stored and not resolved
+
+the target is copied with its terminator. one that does not fit is ERANGE and
+leaves the buffer unspecified
+
+| Parameter | |
+| :--- | :--- |
+| `path` | path of the link |
+| `buf` | destination buffer |
+| `size` | buffer capacity in bytes, including room for the terminator |
+| **returns** | length of the target, excluding the terminator, or negative errno, EINVAL when path names no symbolic link |
+
 ### make_dir
 
 ```mach
@@ -1074,7 +1177,14 @@ create a directory relative to a directory
 pub fun directory_init(out: *DirectoryCursor, fd: i32) DirectoryInitResult
 ```
 
-fd and its aliases lend exclusive enumeration and seek access until close
+start enumerating a directory from its first entry, whatever the descriptor's
+position, so entries made since it was opened are listed too
+
+| Parameter | |
+| :--- | :--- |
+| `out` | the cursor, zeroed or one directory_dnit closed |
+| `fd` | an open directory descriptor. it and its aliases lend their enumeration and seek access to the cursor until directory_dnit |
+| **returns** | a zero code, or EINVAL for a cursor in use, ENOTDIR or a native code |
 
 ### directory_next
 
@@ -1094,6 +1204,21 @@ inside the name is EIO
 | `out` | receives the entry, whose name is borrowed until the next cursor operation |
 | **returns** | 1 with an entry, 0 at the end, EINVAL for a cursor that is not active, or negative errno |
 
+### directory_refused_native
+
+```mach
+pub fun directory_refused_native(cursor: *DirectoryCursor, out: *std.system.os.shared.NativeEntry) i64
+```
+
+the name the last directory_next refused, of which this system has none, since
+its names are bytes
+
+| Parameter | |
+| :--- | :--- |
+| `cursor` | a cursor directory_init made active |
+| `out` | left as it was |
+| **returns** | 0, or EINVAL for an inactive or moved cursor |
+
 ### directory_dnit
 
 ```mach
@@ -1101,6 +1226,11 @@ pub fun directory_dnit(cursor: *DirectoryCursor) i64
 ```
 
 closedir consumes its stream even when the underlying close fails
+
+| Parameter | |
+| :--- | :--- |
+| `cursor` | the cursor |
+| **returns** | 0, or a negative native code |
 
 ### access
 
@@ -1133,6 +1263,9 @@ documented sentinel rather than for a sign keeps that distinction.
 
 | Parameter | |
 | :--- | :--- |
+| `fd` | the descriptor |
+| `offset` | the distance to move, from the point whence names |
+| `whence` | SEEK_SET, SEEK_CUR or SEEK_END |
 | **returns** | the resulting absolute offset, or negative errno |
 
 ### fd_flags
@@ -1151,6 +1284,7 @@ everywhere fcntl is called.
 
 | Parameter | |
 | :--- | :--- |
+| `fd` | the descriptor |
 | **returns** | the flag word, or negative errno |
 
 ### set_fd_flags
@@ -1165,6 +1299,39 @@ F_SETFD is a three-argument fcntl: exactly one int rides the variadic tail.
 
 | Parameter | |
 | :--- | :--- |
+| `fd` | the descriptor |
+| `flags` | the flag word, FD_CLOEXEC or 0 |
+| **returns** | 0 on success, or negative errno |
+
+### pipe
+
+```mach
+pub fun pipe(fds: *i32) i64
+```
+
+create a unidirectional pipe, both ends close-on-exec (see set_inheritable)
+unless an end takes a standard stream's number (see keep_stream)
+
+darwin has no pipe2, so the flag is set after the pipe exists and a fork on
+another thread in between keeps the ends.
+
+| Parameter | |
+| :--- | :--- |
+| `fds` | pointer to two i32s. fds[0] = read end, fds[1] = write end |
+| **returns** | 0 on success, or negative errno with nothing left open |
+
+### set_inheritable
+
+```mach
+pub fun set_inheritable(fd: i32, inheritable: bool) i64
+```
+
+choose whether a descriptor stays open across exec
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the descriptor |
+| `inheritable` | true to keep it across exec, false to close it there |
 | **returns** | 0 on success, or negative errno |
 
 ### file_flags
@@ -1179,6 +1346,7 @@ F_GETFL, like F_GETFD, takes no third argument.
 
 | Parameter | |
 | :--- | :--- |
+| `fd` | the descriptor |
 | **returns** | the status flag word, or negative errno |
 
 ### set_file_flags
@@ -1191,6 +1359,8 @@ set a descriptor's file-status flags
 
 | Parameter | |
 | :--- | :--- |
+| `fd` | the descriptor |
+| `flags` | the status flag word, which replaces the one it has |
 | **returns** | 0 on success, or negative errno |
 
 ### fork
@@ -1227,10 +1397,13 @@ wrapper forwards to fork(2), matching its documented fork-only contract.
 pub fun exec(pathname: *u8, argv: **u8, envp: Environment) i64
 ```
 
-replace the calling process image; returns only on failure
+replace the calling process image. returns only on failure
 
 | Parameter | |
 | :--- | :--- |
+| `pathname` | the nul-terminated path of the executable |
+| `argv` | the nil-terminated arguments, the program's name first |
+| `envp` | the environment the program starts with, given entries or inherited |
 | **returns** | negative errno |
 
 ### wait
@@ -1240,6 +1413,14 @@ pub fun wait(pid: i64, status: *std.system.os.shared.ProcessStatus, options: i32
 ```
 
 failures and no-event results leave the caller's status unchanged
+
+| Parameter | |
+| :--- | :--- |
+| `pid` | the child, or -1 for any |
+| `status` | receives the child's status |
+| `options` | WNOHANG and the other wait flags |
+| `rusage` | receives the resource usage, or nil |
+| **returns** | the child and its error, or neither when there is no event |
 
 ### wait_pid
 
@@ -1315,6 +1496,20 @@ getsid: read the session ID of a process
 | `pid` | target process ID (0 = caller) |
 | **returns** | session ID, or negative errno |
 
+### terminal_reclaim
+
+```mach
+pub fun terminal_reclaim(group: i64) i64
+```
+
+take the terminal back from a group spawn_redirected_in_foreground gave it to,
+whether or not anything is left of the group
+
+| Parameter | |
+| :--- | :--- |
+| `group` | the child's group |
+| **returns** | 0, also when the group does not have the terminal, or negative errno |
+
 ### terminate_group
 
 ```mach
@@ -1330,7 +1525,7 @@ through wait/wait_any exactly as before.
 
 | Parameter | |
 | :--- | :--- |
-| `pgid` | process group ID (must be > 0; a negated pgid targets the whole group) |
+| `pgid` | process group ID (must be > 0, as a negated pgid targets the whole group) |
 | **returns** | 0 on success, or negative errno |
 
 ### kill_group
@@ -1377,6 +1572,8 @@ wait returns once the child ends: a one-shot EVFILT_PROC NOTE_EXIT filter
 
 | Parameter | |
 | :--- | :--- |
+| `queue` | the queue whose wait the child's end returns |
+| `pid` | the child to watch |
 | `context` | the nonzero context the event carries |
 | **returns** | the watch, which process_unwatch releases, or negative errno (ESRCH when the child has already ended) |
 
@@ -1390,6 +1587,8 @@ release a watch process_watch made, whether or not it fired
 
 | Parameter | |
 | :--- | :--- |
+| `queue` | the queue process_watch was given |
+| `watch` | the watch it returned |
 | **returns** | 0, or the negative errno |
 
 ### spawn
@@ -1424,7 +1623,7 @@ its own new process group (see spawn_redirected_in_grouped)
 | `pathname` | path to executable |
 | `argv` | null-terminated argument array |
 | `envp` | the child's environment, given entries or inherited |
-| **returns** | child PID on success, or negative errno; the child's pgid equals its pid |
+| **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
 
 ### spawn_in
 
@@ -1454,7 +1653,7 @@ caller-supplied descriptors.
 forks, duplicates each non-negative descriptor onto the matching
 standard stream (-1 inherits the parent's stream), closes inherited
 descriptors >= 3 (including both ends of a capture pipe), and execs.
-the parent keeps ownership of the passed descriptors; pairing one with
+the parent keeps ownership of the passed descriptors. pairing one with
 a pipe end lets the parent stream the child's stdio. the child exits
 126 when a redirect fails and 127 when exec fails.
 
@@ -1486,7 +1685,7 @@ spawn_redirected_in_grouped)
 | `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
-| **returns** | child PID on success, or negative errno; the child's pgid equals its pid |
+| **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
 
 ### spawn_redirected_in
 
@@ -1537,7 +1736,7 @@ unexposed child before returning the native error.
 | `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
-| **returns** | child PID on success, or negative errno; the child's pgid equals its pid |
+| **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
 
 ### spawn_redirected_in_detached
 
@@ -1563,7 +1762,32 @@ terminal this process runs in.
 | `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
-| **returns** | child PID on success, or negative errno; the child's sid and pgid equal its pid |
+| **returns** | child PID on success, or negative errno. the child's sid and pgid equal its pid |
+
+### spawn_redirected_in_foreground
+
+```mach
+pub fun spawn_redirected_in_foreground(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64
+```
+
+spawn a child as spawn_redirected_in_grouped does, with its group given the
+terminal this process's group has
+
+the child takes the terminal itself before its exec, so it never reads as a
+background process and is never stopped for it. a process with no controlling
+terminal, or one whose own group is in the background, has none to give, and the
+child is then merely grouped. terminal_reclaim takes the terminal back
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
+| **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
 
 ### getpid
 
@@ -1622,6 +1846,76 @@ read this process's locked-memory limit in bytes
 | `out` | filled with the limit in force |
 | **returns** | 0, or a negative native code |
 
+### signal_install
+
+```mach
+pub fun signal_install(signal: i32, handler: usize, blocked: u64, restart: bool, previous: *SignalAction) i64
+```
+
+set the process's disposition of a signal
+
+| Parameter | |
+| :--- | :--- |
+| `signal` | the signal number |
+| `handler` | SIG_DFL, SIG_IGN or the address of a platform-convention fun(i32) |
+| `blocked` | the signals held back while the handler runs, bit n - 1 for signal n |
+| `restart` | a call the signal interrupts starts over |
+| `previous` | receives the disposition replaced, nil to discard it |
+| **returns** | 0, or a negative errno with the disposition unchanged |
+
+### signal_restore
+
+```mach
+pub fun signal_restore(signal: i32, previous: *SignalAction) i64
+```
+
+put back a disposition signal_install returned
+
+| Parameter | |
+| :--- | :--- |
+| `signal` | the signal number |
+| `previous` | the disposition to set |
+| **returns** | 0, or a negative errno |
+
+### signal_ignored
+
+```mach
+pub fun signal_ignored(signal: i32) i64
+```
+
+whether the process ignores a signal, as one a parent started ignoring it does
+
+| Parameter | |
+| :--- | :--- |
+| `signal` | the signal number |
+| **returns** | 1 when it is ignored, 0 when it is not, or a negative errno |
+
+### console_watch
+
+```mach
+pub fun console_watch(handler: usize) i64
+```
+
+darwin has no console events
+
+| Parameter | |
+| :--- | :--- |
+| `handler` | unused |
+| **returns** | always ENOTSUP |
+
+### console_unwatch
+
+```mach
+pub fun console_unwatch(handler: usize) i64
+```
+
+darwin has no console events
+
+| Parameter | |
+| :--- | :--- |
+| `handler` | unused |
+| **returns** | always ENOTSUP |
+
 ### ignore_sigpipe
 
 ```mach
@@ -1630,9 +1924,10 @@ pub fun ignore_sigpipe() i64
 
 ignore SIGPIPE for this process
 
-signal(3) installs the disposition through public libSystem. it is
-process-wide, so subsequent writes from every thread return EPIPE when their
-pipe has no reader instead of terminating the process.
+the disposition is process-wide, so subsequent writes from every thread
+return EPIPE when their pipe has no reader instead of terminating the process.
+a child a spawn function starts gets the default back, unless this process
+was itself started ignoring the signal. exec leaves it ignored.
 
 | Parameter | |
 | :--- | :--- |
@@ -1646,15 +1941,8 @@ pub fun sleep(nsec: i64)
 
 suspend execution for the given number of nanoseconds
 
-uses nanosleep(3). the previous note here - "darwin has no nanosleep
-syscall" - was true of the trap table and false of libSystem, so this went
-through `select` with a timeout and lost the sub-microsecond resolution to
-`timeval` on the way.
-
 a signal that cuts the sleep short leaves the unslept remainder in `rem`, and
-the retry resumes with THAT rather than restarting the full interval, so an
-interrupted sleep still ends at about the requested time instead of
-stretching towards double it.
+the sleep goes on for that, so it neither ends early nor starts over
 
 | Parameter | |
 | :--- | :--- |
@@ -1668,6 +1956,10 @@ pub fun cpu_count() i64
 
 the currently active processor count
 reads hw.activecpu, with a minimum of one if the query fails
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the count, at least 1 |
 
 ### cpu_features
 
@@ -1714,6 +2006,9 @@ over tags, not a CPU set, so neither affinity primitive is offered
 
 | Parameter | |
 | :--- | :--- |
+| `words` | ignored |
+| `capacity` | ignored |
+| `out_count` | ignored |
 | **returns** | ENOTSUP |
 
 ### set_thread_affinity
@@ -1726,6 +2021,8 @@ darwin has no hard CPU affinity, so a thread cannot be pinned
 
 | Parameter | |
 | :--- | :--- |
+| `words` | ignored |
+| `count` | ignored |
 | **returns** | ENOTSUP |
 
 ### thread_priority
@@ -1829,6 +2126,70 @@ the directory designated for temporary files: $TMPDIR, else "/tmp"
 | `cap` | buffer capacity in bytes |
 | **returns** | full length of the path, so ret >= cap signals truncation |
 
+### environment_name_compare
+
+```mach
+pub fun environment_name_compare(left: *u8, right: *u8, output: *i32) i64
+```
+
+compare complete variable names, byte by byte
+
+| Parameter | |
+| :--- | :--- |
+| `left` | one name, nil for an empty one |
+| `right` | the other |
+| `output` | -1, 0 or 1 as left sorts before, with or after right |
+| **returns** | 0, always |
+
+### environment_name_compare_native
+
+```mach
+pub fun environment_name_compare_native(left: *u8, left_length: usize, right: *u8, right_length: usize, output: *i32) i64
+```
+
+environment_name_compare for names given by length, a name's bytes being its
+native units
+
+| Parameter | |
+| :--- | :--- |
+| `left` | the left name, not terminated |
+| `left_length` | its length in bytes, any pointer when zero |
+| `right` | the right name, not terminated |
+| `right_length` | its length in bytes, any pointer when zero |
+| `output` | -1, 0 or 1, written only on success |
+| **returns** | 0, or E2BIG for a length past the isize maximum |
+
+### known_folder
+
+```mach
+pub fun known_folder(id: ptr, buf: *u8, size: usize) i64
+```
+
+this host registers no folders by id, so naming one always fails
+
+| Parameter | |
+| :--- | :--- |
+| `id` | unused |
+| `buf` | unused |
+| `size` | unused |
+| **returns** | ENOTSUP |
+
+### spawn_command_line
+
+```mach
+pub fun spawn_command_line(application: *u8, command_line: *u8, envp: Environment, cwd: *u8) i64
+```
+
+a program takes an argument array here and no command line, so this always fails
+
+| Parameter | |
+| :--- | :--- |
+| `application` | unused |
+| `command_line` | unused |
+| `envp` | unused |
+| `cwd` | unused |
+| **returns** | ENOTSUP |
+
 ### thread_block_enter
 
 ```mach
@@ -1839,6 +2200,7 @@ install block as the calling thread's
 
 | Parameter | |
 | :--- | :--- |
+| `block` | the block to install, kept valid while it is installed |
 | **returns** | 0, or the negated refusal of pthread_key_create or pthread_setspecific |
 
 ### thread_block
@@ -1868,6 +2230,8 @@ order, so f reaches its state through arg alone
 
 | Parameter | |
 | :--- | :--- |
+| `f` | the routine to run |
+| `arg` | the value it is given |
 | **returns** | 0 once armed, or the negated refusal of pthread_key_create or pthread_setspecific |
 
 ### stack_bounds
@@ -1881,6 +2245,8 @@ installed, or asked of libpthread on a thread std did not create
 
 | Parameter | |
 | :--- | :--- |
+| `low` | receives the lowest address, written only when known |
+| `high` | receives the highest address plus one, written only when known |
 | **returns** | true, libpthread knows every thread's stack |
 
 ### thread_exit_wipe
@@ -1898,7 +2264,7 @@ pass removes. nothing may read a thread-local after this
 
 ```mach
 pub fun thread_spawn(
-    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
+    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *u32,
     owner: ptr, owner_size: usize, name: *u8,
     stack_reserve: usize, stack_commit: usize, native: *usize,
 ) i64
@@ -1906,10 +2272,24 @@ pub fun thread_spawn(
 
 create a joinable pthread and release it only through join or detach
 
+| Parameter | |
+| :--- | :--- |
+| `f` | the function the thread runs |
+| `arg` | its argument |
+| `state` | the join state, 0 at the start. the thread sets it to 1 as it ends, or frees owner when a detach changed it first |
+| `reclaimable` | set to 1 once a thread that was not detached has left its storage |
+| `owner` | the thread's record |
+| `owner_size` | the record's size |
+| `name` | its diagnostic name, empty for none |
+| `stack_reserve` | the stack's address space in bytes |
+| `stack_commit` | 0, any other value is refused |
+| `native` | receives the native thread |
+| **returns** | the thread's id, or a negative native code |
+
 ### thread_join
 
 ```mach
-pub fun thread_join(native: usize, reclaimable: *i64) i64
+pub fun thread_join(native: usize, reclaimable: *u32) i64
 ```
 
 wait for a thread thread_spawn created to end, and release its native handle
@@ -1962,12 +2342,13 @@ copy the calling thread's name into name, null-terminated
 ### thread_wait
 
 ```mach
-pub fun thread_wait(addr: *i64, expected: i64) i64
+pub fun thread_wait(addr: *u32, expected: u32) i64
 ```
 
 block until the value at addr changes from expected
 
-returns immediately if *addr does not equal expected. spurious wakeups are
+returns at once if *addr does not equal expected, all 64 bits compared where
+linux compares the low 32 (OS-CONTRACT.md, threads). spurious wakeups are
 possible and are expected: bucket sharing means a wake for a different
 address can land here (see the bucket-table note above), so every caller must
 re-test its own condition in a loop.
@@ -1976,20 +2357,27 @@ re-test its own condition in a loop.
 | :--- | :--- |
 | `addr` | pointer to the futex word |
 | `expected` | value to compare against |
-| **returns** | 0 on wake, or negative errno |
+| **returns** | 0 after a wake or a mismatch, or negative errno |
 
 ### thread_wait_until
 
 ```mach
-pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *std.system.os.shared.Timespec) i64
+pub fun thread_wait_until(addr: *u32, expected: u32, deadline: *std.system.os.shared.Timespec) i64
 ```
 
 block until the word changes or an absolute monotonic deadline is reached
 
+| Parameter | |
+| :--- | :--- |
+| `addr` | the word to wait on |
+| `expected` | the value it is waited on to leave |
+| `deadline` | when to give up, on the monotonic clock |
+| **returns** | 0 after a wake or a mismatch, ETIMEDOUT at the deadline, or a negative native code |
+
 ### thread_wake
 
 ```mach
-pub fun thread_wake(addr: *i64) i64
+pub fun thread_wake(addr: *u32) i64
 ```
 
 wake threads blocked in thread_wait on addr
@@ -1997,6 +2385,19 @@ wake threads blocked in thread_wait on addr
 broadcasts rather than signals: buckets are shared by address hash, so a
 signal could be delivered to a waiter on an unrelated address and the wake
 this call was meant to deliver would be lost.
+
+| Parameter | |
+| :--- | :--- |
+| `addr` | pointer to the futex word |
+| **returns** | 0 on success, or negative errno |
+
+### thread_wake_all
+
+```mach
+pub fun thread_wake_all(addr: *u32) i64
+```
+
+wake every thread blocked in thread_wait on addr, which thread_wake already does
 
 | Parameter | |
 | :--- | :--- |
@@ -2059,7 +2460,17 @@ pub fun io_queue_rearm(queue: *std.system.os.shared.IoQueue, resource: usize, co
 
 arms again a registration the caller made with io_queue_watch. kqueue's
 EV_ADD updates an existing filter, and the kernel drops every filter when the
-descriptor closes, so re-arming and registering are the same change
+descriptor closes, so re-arming and registering are the same change. whether
+the descriptor still names the socket it registered is the caller's to know:
+nothing here reports that another one took its value
+
+| Parameter | |
+| :--- | :--- |
+| `queue` | the queue |
+| `resource` | the descriptor |
+| `context` | the nonzero value its completions carry, 0 is EINVAL |
+| `events` | IO_EVENT_READ, IO_EVENT_WRITE or both, neither is EINVAL |
+| **returns** | 0, or negative errno |
 
 ### io_queue_unwatch
 
@@ -2084,8 +2495,10 @@ pub fun io_queue_poll(queue: *std.system.os.shared.IoQueue, completions: *IoComp
 
 collect ready completions, waiting up to timeout_ms
 
-completions is also the native kevent buffer, and each record is rewritten in
-place. a wake reports IO_EVENT_WAKE with source 0
+a signal does not end the wait: it goes on for the time left, and a handler
+that wakes the queue ends it through that wake. completions is also the native
+kevent buffer, and each record is rewritten in place. a wake reports
+IO_EVENT_WAKE with source 0
 
 | Parameter | |
 | :--- | :--- |
@@ -2161,6 +2574,7 @@ close a watcher, ending every watch added to it. a watcher already closed is 0
 
 | Parameter | |
 | :--- | :--- |
+| `port` | the watcher to close, or nil |
 | **returns** | 0, EINVAL for nil, or negative errno |
 
 ### watch_waitable
@@ -2170,6 +2584,11 @@ pub fun watch_waitable(port: *WatchPort) std.system.os.shared.Waitable
 ```
 
 what a wait can watch beside others: readable once a notice can be read
+
+| Parameter | |
+| :--- | :--- |
+| `port` | the watch port |
+| **returns** | the waitable, valid while the port is open |
 
 ### watch_attend
 
@@ -2183,6 +2602,8 @@ reports at once when a notice is waiting
 
 | Parameter | |
 | :--- | :--- |
+| `port` | an open watcher |
+| `queue` | the queue to report it to |
 | `context` | the nonzero context the queue's event carries |
 | **returns** | 0, or negative errno |
 
@@ -2196,6 +2617,8 @@ take the watcher off a queue watch_attend put it on
 
 | Parameter | |
 | :--- | :--- |
+| `port` | an open watcher |
+| `queue` | the queue it was attending |
 | **returns** | 0, also when it was not attending, or negative errno |
 
 ### watch_add
@@ -2209,9 +2632,12 @@ its directory must
 
 | Parameter | |
 | :--- | :--- |
+| `port` | an open watcher |
 | `slot` | receives the watch, and stays where it is until watch_drop |
+| `dirfd` | the directory path is resolved against, which stays open until watch_drop |
+| `path` | what to watch, which stays readable and unchanged until watch_drop |
 | `kind` | WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path |
-| **returns** | 0, or negative errno, which leaves the slot not added |
+| **returns** | 0, EINVAL for a slot port already holds, which stays added, or negative errno, which leaves the slot not added |
 
 ### watch_drop
 
@@ -2224,6 +2650,8 @@ for it are the caller's to discard
 
 | Parameter | |
 | :--- | :--- |
+| `port` | the watcher the slot was added to |
+| `slot` | the watch to end |
 | **returns** | 0, or EINVAL for a slot not added to port |
 
 ### watch_read
@@ -2237,6 +2665,7 @@ changed once in a call however often its subject changed
 
 | Parameter | |
 | :--- | :--- |
+| `port` | an open watcher |
 | `out` | receives the notices |
 | `capacity` | the notices out holds, at least one |
 | **returns** | the notices written, 0 when none is waiting, or negative errno |
@@ -2247,7 +2676,8 @@ changed once in a call however often its subject changed
 pub fun sock_send(fd: usize, buf: *u8, len: usize) i64
 ```
 
-send bytes on a connected socket through write
+send bytes on a connected socket through write. SIGPIPE is off on every
+socket sock_create and sock_accept made
 
 | Parameter | |
 | :--- | :--- |
@@ -2265,6 +2695,13 @@ pub fun sock_recv(fd: usize, buf: *u8, len: usize) i64
 raw native read semantics do not safely discard ancillary descriptor rights.
 a darwin peer can send scm_rights that install descriptors without returning them.
 
+| Parameter | |
+| :--- | :--- |
+| `fd` | the socket |
+| `buf` | receives the bytes |
+| `len` | bytes to read at most |
+| **returns** | bytes read, 0 at the end, or a negative native code |
+
 ### local_stream_recv
 
 ```mach
@@ -2273,6 +2710,13 @@ pub fun local_stream_recv(fd: usize, buffer: *u8, length: usize) i64
 
 exclusively borrow the receive queue through peek and consume, including all aliases.
 ancillary refusal leaves the socket and its queued rights owned by the caller.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the socket |
+| `buffer` | receives the bytes |
+| `length` | bytes to read at most |
+| **returns** | bytes read, 0 at the end, or a negative native code |
 
 ### sock_write_vector
 
@@ -2317,6 +2761,18 @@ pub fun sock_receive_message(fd: usize, vectors: *IoVector, vector_count: usize,
 raw recvmsg preserves native ancillary ownership and truncation behavior.
 darwin can install unreported scm_rights descriptors with nil or undersized control.
 callers receiving rights must provide adequate control storage and close each result.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the socket |
+| `vectors` | the buffers that receive the bytes |
+| `vector_count` | how many |
+| `address` | receives the sender's address, or nil |
+| `address_length` | its capacity, then its length |
+| `control` | receives the control messages |
+| `control_length` | the capacity of control, then its length |
+| `flags` | MSG_ flags, then those of the message |
+| **returns** | bytes read, 0 at the end, or a negative native code |
 
 ### sock_set_nonblocking
 
@@ -2395,7 +2851,8 @@ create a blocking, close-on-exec socket
 pub fun sock_create_flags(domain: i32, typ: i32, protocol: i32, nonblocking: bool, non_inheritable: bool, out: *usize) i64
 ```
 
-create a socket with chosen blocking and inheritance
+create a socket with chosen blocking and inheritance, whose sends raise no
+SIGPIPE
 
 | Parameter | |
 | :--- | :--- |
@@ -2458,7 +2915,8 @@ accept a connection as a blocking, close-on-exec socket
 pub fun sock_accept_flags(fd: usize, addr: *u8, addrlen: *u32, nonblocking: bool, non_inheritable: bool, out: *usize) i64
 ```
 
-accept a connection with chosen blocking and inheritance
+accept a connection with chosen blocking and inheritance, as a socket whose
+sends raise no SIGPIPE
 
 | Parameter | |
 | :--- | :--- |
@@ -2637,7 +3095,7 @@ set the receive timeout on a socket
 writes a struct timeval (tv_sec, tv_usec) derived from ms as the SO_RCVTIMEO
 option value. ms == 0 clears the timeout, restoring indefinite blocking. once
 set, a recv with no data pending fails with EAGAIN after the interval elapses.
-darwin's tv_usec is 32-bit with 4 trailing pad bytes; a sub-second usec fits
+darwin's tv_usec is 32-bit with 4 trailing pad bytes. a sub-second usec fits
 the low word and the padding stays zero, so the byte image matches the linux
 64-bit-tv_usec layout.
 
@@ -2705,7 +3163,7 @@ a human-readable message for a negated errno
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](../shared.md#memorylimit) | the locked-memory limit in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](../shared.md#constants) | a limit with no bound |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](../shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
-| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](../shared.md#waitresult) | pid is positive for an observation, zero for no event or an error |
+| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](../shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](../shared.md#constants) |  |
 | `PROCESS_OP_STATUS` | `val` | [`std.system.os.shared.PROCESS_OP_STATUS`](../shared.md#constants) |  |
 | `PROCESS_OP_CLOSE` | `val` | [`std.system.os.shared.PROCESS_OP_CLOSE`](../shared.md#constants) |  |
@@ -2717,4 +3175,10 @@ a human-readable message for a negated errno
 | `PROCESS_SIGNALED` | `val` | [`std.system.os.shared.PROCESS_SIGNALED`](../shared.md#constants) |  |
 | `PROCESS_STOPPED` | `val` | [`std.system.os.shared.PROCESS_STOPPED`](../shared.md#constants) |  |
 | `PROCESS_CONTINUED` | `val` | [`std.system.os.shared.PROCESS_CONTINUED`](../shared.md#constants) |  |
+| `IO_EVENT_READ` | `val` | [`std.system.os.shared.IO_EVENT_READ`](../shared.md#constants) | what a completion reports, as bits |
+| `IO_EVENT_WRITE` | `val` | [`std.system.os.shared.IO_EVENT_WRITE`](../shared.md#constants) |  |
+| `IO_EVENT_ERROR` | `val` | [`std.system.os.shared.IO_EVENT_ERROR`](../shared.md#constants) |  |
+| `IO_EVENT_HANGUP` | `val` | [`std.system.os.shared.IO_EVENT_HANGUP`](../shared.md#constants) |  |
+| `IO_EVENT_WAKE` | `val` | [`std.system.os.shared.IO_EVENT_WAKE`](../shared.md#constants) |  |
+| `IoCompletion` | `rec` | [`std.system.os.shared.IoCompletion`](../shared.md#iocompletion) | one completion a poll collected |
 

@@ -5,20 +5,19 @@
 windows terminal keyboard input backend (see ../terminal.mach)
 
 windows has no termios/ioctl -- console mode is toggled via kernel32's
-GetConsoleMode/SetConsoleMode, and single keys are polled via
-GetNumberOfConsoleInputEvents + ReadConsoleInputA, since the console layer
-delivers structured key-event records, not a raw byte stream. arrows already
-arrive as a distinct virtual-key code, so this backend decodes them in
-poll_key and the parent's poll_key_decoded is a passthrough here.
+GetConsoleMode/SetConsoleMode, and input arrives as structured key-event
+records rather than a byte stream. poll_key and read_input take from one
+stream over them: each record's utf-16 is converted to utf-8 by
+std.terminal.wide, and the bytes of a key are held until they are taken.
 
-full raw mode reads the console as a byte stream instead: with
-ENABLE_VIRTUAL_TERMINAL_INPUT the console encodes every key as the same utf-8
-and escape sequences a unix terminal sends, read here as utf-16 key events and
-converted by std.terminal.wide. output goes through WriteConsoleW from utf-8
-the same way, after enable_vt_output turns on escape-sequence processing.
+with ENABLE_VIRTUAL_TERMINAL_INPUT, which full raw mode sets, the console
+encodes every key as the escape sequences a unix terminal sends. without it an
+arrow carries no char, and poll_key reports it as the special key itself.
+output goes through WriteConsoleW from utf-8, after enable_vt_output turns on
+escape-sequence processing.
 
-raw-mode and vt state are process-global toggles and are not thread-safe. this
-backend cannot be built or tested on a non-windows host.
+raw-mode and vt state, held key bytes and a held character are process-global
+and not thread-safe.
 
 Source: [`src/terminal/windows.mach`](../../../src/terminal/windows.mach)
 
@@ -27,21 +26,21 @@ Uses types from [`std.system.os`](../system/os.md), [`std.terminal.error`](error
 | Functions | |
 | :--- | :--- |
 | [`is_raw`](#is_raw) | whether raw mode is currently active |
-| [`flush_input`](#flush_input) | no FlushConsoleInputBuffer binding yet -- poll_key already consumes only one event per call, so there is nothing separate to flush for this surface |
+| [`flush_input`](#flush_input) | drop the input waiting on the console, held bytes included |
 | [`is_terminal`](#is_terminal) | whether a descriptor is a terminal |
 | [`stdin_is_terminal`](#stdin_is_terminal) | whether standard input is a console |
 | [`stdout_is_terminal`](#stdout_is_terminal) | whether standard output is a console |
 | [`enable_raw`](#enable_raw) | switch stdin into raw mode -- same semantics as terminal.linux.enable_raw: no line buffering, no local echo |
 | [`enable_raw_full`](#enable_raw_full) | switch stdin into full raw mode -- same semantics as terminal.linux.enable_raw_full: the console stops handling ctrl-c itself and encodes every key as utf-8 and escape sequences (ENABLE_VIRTUAL_TERMINAL_INPUT), the byte stream read_input reads |
 | [`disable_raw`](#disable_raw) | restore whatever GetConsoleMode saw before enable_raw ran |
-| [`poll_key`](#poll_key) | read one key-event record without blocking |
+| [`poll_key`](#poll_key) | read one key without blocking |
 | [`size`](#size) | the visible size of the console standard output writes to |
-| [`wait_input`](#wait_input) | wait until standard input has bytes to read, or the timeout passes |
+| [`wait_input`](#wait_input) | wait until standard input has a key to read, or the timeout passes |
 | [`wait_input_with`](#wait_input_with) | wait until standard input has bytes to read, `wake` is signalled, or the timeout passes, as wait_input waits |
 | [`read_input`](#read_input) | read the input bytes waiting on standard input without blocking |
 | [`write_output`](#write_output) | write every byte to standard output |
 | [`enable_vt_output`](#enable_vt_output) | turn on escape-sequence processing and utf-8 output on the standard output console |
-| [`disable_vt_output`](#disable_vt_output) | restore the output mode and code page enable_vt_output replaced |
+| [`disable_vt_output`](#disable_vt_output) | restore the output mode and code page enable_vt_output replaced, and drop a character a write ended inside |
 
 ---
 
@@ -61,13 +60,11 @@ whether raw mode is currently active
 pub fun flush_input() std.terminal.error.Operation
 ```
 
-no FlushConsoleInputBuffer binding yet -- poll_key already consumes only one
-event per call, so there is nothing separate to flush for this surface. a
-real binding would go here if that changes.
+drop the input waiting on the console, held bytes included
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | ok (always succeeds) |
+| **returns** | ok, or the native refusal (stdin is not a console) |
 
 ### is_terminal
 
@@ -114,8 +111,8 @@ pub fun enable_raw() std.terminal.error.Operation
 
 switch stdin into raw mode -- same semantics as terminal.linux.enable_raw:
 no line buffering, no local echo. windows has no VMIN/VTIME equivalent;
-non-blocking polling comes from checking GetNumberOfConsoleInputEvents before
-reading, in poll_key below, rather than from the mode itself.
+non-blocking reads come from checking GetNumberOfConsoleInputEvents before
+reading, in next_record, rather than from the mode itself.
 
 | Parameter | |
 | :--- | :--- |
@@ -157,18 +154,16 @@ safe to call even if raw mode isn't active (no-op). pair with
 pub fun poll_key() std.terminal.error.Poll
 ```
 
-read one key-event record without blocking
+read one key without blocking
 
-unlike linux/darwin's raw byte, this checks GetNumberOfConsoleInputEvents
-first and reports absence if nothing is queued -- there's no
-read-returns-0-when-empty convention on the console API. a failed console
-call is the error, distinct from an empty queue. non-key events (a key-up,
-resize, or mouse event) are consumed and reported as absence so the next
-poll sees fresh data rather than piling up.
+the key's bytes come one a call, the same bytes read_input reads. an arrow the
+console reports with no char, as it does without virtual-terminal input, is the
+special key. events that are neither, such as a key release, a resize or a
+mouse move, are consumed on the way.
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | some{byte} for an ascii key, some{special} for a decoded arrow, none when nothing usable was queued, or the native console failure |
+| **returns** | some{key}, none when nothing usable was queued, or the native console failure |
 
 ### size
 
@@ -188,7 +183,7 @@ the visible size of the console standard output writes to
 pub fun wait_input(timeout_ms: i64) std.terminal.error.Ready
 ```
 
-wait until standard input has bytes to read, or the timeout passes
+wait until standard input has a key to read, or the timeout passes
 
 the console signals its handle for every input event, so a wait woken by a
 key release, a focus change or a mouse move consumes those events and waits
@@ -223,9 +218,10 @@ pub fun read_input(buf: *u8, cap: usize) std.terminal.error.Transfer
 
 read the input bytes waiting on standard input without blocking
 
-reads the console's key events as utf-16 and converts them to utf-8, so in
-full raw mode the bytes are the ones a unix terminal sends. a key repeated
-past the room in buf is held for the next read, up to a few hundred bytes.
+the console's key events converted from utf-16 to utf-8, so in full raw mode
+the bytes are the ones a unix terminal sends. what does not fit buf is held for
+the next read. an arrow the console reports with no char has no bytes and is
+dropped.
 
 | Parameter | |
 | :--- | :--- |
@@ -242,7 +238,9 @@ pub fun write_output(buf: *u8, n: usize) std.terminal.error.Transfer
 write every byte to standard output
 
 a console takes the bytes as utf-8 converted to utf-16 for WriteConsoleW,
-whatever its code page. anything else, a file or a pipe, takes them as they are.
+whatever its code page. a character a write ends inside is held, counted as
+written, and completed by the next one. anything else, a file or a pipe, takes
+them as they are.
 
 | Parameter | |
 | :--- | :--- |
@@ -273,9 +271,10 @@ escape sequences, so that refusal is the error.
 pub fun disable_vt_output() std.terminal.error.Operation
 ```
 
-restore the output mode and code page enable_vt_output replaced
+restore the output mode and code page enable_vt_output replaced, and drop a
+character a write ended inside
 
-safe to call when enable_vt_output never ran (no-op).
+safe to call when enable_vt_output never ran.
 
 | Parameter | |
 | :--- | :--- |

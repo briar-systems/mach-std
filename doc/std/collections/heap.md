@@ -36,17 +36,17 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`init`](#init) | create an empty heap by the natural order |
 | [`init_by`](#init_by) | create an empty heap by a comparator |
 | [`dnit`](#dnit) | free the backing buffer |
-| [`dnit_by`](#dnit_by) | free the backing buffer of a comparator heap; see `dnit` |
+| [`dnit_by`](#dnit_by) | free the backing buffer of a comparator heap, see `dnit` |
 | [`is_empty`](#is_empty) | check if the heap is empty |
 | [`is_empty_by`](#is_empty_by) | check if a comparator heap is empty |
 | [`length`](#length) | return the number of elements in the heap |
 | [`length_by`](#length_by) | return the number of elements in a comparator heap |
 | [`push`](#push) | add an element to the heap |
-| [`push_by`](#push_by) | add an element to a comparator heap; see `push` |
+| [`push_by`](#push_by) | add an element to a comparator heap, see `push` |
 | [`pop`](#pop) | remove and return the top element |
-| [`pop_by`](#pop_by) | remove and return the top element of a comparator heap; see `pop` |
+| [`pop_by`](#pop_by) | remove and return the top element of a comparator heap, see `pop` |
 | [`peek`](#peek) | return a pointer to the top element without removing it |
-| [`peek_by`](#peek_by) | return a pointer to the top element of a comparator heap; see `peek` |
+| [`peek_by`](#peek_by) | return a pointer to the top element of a comparator heap, see `peek` |
 
 ---
 
@@ -107,7 +107,7 @@ pub rec HeapBy[T] {
 
 a heap ordered by a comparator
 
-the least element under the comparator is on top; a max-heap is a
+the least element under the comparator is on top. a max-heap is a
 comparator with its arguments swapped.
 
 | Field | Type | |
@@ -165,6 +165,7 @@ release before this runs.
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | ok when the buffer was released (or there was none), or the refusal, in which case the heap is left as it was |
 
 ### dnit_by
@@ -173,54 +174,58 @@ release before this runs.
 pub fun dnit_by[T](h: *HeapBy[T]) err[std.allocator.Error]
 ```
 
-free the backing buffer of a comparator heap; see `dnit`
+free the backing buffer of a comparator heap, see `dnit`
 
 ### is_empty
 
 ```mach
-pub fun is_empty[T, D](h: Heap[T, D]) bool
+pub fun is_empty[T, D](h: *Heap[T, D]) bool
 ```
 
 check if the heap is empty
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | true if the heap has no elements |
 
 ### is_empty_by
 
 ```mach
-pub fun is_empty_by[T](h: HeapBy[T]) bool
+pub fun is_empty_by[T](h: *HeapBy[T]) bool
 ```
 
 check if a comparator heap is empty
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | true if the heap has no elements |
 
 ### length
 
 ```mach
-pub fun length[T, D](h: Heap[T, D]) usize
+pub fun length[T, D](h: *Heap[T, D]) usize
 ```
 
 return the number of elements in the heap
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | number of elements |
 
 ### length_by
 
 ```mach
-pub fun length_by[T](h: HeapBy[T]) usize
+pub fun length_by[T](h: *HeapBy[T]) usize
 ```
 
 return the number of elements in a comparator heap
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | number of elements |
 
 ### push
@@ -231,11 +236,12 @@ pub fun push[T, D](h: *Heap[T, D], value: T) res[usize, std.allocator.Error]
 
 add an element to the heap
 
-the value is copied in; a refused growth leaves the heap unchanged and the
+the value is copied in. a refused growth leaves the heap unchanged and the
 value the caller's.
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | `value` | value to insert |
 | **returns** | the new length, or the allocator's refusal |
 
@@ -245,7 +251,7 @@ value the caller's.
 pub fun push_by[T](h: *HeapBy[T], value: T) res[usize, std.allocator.Error]
 ```
 
-add an element to a comparator heap; see `push`
+add an element to a comparator heap, see `push`
 
 ### pop
 
@@ -255,10 +261,11 @@ pub fun pop[T, D](h: *Heap[T, D]) opt[T]
 
 remove and return the top element
 
-the element is copied out; one that owns storage is now the caller's.
+the element is copied out, and one that owns storage is now the caller's.
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | the top value, or none when the heap is empty |
 
 ### pop_by
@@ -267,7 +274,7 @@ the element is copied out; one that owns storage is now the caller's.
 pub fun pop_by[T](h: *HeapBy[T]) opt[T]
 ```
 
-remove and return the top element of a comparator heap; see `pop`
+remove and return the top element of a comparator heap, see `pop`
 
 ### peek
 
@@ -281,6 +288,7 @@ the pointer is into the heap's storage and is invalidated by any growth.
 
 | Parameter | |
 | :--- | :--- |
+| `h` | the heap |
 | **returns** | pointer to the top element, or none when the heap is empty |
 
 ### peek_by
@@ -289,5 +297,5 @@ the pointer is into the heap's storage and is invalidated by any growth.
 pub fun peek_by[T](h: *HeapBy[T]) opt[*T]
 ```
 
-return a pointer to the top element of a comparator heap; see `peek`
+return a pointer to the top element of a comparator heap, see `peek`
 

@@ -31,12 +31,6 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.net.async.iocp.p
 
 ---
 
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CANCEL_NEEDS_NATIVE_CONTROL` | `bool` | `false` | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
-
 ## Types
 
 ### Operation
@@ -49,6 +43,10 @@ pub rec Operation {
 
 a local stream request needs nothing beyond the completion port layer's part
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `header` | `std.net.async.iocp.port.Header` | the completion port layer's part |
+
 ## Functions
 
 ### init
@@ -58,6 +56,15 @@ pub fun init(backend: *Backend, queue: *std.system.os.shared.IoQueue, a: *std.al
 ```
 
 initial is the size the backend starts at: every table grows on demand
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `queue` | the runtime's queue, borrowed |
+| `a` | where the tables come from, whose context outlives the backend |
+| `initial` | the records each table starts with |
+| `source_id` | the runtime's id for this driver, never 0 |
+| **returns** | 0, or a negative native error |
 
 ### submit_read
 
@@ -85,6 +92,14 @@ pub fun submit_readable(backend: *Backend, resource: usize, context: u64, token:
 
 wait for the stream to be readable without a buffer: an overlapped zero-byte
 receive, settled on completion by the queued byte count
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error |
 
 ### submit_write
 
@@ -169,6 +184,12 @@ give up a socket with nothing on it, so another backend can take it: the
 socket leaves the completion port and stays open. a local stream is told
 apart by its driver's tokens, so no record is kept
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| **returns** | 0, or a negative native error |
+
 ### submit_accept
 
 ```mach
@@ -210,6 +231,14 @@ pub fun submit_shutdown_write(backend: *Backend, resource: usize, context: u64, 
 
 a shutdown waits for the socket's writes, and runs once none is left
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error |
+
 ### submit_close
 
 ```mach
@@ -218,12 +247,21 @@ pub fun submit_close(backend: *Backend, resource: usize, context: u64, token: *s
 
 a close aborts the socket's requests and completes once they have all left
 
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error |
+
 ## Forwards
 
 | Name | Kind | From | |
 | :--- | :--- | :--- | :--- |
 | `Token` | `rec` | [`std.net.async.types.Token`](../types.md#token) | names one operation a backend holds, refused once the slot is reused |
 | `NativeCompletion` | `rec` | [`std.net.async.types.NativeCompletion`](../types.md#nativecompletion) | what a backend reports for one finished operation |
+| `CANCEL_NEEDS_NATIVE_CONTROL` | `val` | [`std.net.async.iocp.port.CANCEL_NEEDS_NATIVE_CONTROL`](../iocp/port.md#constants) | cancel only requests the abort and its packet settles it through dispatch, so it never needs the native wait to yield |
 | `Backend` | `rec` | [`std.net.async.iocp.port.Backend`](../iocp/port.md#backend) | a bounded completion port backend |
 | `aliases` | `fun` | [`std.net.async.iocp.port.aliases`](../iocp/port.md#aliases) | whether a caller range overlaps memory the backend owns |
 | `cancel` | `fun` | [`std.net.async.iocp.port.cancel`](../iocp/port.md#cancel) | cancellation is asynchronous for a request the kernel holds |

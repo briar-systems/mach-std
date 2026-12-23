@@ -35,6 +35,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 | [`unmap`](#unmap) | a submit no longer finds the record, so a reused socket value attaches fresh |
 | [`transition`](#transition) | every state change goes through here, so the lane lists and the socket's in flight counts always agree with the states |
 | [`must_defer`](#must_defer) | whether a read-lane request submitted now must wait behind the socket's earlier ones: a readiness wait and the reads around it settle in submission order, since a zero-byte receive posted beside a read could find the read's bytes already taken and report a false end of stream |
+| [`forbids`](#forbids) | whether the socket's control refuses a new request of kind |
 | [`join`](#join) | a free operation joins the socket record in state |
 | [`release`](#release) | the operation leaves its socket and becomes free |
 | [`take_deferred`](#take_deferred) | the oldest held read-lane request, now active, once nothing in flight holds it back |
@@ -46,18 +47,18 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.io.runtime`](../../
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `NONE` | `u32` | `0xffffffff` |  |
-| `FREE` | `u8` | `0` |  |
-| `ACTIVE` | `u8` | `1` |  |
+| `NONE` | `u32` | `0xffffffff` | no record or operation index |
+| `FREE` | `u8` | `0` | an operation record not in use |
+| `ACTIVE` | `u8` | `1` | an operation whose native request is outstanding |
 | `CANCELLED` | `u8` | `2` | a driver cancel that waits for the operation's packet itself |
 | `CANCEL_READY` | `u8` | `3` | settled with its result once its aborted packet arrives |
 | `CONTROL_PENDING` | `u8` | `4` | a control waiting for its socket to allow it |
 | `CONTROL_READY` | `u8` | `5` | settled with its result without a packet |
 | `DEFERRED` | `u8` | `6` | a read-lane request held back so it posts in submission order |
-| `ACQUIRED` | `u8` | `0` |  |
-| `CREATED` | `u8` | `1` |  |
+| `ACQUIRED` | `u8` | `0` | acquire found the record of this opening |
+| `CREATED` | `u8` | `1` | acquire made a record |
 | `STALE` | `u8` | `2` | the handle's socket was closed and its value reused by a newer opening |
-| `EXHAUSTED` | `u8` | `3` |  |
+| `EXHAUSTED` | `u8` | `3` | acquire could not back a record |
 
 ## Types
 
@@ -204,10 +205,18 @@ pub fun init(core: *Core, a: *std.allocator.Allocator, link_offset: usize, initi
 
 the socket table starts at initial records and grows on demand
 
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `a` | where the tables come from, whose context outlives the core |
+| `link_offset` | where an operation record keeps its Link |
+| `initial` | the records the socket table starts with |
+| **returns** | false when there is no memory |
+
 ### dnit
 
 ```mach
-pub fun dnit(core: *Core)
+pub fun dnit(core: *Core) err[std.allocator.Error]
 ```
 
 release the socket table and map. operations still joined are not touched
@@ -215,6 +224,7 @@ release the socket table and map. operations still joined are not touched
 | Parameter | |
 | :--- | :--- |
 | `core` | the core, nil is ignored |
+| **returns** | ok, or the first refusal the allocator reported, with the core empty either way |
 
 ### aliases
 
@@ -239,6 +249,12 @@ pub fun lookup(core: *Core, socket: usize) u32
 
 the mapped record for a socket value, or NONE
 
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `socket` | the native socket |
+| **returns** | the record's index, or NONE |
+
 ### trim
 
 ```mach
@@ -249,6 +265,10 @@ give back the socket records a peak grew: a chunk goes once it and the chunk
 below it hold no record in use, and the map is rehashed to the smaller table.
 only free records are released, so no operation's socket moves
 
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+
 ### acquire
 
 ```mach
@@ -258,11 +278,16 @@ pub fun acquire(core: *Core, ops: *std.memory.table.Table, socket: usize, openin
 the record a submit for socket under opening joins. an older opening is a
 handle whose socket was closed outside the driver and reused, and a retired
 record's own opening is a handle whose socket was detached, here or on any
-other driver; a newer one drops the stale record, whose operations settle in
-the background
+other driver. a record whose value another socket has taken over since, known
+from the value's opening or from this one being newer, is dropped, and its
+operations settle in the background
 
 | Parameter | |
 | :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `socket` | the native socket |
+| `opening` | the handle's opening |
 | `index` | receives the record on ACQUIRED or CREATED |
 | **returns** | ACQUIRED, CREATED, STALE or EXHAUSTED |
 
@@ -278,6 +303,11 @@ pending control too when controls is set
 
 | Parameter | |
 | :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `index` | the operation's index |
+| `controls` | settle a pending shutdown or close too |
+| `status` | the status it completes with |
 | **returns** | whether the request was active, so the caller must abort it natively |
 
 ### unmap
@@ -289,6 +319,11 @@ pub fun unmap(core: *Core, index: u32)
 a submit no longer finds the record, so a reused socket value attaches fresh.
 the record is recycled once its last operation leaves
 
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `index` | the socket record's index |
+
 ### transition
 
 ```mach
@@ -297,6 +332,14 @@ pub fun transition(core: *Core, ops: *std.memory.table.Table, index: u32, state:
 
 every state change goes through here, so the lane lists and the socket's in
 flight counts always agree with the states
+
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `index` | the operation's index |
+| `state` | the state to enter |
+| `result` | the status a control-ready operation completes with |
 
 ### must_defer
 
@@ -309,6 +352,30 @@ earlier ones: a readiness wait and the reads around it settle in submission
 order, since a zero-byte receive posted beside a read could find the read's
 bytes already taken and report a false end of stream. other reads post at once
 
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `sock` | the socket record's index |
+| `kind` | the operation kind |
+| **returns** | true when it must wait |
+
+### forbids
+
+```mach
+pub fun forbids(core: *Core, ops: *std.memory.table.Table, sock: u32, kind: std.io.runtime.Kind) bool
+```
+
+whether the socket's control refuses a new request of kind. a close refuses
+every request, and a shutdown refuses writes and a second shutdown
+
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `ops` | the backend's operation table |
+| `sock` | the socket record |
+| `kind` | the kind asking to join |
+| **returns** | whether the request must be refused |
+
 ### join
 
 ```mach
@@ -316,6 +383,15 @@ pub fun join(core: *Core, ops: *std.memory.table.Table, sock: u32, index: u32, k
 ```
 
 a free operation joins the socket record in state
+
+| Parameter | |
+| :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `sock` | the socket record's index |
+| `index` | the operation's index |
+| `kind` | the operation kind |
+| `state` | the state it starts in |
 
 ### release
 
@@ -327,6 +403,9 @@ the operation leaves its socket and becomes free
 
 | Parameter | |
 | :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `index` | the operation's index |
 | **returns** | the socket record, or NONE once the record was recycled |
 
 ### take_deferred
@@ -340,6 +419,9 @@ it back. the caller posts it
 
 | Parameter | |
 | :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `sock` | the socket record's index |
 | **returns** | the operation to post, or NONE |
 
 ### progress
@@ -354,5 +436,8 @@ left, and the caller shuts the socket down and moves it to ready
 
 | Parameter | |
 | :--- | :--- |
+| `core` | the core |
+| `ops` | the operation table |
+| `sock` | the socket record's index |
 | **returns** | a shutdown that is due, or NONE |
 

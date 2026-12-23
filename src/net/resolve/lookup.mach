@@ -33,6 +33,7 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
 
+# the most addresses one lookup keeps
 pub val MAX_ADDRS: usize = 32;
 
 # how a lookup ended
@@ -40,7 +41,7 @@ pub val MAX_ADDRS: usize = 32;
 # found:     the answer holds at least one address
 # no_name:   every nameserver answered and none knows the name, or the name
 #            does not encode as a query
-# temporary: a nameserver did not answer in time; retrying may succeed
+# temporary: a nameserver did not answer in time. retrying may succeed
 # failed:    no nameserver is configured or no family was requested
 # ended:     the scope ended the lookup first, with its reason (invalid for a
 #            nil scope)
@@ -49,7 +50,7 @@ pub tag Outcome: u8 { found; no_name; temporary; failed; ended: cancel.Reason; }
 # a completed lookup: addresses in the order their responses arrived, each
 # response's records in answer order, and the canonical name
 # ---
-# addrs:            the addresses found, at most MAX_ADDRS
+# addrs:            the distinct addresses found, at most MAX_ADDRS
 # count:            valid entries in addrs
 # canonical:        nul-terminated final CNAME target when a chain was
 #                   followed, otherwise after resolve_name the name that
@@ -101,29 +102,11 @@ fun visit_deadline(timeout_ms: u64) opt[time.Instant] {
     ret opt[time.Instant].some{time.instant_add(res_started.ok, (timeout_ms::i64) * duration.MILLISECOND)};
 }
 
-fun endpoint_matches(a: ip.Endpoint, b: ip.Endpoint) bool {
-    if (a.port != b.port || a.addr.is_v6 != b.addr.is_v6) { ret false; }
-    var i: usize = 0;
-    if (a.addr.is_v6 == 0) {
-        for (i < 4) {
-            if (a.addr.v4.octets[i] != b.addr.v4.octets[i]) { ret false; }
-            i = i + 1;
-        }
-        ret true;
-    }
-    for (i < 16) {
-        if (a.addr.v6.octets[i] != b.addr.v6.octets[i]) { ret false; }
-        i = i + 1;
-    }
-    ret true;
-}
-
 fun collect(answer: *Answer, addrs: *ip.Addr, count: usize) {
     var i: usize = 0;
-    for (i < count && answer.count < MAX_ADDRS) {
-        answer.addrs[answer.count] = addrs[i];
-        answer.count               = answer.count + 1;
-        i                          = i + 1;
+    for (i < count) {
+        answer.count = shared.collect_address(?answer.addrs[0], MAX_ADDRS, answer.count, addrs[i]);
+        i            = i + 1;
     }
 }
 
@@ -156,7 +139,9 @@ fun exchange_tcp(server: ip.Endpoint, pending: *Pending, timeout_ms: u64, scope:
     val err_made: cancel.Operation = cancel.make_child(?visit, scope, opt_deadline);
     if (sel err_made.err) { ret shared.scope_reason(scope); }
     val res_connected: res[tcp.Stream, io_error.Error] = tcp.connect_within(server, ?visit);
-    cancel.dnit(?visit);
+    # the visit lives in this frame, so it leaves the scope's tree before the frame does.
+    # it has no children or registrations left, so the wait cannot be refused
+    cancel.dnit_wait(?visit);
     if (sel res_connected.err) { ret shared.scope_reason(scope); }
     var stream: tcp.Stream = res_connected.ok;
     fin { tcp.stream_close(?stream); }
@@ -250,7 +235,7 @@ fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeo
         val wait: Wait = next_wait(scope, opt_deadline.some);
         if (sel wait.ended)  { ret wait.ended; }
         if (!sel wait.slice) { brk; }
-        udp.socket_set_recv_timeout(?socket, wait.slice);
+        udp.socket_set_read_timeout(?socket, wait.slice);
 
         var response:      [4096]u8;
         var source:        ip.Endpoint;
@@ -260,7 +245,7 @@ fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeo
             brk;
         }
         val length: usize = res_recv_from.ok;
-        if (!endpoint_matches(source, server)) { cnt; }
+        if (!shared.endpoint_equal(source, server, false)) { cnt; }
 
         i = 0;
         for (i < pending_count) {
@@ -408,7 +393,7 @@ fun compose_canonical(answer: *Answer, hostname: str, domain: *u8) {
 # resolve a hostname applying the search-domain and ndots policy: a name at
 # or above the dot threshold (or fully qualified) tries the literal name
 # first, otherwise the search list is tried first. the first name that
-# resolves wins; a temporary or system failure, or the scope ending, aborts
+# resolves wins. a temporary or system failure, or the scope ending, aborts
 # the search.
 # ---
 # config:   the resolver policy
@@ -472,7 +457,7 @@ fun bounded(scope: *cancel.Scope, msec: i64) bool {
 # shorter than a header ends every stub's loop
 #[testing]
 fun wake(target: *udp.Socket) {
-    val res_local: res[ip.Endpoint, io_error.Error] = udp.local_endpoint(target);
+    val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(target);
     if (sel res_local.err) { ret; }
     val res_created: res[udp.Socket, io_error.Error] = udp.create();
     if (sel res_created.err) { ret; }
@@ -485,7 +470,7 @@ fun wake(target: *udp.Socket) {
 # count the queries waiting at a nameserver that never answers
 #[testing]
 fun drained(silent: *udp.Socket) usize {
-    val err_bounded: err[io_error.Error] = udp.socket_set_recv_timeout(silent, 1);
+    val err_bounded: err[io_error.Error] = udp.socket_set_read_timeout(silent, 1);
     if (sel err_bounded.err) { ret 0xffff; }
     var queries: usize = 0;
     for (queries < 4) {
@@ -566,7 +551,7 @@ fun stub_run(argument: *u8) {
 }
 
 #[testing]
-fun stub_start(stub: *Stub, requests: usize, rcode: u8, truncate: bool, worker: *thread.Thread) res[conf.Config, io_error.Error] {
+fun stub_start(stub: *Stub, requests: usize, rcode: u8, worker: *thread.Thread) res[conf.Config, io_error.Error] {
     val res_bound: res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
     if (sel res_bound.err) {
         ret res[conf.Config, io_error.Error].err{res_bound.err};
@@ -574,8 +559,8 @@ fun stub_start(stub: *Stub, requests: usize, rcode: u8, truncate: bool, worker: 
     stub.socket   = res_bound.ok;
     stub.requests = requests;
     stub.rcode    = rcode;
-    stub.truncate = truncate;
-    val res_local: res[ip.Endpoint, io_error.Error] = udp.local_endpoint(?stub.socket);
+    stub.truncate = false;
+    val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?stub.socket);
     if (sel res_local.err) {
         udp.socket_close(?stub.socket);
         ret res[conf.Config, io_error.Error].err{res_local.err};
@@ -601,7 +586,7 @@ test resolve_lookup__stub_nameserver_nxdomain {
     if (!bounded(?scope, 2000)) { ret 1; }
     var stub:        Stub;
     var worker:      thread.Thread;
-    val res_started: res[conf.Config, io_error.Error] = stub_start(?stub, 2, wire.RCODE_NXDOMAIN, false, ?worker);
+    val res_started: res[conf.Config, io_error.Error] = stub_start(?stub, 2, wire.RCODE_NXDOMAIN, ?worker);
     if (sel res_started.err) { ret 1; }
     var config:  conf.Config = res_started.ok;
     var answer:  Answer;
@@ -617,7 +602,7 @@ test resolve_lookup__search_domain_applies_before_literal_for_bare_names {
     if (!bounded(?scope, 2000)) { ret 1; }
     var stub:        Stub;
     var worker:      thread.Thread;
-    val res_started: res[conf.Config, io_error.Error] = stub_start(?stub, 2, 0, false, ?worker);
+    val res_started: res[conf.Config, io_error.Error] = stub_start(?stub, 2, 0, ?worker);
     if (sel res_started.err) { ret 1; }
     var config: conf.Config = res_started.ok;
     val slot:   *u8         = conf.search_domain(?config, 0);
@@ -718,7 +703,7 @@ fun tcp_stub_stop(stub: *TcpStub, port: u16, worker: *thread.Thread) {
 }
 
 # a TCP listener and a UDP socket on one loopback port, since the resolver
-# retries over TCP at the port it asked over UDP; a few ephemeral ports are tried
+# retries over TCP at the port it asked over UDP. a few ephemeral ports are tried
 # ---
 # ret: 0 with both bound, 1 when no listener could be made, 77 when no port
 #      had both free
@@ -845,6 +830,61 @@ test resolve_lookup__truncation_falls_back_to_tcp {
     ret bad;
 }
 
+# one lookup made from a cancellation callback
+#[testing]
+rec CallbackLookup {
+    config: *conf.Config;
+    scope:  *cancel.Scope;
+    found:  bool;
+}
+
+#[testing]
+fun callback_lookup(context: ptr, why: cancel.Reason) {
+    val lookup:  *CallbackLookup = context::*CallbackLookup;
+    var answer:  Answer;
+    val outcome: Outcome         = query_name(lookup.config, lookup.scope, "large.example", nil, true, true, ?answer);
+    lookup.found = sel outcome.found;
+}
+
+# a TCP retry makes a scope in its own frame, which must be gone from the
+# lookup's scope when the lookup returns, whatever else in the tree is running
+test resolve_lookup__a_tcp_retry_leaves_no_scope_behind_while_a_sibling_cancel_runs {
+    var stub:        TcpStub;
+    var port:        u16 = 0;
+    val paired_stub: i32 = paired(4, ?stub.listener, ?stub.udp_socket, ?port);
+    if (paired_stub != 0) { ret paired_stub; }
+
+    var scope:   cancel.Scope;
+    var sibling: cancel.Scope;
+    if (!bounded(?scope, 2000)) { ret 1; }
+    val err_made: cancel.Operation = cancel.make_child(?sibling, ?scope, opt[time.Instant].none{});
+    if (sel err_made.err) { ret 2; }
+
+    var config: conf.Config;
+    conf.defaults(?config);
+    config.nameservers[0]   = ip.endpoint(127, 0, 0, 1, port);
+    config.nameserver_count = 1;
+    config.attempts         = 1;
+
+    var lookup:       CallbackLookup = CallbackLookup{config: ?config, scope: ?scope, found: false};
+    var registration: cancel.Registration;
+    cancel.registration_make(?registration);
+    val attached: cancel.Reason = cancel.attach(?sibling, ?registration, callback_lookup, (?lookup)::ptr);
+    if (!sel attached.active) { ret 3; }
+
+    var worker: thread.Thread;
+    thread.spawn_with(tcp_stub_run, (?stub)::*u8, ?worker);
+    cancel.cancel(?sibling);
+    tcp_stub_stop(?stub, port, ?worker);
+
+    val err_sibling: cancel.Operation = cancel.dnit(?sibling);
+    val err_scope:   cancel.Operation = cancel.dnit(?scope);
+    if (!lookup.found)       { ret 4; }
+    if (sel err_sibling.err) { ret 5; }
+    if (sel err_scope.err)   { ret 6; }
+    ret 0;
+}
+
 test resolve_lookup__canonical_composition {
     var answer: Answer;
     answer.canonical_length = 0;
@@ -868,7 +908,7 @@ test resolve_lookup__dotted_names_go_literal_first_and_a_timeout_ends_the_search
     fin { cancel.dnit(?scope); }
     var stub:        Stub;
     var worker:      thread.Thread;
-    val res_started: res[conf.Config, io_error.Error] = stub_start(?stub, 1, 0, false, ?worker);
+    val res_started: res[conf.Config, io_error.Error] = stub_start(?stub, 1, 0, ?worker);
     if (sel res_started.err) { ret 1; }
     var config: conf.Config = res_started.ok;
     val slot:   *u8         = conf.search_domain(?config, 0);
@@ -890,7 +930,7 @@ test resolve_lookup__dotted_names_go_literal_first_and_a_timeout_ends_the_search
     if (sel res_silent.err) { ret 4; }
     var silent: udp.Socket = res_silent.ok;
     fin { udp.socket_close(?silent); }
-    val res_local: res[ip.Endpoint, io_error.Error] = udp.local_endpoint(?silent);
+    val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?silent);
     if (sel res_local.err) { ret 5; }
     config.nameservers[0] = res_local.ok;
     config.timeout_ms     = 200;
@@ -955,7 +995,7 @@ test resolve_lookup__a_response_from_another_endpoint_is_ignored {
     if (sel res_other.err) { ret 2; }
     spoofer.other = res_other.ok;
     fin { udp.socket_close(?spoofer.other); }
-    val res_local: res[ip.Endpoint, io_error.Error] = udp.local_endpoint(?spoofer.server);
+    val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?spoofer.server);
     if (sel res_local.err) { ret 3; }
     var scope: cancel.Scope;
     if (!bounded(?scope, 2000)) { ret 3; }

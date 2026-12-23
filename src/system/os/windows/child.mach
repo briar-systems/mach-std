@@ -1,0 +1,516 @@
+# the table of spawned children: waiting for, watching, terminating and reaping
+# them
+
+use std.sync.atomic;
+use os_shared: std.system.os.shared;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use std.system.os.windows.errors.ECHILD;
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.EIO;
+use std.system.os.windows.errors.ENOTSUP;
+use std.system.os.windows.errors.ESRCH;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.ntstatus_error;
+use std.system.os.windows.errors.win32_error;
+use std.system.os.windows.thread.thread_wait;
+use std.system.os.windows.win32.CloseHandle;
+use std.system.os.windows.win32.GENERIC_ALL;
+use std.system.os.windows.win32.GetLastError;
+use std.system.os.windows.win32.GetProcessHeap;
+use std.system.os.windows.win32.HEAP_ZERO_MEMORY;
+use std.system.os.windows.win32.HeapAlloc;
+use std.system.os.windows.win32.HeapFree;
+use std.system.os.windows.win32.INFINITE;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+use std.system.os.windows.win32.NtAssociateWaitPacketFun;
+use std.system.os.windows.win32.NtCancelWaitPacketFun;
+use std.system.os.windows.win32.NtCreateWaitPacketFun;
+use std.system.os.windows.win32.TerminateProcess;
+use std.system.os.windows.win32.WAIT_FAILED;
+use std.system.os.windows.win32.WAIT_OBJECT_0;
+use std.system.os.windows.win32.WAIT_TIMEOUT;
+use std.system.os.windows.win32.WaitForSingleObject;
+use std.system.os.windows.win32.WakeByAddressSingle;
+use std.system.os.windows.win32.ntdll_procedure;
+
+# RegisterWaitForSingleObject flags: run the callback on the thread that waits, once
+val WT_EXECUTEINWAITTHREAD: u32 = 0x4;
+val WT_EXECUTEONLYONCE:     u32 = 0x8;
+
+#[library("kernel32")]
+ext fun WaitForMultipleObjects(p0: u32, p1: ptr, p2: i32, p3: u32) u32;
+#[library("kernel32")]
+ext fun GetExitCodeProcess(p0: isize, p1: *u32) i32;
+
+# RegisterWaitForSingleObject's callback, given its context and whether the wait timed out
+#[convention("platform")]
+def WaitEndedFun: fun(ptr, u8);
+#[library("kernel32")]
+ext fun RegisterWaitForSingleObject(p0: *isize, p1: isize, p2: WaitEndedFun, p3: ptr, p4: u32, p5: u32) i32;
+#[library("kernel32")]
+ext fun UnregisterWaitEx(p0: isize, p1: isize) i32;
+
+#[library("kernel32")]
+ext fun TerminateJobObject(p0: isize, p1: u32) i32;
+
+#[library("kernel32")]
+ext fun QueryInformationJobObject(p0: isize, p1: u32, p2: ptr, p3: u32, p4: *u32) i32;
+
+# the exit code of a child std stops, as a shell reports a killed process
+pub val TERMINATE_CHILD_EXIT_CODE: u32 = 137;
+
+# the job object information class that counts a group's processes
+val JobObjectBasicAccountingInformation:         u32   = 1;
+val JOBOBJECT_BASIC_ACCOUNTING_INFORMATION_SIZE: usize = 48;
+
+# wait options
+pub val WNOHANG:    i32 = 1;
+pub val WUNTRACED:  i32 = 2;
+pub val WCONTINUED: i32 = 8;
+
+# a child this process spawned and has yet to reap, in a node of its own so any
+# number can be held
+# ---
+# next:      the child spawned after this one
+# prev:      the child spawned before it
+# handle:    the process handle, which pins the pid until it closes
+# job:       the job object of a grouped child's group, or 0
+# ended:     the thread pool's wait on handle that wait_any started, or 0
+# pid:       the process id
+# code:      the exit code, once completed
+# grouped:   it was spawned into a group of its own
+# completed: a wait read its exit code, and only closing its handles is left
+pub rec Child {
+    next:      *Child;
+    prev:      *Child;
+    handle:    isize;
+    job:       isize;
+    ended:     isize;
+    pid:       u32;
+    code:      u32;
+    grouped:   bool;
+    completed: bool;
+}
+
+# every child committed and not yet reaped, oldest first, under _child_lock
+var _child_first: *Child = nil;
+var _child_last:  *Child = nil;
+var _child_lock:  i64    = 0;
+
+# moves each time the thread pool sees a child end, for wait_any to block on
+var _child_ends: u32 = 0;
+
+# take the lock that guards the child table
+pub fun child_spin_lock() {
+    var expected: i64 = 0;
+    for (!atomic.cas(?_child_lock, ?expected, 1)) {
+        expected = 0;
+    }
+}
+
+# release the lock child_spin_lock took
+pub fun child_spin_unlock() {
+    atomic.store(?_child_lock, 0);
+}
+
+# make the node a spawn commits its child in
+#
+# made before the process, so a refusal comes while there is no child to lose
+# ---
+# ret: the node, or nil when there is no memory
+pub fun child_make() *Child {
+    ret HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, $size_of(Child))::*Child;
+}
+
+# free a node no child is committed in
+pub fun child_free(child: *Child) {
+    HeapFree(GetProcessHeap(), 0, child::ptr);
+}
+
+# bind a node to a spawned process and make it waitable
+# ---
+# child:  the node, its group already set for a grouped child
+# pid:    the process id
+# handle: the process handle, which the node owns from here
+pub fun child_commit(child: *Child, pid: u32, handle: isize) {
+    child.pid    = pid;
+    child.handle = handle;
+    child_spin_lock();
+    child.prev = _child_last;
+    if (_child_last == nil) { _child_first = child; }
+    or                      { _child_last.next = child; }
+    _child_last = child;
+    child_spin_unlock();
+}
+
+# the committed child with a pid, or nil. the caller holds the lock
+pub fun child_locked(pid: u32) *Child {
+    var child: *Child = _child_first;
+    for (child != nil && child.pid != pid) { child = child.next; }
+    ret child;
+}
+
+# the committed child a group token names, or nil. the caller holds the lock
+fun child_grouped_locked(group: i64) *Child {
+    val child: *Child = child_locked(group::u32);
+    if (child == nil || !child.grouped) { ret nil; }
+    ret child;
+}
+
+# the process handle of the child with a pid, or INVALID_HANDLE_VALUE
+pub fun child_handle(pid: u32) isize {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_locked(pid);
+    if (child == nil) { ret INVALID_HANDLE_VALUE; }
+    ret child.handle;
+}
+
+# close a child that ended and forget it
+#
+# a refused close keeps the child, with the handles still open and its exit
+# code, so the wait can be made again
+# ---
+# pid:  the child
+# code: its exit code
+# ret:  no error, or the refused close
+fun child_close(pid: u32, code: u32) os_shared.ProcessWaitError {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_locked(pid);
+    if (child == nil) { ret os_shared.ProcessWaitError{code: ECHILD, operation: os_shared.PROCESS_OP_CLOSE}; }
+    child.completed = true;
+    child.code      = code;
+
+    # the pool lets go of the handle before it closes. child_ended takes no lock, so waiting for it here is safe
+    if (child.ended != 0) {
+        if (UnregisterWaitEx(child.ended, INVALID_HANDLE_VALUE) == 0) { ret close_refused(); }
+        child.ended = 0;
+    }
+    if (child.job != 0) {
+        if (CloseHandle(child.job) == 0) { ret close_refused(); }
+        child.job = 0;
+    }
+    if (CloseHandle(child.handle) == 0) { ret close_refused(); }
+
+    if (child.prev == nil) { _child_first = child.next; }
+    or                     { child.prev.next = child.next; }
+    if (child.next == nil) { _child_last = child.prev; }
+    or                     { child.next.prev = child.prev; }
+    child_free(child);
+    ret os_shared.ProcessWaitError{};
+}
+
+# the last Win32 error as a child's refused close
+fun close_refused() os_shared.ProcessWaitError {
+    val native: u32 = GetLastError();
+    ret os_shared.ProcessWaitError{code: win32_error(native), native_code: native, operation: os_shared.PROCESS_OP_CLOSE};
+}
+
+# how many children are committed and not yet reaped
+# ---
+# ret: the count
+#[testing]
+pub fun count_children() usize {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    var n:     usize  = 0;
+    var child: *Child = _child_first;
+    for (child != nil) {
+        n     = n + 1;
+        child = child.next;
+    }
+    ret n;
+}
+
+# forcefully stop a spawned child without reaping it
+#
+# the retained process handle identifies the exact child even if Windows has
+# reused its numeric PID. the handle stays registered and open after
+# TerminateProcess, so wait_pid remains responsible for collecting the exit
+# status and closing it.
+# for parity with POSIX, callers must serialize termination and reaping of the
+# same child. concurrent waits on one child are not supported.
+# ---
+# pid: child process ID returned by spawn
+# ret: 0 on success, or negative errno
+pub fun terminate_child(pid: i64) i64 {
+    if (pid <= 0 || pid > 4294967295) { ret EINVAL; }
+
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_locked(pid::u32);
+    if (child == nil)                                                   { ret ECHILD; }
+    if (child.completed)                                                { ret 0; }
+    if (TerminateProcess(child.handle, TERMINATE_CHILD_EXIT_CODE) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# terminate every process in a group's job without reaping its child
+#
+# the group token is the child pid, pinned until its retained process handle
+# closes. reaping the child closes its job and ends every process left in it,
+# so a group whose child is gone has no process left: ESRCH, as kill gives for
+# an empty group on posix.
+# ---
+# group: the group token from a grouped spawn
+# ret:   0, also for a group already empty, ESRCH once its child is reaped, or another negative errno
+pub fun terminate_group(group: i64) i64 {
+    if (group <= 0 || group > 0xFFFFFFFF) { ret EINVAL; }
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_grouped_locked(group);
+    if (child == nil)                                                  { ret ESRCH; }
+    if (child.job == 0 && child.completed)                             { ret 0; }
+    if (TerminateJobObject(child.job, TERMINATE_CHILD_EXIT_CODE) == 0) { ret last_error(); }
+    ret 0;
+}
+
+# whether any process is left in a group's job
+#
+# reaping the group's child closes its job, and the job's kill-on-close limit
+# ends every process left in it, so a group whose child is gone has none left.
+# ---
+# group: the group token from a grouped spawn
+# ret:   0 while a process is left, ESRCH once none is, or another negative errno
+pub fun probe_group(group: i64) i64 {
+    if (group <= 0 || group > 0xFFFFFFFF) { ret EINVAL; }
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    val child: *Child = child_grouped_locked(group);
+    if (child == nil || child.job == 0) { ret ESRCH; }
+
+    # four 64-bit times, then the page fault, total, active and terminated counts
+    var info:    [6]u64;
+    var written: u32;
+    if (QueryInformationJobObject(child.job, JobObjectBasicAccountingInformation, (?info)::ptr, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION_SIZE::u32, ?written) == 0) { ret last_error(); }
+    if (((?info[5])::*u32)[0] == 0)                                                                                                                               { ret ESRCH; }
+    ret 0;
+}
+
+# make the end of the tracked child `pid` a completion on `queue`, so the
+# queue's wait returns once the child ends: a wait completion packet
+# associated with the child's handle (windows 8 and later) carries `context`
+# as its overlapped pointer
+# ---
+# queue:   the queue
+# pid:     the child
+# context: the nonzero context the completion carries
+# ret:     the watch, the packet's handle, which process_unwatch releases, or
+#          negative errno (ECHILD for a pid this process does not track)
+pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 {
+    if (queue == nil || queue.handle == 0 || pid <= 0 || pid > 0xFFFFFFFF || context == 0) { ret EINVAL; }
+    val child: isize = child_handle(pid::u32);
+    if (child == INVALID_HANDLE_VALUE) { ret ECHILD; }
+    val create_procedure:    ptr = ntdll_procedure("NtCreateWaitCompletionPacket");
+    val associate_procedure: ptr = ntdll_procedure("NtAssociateWaitCompletionPacket");
+    if (create_procedure == nil || associate_procedure == nil) { ret ENOTSUP; }
+    val create:    NtCreateWaitPacketFun    = create_procedure::usize::NtCreateWaitPacketFun;
+    val associate: NtAssociateWaitPacketFun = associate_procedure::usize::NtAssociateWaitPacketFun;
+    var packet:    isize                    = 0;
+    val created:   i32                      = create(?packet, GENERIC_ALL, nil);
+    if (created < 0) { ret ntstatus_error(created); }
+    var signaled:   u8  = 0;
+    val associated: i32 = associate(packet, queue.handle::isize, child, nil, context::usize::ptr, 0, 0, ?signaled);
+    if (associated < 0) {
+        CloseHandle(packet);
+        ret ntstatus_error(associated);
+    }
+    ret packet::i64;
+}
+
+# release a watch process_watch made, whether or not it fired, removing a
+# completion it queued and nobody took
+# ---
+# queue: the queue the watch was made on
+# watch: the watch process_watch returned
+# ret:   0, or the negative errno
+pub fun process_unwatch(queue: *os_shared.IoQueue, watch: i64) i64 {
+    if (queue == nil || watch <= 0) { ret EINVAL; }
+    val cancel_procedure: ptr = ntdll_procedure("NtCancelWaitCompletionPacket");
+    var result:           i64 = 0;
+    if (cancel_procedure != nil) {
+        val cancel: NtCancelWaitPacketFun = cancel_procedure::usize::NtCancelWaitPacketFun;
+        # a packet that already completed and was taken has nothing to cancel, which is no failure
+        cancel(watch::isize, 1);
+    }
+    if (CloseHandle(watch::isize) == 0) { result = last_error(); }
+    ret result;
+}
+
+# a wait that reaped nothing. it keeps the child and every handle it did not
+# close, so the wait can be made again
+fun wait_failure(code: i64, native: u32, operation: u8) os_shared.WaitResult {
+    ret os_shared.WaitResult{error: os_shared.ProcessWaitError{code: code, native_code: native, operation: operation}};
+}
+
+# the last Win32 error as a wait that failed
+fun wait_refused() os_shared.WaitResult {
+    val native: u32 = GetLastError();
+    ret wait_failure(win32_error(native), native, os_shared.PROCESS_OP_WAIT);
+}
+
+# read how an ended child ended, close it and forget it
+fun reap_process(pid: u32, status: *os_shared.ProcessStatus) os_shared.WaitResult {
+    child_spin_lock();
+    val child: *Child = child_locked(pid);
+    if (child == nil) {
+        child_spin_unlock();
+        ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_STATUS);
+    }
+    val handle:    isize = child.handle;
+    val completed: bool  = child.completed;
+    var code:      u32   = child.code;
+    child_spin_unlock();
+
+    if (!completed && GetExitCodeProcess(handle, ?code) == 0) {
+        val native: u32 = GetLastError();
+        ret wait_failure(win32_error(native), native, os_shared.PROCESS_OP_STATUS);
+    }
+    val closed: os_shared.ProcessWaitError = child_close(pid, code);
+    if (closed.code < 0) { ret os_shared.WaitResult{error: closed}; }
+    if (status != nil)   { @status = os_shared.ProcessStatus{kind: os_shared.PROCESS_EXITED, code: code}; }
+    ret os_shared.WaitResult{pid: pid::i64};
+}
+
+# how many handles one WaitForMultipleObjects takes
+val MAXIMUM_WAIT_OBJECTS: usize = 64;
+
+# a run of children in spawn order, as many as one wait call takes
+# ---
+# handles: their process handles
+# pids:    their pids, in the same order
+# count:   how many there are
+# more:    whether children come after them
+rec ChildRun {
+    handles: [MAXIMUM_WAIT_OBJECTS]isize;
+    pids:    [MAXIMUM_WAIT_OBJECTS]u32;
+    count:   usize;
+    more:    bool;
+}
+
+# read the run of children after the first `skip`
+fun child_run(skip: usize, run: *ChildRun) {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    var child: *Child = _child_first;
+    var i:     usize  = 0;
+    for (i < skip && child != nil) {
+        child = child.next;
+        i     = i + 1;
+    }
+
+    run.count = 0;
+    for (child != nil && run.count < MAXIMUM_WAIT_OBJECTS) {
+        run.handles[run.count] = child.handle;
+        run.pids[run.count]    = child.pid;
+        run.count              = run.count + 1;
+        child                  = child.next;
+    }
+    run.more = child != nil;
+}
+
+# on a pool thread, once a child child_watch_ends covers ended
+#[convention("platform")]
+fun child_ended(context: ptr, timed_out: u8) {
+    atomic.fetch_add_u32(?_child_ends, 1);
+    WakeByAddressSingle((?_child_ends)::ptr);
+}
+
+# have the thread pool move _child_ends as each child ends, also one that ended
+# already. a child it watches keeps its watch until it is closed
+# ---
+# ret: true, or false with the last Win32 error set when the pool refused one
+fun child_watch_ends() bool {
+    child_spin_lock();
+    fin { child_spin_unlock(); }
+    var child: *Child = _child_first;
+    for (child != nil) {
+        if (child.ended == 0 && RegisterWaitForSingleObject(
+            ?child.ended, child.handle, child_ended, nil, INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
+        ) == 0) {
+            child.ended = 0;
+            ret false;
+        }
+        child = child.next;
+    }
+    ret true;
+}
+
+# wait for any tracked child to end and reap the oldest that has
+#
+# children that fit one WaitForMultipleObjects are waited for in it. no call
+# waits for more, so past that each run is only asked, and between rounds the
+# caller blocks on the count the thread pool moves as children end.
+#
+# callers serialize it with other waits and with termination of tracked children
+# ---
+# status:  receives how the child ended, or nil
+# timeout: INFINITE, or 0 to only ask
+# ret:     the reaped pid, a zero pid when only asked and none ended, or the
+#          error, ECHILD when no child is tracked
+fun wait_any(status: *os_shared.ProcessStatus, timeout: u32) os_shared.WaitResult {
+    for {
+        # read before the children are asked, so one that ends once it was asked has moved it
+        val ends: u32 = atomic.load_u32(?_child_ends);
+
+        var run:  ChildRun;
+        var skip: usize = 0;
+        child_run(0, ?run);
+        if (run.count == 0) { ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_WAIT); }
+        for (run.count != 0) {
+            var limit: u32 = 0;
+            if (skip == 0 && !run.more) { limit = timeout; }
+            val result: u32 = WaitForMultipleObjects(run.count::u32, (?run.handles[0])::ptr, 0, limit);
+            if (result < run.count::u32) { ret reap_process(run.pids[result::usize], status); }
+            if (result == WAIT_FAILED)   { ret wait_refused(); }
+            if (result != WAIT_TIMEOUT)  { ret wait_failure(EIO, 0, os_shared.PROCESS_OP_WAIT); }
+            skip = skip + run.count;
+            child_run(skip, ?run);
+        }
+        if (timeout == 0) { ret os_shared.WaitResult{}; }
+
+        if (!child_watch_ends())                 { ret wait_refused(); }
+        if (thread_wait(?_child_ends, ends) < 0) { ret wait_refused(); }
+    }
+}
+
+# wait for a tracked child to end and reap it
+# ---
+# pid:     a child's pid, or -1 for any tracked child
+# status:  receives how the child ended, or nil
+# options: WNOHANG or 0. anything else is ENOTSUP
+# rusage:  must be nil, anything else is ENOTSUP
+# ret:     the reaped pid, a zero pid when WNOHANG found none ended, or the
+#          error, ECHILD when no such child is tracked
+pub fun wait(pid: i64, status: *os_shared.ProcessStatus, options: i32, rusage: *u8) os_shared.WaitResult {
+    if ((options & ~WNOHANG) != 0 || rusage != nil) { ret wait_failure(ENOTSUP, 0, os_shared.PROCESS_OP_WAIT); }
+    var timeout: u32 = INFINITE;
+    if ((options & WNOHANG) != 0) { timeout = 0; }
+    if (pid > 0 && pid <= 0xFFFFFFFF) {
+        val handle: isize = child_handle(pid::u32);
+        if (handle == INVALID_HANDLE_VALUE) { ret wait_failure(ECHILD, 0, os_shared.PROCESS_OP_WAIT); }
+        val result: u32 = WaitForSingleObject(handle, timeout);
+        if (result == WAIT_TIMEOUT)  { ret os_shared.WaitResult{}; }
+        if (result == WAIT_FAILED)   { ret wait_refused(); }
+        if (result != WAIT_OBJECT_0) { ret wait_failure(EIO, 0, os_shared.PROCESS_OP_WAIT); }
+        ret reap_process(pid::u32, status);
+    }
+    if (pid == -1) { ret wait_any(status, timeout); }
+    ret wait_failure(EINVAL, 0, os_shared.PROCESS_OP_WAIT);
+}
+
+# wait with no resource usage
+# ---
+# pid:     the child
+# status:  receives the child's status
+# options: WNOHANG and the other wait flags
+# ret:     the child and its error, or neither when there is no event
+pub fun wait_pid(pid: i64, status: *os_shared.ProcessStatus, options: i32) os_shared.WaitResult {
+    ret wait(pid, status, options, nil);
+}

@@ -69,7 +69,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 | [`make`](#make) | make a watcher with no watches |
 | [`close`](#close) | close a watcher, ending every watch added to it and taking it off the queue it attends |
 | [`add`](#add) | watch what a path names |
-| [`add_native`](#add_native) | add for a name in std.runtime.native units, which reach the host unchanged and are borrowed until drop |
+| [`add_native`](#add_native) | add for a name in std.runtime.native units, which reach the host unchanged |
 | [`drop`](#drop) | end a watch, after which its record is the caller's to release |
 | [`next`](#next) | the next notice, without waiting for one |
 | [`waitable`](#waitable) | what a wait can watch beside its own objects to end once a notice can be read: a descriptor polled for reading on linux and darwin, a handle on windows |
@@ -121,7 +121,7 @@ one watch, held at a fixed address from add to drop
 | Field | Type | |
 | :--- | :--- | :--- |
 | `slot` | `std.system.os.WatchSlot` | the host's watch. it is the record's first field, so a notice's slot is its watch |
-| `owner` | `*Watcher` | the watcher it is added to, nil when it is not added |
+| `owner` | `*Watcher` | the watcher it was last added to, nil when it was never added or was dropped |
 | `key` | `usize` | the caller's own word, which add and drop leave alone |
 
 ### Watcher
@@ -233,10 +233,10 @@ ones. a FILE need not exist, though its directory must
 | Parameter | |
 | :--- | :--- |
 | `w` | the open watcher |
-| `watch` | receives the watch. it stays where it is until drop, and is added to one watcher at a time |
+| `watch` | receives the watch. it stays where it is until drop, and is added to one watcher at a time: one still added is refused with INVALID |
 | `path` | the directory for ENTRIES, the file for FILE, borrowed until drop |
 | `subject` | ENTRIES or FILE |
-| **returns** | the native refusal, which leaves the watch not added |
+| **returns** | INVALID for a watch still added, which stays as it was, or the native refusal, which leaves the watch not added |
 
 ### add_native
 
@@ -244,7 +244,15 @@ ones. a FILE need not exist, though its directory must
 pub fun add_native(w: *Watcher, watch: *Watch, name: *Unit, subject: Subject) err[std.io.error.Error]
 ```
 
-add for a name in std.runtime.native units, which reach the host unchanged and are borrowed until drop
+add for a name in std.runtime.native units, which reach the host unchanged
+
+| Parameter | |
+| :--- | :--- |
+| `w` | the open watcher |
+| `watch` | receives the watch, as in add |
+| `name` | what to watch, borrowed until drop |
+| `subject` | ENTRIES or FILE |
+| **returns** | INVALID for a watch still added, or the native refusal |
 
 ### drop
 

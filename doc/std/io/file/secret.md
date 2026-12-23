@@ -77,6 +77,11 @@ storage through this call and nothing else
 
 | Parameter | |
 | :--- | :--- |
+| `file` | the file |
+| `borrow` | the borrow's handle |
+| `offset` | the span's first byte |
+| `len` | the span's length in bytes |
+| `file_offset` | the file position of the first byte |
 | **returns** | bytes delivered (zero at end of file), or the error with the span unspecified. CLOSED for a borrow that is not live, INVALID for a span outside it, and otherwise as read_at |
 
 ### borrow_write_at
@@ -92,5 +97,10 @@ through this call and nothing else
 
 | Parameter | |
 | :--- | :--- |
+| `file` | the file |
+| `borrow` | the borrow's handle |
+| `offset` | the span's first byte |
+| `len` | the span's length in bytes |
+| `file_offset` | the file position of the first byte |
 | **returns** | bytes persisted, or the error with nothing about the span changed. CLOSED and INVALID as borrow_read_at |
 

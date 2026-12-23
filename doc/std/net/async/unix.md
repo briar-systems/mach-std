@@ -6,7 +6,7 @@ bounded linux and darwin readiness backend for internet sockets
 backend for std.net.async, signatures may change in a minor release (README, API surface)
 the engine is std.net.async.readiness, and std.net.async.linux and .darwin hold
 the control-message layout that differs between the two.
-a local socket carries descriptor rights this byte backend cannot observe; std.net.async.local owns those.
+a local socket carries descriptor rights this byte backend cannot observe. std.net.async.local owns those.
 attached handles remain exclusively owned by this backend through completion and close.
 
 Source: [`src/net/async/unix.mach`](../../../../src/net/async/unix.mach)
@@ -15,6 +15,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.async.readiness
 
 | Functions | |
 | :--- | :--- |
+| [`close_socket`](#close_socket) | close a socket the driver owns, with no operation on it, and drop its record |
 | [`init`](#init) | initial is the size the backend starts at: the operation, resource and ready tables grow on demand and the resource map rehashes with them |
 | [`submit_accept`](#submit_accept) | queue an accept on a listening socket |
 | [`submit_connect`](#submit_connect) | queue a connect of a socket to a peer |
@@ -28,6 +29,21 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.async.readiness
 
 ## Functions
 
+### close_socket
+
+```mach
+pub fun close_socket(backend: *std.net.async.readiness.Backend, native: usize, opening: u64) i64
+```
+
+close a socket the driver owns, with no operation on it, and drop its record
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `native` | the native socket |
+| `opening` | the opening it was submitted under. a record goes by the native value alone here |
+| **returns** | 0, or a negative native error |
+
 ### init
 
 ```mach
@@ -39,7 +55,12 @@ tables grow on demand and the resource map rehashes with them
 
 | Parameter | |
 | :--- | :--- |
-| `a` | where the tables, the resource map and the completion batch come from; the backend keeps a copy, so a's context must outlive it |
+| `backend` | the backend to initialize |
+| `queue` | the runtime's queue, borrowed |
+| `a` | where the tables, the resource map and the completion batch come from. the backend keeps a copy, so a's context must outlive it |
+| `initial` | the records each table starts with |
+| `source_id` | the runtime's id for this driver, never 0 |
+| **returns** | 0, or a negative native error |
 
 ### submit_accept
 
@@ -148,6 +169,9 @@ newer opening reuses the value
 
 | Parameter | |
 | :--- | :--- |
+| `backend` | the backend |
+| `native` | the native socket |
+| `opening` | the handle's opening |
 | **returns** | 0, EBUSY while an operation or a close is queued on it, STATUS_STALE for a handle this backend already knows to be stale, ENOMEM when no resource can be kept, or the native refusal to deregister, which leaves the resource as it was |
 
 ### adopt
@@ -162,6 +186,9 @@ registered with its first operation
 
 | Parameter | |
 | :--- | :--- |
+| `backend` | the backend |
+| `native` | the native socket |
+| `opening` | the handle's opening |
 | **returns** | 0, STATUS_STALE when this backend knows the value under a newer opening, the refusal of a socket that is not an internet socket, or ENOMEM |
 
 ## Forwards
@@ -178,7 +205,7 @@ registered with its first operation
 | `submit_readable` | `fun` | [`std.net.async.readiness.submit_readable`](readiness.md#submit_readable) | wait for the stream to be readable without a buffer: the completion reports end_of_stream at orderly EOF, and nothing is read |
 | `submit_write` | `fun` | [`std.net.async.readiness.submit_write`](readiness.md#submit_write) | queue a write from a borrowed buffer |
 | `submit_shutdown_write` | `fun` | [`std.net.async.readiness.submit_shutdown_write`](readiness.md#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
-| `submit_close` | `fun` | [`std.net.async.readiness.submit_close`](readiness.md#submit_close) | queue a close, which closes the native socket once its queued writes finish |
+| `submit_close` | `fun` | [`std.net.async.readiness.submit_close`](readiness.md#submit_close) | queue a close, which cancels every queued operation and closes the native socket |
 | `cancel` | `fun` | [`std.net.async.readiness.cancel`](readiness.md#cancel) | cancel an operation |
 | `flush` | `fun` | [`std.net.async.readiness.flush`](readiness.md#flush) | publish the finished operations without waiting |
 | `dispatch` | `fun` | [`std.net.async.readiness.dispatch`](readiness.md#dispatch) | handle one event the runtime's shared queue delivered |

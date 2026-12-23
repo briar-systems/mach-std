@@ -11,25 +11,32 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | Type | | |
 | :--- | :--- | :--- |
 | [`Pending`](#pending) | `rec` | a system lookup its caller may stop waiting for |
+| [`Host`](#host) | `tag` | what a query's host is before any name is looked up |
 
 | Functions | |
 | :--- | :--- |
 | [`error`](#error) | build a resolver error |
-| [`ended`](#ended) | the error for a scope that ended a lookup: a destroyed or refused scope is INVALID, its native code 3 or 4 after its place among cancel.Reason's cases |
-| [`scope_reason`](#scope_reason) | a lookup's scope's reason with its deadline applied, invalid for a nil scope |
+| [`ended`](#ended) | the error for a scope that ended a lookup |
+| [`scope_reason`](#scope_reason) | read why a lookup's scope ended, applying its deadline first |
 | [`pending_make`](#pending_make) | make a pending lookup running with both references held |
 | [`pending_wait`](#pending_wait) | wait for the completion under a scope, asking the scope at least every POLL_MSEC |
 | [`pending_done`](#pending_done) | publish that the completion has stored its result, waking a waiting caller |
 | [`pending_release`](#pending_release) | let go of one reference |
 | [`clear`](#clear) | empty a resolution without freeing anything and give it an owner |
-| [`dnit`](#dnit) | release the resolution's storage; both buffers are attempted, the first refusal is reported, and a buffer whose release was refused stays owned by the resolution so the caller can retry |
+| [`dnit`](#dnit) | release the resolution's storage, attempting both buffers |
 | [`allocate_endpoints`](#allocate_endpoints) | allocate endpoint storage for a resolution from its allocator |
+| [`endpoint_equal`](#endpoint_equal) | whether two endpoints are one |
+| [`collect_address`](#collect_address) | append an address to a fixed collection unless it is already held |
 | [`valid`](#valid) | check a resolution's fields are consistent with each other |
 | [`within_limits`](#within_limits) | check a valid resolution's storage stays within the caller's limits |
-| [`deduplicate`](#deduplicate) | compaction preserves the target resolver's first occurrence order |
-| [`append_unique`](#append_unique) | first occurrence wins, preserving the target resolver's policy order; a duplicate is a success that stores nothing, a full result is OVERLOADED |
+| [`deduplicate`](#deduplicate) | drop repeated endpoints, keeping each first occurrence in its order |
+| [`append_unique`](#append_unique) | append an endpoint unless the resolution holds it |
 | [`set_canonical`](#set_canonical) | copy name into newly allocated canonical name storage of the resolution |
-| [`is_localhost`](#is_localhost) | an RFC 6761 localhost name: `localhost` or any name under `.localhost`, case-insensitively, with an optional trailing dot |
+| [`deliver`](#deliver) | fill a resolution with addresses the library found itself |
+| [`host_of`](#host_of) | read a query's host, the one place that decides whether it is numeric |
+| [`pair`](#pair) | the addresses of a query's families from one of each, IPv6 first |
+| [`deliver_host`](#deliver_host) | fill a resolution for a host that needs no lookup |
+| [`is_localhost`](#is_localhost) | check for an RFC 6761 localhost name |
 | [`canonical_fits`](#canonical_fits) | check name, terminator included, fits within max_bytes |
 
 ---
@@ -46,7 +53,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 
 ```mach
 pub rec Pending {
-    state: i64;
+    state: u32;
     refs:  i64;
 }
 ```
@@ -61,8 +68,23 @@ and the completion touches nothing of the caller's
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `state` | `i64` | RUNNING until the completion has stored its result, then DONE. the word the caller waits on |
+| `state` | `u32` | RUNNING until the completion has stored its result, then DONE. the word the caller waits on |
 | `refs` | `i64` | the references still held, 2 when made |
+
+### Host
+
+```mach
+pub tag Host: u8 { name; refused; wildcard; address: std.net.ip.Endpoint; }
+```
+
+what a query's host is before any name is looked up
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `name` |  | a host name, for the hosts file and the nameservers |
+| `refused` |  | an address of a family the query does not want, or a name where NUMERIC_HOST asks for an address: no such name, whatever the system knows |
+| `wildcard` |  | no host, which a passive query answers with the unspecified addresses |
+| `address` | `std.net.ip.Endpoint` | a numeric host, with its zone as the scope and port zero |
 
 ## Functions
 
@@ -86,8 +108,12 @@ build a resolver error
 pub fun ended(reason: std.sync.cancel.Reason) std.net.resolve.types.Error
 ```
 
-the error for a scope that ended a lookup: a destroyed or refused scope is
-INVALID, its native code 3 or 4 after its place among cancel.Reason's cases
+the error for a scope that ended a lookup
+
+| Parameter | |
+| :--- | :--- |
+| `reason` | why the scope ended |
+| **returns** | CANCELLED, TIMED_OUT, or INVALID for a destroyed or refused scope, its native code 3 or 4 after its place among cancel.Reason's cases |
 
 ### scope_reason
 
@@ -95,7 +121,12 @@ INVALID, its native code 3 or 4 after its place among cancel.Reason's cases
 pub fun scope_reason(scope: *std.sync.cancel.Scope) std.sync.cancel.Reason
 ```
 
-a lookup's scope's reason with its deadline applied, invalid for a nil scope
+read why a lookup's scope ended, applying its deadline first
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | the scope |
+| **returns** | its reason, invalid for a nil scope |
 
 ### pending_make
 
@@ -119,6 +150,8 @@ wait for the completion under a scope, asking the scope at least every POLL_MSEC
 
 | Parameter | |
 | :--- | :--- |
+| `pending` | the lookup waited for |
+| `scope` | bounds the wait |
 | **returns** | active once the completion has stored its result, or the reason the scope ended first, invalid for a nil scope |
 
 ### pending_done
@@ -128,6 +161,10 @@ pub fun pending_done(pending: *Pending)
 ```
 
 publish that the completion has stored its result, waking a waiting caller
+
+| Parameter | |
+| :--- | :--- |
+| `pending` | the completed lookup |
 
 ### pending_release
 
@@ -139,6 +176,7 @@ let go of one reference
 
 | Parameter | |
 | :--- | :--- |
+| `pending` | the lookup, not to be used again by this holder |
 | **returns** | true for the last, whose holder frees the request and any result in it |
 
 ### clear
@@ -162,9 +200,12 @@ whatever storage the resolution held before is forgotten, not released
 pub fun dnit(output: *std.net.resolve.types.Resolution) err[std.net.resolve.types.Error]
 ```
 
-release the resolution's storage; both buffers are attempted, the first
-refusal is reported, and a buffer whose release was refused stays owned by
-the resolution so the caller can retry
+release the resolution's storage, attempting both buffers
+
+| Parameter | |
+| :--- | :--- |
+| `output` | the resolution |
+| **returns** | ok, INVALID for nil or one without an owner, or the first refusal. a buffer whose release was refused stays owned by the resolution so the caller can retry |
 
 ### allocate_endpoints
 
@@ -181,6 +222,40 @@ the resolution's previous endpoint storage is not released
 | `output` | the resolution, which owns the new storage |
 | `capacity` | endpoints to allocate room for |
 | **returns** | ok, INVALID for a nil resolution, nil allocator or zero capacity, or the allocator refusal |
+
+### endpoint_equal
+
+```mach
+pub fun endpoint_equal(a: std.net.ip.Endpoint, b: std.net.ip.Endpoint, scope: bool) bool
+```
+
+whether two endpoints are one
+
+| Parameter | |
+| :--- | :--- |
+| `a` | an endpoint |
+| `b` | another |
+| `scope` | compare the interface scopes too. a datagram's source does not say which interface the sender was named with |
+| **returns** | true when the address, the port and, when asked, the scope agree |
+
+### collect_address
+
+```mach
+pub fun collect_address(addrs: *std.net.ip.Addr, capacity: usize, count: usize, addr: std.net.ip.Addr) usize
+```
+
+append an address to a fixed collection unless it is already held
+
+the first occurrence keeps its place, and an address past the last slot is
+dropped
+
+| Parameter | |
+| :--- | :--- |
+| `addrs` | the collection |
+| `capacity` | slots in addrs |
+| `count` | addresses already held |
+| `addr` | the address to add |
+| **returns** | addresses held afterwards |
 
 ### valid
 
@@ -215,7 +290,12 @@ check a valid resolution's storage stays within the caller's limits
 pub fun deduplicate(output: *std.net.resolve.types.Resolution) err[std.net.resolve.types.Error]
 ```
 
-compaction preserves the target resolver's first occurrence order
+drop repeated endpoints, keeping each first occurrence in its order
+
+| Parameter | |
+| :--- | :--- |
+| `output` | the resolution |
+| **returns** | ok, or INVALID for a resolution that is not valid |
 
 ### append_unique
 
@@ -223,8 +303,15 @@ compaction preserves the target resolver's first occurrence order
 pub fun append_unique(output: *std.net.resolve.types.Resolution, endpoint: std.net.ip.Endpoint) err[std.net.resolve.types.Error]
 ```
 
-first occurrence wins, preserving the target resolver's policy order; a
-duplicate is a success that stores nothing, a full result is OVERLOADED
+append an endpoint unless the resolution holds it
+
+the first occurrence wins, preserving the target resolver's policy order
+
+| Parameter | |
+| :--- | :--- |
+| `output` | the resolution, with endpoint storage |
+| `endpoint` | the endpoint to add |
+| **returns** | ok, a duplicate storing nothing, INVALID without storage, or OVERLOADED when the storage is full |
 
 ### set_canonical
 
@@ -242,14 +329,86 @@ a canonical name the resolution held before is not released
 | `name` | the nul-terminated canonical name |
 | **returns** | ok, INVALID for a nil resolution, nil allocator or nil name, OVERLOADED when the length leaves no room for the terminator, or the allocator refusal |
 
+### deliver
+
+```mach
+pub fun deliver(query: *std.net.resolve.types.Query, limits: std.net.resolve.types.ResultLimits, output: *std.net.resolve.types.Resolution,
+    addrs: *std.net.ip.Addr, count: usize, port: u16, scope: u32, canonical: str) std.net.resolve.types.Error
+```
+
+fill a resolution with addresses the library found itself
+
+| Parameter | |
+| :--- | :--- |
+| `query` | the query answered, whose CANONICAL_NAME flag asks for the name |
+| `limits` | caps on the result, held against its distinct endpoints |
+| `output` | the resolution to fill, empty and with an owner |
+| `addrs` | the addresses in the order to report them |
+| `count` | how many there are |
+| `port` | the port of every endpoint |
+| `scope` | the interface scope of every endpoint, zero for none |
+| `canonical` | the canonical name, nil when there is none |
+| **returns** | kind NO_ERROR, or NO_NAME for no address, OVERLOADED past a limit or the allocator's refusal, with nothing left in the resolution |
+
+### host_of
+
+```mach
+pub fun host_of(query: *std.net.resolve.types.Query) Host
+```
+
+read a query's host, the one place that decides whether it is numeric
+
+| Parameter | |
+| :--- | :--- |
+| `query` | the query |
+| **returns** | what the host is |
+
+### pair
+
+```mach
+pub fun pair(query: *std.net.resolve.types.Query, v4: std.net.ip.IPv4, v6: std.net.ip.IPv6, addrs: *std.net.ip.Addr) usize
+```
+
+the addresses of a query's families from one of each, IPv6 first
+
+| Parameter | |
+| :--- | :--- |
+| `query` | the query, whose family filters the two |
+| `v4` | the IPv4 address |
+| `v6` | the IPv6 address |
+| `addrs` | receives up to two addresses |
+| **returns** | how many were written |
+
+### deliver_host
+
+```mach
+pub fun deliver_host(query: *std.net.resolve.types.Query, host: Host, limits: std.net.resolve.types.ResultLimits,
+    output: *std.net.resolve.types.Resolution, port: u16) std.net.resolve.types.Error
+```
+
+fill a resolution for a host that needs no lookup
+
+| Parameter | |
+| :--- | :--- |
+| `query` | the query answered |
+| `host` | its host, as host_of read it |
+| `limits` | caps on the result |
+| `output` | the resolution to fill, empty and with an owner |
+| `port` | the port of every endpoint |
+| **returns** | as deliver, and NO_NAME for a refused host or a name |
+
 ### is_localhost
 
 ```mach
 pub fun is_localhost(hostname: str) bool
 ```
 
-an RFC 6761 localhost name: `localhost` or any name under `.localhost`,
-case-insensitively, with an optional trailing dot
+check for an RFC 6761 localhost name
+
+| Parameter | |
+| :--- | :--- |
+| `hostname` | the nul-terminated name |
+| **returns** | true for `localhost` and any name under `.localhost`, whatever the case, with an optional trailing dot |
 
 ### canonical_fits
 

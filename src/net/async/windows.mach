@@ -10,8 +10,8 @@ use std.allocator;
 use std.allocator.page;
 #[testing]
 use std.allocator.testing;
+use openings: std.io.opening;
 use std.io.runtime;
-use std.memory.table;
 use std.net.async.iocp;
 use std.net.async.iocp.port;
 use std.net.async.types;
@@ -27,10 +27,6 @@ use std.types.result.res;
 use std.types.size.isize;
 use std.types.size.usize;
 
-# cancel only requests the abort and its packet settles it through dispatch,
-# so it never needs the native wait to yield
-pub val CANCEL_NEEDS_NATIVE_CONTROL: bool = false;
-
 #[library("kernel32")]
 ext fun GetCurrentProcess() isize;
 #[library("kernel32")]
@@ -39,10 +35,12 @@ ext fun GetProcessHandleCount(process: isize, count: *u32) i32;
 fwd types.Packet;
 fwd types.Token;
 fwd types.NativeCompletion;
+fwd port.CANCEL_NEEDS_NATIVE_CONTROL;
 fwd port.Backend;
 fwd port.aliases;
 fwd port.submit_shutdown_write;
 fwd port.submit_close;
+fwd port.close_socket;
 fwd port.cancel;
 fwd port.flush;
 fwd port.dispatch;
@@ -87,10 +85,6 @@ val MSG_TRUNC:        u32   = 0x0100;
 val IP_PKTINFO:       i32   = 19;
 val IPV6_PKTINFO:     i32   = 19;
 
-fun operation_at(backend: *Backend, index: usize) *Operation {
-    ret port.header_at(backend, index)::*Operation;
-}
-
 fun clear_operation(header: *port.Header) {
     val operation: *Operation = header::*Operation;
     var i:         usize      = 0;
@@ -134,6 +128,13 @@ fun finish_packets(context: ptr, header: *port.Header, status: i64, bytes: usize
 }
 
 # initial is the size the backend starts at: every table grows on demand
+# ---
+# backend:   the backend
+# queue:     the runtime's queue, borrowed
+# a:         where the tables come from, whose context outlives the backend
+# initial:   the records each table starts with
+# source_id: the runtime's id for this driver, never 0
+# ret:       0, or a negative native error
 pub fun init(backend: *Backend, queue: *shared.IoQueue, a: *allocator.Allocator, initial: usize, source_id: u16) i64 {
     ret port.init(backend, queue, a, initial, source_id, $size_of(Operation), port.Hooks{
         clear:    clear_operation,
@@ -146,6 +147,11 @@ pub fun init(backend: *Backend, queue: *shared.IoQueue, a: *allocator.Allocator,
 # give up a socket with nothing on it, so another backend can take it: the
 # socket leaves the completion port and stays open, and its record is retired
 # under opening so a handle still carrying it is refused as stale
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# ret:      0, or a negative native error or STATUS_STALE
 pub fun detach(backend: *Backend, resource: usize, opening: u64) i64 {
     ret port.detach(backend, resource, opening, true);
 }
@@ -167,6 +173,13 @@ pub fun submit_read(backend: *Backend, resource: usize, opening: u64, buffer: *u
 
 # wait for the stream to be readable without a buffer: an overlapped zero-byte
 # receive, settled on completion by the queued byte count
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# context:  the caller's context, carried to the completion
+# token:    receives the operation's token
+# ret:      0 once queued, or a negative native error or STATUS_STALE
 pub fun submit_readable(backend: *Backend, resource: usize, opening: u64, context: u64, token: *types.Token) i64 {
     ret port.submit_buffer(backend, resource, opening, nil, 0, context, runtime.READABLE, token);
 }
@@ -205,7 +218,7 @@ pub fun submit_write_vector(backend: *Backend, resource: usize, opening: u64, ve
         i     = i + 1;
     }
     var sock:     u32 = iocp.NONE;
-    val admitted: i64 = port.admit(backend, resource, opening, ?sock);
+    val admitted: i64 = port.admit(backend, resource, opening, runtime.WRITE, ?sock);
     if (admitted < 0) { ret admitted; }
     val header: *port.Header = port.claim_locked(backend, sock, runtime.WRITE, resource, context, iocp.ACTIVE, token);
     if (header == nil) {
@@ -250,8 +263,9 @@ pub fun submit_accept(backend: *Backend, listener: usize, opening: u64, peer: *i
     var accepted: usize = INVALID_SOCKET;
     val created:  i64   = windows.sock_create_flags(family, windows.SOCK_STREAM, windows.IPPROTO_TCP, false, true, ?accepted);
     if (created < 0) { ret created; }
+    openings.next(accepted);
     # the record is found again, since a close may have run while unlocked
-    val admitted: i64 = port.admit(backend, listener, opening, ?sock);
+    val admitted: i64 = port.admit(backend, listener, opening, runtime.ACCEPT, ?sock);
     if (admitted < 0) {
         windows.sock_close(accepted);
         ret admitted;
@@ -307,7 +321,7 @@ pub fun submit_connect(backend: *Backend, resource: usize, opening: u64, peer: i
     val bound: i64 = bind_for_connect(resource, peer);
     if (bound < 0) { ret bound; }
     var sock:     u32 = iocp.NONE;
-    val admitted: i64 = port.admit(backend, resource, opening, ?sock);
+    val admitted: i64 = port.admit(backend, resource, opening, runtime.CONNECT, ?sock);
     if (admitted < 0) { ret admitted; }
     val header: *port.Header = port.claim_locked(backend, sock, runtime.CONNECT, resource, context, iocp.ACTIVE, token);
     if (header == nil) {
@@ -486,7 +500,7 @@ fun submit_packets(backend: *Backend, resource: usize, opening: u64, packets: *t
         if (configured < 0) { ret configured; }
     }
     var sock:     u32 = iocp.NONE;
-    val admitted: i64 = port.admit(backend, resource, opening, ?sock);
+    val admitted: i64 = port.admit(backend, resource, opening, kind, ?sock);
     if (admitted < 0) { ret admitted; }
     val header: *port.Header = port.claim_locked(backend, sock, kind, resource, context, iocp.ACTIVE, token);
     if (header == nil) {
@@ -1632,8 +1646,9 @@ test async_windows__canceling_a_read_after_its_socket_closed_settles_it {
 # one read in flight and count - 1 readiness waits held behind it on one
 # socket, then a flush, the read's completion and two submits on another socket
 #[testing]
-fun held_waits_behind_a_read(count: usize) i32 {
-    var pa: allocator.Allocator;
+fun held_waits_behind_a_read() i32 {
+    val count: usize = 3;
+    var pa:    allocator.Allocator;
     page.make(?pa);
     var queue: shared.IoQueue;
     if (windows.io_queue_create(?queue) < 0) { ret 1; }
@@ -1690,10 +1705,57 @@ fun held_waits_behind_a_read(count: usize) i32 {
     ret 0;
 }
 
+# while a shutdown waits for a write, a read joins, further writes and
+# shutdowns are refused EPIPE, and a close supersedes the shutdown
+test async_windows__a_pending_shutdown_refuses_only_writes {
+    var pa: allocator.Allocator;
+    page.make(?pa);
+    var queue: shared.IoQueue;
+    if (windows.io_queue_create(?queue) < 0) { ret 1; }
+    fin { windows.io_queue_close(?queue); }
+    var backend: Backend;
+    if (init(?backend, ?queue, ?pa, 8, 1) < 0) { ret 2; }
+    var listener: usize;
+    var client:   usize;
+    var server:   usize;
+    if (stream_pair(?listener, ?client, ?server) < 0) { ret 3; }
+    fin {
+        windows.sock_close(server);
+        windows.sock_close(listener);
+    }
+
+    var out:   u8 = 'q';
+    var input: u8 = 0;
+    var token: types.Token;
+    if (submit_write(?backend, client, 1, ?out, 1, 1, ?token) != 0)             { ret 4; }
+    if (submit_shutdown_write(?backend, client, 1, 2, ?token) != 0)             { ret 5; }
+    if (submit_write(?backend, client, 1, ?out, 1, 5, ?token) != windows.EPIPE) { ret 6; }
+    if (submit_shutdown_write(?backend, client, 1, 6, ?token) != windows.EPIPE) { ret 7; }
+    if (submit_read(?backend, client, 1, ?input, 1, 3, ?token) != 0)            { ret 8; }
+    if (submit_close(?backend, client, 1, 4, ?token) != 0)                      { ret 9; }
+
+    var seen: u32 = 0;
+    for (seen != 0x1e) {
+        val count: i64 = poll(?backend, 20000);
+        if (count <= 0) { ret 10; }
+        var i: usize = 0;
+        for (i < count::usize) {
+            var done: types.NativeCompletion;
+            completion(?backend, i, ?done);
+            if (done.context == 2 && done.status != windows.ECANCELED) { ret 11; }
+            if (done.context == 4 && done.status != 0)                 { ret 12; }
+            seen = seen | (1::u32 << done.context::u32);
+            i    = i + 1;
+        }
+    }
+    if (dnit(?backend) < 0) { ret 13; }
+    ret 0;
+}
+
 # a read completes while count - 1 readiness waits are held behind it, and a
 # close settles every one of them. two held waits are enough
 test async_windows__a_read_completes_and_a_close_settles_the_waits_held_behind_it {
-    ret held_waits_behind_a_read(3);
+    ret held_waits_behind_a_read();
 }
 
 # a socket closed outside the driver has already aborted its requests, so the

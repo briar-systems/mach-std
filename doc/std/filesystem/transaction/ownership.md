@@ -10,9 +10,9 @@ Uses types from [`std.filesystem.removal`](../removal.md), [`std.sync.mutex`](..
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Root`](#root) | `rec` | initialized owners stay at their original address until destruction |
+| [`Root`](#root) | `rec` | an open root directory and its control directory |
 | [`Lock`](#lock) | `rec` | the exclusive claim on a root, held through a locked sentinel file |
-| [`Borrow`](#borrow) | `rec` | name, in native units, is borrowed from the destination claim and remains valid through release, or is converted, the conversion owned by the borrow |
+| [`Borrow`](#borrow) | `rec` | a worker or a reserved entry counted against a held lock |
 
 | Functions | |
 | :--- | :--- |
@@ -22,7 +22,7 @@ Uses types from [`std.filesystem.removal`](../removal.md), [`std.sync.mutex`](..
 | [`lock_valid`](#lock_valid) | whether a lock is acquired at its own address and not being released |
 | [`borrow_valid`](#borrow_valid) | whether a borrow is registered at its own address and not yet released |
 | [`root_init`](#root_init) | takes descriptor ownership only on success |
-| [`root_init_with_home`](#root_init_with_home) | `home_fd` is the control directory, owned by the root only when `owned`; a borrowed home stays the caller's to keep alive through the root's use |
+| [`root_init_with_home`](#root_init_with_home) | `home_fd` is the control directory, owned by the root only when `owned` |
 | [`root_set_home`](#root_set_home) | give an unclaimed root a borrowed home, releasing one it owned |
 | [`root_dnit`](#root_dnit) | close a root's directory and the home it owns |
 | [`acquire`](#acquire) | claim a root exclusively by creating and locking its sentinel file |
@@ -41,8 +41,8 @@ Uses types from [`std.filesystem.removal`](../removal.md), [`std.sync.mutex`](..
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `LOCK_LEAF` | `str` | `".mach-txn-lock"` |  |
-| `CLAIMS_LEAF` | `str` | `".machtxn.claims"` |  |
+| `LOCK_LEAF` | `str` | `".mach-txn-lock"` | the lock sentinel's name in a control directory |
+| `CLAIMS_LEAF` | `str` | `".machtxn.claims"` | the claims directory's name in a control directory |
 
 ## Types
 
@@ -50,10 +50,7 @@ Uses types from [`std.filesystem.removal`](../removal.md), [`std.sync.mutex`](..
 
 ```mach
 pub rec Root {
-    dirfd: usize;
-    # the control directory holding the lock sentinel, claims and backups:
-    # os.INVALID_HANDLE when the root directory is its own home, closed at destruction
-    # only when derivation opened it
+    dirfd:      usize;
     home_fd:    usize;
     home_owned: bool;
     address:    usize;
@@ -62,7 +59,18 @@ pub rec Root {
 }
 ```
 
-initialized owners stay at their original address until destruction
+an open root directory and its control directory
+
+an initialized root stays at its original address until destruction
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `dirfd` | `usize` | the root directory, os.INVALID_HANDLE once destroyed |
+| `home_fd` | `usize` | the control directory holding the lock sentinel, claims and backups, os.INVALID_HANDLE when the root is its own home |
+| `home_owned` | `bool` | whether destruction closes home_fd, true only when derivation opened it |
+| `address` | `usize` | the root's own address, set when initialized |
+| `gate` | `std.sync.mutex.Mutex` | guards dirfd and claimed |
+| `claimed` | `bool` | whether a lock holds the root |
 
 ### Lock
 
@@ -109,8 +117,19 @@ pub rec Borrow {
 }
 ```
 
+a worker or a reserved entry counted against a held lock
+
 name, in native units, is borrowed from the destination claim and remains
 valid through release, or is converted, the conversion owned by the borrow
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `address` | `usize` | the borrow's own address, set when registered |
+| `owner` | `*Lock` | the lock it counts against |
+| `name` | `*Unit` | the reserved entry, nil for a worker |
+| `claim_fd` | `usize` | the reservation's open file, os.INVALID_HANDLE for a worker |
+| `active` | `bool` | true until the borrow is released |
+| `converted` | `std.system.os.NativePath` | the converted name when the borrow owns it |
 
 ## Functions
 
@@ -121,6 +140,11 @@ pub fun control_fd(root: *Root) usize
 ```
 
 the directory this module's control files live in
+
+| Parameter | |
+| :--- | :--- |
+| `root` | the root |
+| **returns** | the borrowed descriptor |
 
 ### root_homed
 
@@ -182,14 +206,28 @@ pub fun root_init(out: *Root, fd: usize) err[std.filesystem.removal.Error]
 
 takes descriptor ownership only on success
 
+| Parameter | |
+| :--- | :--- |
+| `out` | initialized in place, where it stays until it is released |
+| `fd` | the open directory |
+| **returns** | none on success, or the failure |
+
 ### root_init_with_home
 
 ```mach
 pub fun root_init_with_home(out: *Root, fd: usize, home_fd: usize, owned: bool) err[std.filesystem.removal.Error]
 ```
 
-`home_fd` is the control directory, owned by the root only when `owned`;
+`home_fd` is the control directory, owned by the root only when `owned`.
 a borrowed home stays the caller's to keep alive through the root's use
+
+| Parameter | |
+| :--- | :--- |
+| `out` | initialized in place, where it stays until it is released |
+| `fd` | the open directory |
+| `home_fd` | the open control directory |
+| `owned` | the root closes home_fd when it ends |
+| **returns** | none on success, or the failure |
 
 ### root_set_home
 
@@ -198,6 +236,12 @@ pub fun root_set_home(root: *Root, home_fd: usize) err[std.filesystem.removal.Er
 ```
 
 give an unclaimed root a borrowed home, releasing one it owned
+
+| Parameter | |
+| :--- | :--- |
+| `root` | the root |
+| `home_fd` | the open control directory, which the caller keeps |
+| **returns** | none on success, or the failure |
 
 ### root_dnit
 
@@ -253,6 +297,12 @@ pub fun borrow_worker(out: *Borrow, held: *Lock) err[std.filesystem.removal.Erro
 
 admission happens before a worker is launched
 
+| Parameter | |
+| :--- | :--- |
+| `out` | initialized in place, where it stays until it is released |
+| `held` | the held lock |
+| **returns** | none on success, or the failure |
+
 ### borrow_leaf
 
 ```mach
@@ -260,6 +310,13 @@ pub fun borrow_leaf(out: *Borrow, held: *Lock, name: str) err[std.filesystem.rem
 ```
 
 the name is converted once, and the borrow owns the conversion
+
+| Parameter | |
+| :--- | :--- |
+| `out` | initialized in place, where it stays until it is released |
+| `held` | the held lock |
+| `name` | the claimed entry |
+| **returns** | none on success, or the failure |
 
 ### borrow_leaf_native
 
@@ -269,6 +326,13 @@ pub fun borrow_leaf_native(out: *Borrow, held: *Lock, name: *Unit) err[std.files
 
 borrow_leaf for a name in native units, borrowed through release
 
+| Parameter | |
+| :--- | :--- |
+| `out` | initialized in place, where it stays until it is released |
+| `held` | the held lock |
+| `name` | the claimed entry |
+| **returns** | none on success, or the failure |
+
 ### release_borrow
 
 ```mach
@@ -277,6 +341,11 @@ pub fun release_borrow(borrow: *Borrow) err[std.filesystem.removal.Error]
 
 even failed claim cleanup consumes the borrow and leaves recoverable residue
 
+| Parameter | |
+| :--- | :--- |
+| `borrow` | the active borrow |
+| **returns** | none on success, or the failure |
+
 ### begin_recovery
 
 ```mach
@@ -284,6 +353,11 @@ pub fun begin_recovery(held: *Lock) err[std.filesystem.removal.Error]
 ```
 
 the caller keeps the exclusive root claim throughout its recovery effects
+
+| Parameter | |
+| :--- | :--- |
+| `held` | the held lock |
+| **returns** | none on success, or the failure |
 
 ### end_recovery
 
@@ -306,4 +380,9 @@ pub fun initialize_claims(held: *Lock) err[std.filesystem.removal.Error]
 ```
 
 fresh creation inherits the root namespace instead of trusting stale directory flags
+
+| Parameter | |
+| :--- | :--- |
+| `held` | the held lock |
+| **returns** | none on success, or the failure |
 

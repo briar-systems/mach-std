@@ -1,0 +1,468 @@
+# enumeration of a directory's entries through NtQueryDirectoryFile
+
+use std.system.os.shared.DirectoryEntry;
+use std.system.os.shared.DirectoryInitResult;
+use std.system.os.shared.NativeEntry;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.isize;
+use std.types.size.usize;
+use std.types.string.str;
+
+use std.system.os.windows.descriptor.DIR_SCAN_ACTIVE;
+use std.system.os.windows.descriptor.DIR_SCAN_END;
+use std.system.os.windows.descriptor.DIR_SCAN_START;
+use std.system.os.windows.descriptor.FdEntry;
+use std.system.os.windows.descriptor.fd_entry;
+use std.system.os.windows.descriptor.get_handle;
+use std.system.os.windows.descriptor.handle_lock;
+use std.system.os.windows.descriptor.handle_unlock;
+use std.system.os.windows.errors.EBADF;
+use std.system.os.windows.errors.EINVAL;
+use std.system.os.windows.errors.EIO;
+use std.system.os.windows.errors.ENOMEM;
+use std.system.os.windows.errors.ENOTDIR;
+use std.system.os.windows.errors.ENOTSUP;
+use std.system.os.windows.errors.ERANGE;
+use std.system.os.windows.errors.last_error;
+use std.system.os.windows.errors.ntstatus_error;
+use std.system.os.windows.memory.page_size;
+use std.system.os.windows.utf16.Transcoded;
+use std.system.os.windows.utf16.name_conversion;
+use std.system.os.windows.utf16.utf16_to_utf8;
+use std.system.os.windows.win32.BY_HANDLE_FILE_INFORMATION;
+use std.system.os.windows.win32.FILE_ATTRIBUTE_DIRECTORY;
+use std.system.os.windows.win32.FILE_ATTRIBUTE_REPARSE_POINT;
+use std.system.os.windows.win32.GetFileInformationByHandle;
+use std.system.os.windows.win32.GetProcessHeap;
+use std.system.os.windows.win32.HeapAlloc;
+use std.system.os.windows.win32.HeapFree;
+use std.system.os.windows.win32.INVALID_HANDLE_VALUE;
+use std.system.os.windows.win32.IO_STATUS_BLOCK;
+use std.system.os.windows.win32.ntdll_procedure;
+
+#[testing]
+use os_shared: std.system.os.shared;
+#[testing]
+use std.system.os.windows.descriptor.close;
+#[testing]
+use std.system.os.windows.entry.unlink;
+#[testing]
+use std.system.os.windows.errors.EACCES;
+#[testing]
+use std.system.os.windows.location.scratch_make;
+#[testing]
+use std.system.os.windows.open.AT_FDCWD;
+#[testing]
+use std.system.os.windows.open.AT_REMOVEDIR;
+#[testing]
+use std.system.os.windows.open.O_DIRECTORY;
+#[testing]
+use std.system.os.windows.open.O_RDONLY;
+#[testing]
+use std.system.os.windows.open.open;
+#[testing]
+use std.system.os.windows.win32.FILE_ATTRIBUTE_NORMAL;
+
+# the listing class and the statuses that grow or end a listing
+val FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1;
+val STATUS_DIRECTORY_BUFFER_OVERFLOW: i32 = -2147483643;
+val STATUS_NO_MORE_FILES:             i32 = 0x80000006::u32::i32;
+
+#[library("kernel32")]
+ext fun HeapReAlloc(p0: isize, p1: u32, p2: ptr, p3: usize) ptr;
+
+# NtQueryDirectoryFile and NtQueryDirectoryFileEx
+#[convention("platform")]
+def NtQueryDirectoryFun: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, ptr, u32, u32, u8, ptr, u8) i32;
+
+rec FILE_DIRECTORY_INFORMATION {
+    next_entry_offset: u32;
+    file_index:        u32;
+    creation_time:     i64;
+    last_access_time:  i64;
+    last_write_time:   i64;
+    change_time:       i64;
+    end_of_file:       i64;
+    allocation_size:   i64;
+    file_attributes:   u32;
+    file_name_length:  u32;
+    file_name:         [1]u16;
+}
+
+# an open enumeration of one directory descriptor's entries
+#
+# the current entry's units are kept, terminated, just past the native area,
+# and its UTF-8 spelling past them
+# ---
+# address:         the cursor's own address, set by directory_init, so a moved
+#                  or uninitialized cursor is refused
+# fd:              the directory descriptor being enumerated
+# active:          whether directory_init succeeded and directory_dnit has not run
+# ended:           whether the end of the directory was reached
+# error:           the negative code that stopped enumeration, returned by every
+#                  later directory_next
+# buffer:          the heap buffer, owned by the cursor
+# capacity:        the bytes in buffer
+# native_capacity: the bytes at its start that NtQueryDirectoryFile fills
+# procedure:       NtQueryDirectoryFile
+# entry_units:     the UTF-16 units in the current entry's name
+# entry_type:      the current entry's type hint
+# refused:         whether the last entry had no UTF-8 spelling
+pub rec DirectoryCursor {
+    address:         usize;
+    fd:              i32;
+    active:          bool;
+    ended:           bool;
+    error:           i64;
+    buffer:          ptr;
+    capacity:        usize;
+    native_capacity: usize;
+    procedure:       ptr;
+    entry_units:     usize;
+    entry_type:      u8;
+    refused:         bool;
+}
+
+# start enumerating a directory from its first entry, whatever the descriptor's
+# position, so entries made since it was opened are listed too
+# ---
+# out: the cursor, zeroed or one directory_dnit closed
+# fd:  an open directory descriptor. it and its aliases lend their enumeration
+#      and seek access to the cursor until directory_dnit
+# ret: a zero code, or EINVAL for a cursor in use, ENOTDIR, ENOMEM or a native code
+pub fun directory_init(out: *DirectoryCursor, fd: i32) DirectoryInitResult {
+    if (out == nil || (out.address != 0 && (out.address != out::usize || out.active))) {
+        ret DirectoryInitResult{code: EINVAL};
+    }
+    out.address = out::usize;
+    out.active  = false;
+    if (!handle_lock(fd)) { ret DirectoryInitResult{code: EBADF}; }
+    fin { handle_unlock(fd); }
+    val handle: isize = get_handle(fd);
+    if (handle == INVALID_HANDLE_VALUE) { ret DirectoryInitResult{code: EBADF}; }
+    var info: BY_HANDLE_FILE_INFORMATION;
+    if (GetFileInformationByHandle(handle, (?info)::*u8) == 0)   { ret DirectoryInitResult{code: last_error()}; }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) { ret DirectoryInitResult{code: ENOTDIR}; }
+    val procedure: ptr = ntdll_procedure("NtQueryDirectoryFile");
+    if (procedure == nil) { ret DirectoryInitResult{code: ENOTSUP}; }
+    val capacity: usize = page_size();
+    val buffer:   ptr   = HeapAlloc(GetProcessHeap(), 0, capacity);
+    if (buffer == nil) { ret DirectoryInitResult{code: ENOMEM}; }
+    fd_entry(fd).directory_state = DIR_SCAN_START;
+    out.fd                       = fd;
+    out.buffer                   = buffer;
+    out.capacity                 = capacity;
+    out.native_capacity          = capacity;
+    out.procedure                = procedure;
+    out.ended                    = false;
+    out.error                    = 0;
+    out.active                   = true;
+    ret DirectoryInitResult{};
+}
+
+fun directory_failure(cursor: *DirectoryCursor, code: i64) i64 {
+    if (code >= 0) { cursor.error = EIO; }
+    or             { cursor.error = code; }
+    ret cursor.error;
+}
+
+fun directory_reserve(cursor: *DirectoryCursor, native_capacity: usize, text_capacity: usize) i64 {
+    if (native_capacity > 0xFFFFFFFF || text_capacity > 0xFFFFFFFFFFFFFFFF - native_capacity) { ret ERANGE; }
+    val total: usize = native_capacity + text_capacity;
+    if (total > cursor.capacity) {
+        val grown: ptr = HeapReAlloc(GetProcessHeap(), 0, cursor.buffer, total);
+        if (grown == nil) { ret ENOMEM; }
+        cursor.buffer   = grown;
+        cursor.capacity = total;
+    }
+    cursor.native_capacity = native_capacity;
+    ret 0;
+}
+
+fun directory_entry_units(cursor: *DirectoryCursor) *u16 {
+    ret (cursor.buffer::usize + cursor.native_capacity)::*u16;
+}
+
+# move to the next entry and keep its units, terminated, past the native area
+fun directory_advance(cursor: *DirectoryCursor) i64 {
+    if (cursor == nil || cursor.address != cursor::usize || !cursor.active) { ret EINVAL; }
+    if (cursor.error < 0)                                                   { ret cursor.error; }
+    cursor.refused = false;
+    if (cursor.ended)            { ret 0; }
+    if (!handle_lock(cursor.fd)) { ret directory_failure(cursor, EBADF); }
+    fin { handle_unlock(cursor.fd); }
+    val entry:  *FdEntry = fd_entry(cursor.fd);
+    val handle: isize    = get_handle(cursor.fd);
+    if (handle == INVALID_HANDLE_VALUE) { ret directory_failure(cursor, EBADF); }
+    val query:       NtQueryDirectoryFun = cursor.procedure::usize::NtQueryDirectoryFun;
+    val name_offset: usize               = $offset_of(FILE_DIRECTORY_INFORMATION, file_name);
+    for {
+        var status_block: IO_STATUS_BLOCK = IO_STATUS_BLOCK{};
+        val restart:      u8              = (entry.directory_state == DIR_SCAN_START)::u8;
+        val status:       i32             = query(handle, 0, nil, nil, ?status_block, cursor.buffer,
+            cursor.native_capacity::u32, FILE_DIRECTORY_INFORMATION_CLASS, 1, nil, restart);
+        if (status == STATUS_NO_MORE_FILES) {
+            entry.directory_state = DIR_SCAN_END;
+            cursor.ended          = true;
+            ret 0;
+        }
+        if (status == STATUS_DIRECTORY_BUFFER_OVERFLOW && restart != 0) {
+            if (status_block.information < name_offset || status_block.information > cursor.native_capacity) {
+                ret directory_failure(cursor, EIO);
+            }
+            val native: *FILE_DIRECTORY_INFORMATION = cursor.buffer::*FILE_DIRECTORY_INFORMATION;
+            val length: usize                       = native.file_name_length::usize;
+            if (length == 0 || (length & 1) != 0 || length > 0xFFFFFFFF - name_offset) {
+                ret directory_failure(cursor, EIO);
+            }
+            val needed: usize = name_offset + length;
+            if (needed <= cursor.native_capacity) { ret directory_failure(cursor, EIO); }
+            val grown: i64 = directory_reserve(cursor, needed, 0);
+            if (grown < 0) { ret directory_failure(cursor, grown); }
+            cnt;
+        }
+        if (status != 0) { ret directory_failure(cursor, ntstatus_error(status)); }
+        if (status_block.information == 0) {
+            if (cursor.native_capacity == 0xFFFFFFFF) { ret directory_failure(cursor, ERANGE); }
+            var capacity: usize = cursor.native_capacity * 2;
+            if (capacity > 0xFFFFFFFF) { capacity = 0xFFFFFFFF; }
+            val grown: i64 = directory_reserve(cursor, capacity, 0);
+            if (grown < 0) { ret directory_failure(cursor, grown); }
+            cnt;
+        }
+        entry.directory_state = DIR_SCAN_ACTIVE;
+        if (status_block.information < name_offset || status_block.information > cursor.native_capacity) {
+            ret directory_failure(cursor, EIO);
+        }
+        val native: *FILE_DIRECTORY_INFORMATION = cursor.buffer::*FILE_DIRECTORY_INFORMATION;
+        val length: usize                       = native.file_name_length::usize;
+        if (length == 0 || (length & 1) != 0 || length > status_block.information - name_offset) {
+            ret directory_failure(cursor, EIO);
+        }
+        val unit_count: usize = length / 2;
+        var index:      usize = 0;
+        val input:      *u16  = ?native.file_name[0];
+        for (index < unit_count) {
+            if (input[index] == 0) { ret directory_failure(cursor, EIO); }
+            index = index + 1;
+        }
+        val attributes: u32 = native.file_attributes;
+        val reserved:   i64 = directory_reserve(cursor, cursor.native_capacity, (unit_count + 1) * 2);
+        if (reserved < 0) { ret directory_failure(cursor, reserved); }
+        val source: *u16 = (cursor.buffer::usize + name_offset)::*u16;
+        val units:  *u16 = directory_entry_units(cursor);
+        index = 0;
+        for (index < unit_count) {
+            units[index] = source[index];
+            index        = index + 1;
+        }
+        units[unit_count] = 0;
+        var type_hint: u8 = 8;
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { type_hint = 10; }
+        or ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)     { type_hint = 4; }
+        cursor.entry_units = unit_count;
+        cursor.entry_type  = type_hint;
+        ret 1;
+    }
+    ret 0;
+}
+
+fun directory_native_entry(cursor: *DirectoryCursor) NativeEntry {
+    ret NativeEntry{name: directory_entry_units(cursor), length: cursor.entry_units, type_hint: cursor.entry_type};
+}
+
+# the next entry in UTF-16 units as the kernel gives it, so a name holding an
+# unpaired surrogate is yielded like any other
+# ---
+# cursor: the cursor
+# out:    receives the entry, valid until the next call
+# ret:    1 with an entry, 0 at the end, or a negative native code
+pub fun directory_next_native(cursor: *DirectoryCursor, out: *NativeEntry) i64 {
+    if (out == nil) { ret EINVAL; }
+    val advanced: i64 = directory_advance(cursor);
+    if (advanced <= 0) { ret advanced; }
+    @out = directory_native_entry(cursor);
+    ret 1;
+}
+
+# the next entry spelled in UTF-8, converted once from the native entry. an
+# entry with no UTF-8 spelling is refused by itself: the converter's EINVAL,
+# out untouched, the native name kept for directory_refused_native, and the
+# next call goes on to the following entry
+# ---
+# cursor: the cursor
+# out:    receives the entry, valid until the next call
+# ret:    1 with an entry, 0 at the end, or a negative native code
+pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64 {
+    if (out == nil) { ret EINVAL; }
+    val advanced: i64 = directory_advance(cursor);
+    if (advanced <= 0) { ret advanced; }
+    val unit_count: usize      = cursor.entry_units;
+    val outcome:    Transcoded = utf16_to_utf8(directory_entry_units(cursor), unit_count, nil, 0);
+    if (sel outcome.malformed) {
+        cursor.refused = true;
+        ret name_conversion(outcome, ERANGE);
+    }
+    val measured: i64 = name_conversion(outcome, ERANGE);
+    if (measured < 0) { ret directory_failure(cursor, measured); }
+    val required: usize = measured::usize;
+    val offset:   usize = (unit_count + 1) * 2;
+    val reserved: i64   = directory_reserve(cursor, cursor.native_capacity, offset + required + 1);
+    if (reserved < 0) { ret directory_failure(cursor, reserved); }
+    val units:     *u16 = directory_entry_units(cursor);
+    val name:      *u8  = (units::usize + offset)::*u8;
+    val converted: i64  = name_conversion(utf16_to_utf8(units, unit_count, name, required), ERANGE);
+    if (converted < 0) { ret directory_failure(cursor, converted); }
+    name[required] = 0;
+    @out           = DirectoryEntry{name: name::str, length: required, type_hint: cursor.entry_type};
+    ret 1;
+}
+
+# the entry the last directory_next refused for having no UTF-8 spelling, in
+# native units and borrowed like an entry: 1 with out filled, or 0 when the
+# last call refused nothing
+# ---
+# cursor: the cursor
+# out:    receives the result
+# ret:    1, 0, or EINVAL for a cursor that is not active
+pub fun directory_refused_native(cursor: *DirectoryCursor, out: *NativeEntry) i64 {
+    if (cursor == nil || out == nil || cursor.address != cursor::usize || !cursor.active) { ret EINVAL; }
+    if (!cursor.refused)                                                                  { ret 0; }
+    @out = directory_native_entry(cursor);
+    ret 1;
+}
+
+# consumes the owner, including when native release reports failure
+# ---
+# cursor: the cursor
+# ret:    0, or a negative native code
+pub fun directory_dnit(cursor: *DirectoryCursor) i64 {
+    if (cursor == nil || cursor.address != cursor::usize) { ret EINVAL; }
+    if (!cursor.active)                                   { ret 0; }
+    val buffer: ptr = cursor.buffer;
+    cursor.active = false;
+    cursor.buffer = nil;
+    if (HeapFree(GetProcessHeap(), 0, buffer) == 0) { ret last_error(); }
+    ret 0;
+}
+
+#[testing]
+var _directory_probe_phase: i32   = 0;
+#[testing]
+var _directory_probe_calls: usize = 0;
+
+#[testing]
+#[convention("platform")]
+fun directory_query_probe(handle: isize, event: isize, apc: ptr, context: ptr,
+    status: *IO_STATUS_BLOCK, buffer: ptr, capacity: u32,
+    info_class: u32, single: u8, expression: ptr, restart: u8) i32 {
+    _directory_probe_calls = _directory_probe_calls + 1;
+    if (event != 0 || apc != nil || context != nil || info_class != FILE_DIRECTORY_INFORMATION_CLASS
+        || single != 1 || expression != nil || capacity < 64) { ret -1073741811; }
+    val native: *FILE_DIRECTORY_INFORMATION = buffer::*FILE_DIRECTORY_INFORMATION;
+    if (_directory_probe_phase == 0) {
+        if (restart == 0 || capacity >= 6064) { ret -1073741811; }
+        native.file_name_length = 6000;
+        status.information      = 64;
+        _directory_probe_phase  = 1;
+        ret STATUS_DIRECTORY_BUFFER_OVERFLOW;
+    }
+    if (_directory_probe_phase == 2) {
+        if (restart != 0 || capacity >= 6066) { ret -1073741811; }
+        status.information     = 0;
+        _directory_probe_phase = 3;
+        ret 0;
+    }
+    if (_directory_probe_phase == 4) {
+        if (restart != 0) { ret -1073741811; }
+        ret STATUS_NO_MORE_FILES;
+    }
+    if (_directory_probe_phase == 100) { ret -1073741790; }
+    if (_directory_probe_phase == 200) {
+        if (capacity < 66) { ret -1073741811; }
+        native.file_name_length  = 2;
+        native.file_attributes   = FILE_ATTRIBUTE_NORMAL;
+        native.next_entry_offset = 0;
+        val lone: *u16 = ?native.file_name[0];
+        lone[0]                = 0xd800;
+        status.information     = 66;
+        _directory_probe_phase = 4;
+        ret 0;
+    }
+    var units:      usize = 3000;
+    var character:  u16   = 'a';
+    var attributes: u32   = FILE_ATTRIBUTE_NORMAL;
+    if (_directory_probe_phase == 3) {
+        if (restart != 0) { ret -1073741811; }
+        units      = 3001;
+        character  = 0x754c;
+        attributes = FILE_ATTRIBUTE_DIRECTORY;
+    }
+    or {
+        if (_directory_probe_phase != 1 || restart == 0) { ret -1073741811; }
+    }
+    if (capacity::usize < 64 + units * 2) { ret -1073741811; }
+    native.file_name_length  = (units * 2)::u32;
+    native.file_attributes   = attributes;
+    native.next_entry_offset = 0;
+    val name:  *u16  = ?native.file_name[0];
+    var index: usize = 0;
+    for (index < units) {
+        name[index] = character;
+        index       = index + 1;
+    }
+    status.information     = 64 + units * 2;
+    _directory_probe_phase = _directory_probe_phase + 1;
+    ret 0;
+}
+
+test directory__capacity_protocol_keeps_long_entries_and_terminal_errors {
+    if ($offset_of(FILE_DIRECTORY_INFORMATION, file_name) != 64) { ret 1; }
+    var scratch: os_shared.Scratch;
+    if (scratch_make(?scratch) < 0) { ret 2; }
+    val base: str = os_shared.scratch_dir(?scratch);
+    fin { unlink(AT_FDCWD, base, AT_REMOVEDIR); }
+    val fd: i64 = open(AT_FDCWD, base, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0) { ret 3; }
+    fin { close(fd::i32); }
+    var cursor: DirectoryCursor = DirectoryCursor{};
+    if (directory_init(?cursor, fd::i32).code != 0) { ret 4; }
+    fin { directory_dnit(?cursor); }
+    cursor.procedure       = directory_query_probe::usize::ptr;
+    _directory_probe_phase = 0;
+    _directory_probe_calls = 0;
+    var entry: DirectoryEntry;
+    if (directory_next(?cursor, ?entry) != 1 || entry.length != 3000 || entry.type_hint != 8
+        || entry.name[0] != 'a' || entry.name[2999] != 'a' || entry.name[3000] != 0) { ret 5; }
+    if (_directory_probe_calls != 2) { ret 6; }
+    if (directory_next(?cursor, ?entry) != 1 || entry.length != 9003 || entry.type_hint != 4
+        || entry.name[0] != 0xe7 || entry.name[9000] != 0xe7 || entry.name[9001] != 0x95
+        || entry.name[9002] != 0x8c || entry.name[9003] != 0) { ret 7; }
+    if (_directory_probe_calls != 4) { ret 8; }
+    entry = DirectoryEntry{name: "untouched", length: 9, type_hint: 77};
+    if (directory_next(?cursor, ?entry) != 0 || directory_next(?cursor, ?entry) != 0
+        || _directory_probe_calls != 5 || entry.length != 9 || entry.type_hint != 77) { ret 9; }
+    if (directory_dnit(?cursor) != 0)               { ret 10; }
+    if (directory_init(?cursor, fd::i32).code != 0) { ret 11; }
+    cursor.procedure       = directory_query_probe::usize::ptr;
+    _directory_probe_phase = 100;
+    if (directory_next(?cursor, ?entry) != EACCES || entry.length != 9 || entry.type_hint != 77) { ret 12; }
+    _directory_probe_phase = 0;
+    if (directory_next(?cursor, ?entry) != EACCES || _directory_probe_calls != 6) { ret 13; }
+    if (directory_dnit(?cursor) != 0)                                             { ret 14; }
+    # an entry name with no UTF-8 spelling is the converter's refusal of that
+    # entry alone: its native name stays readable and the cursor goes on
+    if (directory_init(?cursor, fd::i32).code != 0) { ret 15; }
+    cursor.procedure       = directory_query_probe::usize::ptr;
+    _directory_probe_phase = 200;
+    var refused: NativeEntry;
+    if (directory_refused_native(?cursor, ?refused) != 0)                                         { ret 16; }
+    if (directory_next(?cursor, ?entry) != EINVAL || entry.length != 9 || entry.type_hint != 77)  { ret 16; }
+    if (directory_refused_native(?cursor, ?refused) != 1 || refused.length != 1)                  { ret 17; }
+    if (refused.name[0] != 0xd800 || refused.name[1] != 0 || refused.type_hint != 8)              { ret 17; }
+    if (directory_next(?cursor, ?entry) != 0 || directory_refused_native(?cursor, ?refused) != 0) { ret 17; }
+    if (directory_dnit(?cursor) != 0)                                                             { ret 17; }
+    ret 0;
+}

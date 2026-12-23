@@ -10,14 +10,14 @@ fixed storage, and a Decoder reads a checked cursor over existing bytes. all
 carry their Order so layouts never depend on the machine's native order.
 
 only fixed-width unsigned scalars have an unambiguous byte layout, so the
-scalar surface is the named-width write_u*/read_u*/patch_u* family; signed
+scalar surface is the named-width write_u*/read_u*/patch_u* family. signed
 and float values reinterpret through the matching width at the call site
 (`v:~u32`). pointers, strings, and variable-length data need a format
 decision (length prefixes, encodings) the caller must make with the
 byte/str operations.
 
 every producing operation reports an EncodeError and every consuming one a
-DecodeError; both are closed tags, and a refused operation leaves its
+DecodeError. both are closed tags, and a refused operation leaves its
 encoder, builder or cursor exactly as it was.
 
 Source: [`src/encoding/binary.mach`](../../../src/encoding/binary.mach)
@@ -34,10 +34,15 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`Builder`](#builder) | `rec` | fixed-capacity byte builder with a transactional reservation lock |
 | [`Reservation`](#reservation) | `rec` | unpublished child builder over a reserved parent tail |
 | [`Decoder`](#decoder) | `rec` | cursor over existing bytes with a fixed byte order |
-| [`Cursor`](#cursor) | `def` | checked borrowed cursor, retained as an alias of Decoder for compatibility |
 
 | Functions | |
 | :--- | :--- |
+| [`get_u16`](#get_u16) | read a u16 from src in the given order |
+| [`get_u32`](#get_u32) | read a u32 from src in the given order |
+| [`get_u64`](#get_u64) | read a u64 from src in the given order |
+| [`put_u16`](#put_u16) | write a u16 to dst in the given order |
+| [`put_u32`](#put_u32) | write a u32 to dst in the given order |
+| [`put_u64`](#put_u64) | write a u64 to dst in the given order |
 | [`put_uint`](#put_uint) | write the low sz bytes of v into dst in the given order |
 | [`get_uint`](#get_uint) | read sz bytes from src in the given order into a u64 |
 | [`encoder`](#encoder-1) | create an empty encoder |
@@ -73,7 +78,6 @@ Uses types from [`std.allocator`](../allocator.md).
 | [`builder_commit`](#builder_commit) | publish the completed prefix of a reservation as one logical field |
 | [`reservation_rollback`](#reservation_rollback) | discard an unpublished reservation and unlock its parent |
 | [`decoder`](#decoder-1) | wrap existing bytes as a decoder positioned at offset 0 |
-| [`cursor`](#cursor-1) | wrap existing bytes as a checked cursor positioned at offset 0 |
 | [`read_u8`](#read_u8) | read a u8 and advance |
 | [`read_u16`](#read_u16) | read a u16 in the decoder's byte order and advance |
 | [`read_u32`](#read_u32) | read a u32 in the decoder's byte order and advance |
@@ -93,8 +97,8 @@ Uses types from [`std.allocator`](../allocator.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `LITTLE` | `Order` | `0` |  |
-| `BIG` | `Order` | `1` |  |
+| `LITTLE` | `Order` | `0` | least significant byte first |
+| `BIG` | `Order` | `1` | most significant byte first |
 
 ## Types
 
@@ -135,11 +139,11 @@ every way a write, patch, alignment or reservation can fail
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `alloc` | `std.allocator.Error` | the encoder's growth was refused; the encoder is unchanged |
+| `alloc` | `std.allocator.Error` | the encoder's growth was refused, and the encoder is unchanged |
 | `overflow` |  | a length or epoch would not fit usize |
 | `invalid` |  | the encoder or builder is inconsistent (length past capacity, storage missing for a nonzero width, a nil source for nonzero bytes) |
-| `full` | `usize` | the fixed builder lacks room; payload is the bytes available |
-| `alignment` | `usize` | the boundary is not a power of two; payload is the boundary |
+| `full` | `usize` | the fixed builder lacks room. payload is the bytes available |
+| `alignment` | `usize` | the boundary is not a power of two. payload is the boundary |
 | `reserved` |  | the builder is locked by an active reservation |
 | `bounds` |  | a patch or checkpoint lies outside the published bytes |
 | `inactive` |  | the reservation was already resolved, or never made |
@@ -162,9 +166,9 @@ every way a read, skip, alignment or checkpoint can fail
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `short` | `usize` | the request exceeds the bytes remaining; payload is the remaining count |
+| `short` | `usize` | the request exceeds the bytes remaining. payload is the remaining count |
 | `invalid` |  | the cursor is inconsistent (position past the end, storage missing for pending bytes) |
-| `alignment` | `usize` | the boundary is not a power of two; payload is the boundary |
+| `alignment` | `usize` | the boundary is not a power of two. payload is the boundary |
 | `bounds` |  | a checkpoint lies outside the cursor's past |
 | `unterminated` |  | no null terminator before the end |
 
@@ -258,15 +262,101 @@ cursor over existing bytes with a fixed byte order
 | `len` | `usize` | total length in bytes |
 | `pos` | `usize` | current read position |
 
-### Cursor
+## Functions
+
+### get_u16
 
 ```mach
-pub def Cursor: Decoder
+#[inline("always")]
+pub fun get_u16(src: *u8, order: Order) u16
 ```
 
-checked borrowed cursor, retained as an alias of Decoder for compatibility
+read a u16 from src in the given order
 
-## Functions
+src needs no alignment, here and in the other fixed widths
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source of 2 bytes |
+| `order` | byte order |
+| **returns** | the value |
+
+### get_u32
+
+```mach
+#[inline("always")]
+pub fun get_u32(src: *u8, order: Order) u32
+```
+
+read a u32 from src in the given order
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source of 4 bytes |
+| `order` | byte order |
+| **returns** | the value |
+
+### get_u64
+
+```mach
+#[inline("always")]
+pub fun get_u64(src: *u8, order: Order) u64
+```
+
+read a u64 from src in the given order
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source of 8 bytes |
+| `order` | byte order |
+| **returns** | the value |
+
+### put_u16
+
+```mach
+#[inline("always")]
+pub fun put_u16(dst: *u8, v: u16, order: Order)
+```
+
+write a u16 to dst in the given order
+
+dst needs no alignment, here and in the other fixed widths
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination for 2 bytes |
+| `v` | value to write |
+| `order` | byte order |
+
+### put_u32
+
+```mach
+#[inline("always")]
+pub fun put_u32(dst: *u8, v: u32, order: Order)
+```
+
+write a u32 to dst in the given order
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination for 4 bytes |
+| `v` | value to write |
+| `order` | byte order |
+
+### put_u64
+
+```mach
+#[inline("always")]
+pub fun put_u64(dst: *u8, v: u64, order: Order)
+```
+
+write a u64 to dst in the given order
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination for 8 bytes |
+| `v` | value to write |
+| `order` | byte order |
 
 ### put_uint
 
@@ -275,6 +365,8 @@ pub fun put_uint(dst: *u8, v: u64, sz: usize, order: Order)
 ```
 
 write the low sz bytes of v into dst in the given order
+
+a size of 1, 2, 4 or 8 is written as the fixed widths are
 
 | Parameter | |
 | :--- | :--- |
@@ -290,6 +382,8 @@ pub fun get_uint(src: *u8, sz: usize, order: Order) u64
 ```
 
 read sz bytes from src in the given order into a u64
+
+a size of 1, 2, 4 or 8 is read as the fixed widths are
 
 | Parameter | |
 | :--- | :--- |
@@ -340,7 +434,7 @@ ensure capacity for `additional` more bytes
 | :--- | :--- |
 | `e` | encoder to reserve in |
 | `additional` | number of additional bytes needed |
-| **returns** | new capacity, or the failure; a refused growth leaves the encoder as it was |
+| **returns** | new capacity, or the failure. a refused growth leaves the encoder as it was |
 
 ### write_u8
 
@@ -449,6 +543,13 @@ pub fun patch_u8(e: *Encoder, offset: usize, v: u8) res[usize, EncodeError]
 
 overwrite a u8 at an earlier offset without changing length
 
+| Parameter | |
+| :--- | :--- |
+| `e` | encoder to patch |
+| `offset` | byte offset to write at |
+| `v` | value to write |
+| **returns** | bytes written, or the failure |
+
 ### patch_u16
 
 ```mach
@@ -502,6 +603,13 @@ pub fun builder(data: *u8, cap: usize, order: Order) Builder
 
 wrap caller-owned storage as an empty fixed builder
 
+| Parameter | |
+| :--- | :--- |
+| `data` | backing bytes, borrowed for the life of the builder |
+| `cap` | capacity in bytes |
+| `order` | byte order for multi-byte writes |
+| **returns** | a new Builder |
+
 ### builder_remaining
 
 ```mach
@@ -509,6 +617,11 @@ pub fun builder_remaining(b: *Builder) usize
 ```
 
 bytes available after the builder's published prefix
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to query |
+| **returns** | free byte count, 0 while a reservation holds the tail |
 
 ### builder_write_u8
 
@@ -518,6 +631,12 @@ pub fun builder_write_u8(b: *Builder, v: u8) res[usize, EncodeError]
 
 append a u8 atomically
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to write into |
+| `v` | value to append |
+| **returns** | new length, or the failure |
+
 ### builder_write_u16
 
 ```mach
@@ -525,6 +644,12 @@ pub fun builder_write_u16(b: *Builder, v: u16) res[usize, EncodeError]
 ```
 
 append a u16 in the builder's byte order atomically
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to write into |
+| `v` | value to append |
+| **returns** | new length, or the failure |
 
 ### builder_write_u32
 
@@ -534,6 +659,12 @@ pub fun builder_write_u32(b: *Builder, v: u32) res[usize, EncodeError]
 
 append a u32 in the builder's byte order atomically
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to write into |
+| `v` | value to append |
+| **returns** | new length, or the failure |
+
 ### builder_write_u64
 
 ```mach
@@ -541,6 +672,12 @@ pub fun builder_write_u64(b: *Builder, v: u64) res[usize, EncodeError]
 ```
 
 append a u64 in the builder's byte order atomically
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to write into |
+| `v` | value to append |
+| **returns** | new length, or the failure |
 
 ### builder_write_bytes
 
@@ -550,6 +687,13 @@ pub fun builder_write_bytes(b: *Builder, data: *u8, len: usize) res[usize, Encod
 
 append raw bytes atomically
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to write into |
+| `data` | bytes to append, may be nil only when len is 0 |
+| `len` | number of bytes to append |
+| **returns** | new length, or the failure |
+
 ### builder_write_str
 
 ```mach
@@ -557,6 +701,12 @@ pub fun builder_write_str(b: *Builder, s: str) res[usize, EncodeError]
 ```
 
 append a string and null terminator atomically
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to write into |
+| `s` | string to append |
+| **returns** | new length, or the failure |
 
 ### builder_align
 
@@ -566,6 +716,12 @@ pub fun builder_align(b: *Builder, boundary: usize) res[usize, EncodeError]
 
 append zero padding to a power-of-two boundary atomically
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to align |
+| `boundary` | alignment boundary (a power of two) |
+| **returns** | new length, or the failure |
+
 ### builder_patch_u8
 
 ```mach
@@ -573,6 +729,13 @@ pub fun builder_patch_u8(b: *Builder, offset: usize, v: u8) res[usize, EncodeErr
 ```
 
 patch one published byte without changing length
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to patch |
+| `offset` | byte offset within the published bytes |
+| `v` | value to write |
+| **returns** | bytes written, or the failure |
 
 ### builder_patch_u16
 
@@ -582,6 +745,13 @@ pub fun builder_patch_u16(b: *Builder, offset: usize, v: u16) res[usize, EncodeE
 
 patch a published u16 without changing length
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to patch |
+| `offset` | byte offset within the published bytes |
+| `v` | value to write |
+| **returns** | bytes written, or the failure |
+
 ### builder_patch_u32
 
 ```mach
@@ -589,6 +759,13 @@ pub fun builder_patch_u32(b: *Builder, offset: usize, v: u32) res[usize, EncodeE
 ```
 
 patch a published u32 without changing length
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to patch |
+| `offset` | byte offset within the published bytes |
+| `v` | value to write |
+| **returns** | bytes written, or the failure |
 
 ### builder_patch_u64
 
@@ -598,6 +775,13 @@ pub fun builder_patch_u64(b: *Builder, offset: usize, v: u64) res[usize, EncodeE
 
 patch a published u64 without changing length
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to patch |
+| `offset` | byte offset within the published bytes |
+| `v` | value to write |
+| **returns** | bytes written, or the failure |
+
 ### builder_checkpoint
 
 ```mach
@@ -605,6 +789,11 @@ pub fun builder_checkpoint(b: *Builder) res[Checkpoint, EncodeError]
 ```
 
 capture the current fixed-builder length for explicit rollback
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to mark |
+| **returns** | the published length, for builder_rollback, or the failure |
 
 ### builder_rollback
 
@@ -614,6 +803,12 @@ pub fun builder_rollback(b: *Builder, mark: Checkpoint) res[usize, EncodeError]
 
 restore a prior builder checkpoint without changing backing bytes
 
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to roll back |
+| `mark` | a length builder_checkpoint returned |
+| **returns** | the restored length, or the failure |
+
 ### builder_reserve
 
 ```mach
@@ -621,6 +816,12 @@ pub fun builder_reserve(b: *Builder, capacity: usize) res[Reservation, EncodeErr
 ```
 
 lock capacity for a child field without publishing parent length
+
+| Parameter | |
+| :--- | :--- |
+| `b` | builder to reserve in, locked until the reservation resolves |
+| `capacity` | bytes the child may write |
+| **returns** | the reservation, whose body is written into, or the failure |
 
 ### builder_commit
 
@@ -630,6 +831,11 @@ pub fun builder_commit(r: *Reservation) res[usize, EncodeError]
 
 publish the completed prefix of a reservation as one logical field
 
+| Parameter | |
+| :--- | :--- |
+| `r` | reservation to publish, inactive afterwards |
+| **returns** | the parent's new length, or the failure |
+
 ### reservation_rollback
 
 ```mach
@@ -637,6 +843,11 @@ pub fun reservation_rollback(r: *Reservation) res[usize, EncodeError]
 ```
 
 discard an unpublished reservation and unlock its parent
+
+| Parameter | |
+| :--- | :--- |
+| `r` | reservation to discard, inactive afterwards |
+| **returns** | the parent's unchanged length, or the failure |
 
 ### decoder
 
@@ -652,14 +863,6 @@ wrap existing bytes as a decoder positioned at offset 0
 | `len` | length in bytes |
 | `order` | byte order for multi-byte reads |
 | **returns** | a new Decoder |
-
-### cursor
-
-```mach
-pub fun cursor(data: *u8, len: usize, order: Order) Cursor
-```
-
-wrap existing bytes as a checked cursor positioned at offset 0
 
 ### read_u8
 
@@ -771,10 +974,16 @@ advance the cursor to an alignment boundary
 ### read_subview
 
 ```mach
-pub fun read_subview(d: *Decoder, len: usize) res[Cursor, DecodeError]
+pub fun read_subview(d: *Decoder, len: usize) res[Decoder, DecodeError]
 ```
 
 return a bounded child cursor and advance only after validation
+
+| Parameter | |
+| :--- | :--- |
+| `d` | decoder to read from |
+| `len` | number of bytes the child covers |
+| **returns** | a decoder over those bytes in the same order, or the failure |
 
 ### cursor_checkpoint
 
@@ -784,6 +993,11 @@ pub fun cursor_checkpoint(d: *Decoder) res[Checkpoint, DecodeError]
 
 capture a cursor position for speculative decoding
 
+| Parameter | |
+| :--- | :--- |
+| `d` | decoder to mark |
+| **returns** | the position, for cursor_rollback, or the failure |
+
 ### cursor_rollback
 
 ```mach
@@ -791,6 +1005,12 @@ pub fun cursor_rollback(d: *Decoder, mark: Checkpoint) res[usize, DecodeError]
 ```
 
 restore an earlier cursor checkpoint
+
+| Parameter | |
+| :--- | :--- |
+| `d` | decoder to roll back |
+| `mark` | a position cursor_checkpoint returned |
+| **returns** | the restored position, or the failure |
 
 ### remaining
 

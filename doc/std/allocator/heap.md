@@ -47,8 +47,8 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 | :--- | :--- | :--- | :--- |
 | `CLASS_COUNT` | `usize` | `32` | number of small size classes |
 | `MAX_SMALL` | `usize` | `8192` | largest request served from a size class |
-| `SPAN_SIZE` | `usize` | `65536` | span size for size-class spans, and the address granularity of every span |
-| `SPAN_ALIGN` | `usize` | `65536` |  |
+| `SPAN_SIZE` | `usize` | `65536` | span size for size-class spans |
+| `SPAN_ALIGN` | `usize` | `65536` | the address granularity of every span |
 | `DEFAULT_CACHE` | `usize` | `4194304` | default bytes of retained spans a heap keeps whatever its recent demand |
 | `PAGE_FLOOR` | `usize` | `4096` | the granule a span's size rounds to on a target with no host page size |
 
@@ -60,7 +60,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.sync.mutex`](../sync/m
 pub rec Source {
     ctx:        ptr;
     fn_obtain:  fun(ptr, usize, usize) opt[Grant];
-    fn_release: fun(ptr, ptr, usize) i64;
+    fn_release: fun(ptr, ptr, usize) err[std.allocator.Error];
     fn_grow:    fun(ptr, ptr, usize, usize, usize) opt[Grant];
     stale:      bool;
     cuts:       bool;
@@ -76,7 +76,7 @@ address that is a multiple of SPAN_ALIGN, zero-filled unless the source is
 PAGE_FLOOR on a target with no pages, and `least` is never above `most`.
 
 fn_release(ctx, span, size) returns a span obtained earlier, at the size it
-was granted, 0 on success or a negative backend native code. it is nil for a
+was granted, or says why the span was refused. it is nil for a
 source that cannot return memory; the core then retains every span for reuse
 and never calls it. a source that `cuts` also takes a granted span back in
 pieces cut at multiples of SPAN_ALIGN from its base, each piece on its own, and
@@ -89,7 +89,7 @@ from a source that cuts, the span may be such a piece.
 | :--- | :--- | :--- |
 | `ctx` | `ptr` | opaque context passed to the callbacks |
 | `fn_obtain` | `fun(ptr, usize, usize) opt[Grant]` | acquire a span, or none when the source is exhausted |
-| `fn_release` | `fun(ptr, ptr, usize) i64` | return a span, or nil when the source cannot reclaim |
+| `fn_release` | `fun(ptr, ptr, usize) err[std.allocator.Error]` | return a span, or nil when the source cannot reclaim |
 | `fn_grow` | `fun(ptr, ptr, usize, usize, usize) opt[Grant]` | grow a span in place or to another SPAN_ALIGN start, nil when it cannot |
 | `stale` | `bool` | a span it gives may hold what was written to it before |
 | `cuts` | `bool` | a span it gives may come back in pieces |
@@ -323,7 +323,7 @@ heap meanwhile.
 | Parameter | |
 | :--- | :--- |
 | `h` | Heap to destroy |
-| **returns** | ok, or the first negative backend native code as `release` |
+| **returns** | ok, or the first refusal of the source |
 
 ### trim
 
@@ -365,6 +365,11 @@ bytes in live blocks, counted as the class size or payload capacity charged
 for each one rather than the size requested. while other threads use the heap
 it is a snapshot that may be off by what they move meanwhile
 
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to read |
+| **returns** | the bytes |
+
 ### mapped_bytes
 
 ```mach
@@ -374,6 +379,11 @@ pub fun mapped_bytes(h: *Heap) usize
 bytes of the spans obtained from the source and not yet returned, each
 counted at the size the heap asked for, never at a larger grant
 
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to read |
+| **returns** | the bytes |
+
 ### peak_mapped_bytes
 
 ```mach
@@ -381,6 +391,11 @@ pub fun peak_mapped_bytes(h: *Heap) usize
 ```
 
 high water mark of mapped_bytes over the heap's life
+
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to read |
+| **returns** | the bytes |
 
 ### live_blocks
 
@@ -390,6 +405,11 @@ pub fun live_blocks(h: *Heap) usize
 
 live block count, a snapshot as live_bytes is
 
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to read |
+| **returns** | the count |
+
 ### allocated_blocks
 
 ```mach
@@ -397,6 +417,11 @@ pub fun allocated_blocks(h: *Heap) usize
 ```
 
 blocks handed out over the heap's life, never decremented
+
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to read |
+| **returns** | the count |
 
 ### allocated_bytes
 
@@ -406,6 +431,11 @@ pub fun allocated_bytes(h: *Heap) usize
 
 bytes handed out over the heap's life, counted as the class size or payload
 capacity charged for each block as live_bytes counts it, never decremented
+
+| Parameter | |
+| :--- | :--- |
+| `h` | Heap to read |
+| **returns** | the bytes |
 
 ### check
 
@@ -540,7 +570,7 @@ must be torn down first
 | Parameter | |
 | :--- | :--- |
 | `p` | Pool to tear down |
-| **returns** | ok, or the first status the source refused a span with |
+| **returns** | ok, or the first refusal of the source |
 
 ### pool_source
 
