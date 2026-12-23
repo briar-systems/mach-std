@@ -26,6 +26,8 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `vector` | `module` | [`std.collections.vector`](../collections/vector.md) | resizable dynamic array backed by an allocator |
 | `sized_vector` | `module` | [`std.collections.sized_vector`](../collections/sized_vector.md) | resizable dynamic array with a length and capacity of a chosen integer type |
 | `map` | `module` | [`std.collections.map`](../collections/map.md) | open addressing over groups of eight control bytes |
+| `ordered_map` | `module` | [`std.collections.ordered_map`](../collections/ordered_map.md) | a list of entries found by key, kept in the order they were added |
+| `index` | `module` | [`std.collections.index`](../collections/index.md) | hashes over the positions of a list the caller owns |
 | `natural` | `module` | [`std.collections.natural`](../collections/natural.md) | the natural order, equality and hash of a type, resolved at compile time |
 | `sort` | `module` | [`std.collections.sort`](../collections/sort.md) | in-place sorting, searching, and array utilities |
 | `set` | `module` | [`std.collections.set`](../collections/set.md) | hash set backed by Map |
