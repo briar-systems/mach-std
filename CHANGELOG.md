@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.0.2] - 2026-12-23
+
+### Fixed
+
+- On macOS a wait for a child process no longer sleeps for ever, now and then, after the child has ended. The system announces an end shortly before the child can be reaped, so `std.process.exec.try_wait` right after `watch_exit` fired could find it still running, with nothing left to wake the wait. `wait_within` waits this way, as does any wait with no deadline built on `watch_exit` (#1361).
+
 ## [11.0.1] - 2026-12-23
 
 ### Changed
