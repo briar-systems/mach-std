@@ -159,7 +159,8 @@ with SipHash under a stored key
 
 ```mach
 pub rec Iter {
-    idx: usize;
+    idx:  usize;
+    full: u64;
 }
 ```
 
@@ -172,7 +173,8 @@ skips empty and deleted slots, so a whole walk costs the capacity.
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `idx` | `usize` | the next slot to look at |
+| `idx` | `usize` | the first slot of the next group to read |
+| `full` | `u64` | the slots of the group before it still to visit, the high bit of byte `i` standing for slot `i` of the group |
 
 ### Entry
 
@@ -436,6 +438,7 @@ holds, see `insert` and `get_by_hashed`, whose contract on `hash` it shares
 ### get
 
 ```mach
+#[inline("always")]
 pub fun get[K, V](m: *Map[K, V], key: *K) opt[*V]
 ```
 
@@ -487,6 +490,7 @@ finds nothing the key was stored under.
 ### contains
 
 ```mach
+#[inline("always")]
 pub fun contains[K, V](m: *Map[K, V], key: *K) bool
 ```
 
@@ -616,6 +620,7 @@ begin a walk over a `MapKeyed`'s entries, see `iter`
 ### next
 
 ```mach
+#[inline("always")]
 pub fun next[K, V](m: *Map[K, V], it: *Iter, out: *Entry[K, V]) bool
 ```
 

@@ -30,8 +30,8 @@ the same rule `derive.eq` and `derive.hash` apply.
 
 THE HASH. a scalar is encoded as all of its 64-bit words, low end first, so an
 integer of up to 64 bits is one word and no bit of a wider one is dropped. one
-word is finalized with the murmur3 `fmix64` mixer and several are folded into
-it first; a string is folded sixteen bytes at a time by wyhash's wide
+word is spread by a wide multiply whose two halves are folded together, and
+several are folded into one first; a string is folded sixteen bytes at a time by wyhash's wide
 multiply; a record folds each scalar field's words in declaration order, so a
 nested record contributes exactly what a flattened one would. two values that
 are `eq` hash alike. the hash is not stable across std versions and is not a
