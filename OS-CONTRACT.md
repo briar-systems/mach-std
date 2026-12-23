@@ -142,7 +142,7 @@ A stat record's layout is the host's own, so its fields are read through the con
 
 ### io queue (`HAS_IO_QUEUE`)
 
-`IO_EVENT_ERROR`, `IO_EVENT_HANGUP`, `IO_EVENT_READ`, `IO_EVENT_WAKE`, `IO_EVENT_WRITE`, `IoCompletion`, `IoQueue`, `Waitable`, `io_queue_close`, `io_queue_create`, `io_queue_poll`, `io_queue_wait`, `io_queue_wake`, `process_unwatch`, `process_watch`
+`IO_EVENT_ERROR`, `IO_EVENT_HANGUP`, `IO_EVENT_READ`, `IO_EVENT_WAKE`, `IO_EVENT_WRITE`, `IoCompletion`, `IoQueue`, `Waitable`, `io_queue_close`, `io_queue_create`, `io_queue_poll`, `io_queue_wait`, `io_queue_waitable`, `io_queue_wake`, `process_unwatch`, `process_watch`
 
 `io_queue_wait` says only that the queue has something. `io_queue_poll(queue, completions: *IoCompletion, capacity: usize, timeout_ms: i32) i64` is the wait that takes what the queue holds and writes one `IoCompletion` for each: the caller's context word, the `IO_EVENT_*` bits that hold, and the native status and flags. A wake arrives as a completion with `IO_EVENT_WAKE`. The record is the same on every host. `std.io.runtime` is the consumer.
 
@@ -151,6 +151,8 @@ A stat record's layout is the host's own, so its fields are read through the con
 A signal is no reason for `io_queue_wait` to end. An interrupted wait goes on for the time left, so the wait never returns a code `error_kind` classifies as `INTERRUPTED`, nor reports the signal as a timeout. A handler that has something to report posts `io_queue_wake`, which ends the wait. `std.process.events` delivers its events that way.
 
 An `IoQueue`'s `handle` is also an `os.Waitable`: a wait that watches it beside other objects ends while the queue holds anything its own wait would take, a wake, a completion, a watched child's end or an attended watcher's notice, and taking that from the queue lets it rest again. linux and darwin poll the epoll or kqueue descriptor for reading. windows waits on the completion port, a kernel queue object signalled while it holds a packet, whoever posted it. Win32 does not document a wait on a port. The kernel signals it for every packet alike, and a `std.process.events` test checks a posted wake against it on every windows run. `std.process.events.waitable` is this handle on every system.
+
+A wake costs system calls, so an owner whose queue only ever waits in its own polls can clear `exposed` after `io_queue_create`. A wake then reaches the kernel only while a poll may block, and otherwise the next poll reports it. `io_queue_waitable(queue) Waitable` hands out the handle of such a queue and has every wake posted from then on. `std.io.runtime` does this.
 
 ### sockets (`HAS_SOCKETS`)
 

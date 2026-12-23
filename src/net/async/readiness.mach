@@ -72,7 +72,7 @@ pub rec Operation {
 # write_head:   first queued write lane operation, NONE when empty
 # write_tail:   last queued write lane operation, NONE when empty
 # close_index:  the submitted close that has not run yet, NONE when none
-# armed:        a native registration is armed for it
+# armed:        the readiness events its native registration is armed for
 # watched:      it holds a native registration
 # closing:      a close was submitted, so new operations are refused
 # write_closed: the write side was shut down
@@ -88,7 +88,7 @@ pub rec Resource {
     write_head:   u32;
     write_tail:   u32;
     close_index:  u32;
-    armed:        bool;
+    armed:        u32;
     watched:      bool;
     closing:      bool;
     write_closed: bool;
@@ -479,7 +479,7 @@ pub fun resource_acquire(backend: *Backend, native: usize, opening: u64, created
     resource.write_head   = NONE;
     resource.write_tail   = NONE;
     resource.close_index  = NONE;
-    resource.armed        = false;
+    resource.armed        = 0;
     resource.closing      = false;
     resource.write_closed = false;
     if (!resource_map_insert(backend, index)) {
@@ -501,7 +501,7 @@ pub fun resource_release_unwatched(backend: *Backend, resource: *Resource) {
     set_watched(backend, resource, false);
     resource_map_remove(backend, index);
     resource.state         = RESOURCE_FREE;
-    resource.armed         = false;
+    resource.armed         = 0;
     backend.resource_count = backend.resource_count - 1;
     table.pool_put(?backend.resource_pool, ?backend.resources, index::usize);
 }
@@ -531,7 +531,7 @@ fun unwatch_owned(backend: *Backend, resource: *Resource) {
         sys.io_queue_unwatch(backend.queue, resource.resource);
     }
     set_watched(backend, resource, false);
-    resource.armed = false;
+    resource.armed = 0;
 }
 
 # the socket this resource tracked was closed outside the driver and its
@@ -799,6 +799,8 @@ fun arm_resource(backend: *Backend, resource: *Resource) {
         }
         ret;
     }
+    # what is armed still reports, or its report is on the way to a dispatch
+    if ((events & ~resource.armed) == 0) { ret; }
     val token:  types.Token = types.Token{index: resource.index, generation: resource.generation};
     var status: i64         = 0;
     if (resource.watched) {
@@ -828,7 +830,7 @@ fun arm_resource(backend: *Backend, resource: *Resource) {
         ret;
     }
     set_watched(backend, resource, true);
-    resource.armed = true;
+    resource.armed = events;
 }
 
 # try the queued operations each signalled lane allows, in order, then rearm. a
@@ -930,12 +932,25 @@ pub fun settle_locked(backend: *Backend) {
     if (backend.queued_count != 0) { sys.io_queue_wake(backend.queue); }
 }
 
-# end a submission: drive the resource once, trim, unlock and wake the waiter
+# the readiness a lane's operations wait for, none for LANE_NONE
+fun lane_events(lane: u8) u32 {
+    if (lane == LANE_READ)  { ret sys.IO_EVENT_READ; }
+    if (lane == LANE_WRITE) { ret sys.IO_EVENT_WRITE; }
+    ret 0;
+}
+
+# end a submission: drive its lane once, trim, unlock and wake the waiter. the
+# other lane is left alone, as its registration says when to try it
 # ---
 # backend:  the backend, locked on entry and unlocked on return
 # resource: the resource the submission queued on
-pub fun submission_done(backend: *Backend, resource: *Resource) {
-    drive_resource(backend, resource, sys.IO_EVENT_READ | sys.IO_EVENT_WRITE);
+# lane:     the lane it queued on, LANE_NONE for a close
+pub fun submission_done(backend: *Backend, resource: *Resource, lane: u8) {
+    val events: u32 = lane_events(lane);
+    # an operation that has to wait arms its lane again even where it is armed,
+    # which is how a socket closed outside the driver is found
+    resource.armed = resource.armed & ~events;
+    drive_resource(backend, resource, events);
     trim_locked(backend);
     mutex.unlock(?backend.lock);
     sys.io_queue_wake(backend.queue);
@@ -1033,7 +1048,7 @@ pub fun submit_read(backend: *Backend, native: usize, opening: u64, buffer: *u8,
     }
     operation.buffer = buffer;
     operation.length = length;
-    submission_done(backend, resource);
+    submission_done(backend, resource, LANE_READ);
     ret 0;
 }
 
@@ -1056,7 +1071,7 @@ pub fun submit_readable(backend: *Backend, native: usize, opening: u64, context:
         mutex.unlock(?backend.lock);
         ret status;
     }
-    submission_done(backend, resource);
+    submission_done(backend, resource, LANE_READ);
     ret 0;
 }
 
@@ -1082,7 +1097,7 @@ pub fun submit_write(backend: *Backend, native: usize, opening: u64, buffer: *u8
     }
     operation.buffer = buffer;
     operation.length = length;
-    submission_done(backend, resource);
+    submission_done(backend, resource, LANE_WRITE);
     ret 0;
 }
 
@@ -1104,7 +1119,7 @@ pub fun submit_shutdown_write(backend: *Backend, native: usize, opening: u64, co
         mutex.unlock(?backend.lock);
         ret status;
     }
-    submission_done(backend, resource);
+    submission_done(backend, resource, LANE_WRITE);
     ret 0;
 }
 
@@ -1146,7 +1161,7 @@ pub fun submit_close(backend: *Backend, native: usize, opening: u64, context: u6
         mutex.unlock(?backend.lock);
         ret status;
     }
-    submission_done(backend, resource);
+    submission_done(backend, resource, LANE_NONE);
     ret 0;
 }
 
@@ -1195,9 +1210,10 @@ pub fun cancel(backend: *Backend, token: types.Token, finished: *opt[types.Nativ
         sys.io_queue_wake(backend.queue);
         ret 0;
     }
+    val events: u32 = lane_events(operation.lane);
     unlink(backend, resource, operation);
     operation_release(backend, token.index);
-    drive_resource(backend, resource, sys.IO_EVENT_READ | sys.IO_EVENT_WRITE);
+    drive_resource(backend, resource, events);
     trim_locked(backend);
     mutex.unlock(?backend.lock);
     sys.io_queue_wake(backend.queue);
@@ -1256,7 +1272,7 @@ pub fun dispatch(
     mutex.lock(?backend.lock);
     val resource: *Resource = resource_for(backend, resource_token);
     if (resource != nil) {
-        resource.armed = false;
+        resource.armed = 0;
         drive_resource(backend, resource, events);
     }
     val ready: usize = publish_ready(backend);
@@ -1289,7 +1305,7 @@ pub fun poll(backend: *Backend, timeout_ms: i32) i64 {
                 if (context_token(backend, native_completion.context, ?resource_token)) {
                     val resource: *Resource = resource_for(backend, resource_token);
                     if (resource != nil) {
-                        resource.armed = false;
+                        resource.armed = 0;
                         drive_resource(backend, resource, native_completion.events);
                     }
                 }

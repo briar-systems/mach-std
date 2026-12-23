@@ -80,6 +80,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`spawn_command_line_with`](#spawn_command_line_with) | spawn_command_line with the child's directory, standard handles and placement |
 | [`pipe`](#pipe) | a unidirectional pipe, neither end inherited across exec (see set_inheritable) unless it takes a standard stream's place |
 | [`set_inheritable`](#set_inheritable) | choose whether a program this process executes keeps a file or pipe handle |
+| [`io_queue_waitable`](#io_queue_waitable) | the queue as something to watch beside others, ready while the queue holds anything its poll would take |
 | [`watch_add`](#watch_add) | watch what a UTF-8 path names against dir, as kind says |
 | [`watch_add_native`](#watch_add_native) | watch_add for a name in the host's native units, which reach the kernel unchanged |
 | [`realtime`](#realtime) | read the wall-clock time |
@@ -1103,6 +1104,23 @@ only.
 | `handle` | a file or pipe handle |
 | `inheritable` | whether a child keeps it |
 | **returns** | 0, or a negative native code, ENOTSUP on wasi |
+
+### io_queue_waitable
+
+Only where `capability.HAS_IO_QUEUE`.
+
+```mach
+pub fun io_queue_waitable(queue: *std.system.os.shared.IoQueue) std.system.os.shared.Waitable
+```
+
+the queue as something to watch beside others, ready while the queue holds
+anything its poll would take. a queue its owner kept to itself posts every
+wake from here on
+
+| Parameter | |
+| :--- | :--- |
+| `queue` | the open queue |
+| **returns** | the waitable, valid until the queue closes |
 
 ### watch_add
 

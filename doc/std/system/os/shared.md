@@ -37,8 +37,10 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | :--- | :--- |
 | [`timespec_after`](#timespec_after) | the point on a clock some nanoseconds past another |
 | [`timespec_left_ms`](#timespec_left_ms) | the whole milliseconds that cover the time left until a deadline |
-| [`io_wake_claim`](#io_wake_claim) | whether this request must post the native wake: only the first since the last harvest does |
+| [`io_wake_claim`](#io_wake_claim) | whether this request must post the native wake: only the first since the last harvest does, and only for a waiter |
 | [`io_wake_harvested`](#io_wake_harvested) | the posted wake was taken, or a claimed one could not be posted |
+| [`io_poll_begin`](#io_poll_begin) | start a poll of the queue |
+| [`io_poll_end`](#io_poll_end) | end a poll of the queue, reporting a wake that is pending but was not collected, which is one no waiter needed when it was asked for |
 | [`io_context_source`](#io_context_source) | the source id a registered readiness context carries |
 | [`io_source_context`](#io_source_context) | a readiness context for source from the source's own 48 low bits |
 | [`spawn_streams_lift`](#spawn_streams_lift) | move the sources an install would overwrite out of the standard streams, so the three installs that follow take what the caller named in any order |
@@ -169,6 +171,8 @@ pub rec IoQueue {
     handle:       usize;
     wake:         usize;
     wake_pending: usize;
+    exposed:      usize;
+    waiters:      usize;
 }
 ```
 
@@ -177,7 +181,9 @@ native wait queue state owned by the portable completion runtime
 | Field | Type | |
 | :--- | :--- | :--- |
 | `handle` | `usize` | the epoll or kqueue descriptor, or the completion port, which is also a Waitable ready while the queue holds anything its wait would take |
-| `wake_pending` | `usize` | 1 from the first wake request until a poll harvests the posted wake, so later requests in that window post nothing  wake_pending is a word because a signal handler can wake the queue, and word atomics take no lock on any target |
+| `wake_pending` | `usize` | 1 from the first wake request until a poll takes it, so later requests in that window do nothing |
+| `exposed` | `usize` | 1 while something other than a poll of the queue may wait on handle, as in a new queue. 0 only for an owner that keeps handle to itself |
+| `waiters` | `usize` | the polls that may block  a wake reaches the kernel only when exposed or waiters is not 0. a poll that may block counts itself and then looks at wake_pending, and a wake sets wake_pending and then looks at the count, so whichever comes second sees the first, and the poll does not block or the wake is posted.  all are words because a signal handler can wake the queue, and word atomics take no lock on any target |
 
 ### IoCompletion
 
@@ -492,9 +498,9 @@ pub fun io_wake_claim(queue: *IoQueue) bool
 ```
 
 whether this request must post the native wake: only the first since the
-last harvest does. a later request finds its work done by the collector that
-harvests the posted wake, because the collector clears the flag after taking
-the wake and before it looks for work
+last harvest does, and only for a waiter. a later request finds its work done
+by the poll that takes the pending one, because that poll clears the flag
+before its caller looks for work
 
 | Parameter | |
 | :--- | :--- |
@@ -512,6 +518,38 @@ the posted wake was taken, or a claimed one could not be posted
 | Parameter | |
 | :--- | :--- |
 | `queue` | the queue |
+
+### io_poll_begin
+
+```mach
+pub fun io_poll_begin(queue: *IoQueue, timeout_ms: i32) i32
+```
+
+start a poll of the queue
+
+| Parameter | |
+| :--- | :--- |
+| `queue` | the queue |
+| `timeout_ms` | how long the caller lets the poll block, negative for no limit |
+| **returns** | how long it may block, which is not at all while a wake is pending |
+
+### io_poll_end
+
+```mach
+pub fun io_poll_end(queue: *IoQueue, timeout_ms: i32, completions: *IoCompletion, capacity: usize, result: i64) i64
+```
+
+end a poll of the queue, reporting a wake that is pending but was not
+collected, which is one no waiter needed when it was asked for
+
+| Parameter | |
+| :--- | :--- |
+| `queue` | the queue |
+| `timeout_ms` | the timeout io_poll_begin was given |
+| `completions` | what the poll filled |
+| `capacity` | records completions holds. a pending wake that does not fit stays pending |
+| `result` | completions filled, or a negative native code |
+| **returns** | completions filled now, or that code |
 
 ### io_context_source
 
