@@ -123,6 +123,7 @@ pub rec Header {
     gather:       *NativeBuffer;
     gathered:     usize;
     file:         i32;
+    source:       isize;
     length:       usize;
     address:      [288]u8;
     transferred:  u32;
@@ -142,6 +143,7 @@ stable until the operation's packet is consumed
 | `gather` | `*NativeBuffer` | the buffers a write sends, buffer or the backend's own |
 | `gathered` | `usize` | buffers in gather |
 | `file` | `i32` | the file a file send reads |
+| `source` | `isize` | what a posted file send reads through, closed with the operation, or 0 |
 | `length` | `usize` | bytes a file send asks for, its offset is in the request |
 | `address` | `[288]u8` | native address storage for accept and connect |
 
