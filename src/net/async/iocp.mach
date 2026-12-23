@@ -35,7 +35,7 @@ pub val CANCEL_READY: u8 = 3;
 pub val CONTROL_PENDING: u8 = 4;
 # settled with its result without a packet
 pub val CONTROL_READY: u8 = 5;
-# a read-lane request held back so it posts in submission order
+# a request held back so its lane posts in submission order
 pub val DEFERRED: u8 = 6;
 
 # acquire found the record of this opening
@@ -47,11 +47,16 @@ pub val STALE: u8 = 2;
 # acquire could not back a record
 pub val EXHAUSTED: u8 = 3;
 
+# a write whose bytes come from a file, a kind of this layer's own that
+# completes as a WRITE
+pub val SEND_FILE: runtime.Kind = 0xff;
+
 val LANE_OTHER:    u8 = 0;
 val LANE_READ:     u8 = 1;
 val LANE_READABLE: u8 = 2;
 val LANE_WRITE:    u8 = 3;
 val LANE_CONTROL:  u8 = 4;
+val LANE_FILE:     u8 = 5;
 
 # the lane of each runtime kind, indexed by the kind's value
 val LANES: [17]u8 = [17]u8{
@@ -95,42 +100,51 @@ pub rec Link {
     result:    i64;
 }
 
+# the requests one direction of a socket has posted and those it holds back
+# ---
+# inflight:      requests whose native request is outstanding
+# alone:         the ones among them nothing else may be posted beside
+# deferred_head: oldest held request
+# deferred_tail: newest held request
+pub rec Lane {
+    inflight:      usize;
+    alone:         usize;
+    deferred_head: u32;
+    deferred_tail: u32;
+}
+
 # one native socket under one opening
 # ---
-# socket:            the native socket value
-# opening:           the opening of the handle the record was acquired for
-# ops_head:          first operation on the socket
-# ops_tail:          last operation on the socket
-# op_count:          operations on the socket, the control included
-# inflight_reads:    read-lane operations whose native request is outstanding
-# inflight_readable: the readiness waits among them
-# inflight_writes:   write-lane operations on the socket, in any state
-# deferred_head:     oldest held read-lane operation
-# deferred_tail:     newest held read-lane operation
-# control:           the socket's one shutdown or close, or NONE
-# mapped:            whether a submit for the socket value finds this record
-# associated:        whether the socket is associated with the completion port
-# retired:           whether the socket was detached under its opening, so a
-#                    handle still carrying that opening is stale
-# live:              whether the record is in use
+# socket:      the native socket value
+# opening:     the opening of the handle the record was acquired for
+# ops_head:    first operation on the socket
+# ops_tail:    last operation on the socket
+# op_count:    operations on the socket, the control included
+# reads:       the read lane, where a readiness wait is posted alone
+# writes:      the write lane, where a file's bytes are posted alone
+# write_count: write-lane operations on the socket, in any state
+# control:     the socket's one shutdown or close, or NONE
+# mapped:      whether a submit for the socket value finds this record
+# associated:  whether the socket is associated with the completion port
+# retired:     whether the socket was detached under its opening, so a
+#              handle still carrying that opening is stale
+# live:        whether the record is in use
 pub rec Socket {
-    socket:            usize;
-    opening:           u64;
-    ops_head:          u32;
-    ops_tail:          u32;
-    op_count:          usize;
-    inflight_reads:    usize;
-    inflight_readable: usize;
-    inflight_writes:   usize;
-    deferred_head:     u32;
-    deferred_tail:     u32;
-    control:           u32;
-    mapped:            bool;
-    associated:        bool;
-    retired:           bool;
-    live:              bool;
-    index:             u32;
-    next_free:         usize;
+    socket:      usize;
+    opening:     u64;
+    ops_head:    u32;
+    ops_tail:    u32;
+    op_count:    usize;
+    reads:       Lane;
+    writes:      Lane;
+    write_count: usize;
+    control:     u32;
+    mapped:      bool;
+    associated:  bool;
+    retired:     bool;
+    live:        bool;
+    index:       u32;
+    next_free:   usize;
 }
 
 # the socket records of one backend, their map and the control lists
@@ -180,12 +194,39 @@ pub fun socket_at(core: *Core, index: u32) *Socket {
 }
 
 fun lane_of(kind: runtime.Kind) u8 {
+    if (kind == SEND_FILE)                 { ret LANE_FILE; }
     if (kind::usize >= $length_of([17]u8)) { ret LANE_OTHER; }
     ret LANES[kind::usize];
 }
 
-fun read_lane(lane: u8) bool {
-    ret lane == LANE_READ || lane == LANE_READABLE;
+fun write_lane(lane: u8) bool {
+    ret lane == LANE_WRITE || lane == LANE_FILE;
+}
+
+# whether a lane's request is posted only while nothing else in its direction is
+fun posts_alone(lane: u8) bool {
+    ret lane == LANE_READABLE || lane == LANE_FILE;
+}
+
+# the direction a lane belongs to, nil for one that never waits its turn
+fun direction(record: *Socket, lane: u8) *Lane {
+    if (lane == LANE_READ || lane == LANE_READABLE) { ret ?record.reads; }
+    if (write_lane(lane))                           { ret ?record.writes; }
+    ret nil;
+}
+
+# whether a request may be posted beside what its direction has outstanding
+fun may_post(requests: *Lane, lane: u8) bool {
+    ret requests.inflight == 0 || (requests.alone == 0 && !posts_alone(lane));
+}
+
+# the kind a completion reports for an operation's
+# ---
+# kind: the operation's kind
+# ret:  the runtime kind
+pub fun reported_kind(kind: runtime.Kind) runtime.Kind {
+    if (kind == SEND_FILE) { ret runtime.WRITE; }
+    ret kind;
 }
 
 # a cancelled or cancel-ready request still holds its native request
@@ -457,22 +498,20 @@ pub fun acquire(core: *Core, ops: *table.Table, socket: usize, opening: u64, ind
     val fresh:  u32     = table.pool_take_fresh(?core.socket_pool, ?core.sockets, ?first)::u32;
     val record: *Socket = socket_at(core, fresh);
     if (first) { record.index = fresh; }
-    record.socket            = socket;
-    record.opening           = opening;
-    record.ops_head          = NONE;
-    record.ops_tail          = NONE;
-    record.op_count          = 0;
-    record.inflight_reads    = 0;
-    record.inflight_readable = 0;
-    record.inflight_writes   = 0;
-    record.deferred_head     = NONE;
-    record.deferred_tail     = NONE;
-    record.control           = NONE;
-    record.associated        = false;
-    record.retired           = false;
-    record.live              = true;
-    record.mapped            = true;
-    core.live_count          = core.live_count + 1;
+    record.socket      = socket;
+    record.opening     = opening;
+    record.ops_head    = NONE;
+    record.ops_tail    = NONE;
+    record.op_count    = 0;
+    record.reads       = Lane{deferred_head: NONE, deferred_tail: NONE};
+    record.writes      = Lane{deferred_head: NONE, deferred_tail: NONE};
+    record.write_count = 0;
+    record.control     = NONE;
+    record.associated  = false;
+    record.retired     = false;
+    record.live        = true;
+    record.mapped      = true;
+    core.live_count    = core.live_count + 1;
     if (!map_insert(core, fresh)) {
         record.mapped = false;
         free_record(core, fresh);
@@ -563,8 +602,10 @@ pub fun transition(core: *Core, ops: *table.Table, index: u32, state: u8, result
     val entry:    *Link   = link(core, ops, index);
     val record:   *Socket = socket_at(core, entry.socket);
     val previous: u8      = entry.state;
+    val lane:     u8      = lane_of(entry.kind);
+    val requests: *Lane   = direction(record, lane);
     if (previous == DEFERRED) {
-        lane_unlink(core, ops, ?record.deferred_head, ?record.deferred_tail, index);
+        lane_unlink(core, ops, ?requests.deferred_head, ?requests.deferred_tail, index);
     }
     or (previous == CONTROL_PENDING) {
         lane_unlink(core, ops, ?core.pending_head, ?core.pending_tail, index);
@@ -572,19 +613,18 @@ pub fun transition(core: *Core, ops: *table.Table, index: u32, state: u8, result
     or (previous == CONTROL_READY) {
         lane_unlink(core, ops, ?core.ready_head, ?core.ready_tail, index);
     }
-    val lane: u8 = lane_of(entry.kind);
-    if (read_lane(lane) && in_flight(previous) && !in_flight(state)) {
-        record.inflight_reads = record.inflight_reads - 1;
-        if (lane == LANE_READABLE) { record.inflight_readable = record.inflight_readable - 1; }
+    if (requests != nil && in_flight(previous) && !in_flight(state)) {
+        requests.inflight = requests.inflight - 1;
+        if (posts_alone(lane)) { requests.alone = requests.alone - 1; }
     }
-    or (read_lane(lane) && !in_flight(previous) && in_flight(state)) {
-        record.inflight_reads = record.inflight_reads + 1;
-        if (lane == LANE_READABLE) { record.inflight_readable = record.inflight_readable + 1; }
+    or (requests != nil && !in_flight(previous) && in_flight(state)) {
+        requests.inflight = requests.inflight + 1;
+        if (posts_alone(lane)) { requests.alone = requests.alone + 1; }
     }
     entry.state  = state;
     entry.result = result;
     if (state == DEFERRED) {
-        lane_push(core, ops, ?record.deferred_head, ?record.deferred_tail, index);
+        lane_push(core, ops, ?requests.deferred_head, ?requests.deferred_tail, index);
     }
     or (state == CONTROL_PENDING) {
         lane_push(core, ops, ?core.pending_head, ?core.pending_tail, index);
@@ -594,21 +634,22 @@ pub fun transition(core: *Core, ops: *table.Table, index: u32, state: u8, result
     }
 }
 
-# whether a read-lane request submitted now must wait behind the socket's
-# earlier ones: a readiness wait and the reads around it settle in submission
+# whether a request submitted now must wait behind the socket's earlier ones in
+# its direction. a readiness wait and the reads around it settle in submission
 # order, since a zero-byte receive posted beside a read could find the read's
-# bytes already taken and report a false end of stream. other reads post at once
+# bytes already taken and report a false end of stream. a file and the writes
+# around it do too, since a file goes out in several sends of the kernel's own
+# and nothing keeps another write from landing between them. the rest post at once
 # ---
 # core: the core
 # sock: the socket record's index
 # kind: the operation kind
 # ret:  true when it must wait
 pub fun must_defer(core: *Core, sock: u32, kind: runtime.Kind) bool {
-    val lane: u8 = lane_of(kind);
-    if (!read_lane(lane)) { ret false; }
-    val record: *Socket = socket_at(core, sock);
-    if (record.deferred_head != NONE) { ret true; }
-    ret record.inflight_reads > 0 && (record.inflight_readable > 0 || lane == LANE_READABLE);
+    val lane:     u8    = lane_of(kind);
+    val requests: *Lane = direction(socket_at(core, sock), lane);
+    if (requests == nil) { ret false; }
+    ret requests.deferred_head != NONE || !may_post(requests, lane);
 }
 
 # whether the socket's control refuses a new request of kind. a close refuses
@@ -623,7 +664,7 @@ pub fun forbids(core: *Core, ops: *table.Table, sock: u32, kind: runtime.Kind) b
     val control: u32 = socket_at(core, sock).control;
     if (control == NONE)                                { ret false; }
     if (link(core, ops, control).kind == runtime.CLOSE) { ret true; }
-    ret lane_of(kind) == LANE_WRITE || kind == runtime.SHUTDOWN;
+    ret write_lane(lane_of(kind)) || kind == runtime.SHUTDOWN;
 }
 
 # a free operation joins the socket record in state
@@ -650,7 +691,7 @@ pub fun join(core: *Core, ops: *table.Table, sock: u32, index: u32, kind: runtim
     record.ops_tail = index;
     record.op_count = record.op_count + 1;
     val lane: u8 = lane_of(kind);
-    if (lane == LANE_WRITE)   { record.inflight_writes = record.inflight_writes + 1; }
+    if (write_lane(lane))     { record.write_count = record.write_count + 1; }
     if (lane == LANE_CONTROL) { record.control = index; }
     transition(core, ops, index, state, 0);
 }
@@ -673,8 +714,8 @@ pub fun release(core: *Core, ops: *table.Table, index: u32) u32 {
     entry.sock_prev = NONE;
     entry.sock_next = NONE;
     record.op_count = record.op_count - 1;
-    if (lane_of(entry.kind) == LANE_WRITE) { record.inflight_writes = record.inflight_writes - 1; }
-    if (record.control == index)           { record.control = NONE; }
+    if (write_lane(lane_of(entry.kind))) { record.write_count = record.write_count - 1; }
+    if (record.control == index)         { record.control = NONE; }
     if (record.op_count == 0 && !record.mapped) {
         free_record(core, sock);
         ret NONE;
@@ -682,8 +723,8 @@ pub fun release(core: *Core, ops: *table.Table, index: u32) u32 {
     ret sock;
 }
 
-# the oldest held read-lane request, now active, once nothing in flight holds
-# it back. the caller posts it
+# the oldest held request of either direction, now active, once nothing in
+# flight holds it back. the caller posts it
 # ---
 # core: the core
 # ops:  the operation table
@@ -691,10 +732,14 @@ pub fun release(core: *Core, ops: *table.Table, index: u32) u32 {
 # ret:  the operation to post, or NONE
 pub fun take_deferred(core: *Core, ops: *table.Table, sock: u32) u32 {
     val record: *Socket = socket_at(core, sock);
-    val head:   u32     = record.deferred_head;
-    if (head == NONE) { ret NONE; }
-    val lane: u8 = lane_of(link(core, ops, head).kind);
-    if (record.inflight_reads > 0 && (record.inflight_readable > 0 || lane == LANE_READABLE)) { ret NONE; }
+    val read:   u32     = take_from(core, ops, ?record.reads);
+    if (read != NONE) { ret read; }
+    ret take_from(core, ops, ?record.writes);
+}
+
+fun take_from(core: *Core, ops: *table.Table, requests: *Lane) u32 {
+    val head: u32 = requests.deferred_head;
+    if (head == NONE || !may_post(requests, lane_of(link(core, ops, head).kind))) { ret NONE; }
     transition(core, ops, head, ACTIVE, 0);
     ret head;
 }
@@ -717,7 +762,7 @@ pub fun progress(core: *Core, ops: *table.Table, sock: u32) u32 {
         transition(core, ops, control, CONTROL_READY, entry.result);
         ret NONE;
     }
-    if (entry.kind == runtime.SHUTDOWN && record.inflight_writes == 0) { ret control; }
+    if (entry.kind == runtime.SHUTDOWN && record.write_count == 0) { ret control; }
     ret NONE;
 }
 
@@ -899,12 +944,36 @@ test async_iocp__held_reads_post_in_submission_order {
     if (take_deferred(?bed.core, ?bed.ops, sock) != last)  { ret 15; }
     if (take_deferred(?bed.core, ?bed.ops, sock) != NONE)  { ret 16; }
     val record: *Socket = socket_at(?bed.core, sock);
-    if (record.inflight_reads != 2 || record.inflight_readable != 0 || record.op_count != 2) { ret 17; }
+    if (record.reads.inflight != 2 || record.reads.alone != 0 || record.op_count != 2) { ret 17; }
     # a wait held behind a read leaves when it is dropped, and the read behind it posts
     val wait:  u32 = bed_join(?bed, sock, runtime.READABLE, DEFERRED);
     val after: u32 = bed_join(?bed, sock, runtime.READ, DEFERRED);
     release(?bed.core, ?bed.ops, wait);
     if (take_deferred(?bed.core, ?bed.ops, sock) != after) { ret 18; }
+    ret 0;
+}
+
+# a file is posted alone among the writes, in the order they were submitted
+test async_iocp__a_file_and_the_writes_around_it_post_in_order {
+    var bed: Bed;
+    if (!bed_init(?bed)) { ret 1; }
+    fin { bed_dnit(?bed); }
+    val sock:   u32 = bed_acquire(?bed, socket(0), 1);
+    val before: u32 = bed_join(?bed, sock, runtime.WRITE, ACTIVE);
+    if (must_defer(?bed.core, sock, runtime.WRITE)) { ret 2; }
+    if (!must_defer(?bed.core, sock, SEND_FILE))    { ret 3; }
+    val file: u32 = bed_join(?bed, sock, SEND_FILE, DEFERRED);
+    # a held file holds back the write after it, but no read
+    if (!must_defer(?bed.core, sock, runtime.WRITE)) { ret 4; }
+    if (must_defer(?bed.core, sock, runtime.READ))   { ret 5; }
+    val after: u32 = bed_join(?bed, sock, runtime.WRITE, DEFERRED);
+    if (take_deferred(?bed.core, ?bed.ops, sock) != NONE) { ret 6; }
+    release(?bed.core, ?bed.ops, before);
+    if (take_deferred(?bed.core, ?bed.ops, sock) != file) { ret 7; }
+    if (take_deferred(?bed.core, ?bed.ops, sock) != NONE) { ret 8; }
+    release(?bed.core, ?bed.ops, file);
+    if (take_deferred(?bed.core, ?bed.ops, sock) != after) { ret 9; }
+    if (socket_at(?bed.core, sock).write_count != 1)       { ret 10; }
     ret 0;
 }
 
@@ -983,7 +1052,7 @@ test async_iocp__a_newer_opening_drops_the_stale_record {
     if (link(?bed.core, ?bed.ops, held).state != CONTROL_READY || link(?bed.core, ?bed.ops, held).result != types.STATUS_STALE)    { ret 6; }
     if (link(?bed.core, ?bed.ops, shutdown).state != CONTROL_READY)                                                                { ret 7; }
     if (bed.core.ready_head != held || bed.core.ready_tail != shutdown || bed.core.pending_head != NONE)                           { ret 8; }
-    if (socket_at(?bed.core, old).deferred_head != NONE || socket_at(?bed.core, old).mapped)                                       { ret 9; }
+    if (socket_at(?bed.core, old).reads.deferred_head != NONE || socket_at(?bed.core, old).mapped)                                 { ret 9; }
     if (lookup(?bed.core, socket(1)) != fresh || bed.core.mapped_count != 1 || bed.core.live_count != 2)                           { ret 10; }
     release(?bed.core, ?bed.ops, held);
     release(?bed.core, ?bed.ops, shutdown);

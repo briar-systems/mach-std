@@ -33,6 +33,7 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 | [`trim_locked`](#trim_locked) | give back what a peak grew |
 | [`unlock`](#unlock) | every hold of backend.lock that may have freed something ends here, so what a drained peak grew goes back as soon as the lock is let go |
 | [`claim_locked`](#claim_locked) | a free operation joins the socket record sock in state |
+| [`post_locked`](#post_locked) | start the native request of an active read, readiness wait, write or file send |
 | [`release_locked`](#release_locked) | the operation leaves its own socket record, never one found by socket value |
 | [`push_completion_locked`](#push_completion_locked) | append a completion to those the current publish makes readable |
 | [`init`](#init) | initial is the size the backend starts at: the operation, completion and socket tables grow on demand |
@@ -40,6 +41,7 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.io.runtime`](../
 | [`refusal_locked`](#refusal_locked) | the refusal a socket's shutdown or close gives a new request of kind |
 | [`admit`](#admit) | the socket record a request of kind joins, or the refusal |
 | [`submit_buffer`](#submit_buffer) | a read, readiness wait or write over one borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | a send of part of a file |
 | [`submit_shutdown_write`](#submit_shutdown_write) | a shutdown waits for the socket's writes, and runs once none is left |
 | [`submit_close`](#submit_close) | a close aborts the socket's requests and completes once they have all left |
 | [`close_socket`](#close_socket) | close a socket without a completion |
@@ -118,6 +120,11 @@ pub rec Header {
     auxiliary:    usize;
     context:      u64;
     buffer:       NativeBuffer;
+    gather:       *NativeBuffer;
+    gathered:     usize;
+    file:         i32;
+    source:       isize;
+    length:       usize;
     address:      [288]u8;
     transferred:  u32;
     native_flags: u32;
@@ -133,6 +140,11 @@ stable until the operation's packet is consumed
 | `link` | `std.net.async.iocp.Link` | state, kind and socket membership, owned by the iocp core |
 | `auxiliary` | `usize` | the socket an accept fills, closed unless handed to the caller |
 | `buffer` | `NativeBuffer` | the one buffer a read or write borrows |
+| `gather` | `*NativeBuffer` | the buffers a write sends, buffer or the backend's own |
+| `gathered` | `usize` | buffers in gather |
+| `file` | `i32` | the file a file send reads |
+| `source` | `isize` | what a posted file send reads through, closed with the operation, or 0 |
+| `length` | `usize` | bytes a file send asks for, its offset is in the request |
 | `address` | `[288]u8` | native address storage for accept and connect |
 
 ### Hooks
@@ -317,6 +329,21 @@ a free operation joins the socket record sock in state
 | `token` | receives the operation's token |
 | **returns** | the operation, nil when the table cannot grow |
 
+### post_locked
+
+```mach
+pub fun post_locked(backend: *Backend, operation: *Header) i64
+```
+
+start the native request of an active read, readiness wait, write or file
+send. a file send with nothing left to send is ready at once, without a request
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend, locked |
+| `operation` | the operation |
+| **returns** | 0, or a negative native error with the operation still active |
+
 ### release_locked
 
 ```mach
@@ -450,6 +477,26 @@ a read, readiness wait or write over one borrowed buffer
 | `length` | bytes in buffer |
 | `context` | the caller's context, carried to the completion |
 | `kind` | READ, READABLE or WRITE |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error or STATUS_STALE |
+
+### submit_send_file
+
+```mach
+pub fun submit_send_file(backend: *Backend, resource: usize, opening: u64, file: i32, offset: u64, length: usize, context: u64, token: *std.net.async.types.Token) i64
+```
+
+a send of part of a file
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `opening` | the handle's opening |
+| `file` | the open file, borrowed until the operation completes |
+| `offset` | where in the file to start |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
 | `token` | receives the operation's token |
 | **returns** | 0 once queued, or a negative native error or STATUS_STALE |
 

@@ -335,6 +335,8 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `sock_async_connect` | `fun` | [`std.system.os.windows.overlapped.sock_async_connect`](windows/overlapped.md#sock_async_connect) | start an overlapped ConnectEx to address on a bound socket |
 | `sock_async_receive` | `fun` | [`std.system.os.windows.overlapped.sock_async_receive`](windows/overlapped.md#sock_async_receive) | start an overlapped WSARecv into count WSABUFs |
 | `sock_async_send` | `fun` | [`std.system.os.windows.overlapped.sock_async_send`](windows/overlapped.md#sock_async_send) | start an overlapped WSASend from count WSABUFs |
+| `sock_async_send_file` | `fun` | [`std.system.os.windows.overlapped.sock_async_send_file`](windows/overlapped.md#sock_async_send_file) | start an overlapped TransmitFile of part of a file |
+| `sock_send_file_end` | `fun` | [`std.system.os.windows.overlapped.sock_send_file_end`](windows/overlapped.md#sock_send_file_end) | let go of what a file send read through, once its request ended |
 | `sock_async_receive_message` | `fun` | [`std.system.os.windows.overlapped.sock_async_receive_message`](windows/overlapped.md#sock_async_receive_message) | start an overlapped WSARecvMsg into a WSAMSG |
 | `sock_pending_bytes` | `fun` | [`std.system.os.windows.overlapped.sock_pending_bytes`](windows/overlapped.md#sock_pending_bytes) | the bytes queued for reading on a socket |
 | `sock_receive_message_ready` | `fun` | [`std.system.os.windows.overlapped.sock_receive_message_ready`](windows/overlapped.md#sock_receive_message_ready) | receive one message now, without an overlapped operation |

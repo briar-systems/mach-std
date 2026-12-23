@@ -24,7 +24,7 @@ accept took, which the caller owns (accepted)
 
 Source: [`src/net/async.mach`](../../../src/net/async.mach)
 
-Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lifecycle.md), [`std.io.runtime`](../io/runtime.md), [`std.net.async.core`](async/core.md), [`std.net.async.types`](async/types.md), [`std.net.ip`](ip.md), [`std.net.socket`](socket.md), [`std.net.tcp`](tcp.md), [`std.net.udp`](udp.md), [`std.sync.cancel`](../sync/cancel.md), [`std.system.os`](../system/os.md).
+Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lifecycle.md), [`std.io.runtime`](../io/runtime.md), [`std.io.stream`](../io/stream.md), [`std.net.async.core`](async/core.md), [`std.net.async.types`](async/types.md), [`std.net.ip`](ip.md), [`std.net.socket`](socket.md), [`std.net.tcp`](tcp.md), [`std.net.udp`](udp.md), [`std.sync.cancel`](../sync/cancel.md), [`std.system.os`](../system/os.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -47,6 +47,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait until the stream is readable, at orderly end of stream, or failed, without holding a buffer |
 | [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | queue a send of part of a file |
 | [`submit_write_vector`](#submit_write_vector) | queue a gathering write |
 | [`submit_receive_batch`](#submit_receive_batch) | receive up to count datagrams into packets |
 | [`submit_send_batch`](#submit_send_batch) | queue a batch of datagram sends |
@@ -347,6 +348,48 @@ the socket is closed through this driver once submitted (module header)
 | `scope` | the cancel scope the operation joins |
 | `stream` | the stream |
 | `buffer` | the bytes to send, borrowed until completion |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
+
+### submit_send_file
+
+```mach
+pub fun submit_send_file(
+    driver: *Driver,
+    scope: *std.sync.cancel.Scope,
+    stream: *std.net.tcp.Stream,
+    file: std.io.stream.File,
+    offset: u64,
+    length: usize,
+    context: usize,
+) res[std.io.runtime.Token, std.io.error.Error]
+```
+
+queue a send of part of a file
+
+the bytes go from the file to the stream without passing through the caller,
+in order with the writes and the shutdown around them. the completion has kind
+WRITE and reports in bytes what was sent, which may be less than length. a
+file that ends at or before offset completes with zero bytes and end_of_stream
+set, so a file cut short under the caller shows. cancelling follows
+submit_write.
+
+on windows a send that is cancelled, or whose file is cut short under it, can
+end the connection: the peer sees a reset. the cut one completes ABORTED. close
+the stream after either
+
+a file or stream the platform cannot send this way completes UNSUPPORTED with
+nothing sent, and the caller reads the file and writes the bytes instead.
+the socket is closed through this driver once submitted (module header)
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `file` | the open file, borrowed until completion. its own position is neither read nor moved, so any number of operations may share it |
+| `offset` | where in the file to start |
 | `length` | bytes to send |
 | `context` | the caller's context, carried to the completion |
 | **returns** | the operation's token, or the refusal |

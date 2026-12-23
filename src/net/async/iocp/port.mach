@@ -26,6 +26,7 @@ use std.types.bool.true;
 use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
+use std.types.size.isize;
 use std.types.size.usize;
 
 # cancel only requests the abort and its packet settles it through dispatch,
@@ -47,6 +48,9 @@ pub rec NativeOverlapped {
     event:         usize;
 }
 
+# the status of a request that read past the end of its file
+val STATUS_END_OF_FILE: u32 = 0xc0000011;
+
 # the native WSABUF a send or receive borrows
 # ---
 # length: bytes in data
@@ -63,6 +67,11 @@ pub rec NativeBuffer {
 # link:       state, kind and socket membership, owned by the iocp core
 # auxiliary:  the socket an accept fills, closed unless handed to the caller
 # buffer:     the one buffer a read or write borrows
+# gather:     the buffers a write sends, buffer or the backend's own
+# gathered:   buffers in gather
+# file:       the file a file send reads
+# source:     what a posted file send reads through, closed with the operation, or 0
+# length:     bytes a file send asks for, its offset is in the request
 # address:    native address storage for accept and connect
 pub rec Header {
     overlapped:   NativeOverlapped;
@@ -74,6 +83,11 @@ pub rec Header {
     auxiliary:    usize;
     context:      u64;
     buffer:       NativeBuffer;
+    gather:       *NativeBuffer;
+    gathered:     usize;
+    file:         i32;
+    source:       isize;
+    length:       usize;
     address:      [288]u8;
     transferred:  u32;
     native_flags: u32;
@@ -214,6 +228,10 @@ fun operation_from_context(backend: *Backend, context: u64) *Header {
 fun clear_borrowed(backend: *Backend, operation: *Header) {
     operation.buffer.data   = nil;
     operation.buffer.length = 0;
+    operation.gather        = ?operation.buffer;
+    operation.gathered      = 1;
+    if (operation.source != 0) { windows.sock_send_file_end(operation.source); }
+    operation.source = 0;
     backend.hooks.clear(operation);
 }
 
@@ -278,6 +296,7 @@ pub fun claim_locked(backend: *Backend, sock: u32, kind: runtime.Kind, resource:
     if (fresh) {
         operation.generation = backend.operation_pool.floor;
         operation.index      = index::u32;
+        operation.source     = 0;
     }
     var generation: u32 = operation.generation + 1;
     if (generation == 0) { generation = 1; }
@@ -295,21 +314,33 @@ pub fun claim_locked(backend: *Backend, sock: u32, kind: runtime.Kind, resource:
     ret operation;
 }
 
-fun read_lane(kind: runtime.Kind) bool {
-    ret kind == runtime.READ || kind == runtime.READABLE;
+# start the native request of an active read, readiness wait, write or file
+# send. a file send with nothing left to send is ready at once, without a request
+# ---
+# backend:   the backend, locked
+# operation: the operation
+# ret:       0, or a negative native error with the operation still active
+pub fun post_locked(backend: *Backend, operation: *Header) i64 {
+    val kind: runtime.Kind = operation.link.kind;
+    if (kind == runtime.READ || kind == runtime.READABLE) {
+        ret windows.sock_async_receive(operation.resource, (?operation.buffer)::ptr, 1, ?operation.native_flags, (?operation.overlapped)::ptr);
+    }
+    if (kind != iocp.SEND_FILE) {
+        ret windows.sock_async_send(operation.resource, operation.gather::ptr, operation.gathered, 0, (?operation.overlapped)::ptr);
+    }
+    val offset: u64 = (operation.overlapped.offset_high::u64 << 32) | operation.overlapped.offset::u64;
+    val posted: i64 = windows.sock_async_send_file(operation.resource, operation.file, offset, operation.length, (?operation.overlapped)::ptr, ?operation.source);
+    if (posted >= 0 && operation.source == 0) { iocp.transition(?backend.core, ?backend.operations, operation.index, iocp.CONTROL_READY, 0); }
+    ret posted;
 }
 
-fun post_receive(operation: *Header) i64 {
-    ret windows.sock_async_receive(operation.resource, (?operation.buffer)::ptr, 1, ?operation.native_flags, (?operation.overlapped)::ptr);
-}
-
-# act on what a state change on the socket made due: its held read-lane
-# requests post oldest first, and a shutdown with no write left runs
+# act on what a state change on the socket made due: its held requests post
+# oldest first, and a shutdown with no write left runs
 fun settle_socket_locked(backend: *Backend, sock: u32) {
     for (true) {
         val next: u32 = iocp.take_deferred(?backend.core, ?backend.operations, sock);
         if (next == iocp.NONE) { brk; }
-        val posted: i64 = post_receive(header_at(backend, next::usize));
+        val posted: i64 = post_locked(backend, header_at(backend, next::usize));
         if (posted < 0) { iocp.transition(?backend.core, ?backend.operations, next, iocp.CONTROL_READY, posted); }
     }
     val due: u32 = iocp.progress(?backend.core, ?backend.operations, sock);
@@ -358,7 +389,7 @@ pub fun push_completion_locked(
     if (backend.ready == backend.completions.capacity) { ret false; }
     @completion_at(backend, backend.ready) = types.NativeCompletion{
         context:       context,
-        kind:          kind,
+        kind:          iocp.reported_kind(kind),
         bytes:         bytes,
         items:         items,
         resource:      resource,
@@ -374,7 +405,9 @@ pub fun push_completion_locked(
 fun emit_control_locked(backend: *Backend) {
     for (backend.core.ready_head != iocp.NONE && backend.ready < backend.completions.capacity) {
         val operation: *Header = header_at(backend, backend.core.ready_head::usize);
-        push_completion_locked(backend, operation.context, operation.link.kind, 0, 0, operation.resource, operation.link.result, false);
+        # a file send is ready without a request only at the file's end
+        val ended: bool = operation.link.kind == iocp.SEND_FILE && operation.link.result >= 0;
+        push_completion_locked(backend, operation.context, operation.link.kind, 0, 0, operation.resource, operation.link.result, ended);
         release_locked(backend, operation);
     }
 }
@@ -518,14 +551,46 @@ pub fun submit_buffer(backend: *Backend, resource: usize, opening: u64, buffer: 
     }
     operation.buffer = NativeBuffer{length: length::u32, data: buffer};
     var result: i64 = 0;
-    if (state == iocp.ACTIVE && read_lane(kind)) {
-        result = post_receive(operation);
-    }
-    or (state == iocp.ACTIVE) {
-        result = windows.sock_async_send(resource, (?operation.buffer)::ptr, 1, 0, (?operation.overlapped)::ptr);
-    }
-    if (result < 0) { release_locked(backend, operation); }
+    if (state == iocp.ACTIVE) { result = post_locked(backend, operation); }
+    if (result < 0)           { release_locked(backend, operation); }
     unlock(backend);
+    ret result;
+}
+
+# a send of part of a file
+# ---
+# backend:  the backend
+# resource: the native socket
+# opening:  the handle's opening
+# file:     the open file, borrowed until the operation completes
+# offset:   where in the file to start
+# length:   bytes to send
+# context:  the caller's context, carried to the completion
+# token:    receives the operation's token
+# ret:      0 once queued, or a negative native error or STATUS_STALE
+pub fun submit_send_file(backend: *Backend, resource: usize, opening: u64, file: i32, offset: u64, length: usize, context: u64, token: *types.Token) i64 {
+    if (backend == nil || token == nil || resource == INVALID_SOCKET) { ret invalid(); }
+    if (length == 0)                                                  { ret submit_buffer(backend, resource, opening, nil, 0, context, runtime.WRITE, token); }
+    var sock:     u32 = iocp.NONE;
+    val admitted: i64 = admit(backend, resource, opening, iocp.SEND_FILE, ?sock);
+    if (admitted < 0) { ret admitted; }
+    var state: u8 = iocp.ACTIVE;
+    if (iocp.must_defer(?backend.core, sock, iocp.SEND_FILE)) { state = iocp.DEFERRED; }
+    val operation: *Header = claim_locked(backend, sock, iocp.SEND_FILE, resource, context, state, token);
+    if (operation == nil) {
+        unlock(backend);
+        ret windows.ENOMEM;
+    }
+    operation.file                   = file;
+    operation.length                 = length;
+    operation.overlapped.offset      = offset::u32;
+    operation.overlapped.offset_high = (offset >> 32)::u32;
+    var result: i64 = 0;
+    if (state == iocp.ACTIVE) { result = post_locked(backend, operation); }
+    if (result < 0)           { release_locked(backend, operation); }
+    val ready: bool = backend.core.ready_head != iocp.NONE;
+    unlock(backend);
+    if (ready) { windows.io_queue_wake(backend.queue); }
     ret result;
 }
 
@@ -814,6 +879,13 @@ pub fun finish_locked(backend: *Backend, operation: *Header, status: i64, bytes:
         completed_bytes = bytes;
         end_of_stream   = kind == runtime.READ && bytes == 0 && operation.buffer.length != 0;
     }
+    or (kind == iocp.SEND_FILE) {
+        # an aborted send may have moved part of the file. one whose file was cut
+        # short under it may take the connection down with it, now or later, so
+        # it never counts as a short send
+        completed_bytes = operation.overlapped.internal_high;
+        if (operation.overlapped.internal::u32 == STATUS_END_OF_FILE) { result = windows.ECONNABORTED; }
+    }
     if ((status < 0 || cancelled(operation)) && kind == runtime.ACCEPT && operation.auxiliary != INVALID_SOCKET) {
         windows.sock_close(operation.auxiliary);
         operation.auxiliary = INVALID_SOCKET;
@@ -841,7 +913,7 @@ fun consume_native_locked(backend: *Backend, native: windows.IoCompletion) {
     # request that is still active was aborted by a close outside the driver
     if (backend.hooks.stale && !cancelled(operation) && (observed == windows.ECANCELED || observed == windows.ENOTSOCK)) { status = types.STATUS_STALE; }
     val kind: u8 = operation.link.kind;
-    if (backend.hooks.finish != nil && kind != runtime.ACCEPT && kind != runtime.CONNECT && kind != runtime.READ && kind != runtime.READABLE && kind != runtime.WRITE) {
+    if (backend.hooks.finish != nil && kind != runtime.ACCEPT && kind != runtime.CONNECT && kind != runtime.READ && kind != runtime.READABLE && kind != runtime.WRITE && kind != iocp.SEND_FILE) {
         backend.hooks.finish(backend::ptr, operation, status, bytes::usize, flags);
     }
     or {

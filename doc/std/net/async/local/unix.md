@@ -22,6 +22,7 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.net.async.readin
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | queue a wait for the stream to be readable, reading nothing |
 | [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | queue a send of part of a file |
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
 | [`submit_close`](#submit_close) | queue a close, which cancels every queued operation and closes the native socket |
 
@@ -184,6 +185,25 @@ queue a write from a borrowed buffer
 | `backend` | the backend |
 | `resource_value` | the native socket |
 | `buffer` | the bytes to send, borrowed until the operation completes |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error |
+
+### submit_send_file
+
+```mach
+pub fun submit_send_file(backend: *std.net.async.readiness.Backend, resource_value: usize, file: i32, offset: u64, length: usize, context: u64, token: *std.net.async.types.Token) i64
+```
+
+queue a send of part of a file
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource_value` | the native socket |
+| `file` | the open file, borrowed until the operation completes |
+| `offset` | where in the file to start, at most the largest i64 |
 | `length` | bytes to send |
 | `context` | the caller's context, carried to the completion |
 | `token` | receives the operation's token |

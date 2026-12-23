@@ -19,6 +19,7 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.net.async.iocp.p
 | [`submit_read`](#submit_read) | post an overlapped read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait for the stream to be readable without a buffer: an overlapped zero-byte receive, settled on completion by the queued byte count |
 | [`submit_write`](#submit_write) | post an overlapped write from a borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | refuse a send of part of a file: TransmitFile takes no local socket |
 | [`create_connect`](#create_connect) | create a nonblocking local stream socket to connect to an endpoint |
 | [`cleanup_listener`](#cleanup_listener) | remove a listener's socket file when it is still the node the listener bound |
 | [`rename_listener`](#rename_listener) | move a listener's socket file to another path |
@@ -118,6 +119,25 @@ post an overlapped write from a borrowed buffer
 | `context` | the caller's context, carried to the completion |
 | `token` | receives the operation's token |
 | **returns** | 0 once posted, or a negative native error |
+
+### submit_send_file
+
+```mach
+pub fun submit_send_file(backend: *Backend, resource: usize, file: i32, offset: u64, length: usize, context: u64, token: *std.net.async.types.Token) i64
+```
+
+refuse a send of part of a file: TransmitFile takes no local socket
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource` | the native socket |
+| `file` | the file |
+| `offset` | where in the file to start |
+| `length` | bytes to send |
+| `context` | the caller's context |
+| `token` | receives nothing |
+| **returns** | ENOTSUP |
 
 ### create_connect
 

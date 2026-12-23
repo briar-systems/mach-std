@@ -153,6 +153,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`tcflush`](#tcflush) | discard a terminal's queued data |
 | [`tcgetpgrp`](#tcgetpgrp) | the process group that has a terminal |
 | [`tcsetpgrp`](#tcsetpgrp) | give a terminal to a process group of the caller's session |
+| [`sendfile`](#sendfile) | send part of a file on a connected stream socket |
 | [`sigprocmask`](#sigprocmask) | change the calling thread's blocked signals, bit n - 1 for signal n |
 | [`sigaction`](#sigaction) | examine or change a signal's disposition |
 | [`raise`](#raise) | send a signal to the calling thread |
@@ -1441,6 +1442,25 @@ give a terminal to a process group of the caller's session
 | :--- | :--- |
 | `fd` | the terminal descriptor, which must be the caller's controlling terminal |
 | `pgid` | the group |
+| **returns** | 0, or -1 with errno set |
+
+### sendfile
+
+```mach
+#[library("libsystem")]
+pub ext fun sendfile(file: i32, socket: i32, offset: i64, length: *i64, headers: ptr, flags: i32) i32
+```
+
+send part of a file on a connected stream socket
+
+| Parameter | |
+| :--- | :--- |
+| `file` | the open file |
+| `socket` | the socket |
+| `offset` | where in the file to start |
+| `length` | bytes to send, 0 for all up to the end. receives the bytes sent, whether or not the call failed |
+| `headers` | a struct sf_hdtr of buffers to send around the file, or nil |
+| `flags` | 0 |
 | **returns** | 0, or -1 with errno set |
 
 ### sigprocmask

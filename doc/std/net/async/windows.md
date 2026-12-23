@@ -250,6 +250,7 @@ post a send of count datagrams, one after another, each to its own peer
 | `Backend` | `rec` | [`std.net.async.iocp.port.Backend`](iocp/port.md#backend) | a bounded completion port backend |
 | `aliases` | `fun` | [`std.net.async.iocp.port.aliases`](iocp/port.md#aliases) | whether a caller range overlaps memory the backend owns |
 | `submit_shutdown_write` | `fun` | [`std.net.async.iocp.port.submit_shutdown_write`](iocp/port.md#submit_shutdown_write) | a shutdown waits for the socket's writes, and runs once none is left |
+| `submit_send_file` | `fun` | [`std.net.async.iocp.port.submit_send_file`](iocp/port.md#submit_send_file) | a send of part of a file |
 | `submit_close` | `fun` | [`std.net.async.iocp.port.submit_close`](iocp/port.md#submit_close) | a close aborts the socket's requests and completes once they have all left |
 | `close_socket` | `fun` | [`std.net.async.iocp.port.close_socket`](iocp/port.md#close_socket) | close a socket without a completion |
 | `cancel` | `fun` | [`std.net.async.iocp.port.cancel`](iocp/port.md#cancel) | cancellation is asynchronous for a request the kernel holds |

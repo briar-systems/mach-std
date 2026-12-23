@@ -18,7 +18,7 @@ bytes a read took, which the caller must consume, or a write sent
 
 Source: [`src/net/async/local.mach`](../../../../src/net/async/local.mach)
 
-Uses types from [`std.io.error`](../../io/error.md), [`std.io.lifecycle`](../../io/lifecycle.md), [`std.io.runtime`](../../io/runtime.md), [`std.memory.table`](../../memory/table.md), [`std.net.async.core`](core.md), [`std.net.local.endpoint`](../local/endpoint.md), [`std.net.local.types`](../local/types.md), [`std.sync.cancel`](../../sync/cancel.md).
+Uses types from [`std.io.error`](../../io/error.md), [`std.io.lifecycle`](../../io/lifecycle.md), [`std.io.runtime`](../../io/runtime.md), [`std.io.stream`](../../io/stream.md), [`std.memory.table`](../../memory/table.md), [`std.net.async.core`](core.md), [`std.net.local.endpoint`](../local/endpoint.md), [`std.net.local.types`](../local/types.md), [`std.sync.cancel`](../../sync/cancel.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -41,6 +41,7 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.io.lifecycle`](../../
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | wait until the local stream is readable, at orderly end of stream, or failed, without holding a buffer |
 | [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | queue a send of part of a file |
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the stream's write side, behind the writes already queued |
 | [`submit_stream_close`](#submit_stream_close) | close a stream the driver holds |
 | [`submit_listener_close`](#submit_listener_close) | close a listener, removing its socket file when the listener owns it |
@@ -352,6 +353,44 @@ effect, so the stream continues after exactly those bytes
 | `scope` | the cancel scope the operation joins |
 | `stream` | the stream |
 | `buffer` | the bytes to send, borrowed until completion |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| **returns** | the operation's token, or the refusal |
+
+### submit_send_file
+
+```mach
+pub fun submit_send_file(
+    driver: *Driver,
+    scope: *std.sync.cancel.Scope,
+    stream: *Stream,
+    file: std.io.stream.File,
+    offset: u64,
+    length: usize,
+    context: usize,
+) res[std.io.runtime.Token, std.io.error.Error]
+```
+
+queue a send of part of a file
+
+the bytes go from the file to the stream without passing through the caller,
+in order with the writes and the shutdown around them. the completion has kind
+WRITE and reports in bytes what was sent, which may be less than length. a
+file that ends at or before offset completes with zero bytes and end_of_stream
+set, so a file cut short under the caller shows. cancelling follows
+submit_write.
+
+a file or stream the platform cannot send this way completes UNSUPPORTED with
+nothing sent, and the caller reads the file and writes the bytes instead.
+windows sends no file on a local stream
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the cancel scope the operation joins |
+| `stream` | the stream |
+| `file` | the open file, borrowed until completion. its own position is neither read nor moved, so any number of operations may share it |
+| `offset` | where in the file to start |
 | `length` | bytes to send |
 | `context` | the caller's context, carried to the completion |
 | **returns** | the operation's token, or the refusal |
