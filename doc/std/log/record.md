@@ -492,7 +492,7 @@ truncated=true, so the result remains a complete logfmt line.
 | Parameter | |
 | :--- | :--- |
 | `record` | the record to encode |
-| `data` | receives the line |
+| `data` | receives the line. past the bytes written its contents are unspecified, all of it when none are |
 | `cap` | capacity of data |
 | `limit` | the most bytes a line may take |
 | `policy` | what to do with a longer record |
