@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `std.net.async.submit_send_file(driver, scope, stream, file, offset, length, context)` sends part of a file without the bytes passing through your program, and `std.net.async.local` has the same. It goes out in order with the writes around it and completes as a `WRITE` with the bytes sent, which may be fewer than asked for. The file's own position is neither read nor moved, so many sends may share one open file. Where a file cannot be sent this way it completes `UNSUPPORTED` with nothing sent, so read it and write it instead. Windows does so for every local stream. On windows, cancelling a send that has begun, or cutting its file short, also ends the connection (#1373).
+- `std.net.async.submit_send_file(driver, scope, stream, file, offset, length, context)` sends part of a file without the bytes passing through your program, and `std.net.async.local` has the same. It goes out in order with the writes around it and completes as a `WRITE` with the bytes sent, which may be fewer than asked for. The file's own position is neither read nor moved, so many sends may share one open file. Where a file cannot be sent this way it completes `UNSUPPORTED` with nothing sent, so read it and write it instead. Windows does so for every local stream. On windows, cancelling a send that has begun, or cutting its file short under it, can end the connection, so close the stream after either. The second completes `ABORTED` (#1373).
 - `std.system.os.io_queue_waitable(queue)` hands out a wait queue as something to wait on beside others. You need it only for a queue whose `exposed` you cleared (#1371).
 
 ### Changed
