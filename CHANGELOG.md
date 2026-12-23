@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.3.0] - 2026-12-23
+
+### Added
+
+- `std.net.async.submit_send_file(driver, scope, stream, file, offset, length, context)` sends part of a file without the bytes passing through your program, and `std.net.async.local` has the same. It goes out in order with the writes around it and completes as a `WRITE` with the bytes sent, which may be fewer than asked for. The file's own position is neither read nor moved, so many sends may share one open file. Where a file cannot be sent this way it completes `UNSUPPORTED` with nothing sent, so read it and write it instead. Windows does so for every local stream (#1373).
+- `std.system.os.io_queue_waitable(queue)` hands out a wait queue as something to wait on beside others. You need it only for a queue whose `exposed` you cleared (#1371).
+
+### Changed
+
+- Reading the clock on linux no longer enters the kernel where the kernel offers a way not to. A read takes 25 ns where it took 446, measured on a Ryzen 7 5800X3D. riscv32 and shared libraries still make the system call (#1370).
+- An asynchronous read or write on linux and macOS makes fewer system calls. It no longer wakes a runtime no thread is waiting on, on any system, and it no longer retries and registers again what waits in the other direction. A write beside a pending read makes one call and the wait for it another, where the two took six (#1371, #1372).
+
 ## [11.2.0] - 2026-12-23
 
 ### Added
