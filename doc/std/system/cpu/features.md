@@ -49,6 +49,8 @@ Source: [`src/system/cpu/features.mach`](../../../../src/system/cpu/features.mac
 | `SELECTED_AVX512F` | `bool` | `$mach.build.ext.avx512f == 1` where `$mach.build.arch == $mach.arch.x86_64` |  |
 | `SELECTED_FMA` | `bool` | `$mach.build.ext.fma == 1` where `$mach.build.arch == $mach.arch.x86_64` |  |
 | `SELECTED_F16C` | `bool` | `$mach.build.ext.f16c == 1` where `$mach.build.arch == $mach.arch.x86_64` |  |
+| `SELECTED_VAES` | `bool` | `$mach.build.ext.vaes == 1` where `$mach.build.arch == $mach.arch.x86_64` |  |
+| `SELECTED_VPCLMULQDQ` | `bool` | `$mach.build.ext.vpclmulqdq == 1` where `$mach.build.arch == $mach.arch.x86_64` |  |
 | `SELECTED_SHA2` | `bool` | `$mach.build.ext.sha2 == 1` where `$mach.build.arch == $mach.arch.aarch64` and not `$mach.build.arch == $mach.arch.x86_64` |  |
 | `SELECTED_PMULL` | `bool` | `$mach.build.ext.pmull == 1` where `$mach.build.arch == $mach.arch.aarch64` and not `$mach.build.arch == $mach.arch.x86_64` |  |
 | `SELECTED_I` | `bool` | `$mach.build.ext.i == 1` where `$mach.build.arch == $mach.arch.riscv64 \|\| $mach.build.arch == $mach.arch.riscv32` and not `$mach.build.arch == $mach.arch.x86_64` nor `$mach.build.arch == $mach.arch.aarch64` |  |
@@ -74,16 +76,18 @@ Where `$mach.build.arch == $mach.arch.x86_64`:
 
 ```mach
 pub rec Features {
-    sha:     bool;
-    ssse3:   bool;
-    sse41:   bool;
-    aes:     bool;
-    pclmul:  bool;
-    avx:     bool;
-    avx2:    bool;
-    avx512f: bool;
-    fma:     bool;
-    f16c:    bool;
+    sha:        bool;
+    ssse3:      bool;
+    sse41:      bool;
+    aes:        bool;
+    pclmul:     bool;
+    avx:        bool;
+    avx2:       bool;
+    avx512f:    bool;
+    fma:        bool;
+    f16c:       bool;
+    vaes:       bool;
+    vpclmulqdq: bool;
 }
 ```
 
@@ -135,6 +139,8 @@ x86_64 extensions std detects
 | `avx512f` | `bool` | 512-bit vectors and opmask registers (zmm, k0 to k7) |
 | `fma` | `bool` | fused multiply-add on xmm and ymm (vfmadd, vfmsub, vfnmadd, vfnmsub) |
 | `f16c` | `bool` | conversions between f16 and f32 lanes (vcvtph2ps, vcvtps2ph) |
+| `vaes` | `bool` | aes rounds on ymm (vaesenc, vaesenclast, vaesdec, vaesdeclast) |
+| `vpclmulqdq` | `bool` | carry-less multiply on ymm |
 
 ## Functions
 
@@ -160,7 +166,8 @@ leaf 1 ecx bit 9 is ssse3, bit 19 is sse4.1, bit 25 is aes and bit 1 is
 pclmulqdq. leaf 7 subleaf 0 ebx bit 29 is sha, and leaf 0 eax says
 whether leaf 7 exists. those five use only xmm state, which every x86_64
 operating system enables. avx (leaf 1 ecx bit 28), fma (leaf 1 ecx bit
-12), f16c (leaf 1 ecx bit 29), avx2 (leaf 7 ebx bit 5) and avx512f (leaf 7 ebx bit 16) also need
+12), f16c (leaf 1 ecx bit 29), avx2 (leaf 7 ebx bit 5), avx512f (leaf 7
+ebx bit 16), vaes (leaf 7 ecx bit 9) and vpclmulqdq (leaf 7 ecx bit 10) also need
 the OS to save their registers, so each counts only when leaf 1 ecx bit
 27 (osxsave) is set and xgetbv reports the ymm state, and for avx512f
 the opmask and zmm state too, in xcr0. cpuid and xgetbv need no OS
