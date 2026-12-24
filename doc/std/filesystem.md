@@ -36,6 +36,7 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`FsError`](#fserror) | `tag` | why a composite filesystem operation refused |
 | [`Kind`](#kind) | `def` | what a path resolves to |
 | [`Metadata`](#metadata) | `rec` | portable file metadata |
+| [`Observation`](#observation) | `rec` | what one look at an open file tells |
 | [`SecretBytes`](#secretbytes) | `rec` | a file's bytes in secret-welded storage |
 | [`Listed`](#listed) | `tag` | one read_dir entry: its name in UTF-8, or, for an entry with no UTF-8 spelling, which only a windows directory can hold, its name in native units (std.runtime.native.view.NativeName) so the native forms can reach it |
 | [`Entry`](#entry) | `rec` | one read_dir_entries entry: what read_dir lists for it, beside the kind the directory itself reports, read without following a symlink |
@@ -76,6 +77,7 @@ Uses types from [`std.allocator`](allocator.md), [`std.filesystem.removal`](file
 | [`metadata_link_at_native`](#metadata_link_at_native) | metadata_link for a name in native units, resolved from an open directory without opening what it names, so a pipe or an unreadable file answers too |
 | [`identity_link_at_native`](#identity_link_at_native) | identity_link for a name in native units, resolved from an open directory |
 | [`stat_of`](#stat_of) | metadata for an open file |
+| [`observe`](#observe) | metadata and identity for an open file, for the cost of one of them where the host answers both at once |
 | [`metadata`](#metadata-1) | metadata for a path, following a final symbolic link |
 | [`metadata_native`](#metadata_native) | metadata for a name in native units, following a final symbolic link |
 | [`metadata_link`](#metadata_link) | metadata for a path without following a final symbolic link |
@@ -211,6 +213,22 @@ portable file metadata
 | `modified` | `Time` | last modification time |
 | `accessed` | `Time` | last access time |
 | `created` | `opt[Time]` | birth time when the platform and filesystem record one, else none |
+
+### Observation
+
+```mach
+pub rec Observation {
+    metadata: Metadata;
+    identity: Identity;
+}
+```
+
+what one look at an open file tells
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `metadata` | `Metadata` | as stat_of gives it |
+| `identity` | `Identity` | as identity_of gives it |
 
 ### SecretBytes
 
@@ -835,6 +853,20 @@ metadata for an open file
 | :--- | :--- |
 | `f` | an open file |
 | **returns** | the metadata, or the native refusal |
+
+### observe
+
+```mach
+pub fun observe(f: File) res[Observation, std.io.error.Error]
+```
+
+metadata and identity for an open file, for the cost of one of them where the
+host answers both at once
+
+| Parameter | |
+| :--- | :--- |
+| `f` | an open file |
+| **returns** | both, or the native refusal |
 
 ### metadata
 

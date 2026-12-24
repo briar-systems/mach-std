@@ -132,6 +132,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `close` | `fun` | [`std.system.os.linux.shared.close`](linux/shared.md#close) | close a file descriptor |
 | `sync_fd` | `fun` | [`std.system.os.linux.shared.sync_fd`](linux/shared.md#sync_fd) | flush an open file's data and metadata to its backing storage |
 | `stat` | `fun` | [`std.system.os.linux.shared.stat`](linux/shared.md#stat) | get file status by file descriptor |
+| `stat_identity` | `fun` | [`std.system.os.linux.shared.stat_identity`](linux/shared.md#stat_identity) | the metadata and the identity of the object a descriptor holds |
 | `set_mode` | `fun` | [`std.system.os.linux.shared.set_mode`](linux/shared.md#set_mode) | set permission bits through a held descriptor |
 | `set_mode_at` | `fun` | [`std.system.os.linux.shared.set_mode_at`](linux/shared.md#set_mode_at) | no following fallback is permitted when the flags-aware syscall is unavailable |
 | `set_mode_at_native` | `fun` | [`std.system.os.linux.shared.set_mode_at`](linux/shared.md#set_mode_at) | every name below reaches the kernel as bytes, so each native form is the UTF-8 primitive itself |

@@ -160,6 +160,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `seek` | `fun` | [`std.system.os.windows.file.seek`](file.md#seek) | move a descriptor's file pointer, or rewind a directory's listing |
 | `handle_identity` | `fun` | [`std.system.os.windows.identity.handle_identity`](identity.md#handle_identity) | the identity of the object a native handle holds |
 | `file_identity` | `fun` | [`std.system.os.windows.identity.file_identity`](identity.md#file_identity) | the identity of the object fd holds, as handle_identity takes it |
+| `stat_identity` | `fun` | [`std.system.os.windows.identity.stat_identity`](identity.md#stat_identity) | the metadata and the identity of the object a descriptor holds two queries, as the kernel's file ids are wider than what its metadata carries |
 | `retain_identity_at` | `fun` | [`std.system.os.windows.identity.retain_identity_at`](identity.md#retain_identity_at) | retain_identity_at_native for a UTF-8 path, converted once |
 | `retain_identity_at_native` | `fun` | [`std.system.os.windows.identity.retain_identity_at_native`](identity.md#retain_identity_at_native) | retain_identity_at for a nul-terminated UTF-16 name, the units unchanged |
 | `identity_at` | `fun` | [`std.system.os.windows.identity.identity_at`](identity.md#identity_at) | identity_at_native for a UTF-8 path, converted once |

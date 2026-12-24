@@ -49,6 +49,7 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`set_mode`](#set_mode) | the preview has no permission bits, so setting them always fails |
 | [`set_mode_at`](#set_mode_at) | the preview has no permission bits, so setting them always fails |
 | [`file_identity`](#file_identity) | the identity of the file a descriptor names, retaining nothing after the call |
+| [`stat_identity`](#stat_identity) | the metadata and the identity of the object a descriptor holds |
 | [`identity_at`](#identity_at) | the identity of the entry path names, without following a final symlink |
 | [`retain_identity_at`](#retain_identity_at) | a handle that only names a file does not exist here, so metadata alone is ENOTSUP |
 | [`publication_capabilities`](#publication_capabilities) | no file claims without advisory locks |
@@ -433,6 +434,21 @@ the identity of the file a descriptor names, retaining nothing after the call
 | :--- | :--- |
 | `fd` | file descriptor |
 | `out` | receives the identity, untouched on failure |
+| **returns** | 0 on success, or a negative native code |
+
+### stat_identity
+
+```mach
+pub fun stat_identity(fd: i32, st: *stat_t, out: *std.system.file_identity.Identity) i64
+```
+
+the metadata and the identity of the object a descriptor holds
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | file descriptor |
+| `st` | filled with the metadata on success |
+| `out` | receives the identity on success |
 | **returns** | 0 on success, or a negative native code |
 
 ### identity_at

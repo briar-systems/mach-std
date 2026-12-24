@@ -57,6 +57,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`stat`](#stat) | read an open file's metadata |
 | [`publication_capabilities`](#publication_capabilities) | the cooperative publication capabilities of the filesystem holding fd |
 | [`file_identity`](#file_identity) | observational ids do not retain an object after this call |
+| [`stat_identity`](#stat_identity) | the metadata and the identity of the object a descriptor holds |
 | [`retain_identity_at`](#retain_identity_at) | o_evtonly retains identity without data i/o after explicit read authorization |
 | [`identity_at`](#identity_at) | the identity of the object a path relative to a directory names, without following a final symlink |
 | [`stat_path`](#stat_path) | read a path's metadata relative to a directory |
@@ -983,6 +984,21 @@ observational ids do not retain an object after this call
 | `fd` | the open descriptor |
 | `out` | receives the result |
 | **returns** | 0, or a negative native code |
+
+### stat_identity
+
+```mach
+pub fun stat_identity(fd: i32, st: *stat_t, out: *std.system.file_identity.Identity) i64
+```
+
+the metadata and the identity of the object a descriptor holds
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | file descriptor |
+| `st` | filled with the metadata on success |
+| `out` | receives the identity on success |
+| **returns** | 0 on success, or a negative native code |
 
 ### retain_identity_at
 

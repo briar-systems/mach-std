@@ -12,6 +12,7 @@ Uses types from [`std.system.file_identity`](../../file_identity.md).
 | :--- | :--- |
 | [`handle_identity`](#handle_identity) | the identity of the object a native handle holds |
 | [`file_identity`](#file_identity) | the identity of the object fd holds, as handle_identity takes it |
+| [`stat_identity`](#stat_identity) | the metadata and the identity of the object a descriptor holds two queries, as the kernel's file ids are wider than what its metadata carries |
 | [`retain_identity_at`](#retain_identity_at) | retain_identity_at_native for a UTF-8 path, converted once |
 | [`retain_identity_at_native`](#retain_identity_at_native) | retain_identity_at for a nul-terminated UTF-16 name, the units unchanged |
 | [`identity_at`](#identity_at) | identity_at_native for a UTF-8 path, converted once |
@@ -51,6 +52,23 @@ the identity of the object fd holds, as handle_identity takes it
 | `fd` | the open descriptor |
 | `out` | filled on success |
 | **returns** | 0, ENOTSUP on a remote volume, or a negative native code |
+
+### stat_identity
+
+```mach
+pub fun stat_identity(fd: i32, st: *stat_t, out: *std.system.file_identity.Identity) i64
+```
+
+the metadata and the identity of the object a descriptor holds
+two queries, as the kernel's file ids are wider than what its metadata carries.
+the descriptor stays locked across both, so they answer for one object
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | file descriptor |
+| `st` | filled with the metadata on success |
+| `out` | receives the identity on success |
+| **returns** | 0 on success, or a negative native code |
 
 ### retain_identity_at
 

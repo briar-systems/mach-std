@@ -106,6 +106,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `close` | `fun` | [`std.system.os.wasi.preview1.close`](wasi/preview1.md#close) | close a file descriptor |
 | `sync_fd` | `fun` | [`std.system.os.wasi.preview1.sync_fd`](wasi/preview1.md#sync_fd) | the preview syncs files, and a host may refuse a directory, which is the host not supporting it rather than a bad descriptor |
 | `stat` | `fun` | [`std.system.os.wasi.preview1.stat`](wasi/preview1.md#stat) | get file status by file descriptor |
+| `stat_identity` | `fun` | [`std.system.os.wasi.preview1.stat_identity`](wasi/preview1.md#stat_identity) | the metadata and the identity of the object a descriptor holds |
 | `set_mode` | `fun` | [`std.system.os.wasi.preview1.set_mode`](wasi/preview1.md#set_mode) | the preview has no permission bits, so setting them always fails |
 | `set_mode_at` | `fun` | [`std.system.os.wasi.preview1.set_mode_at`](wasi/preview1.md#set_mode_at) | the preview has no permission bits, so setting them always fails |
 | `set_mode_at_native` | `fun` | [`std.system.os.wasi.preview1.set_mode_at`](wasi/preview1.md#set_mode_at) | the preview has no permission bits, so setting them always fails |
