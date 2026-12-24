@@ -116,6 +116,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `close` | `fun` | [`std.system.os.darwin.shared.close`](darwin/shared.md#close) | close a descriptor |
 | `sync_fd` | `fun` | [`std.system.os.darwin.shared.sync_fd`](darwin/shared.md#sync_fd) | flush an open file's data and metadata to its backing storage |
 | `stat` | `fun` | [`std.system.os.darwin.shared.stat`](darwin/shared.md#stat) | read an open file's metadata |
+| `stat_identity` | `fun` | [`std.system.os.darwin.shared.stat_identity`](darwin/shared.md#stat_identity) | the metadata and the identity of the object a descriptor holds |
 | `set_mode` | `fun` | [`std.system.os.darwin.shared.set_mode`](darwin/shared.md#set_mode) | set a file's permission bits through an open descriptor |
 | `set_mode_at` | `fun` | [`std.system.os.darwin.shared.set_mode_at`](darwin/shared.md#set_mode_at) | set the permission bits of a path relative to a directory, without following a final symlink |
 | `set_mode_at_native` | `fun` | [`std.system.os.darwin.shared.set_mode_at`](darwin/shared.md#set_mode_at) | every name below reaches the kernel as bytes, so each native form is the UTF-8 primitive itself |

@@ -16,6 +16,7 @@ Source: [`src/system/os/windows/metadata.mach`](../../../../../src/system/os/win
 | [`set_mode_at`](#set_mode_at) | the same mapping as set_mode, for the object named relative to dirfd |
 | [`set_mode_at_native`](#set_mode_at_native) | set_mode_at for a nul-terminated UTF-16 name, the units unchanged |
 | [`stat`](#stat) | read the metadata of the object fd holds |
+| [`stat_handle`](#stat_handle) | the metadata of the object a raw handle holds |
 | [`stat_mode`](#stat_mode) | read the type/permission bits from a filled stat buffer as a 32-bit word |
 | [`stat_birth`](#stat_birth) | the birth time of a stat record, which stat fills from ftCreationTime |
 | [`stat_path`](#stat_path) | stat_path_native for a UTF-8 path, converted once |
@@ -151,6 +152,20 @@ read the metadata of the object fd holds
 | Parameter | |
 | :--- | :--- |
 | `fd` | the open descriptor |
+| `st` | filled on success |
+| **returns** | 0, or a negative native code |
+
+### stat_handle
+
+```mach
+pub fun stat_handle(h: isize, st: *stat_t) i64
+```
+
+the metadata of the object a raw handle holds
+
+| Parameter | |
+| :--- | :--- |
+| `h` | the handle |
 | `st` | filled on success |
 | **returns** | 0, or a negative native code |
 

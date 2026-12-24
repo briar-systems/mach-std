@@ -133,6 +133,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `close` | `fun` | [`std.system.os.windows.descriptor.close`](windows/descriptor.md#close) | close a descriptor and its handle |
 | `sync_fd` | `fun` | [`std.system.os.windows.file.sync_fd`](windows/file.md#sync_fd) | flush file data or ntfs directory metadata through the pinned object other windows filesystems cannot certify directory persistence and return enotsup |
 | `stat` | `fun` | [`std.system.os.windows.metadata.stat`](windows/metadata.md#stat) | read the metadata of the object fd holds |
+| `stat_identity` | `fun` | [`std.system.os.windows.identity.stat_identity`](windows/identity.md#stat_identity) | the metadata and the identity of the object a descriptor holds two queries, as the kernel's file ids are wider than what its metadata carries |
 | `set_mode` | `fun` | [`std.system.os.windows.metadata.set_mode`](windows/metadata.md#set_mode) | an owner-only mode is enforced with a protected dacl granting only the current user, who also becomes the owner |
 | `set_mode_at` | `fun` | [`std.system.os.windows.metadata.set_mode_at`](windows/metadata.md#set_mode_at) | the same mapping as set_mode, for the object named relative to dirfd |
 | `set_mode_at_native` | `fun` | [`std.system.os.windows.metadata.set_mode_at_native`](windows/metadata.md#set_mode_at_native) | set_mode_at for a nul-terminated UTF-16 name, the units unchanged |

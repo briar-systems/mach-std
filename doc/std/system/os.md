@@ -47,6 +47,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`set_mode_at`](#set_mode_at) | set_mode for a UTF-8 name relative to dir, which does not follow a final link |
 | [`set_mode_at_native`](#set_mode_at_native) | set_mode_at for a name in the host's native units, which reach the kernel unchanged |
 | [`file_identity`](#file_identity) | the identity of the object a handle holds |
+| [`stat_identity`](#stat_identity) | the metadata and the identity of the object a handle holds, taken together where one observation gives both |
 | [`identity_at`](#identity_at) | the identity of the object a UTF-8 path names relative to dir |
 | [`identity_at_native`](#identity_at_native) | identity_at for a name in the host's native units |
 | [`retain_identity_at`](#retain_identity_at) | open path relative to dir and pin its identity |
@@ -534,6 +535,22 @@ the identity of the object a handle holds
 | Parameter | |
 | :--- | :--- |
 | `handle` | an open handle |
+| `out` | filled on success |
+| **returns** | 0, or a negative native code |
+
+### stat_identity
+
+```mach
+pub fun stat_identity(handle: usize, st: *impl.stat_t, out: *std.system.file_identity.Identity) i64
+```
+
+the metadata and the identity of the object a handle holds, taken together
+where one observation gives both
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | an open handle |
+| `st` | filled on success |
 | `out` | filled on success |
 | **returns** | 0, or a negative native code |
 
