@@ -38,7 +38,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`grow`](#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
 | [`reserve`](#reserve) | reserve address space with no access and no commit charge, for commit to make usable a piece at a time |
 | [`commit`](#commit) | make reserved pages readable and writable via mprotect, charged on commit |
-| [`map_secret`](#map_secret) | map storage for secret-welded data: span locked, dump-excluded bytes between two inaccessible guard pages, page aligned and zero-filled |
+| [`map_guarded`](#map_guarded) | map storage for secret-welded data: span dump-excluded bytes between two inaccessible guard pages, page aligned and zero-filled |
+| [`map_secret`](#map_secret) | map_guarded with the span locked in memory |
 | [`thread_stack_allocate`](#thread_stack_allocate) | allocate a thread stack mapping with a guard below it |
 | [`thread_stack_size`](#thread_stack_size) | the whole mapping thread_stack_allocate makes for reserve, guard included |
 | [`thread_block_reserve`](#thread_block_reserve) | the bytes a spawned thread's block takes from the top of its stack, a multiple of 16 so the handoff words below it keep their alignment |
@@ -778,18 +779,32 @@ make reserved pages readable and writable via mprotect, charged on commit
 | `size` | bytes to commit |
 | **returns** | 0 on success, or negative errno |
 
+### map_guarded
+
+```mach
+pub fun map_guarded(span: usize, page: usize, out: *ptr) i64
+```
+
+map storage for secret-welded data: span dump-excluded bytes between two
+inaccessible guard pages, page aligned and zero-filled
+
+| Parameter | |
+| :--- | :--- |
+| `span` | usable bytes, a nonzero multiple of page |
+| `page` | the page size |
+| `out` | receives the first usable byte, one page past the mapping's start |
+| **returns** | 0, or the negative errno of the step that failed, with nothing mapped |
+
 ### map_secret
 
 ```mach
 pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64
 ```
 
-map storage for secret-welded data: span locked, dump-excluded bytes between
-two inaccessible guard pages, page aligned and zero-filled
+map_guarded with the span locked in memory
 
-the span is anonymous memory locked with mlock, which faults in and charges
-every page before it returns, so a refused lock comes back here and no page
-of the span faults later
+mlock faults in and charges every page before it returns, so a refused lock
+comes back here and no page of the span faults later
 
 | Parameter | |
 | :--- | :--- |

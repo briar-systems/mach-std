@@ -181,7 +181,8 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `grow` | `fun` | [`std.system.os.windows.memory.grow`](memory.md#grow) | grow a mapping in place by committing its reservation past it, never moved |
 | `reserve` | `fun` | [`std.system.os.windows.memory.reserve`](memory.md#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
 | `commit` | `fun` | [`std.system.os.windows.memory.commit`](memory.md#commit) | commit reserved pages read-write, charged against the commit limit |
-| `map_secret` | `fun` | [`std.system.os.windows.memory.map_secret`](memory.md#map_secret) | map storage for secret-welded data: span locked bytes between two reserved, uncommitted guard pages, page aligned and zero-filled |
+| `map_guarded` | `fun` | [`std.system.os.windows.memory.map_guarded`](memory.md#map_guarded) | map storage for secret-welded data: span bytes between two reserved, uncommitted guard pages, page aligned and zero-filled |
+| `map_secret` | `fun` | [`std.system.os.windows.memory.map_secret`](memory.md#map_secret) | map_guarded with the span locked in memory |
 | `reallocate` | `fun` | [`std.system.os.windows.memory.reallocate`](memory.md#reallocate) | move an allocation into fresh pages of a new size, copying what fits |
 | `heap_region_base` | `fun` | [`std.system.os.windows.memory.heap_region_base`](memory.md#heap_region_base) | the current end of the heap region, reserving the region on first use |
 | `heap_region_extend` | `fun` | [`std.system.os.windows.memory.heap_region_extend`](memory.md#heap_region_extend) | commit the heap region up to addr |

@@ -22,7 +22,8 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | [`reserve`](#reserve) | linear memory has no reservation, so the whole range is taken zero filled now and commit has nothing left to do |
 | [`commit`](#commit) | every page reserve returned is already usable |
 | [`map_alignment`](#map_alignment) | the alignment map_file requires of an offset, the wasm page size |
-| [`map_secret`](#map_secret) | storage for span bytes between two pages, which cannot be guarded or locked here |
+| [`map_guarded`](#map_guarded) | storage for span bytes between two pages, which cannot be guarded here |
+| [`map_secret`](#map_secret) | linear memory cannot be locked, so mapping a locked span always fails |
 | [`protect`](#protect) | linear memory has one protection, every page readable and writable |
 | [`lock`](#lock) | linear memory cannot be locked, so locking a region always fails |
 | [`unlock`](#unlock) | linear memory cannot be locked, so unlocking a region always fails |
@@ -194,14 +195,14 @@ pub fun map_alignment() usize
 
 the alignment map_file requires of an offset, the wasm page size
 
-### map_secret
+### map_guarded
 
 ```mach
-pub fun map_secret(span: usize, page: usize, data: *ptr, locking: *bool) i64
+pub fun map_guarded(span: usize, page: usize, data: *ptr) i64
 ```
 
-storage for span bytes between two pages, which cannot be guarded or locked
-here. the storage comes from allocate, so it is zero filled and has no typed
+storage for span bytes between two pages, which cannot be guarded here. the
+storage comes from allocate, so it is zero filled and has no typed
 alias: std.system.os.secret welds it to its type as every host's mapping is
 
 | Parameter | |
@@ -209,8 +210,23 @@ alias: std.system.os.secret welds it to its type as every host's mapping is
 | `span` | usable bytes, whole pages of the caller's |
 | `page` | the caller's page, which divides the wasm page |
 | `data` | receives the usable bytes, one page past the start |
-| `locking` | left false, since no step here locks |
 | **returns** | 0, or ENOMEM |
+
+### map_secret
+
+```mach
+pub fun map_secret(span: usize, page: usize, data: *ptr, locking: *bool) i64
+```
+
+linear memory cannot be locked, so mapping a locked span always fails
+
+| Parameter | |
+| :--- | :--- |
+| `span` | usable bytes |
+| `page` | the caller's page |
+| `data` | left as it was |
+| `locking` | set, since the lock is what fails |
+| **returns** | ENOTSUP |
 
 ### protect
 
