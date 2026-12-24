@@ -30,7 +30,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`grow`](#grow) | grow a mapping in place by mapping the free range past it, never moved |
 | [`reserve`](#reserve) | reserve address space with no access, for commit to make usable a piece at a time |
 | [`commit`](#commit) | make reserved pages readable and writable via mprotect |
-| [`map_secret`](#map_secret) | map storage for secret-welded data: span locked bytes between two inaccessible guard pages, page aligned and zero-filled |
+| [`map_guarded`](#map_guarded) | map storage for secret-welded data: span bytes between two inaccessible guard pages, page aligned and zero-filled |
+| [`map_secret`](#map_secret) | map_guarded with the span locked in memory |
 | [`reallocate`](#reallocate) | darwin has no mremap, allocate new, copy, free old |
 | [`page_size`](#page_size) | the size of a page, 16 KiB on apple silicon |
 | [`map_alignment`](#map_alignment) | the alignment map_file requires of an offset, the page size |
@@ -561,17 +562,29 @@ make reserved pages readable and writable via mprotect
 | `size` | bytes to commit |
 | **returns** | 0 on success, or negative errno |
 
+### map_guarded
+
+```mach
+pub fun map_guarded(span: usize, page: usize, out: *ptr) i64
+```
+
+map storage for secret-welded data: span bytes between two inaccessible guard
+pages, page aligned and zero-filled. xnu has no per-mapping dump exclusion
+
+| Parameter | |
+| :--- | :--- |
+| `span` | usable bytes, a nonzero multiple of page |
+| `page` | the page size |
+| `out` | receives the first usable byte, one page past the mapping's start |
+| **returns** | 0, or the negative errno of the step that failed, with nothing mapped |
+
 ### map_secret
 
 ```mach
 pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64
 ```
 
-map storage for secret-welded data: span locked bytes between two
-inaccessible guard pages, page aligned and zero-filled
-
-xnu has no per-mapping dump exclusion, so locking keeps the span out of swap
-and nothing more. a refused lock is reported as one, never served unlocked
+map_guarded with the span locked in memory. a refused lock is reported as one
 
 | Parameter | |
 | :--- | :--- |

@@ -5,11 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [11.5.0] - 2026-12-24
+
+**If your program relies on secret storage staying out of swap, call `allocate_locked` or `allocate_typed_locked` from now on.** Nothing else has to change (#1382).
+
+### Added
+
+- `std.memory.secret.allocate_locked` and `allocate_typed_locked` allocate secret storage locked in memory, and fail with `OP_LOCK` where the host refuses the lock or cannot lock. `std.system.os` has `allocate_secret_locked` and `allocate_secret_locked_typed` under them (#1382).
 
 ### Changed
 
+- Secret storage is no longer locked in memory. A process may lock 8 MiB by default on linux, so a server that holds keys for each connection ran out after a few hundred. `std.memory.secret.allocate` and `allocate_typed`, and with them `std.memory.buffers` and `std.filesystem.read_secret`, now give storage that can reach swap and is not held to that limit. It is still wiped on release, guarded, and kept out of core dumps on linux. They work on wasi without `accept_unlocked` (#1382).
 - A log record is formatted once where it was formatted twice, and text that needs no escape is copied whole. A request line of 167 bytes takes 510 ns to encode where it took 1300, measured on a Ryzen 7 5800X3D. The bytes and outcomes are the same, but `record.encode` may now write to its storage before it refuses a record (#1380).
+
+### Deprecated
+
+- `std.memory.secret.accept_unlocked` does nothing. Drop the call (#1382).
 
 ## [11.4.0] - 2026-12-23
 

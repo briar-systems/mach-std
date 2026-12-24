@@ -6,23 +6,27 @@ secret-welded storage: allocation and borrows
 
 every pointer here keeps its welded shape. the native work is the os
 contract's secret primitives: this module adds the wipe before release,
-typed geometry, the borrow table, and the policy for a host that cannot lock
-pages. it needs the pages capability alone. filling welded storage from the
-system's entropy is std.crypto.rand.fill_secret, and positioned file
-transfers into and out of it are std.io.file.secret.
+typed geometry and the borrow table. it needs the pages capability alone.
+filling welded storage from the system's entropy is
+std.crypto.rand.fill_secret, and positioned file transfers into and out of it
+are std.io.file.secret.
 
 storage stays typed *^u8 (or the exact *T for typed regions) across the whole
 native boundary, with no public pointer or integer alias to the bytes. linux
 uses direct syscalls, darwin libSystem, windows the virtual-memory apis, and
 wasi fresh pages of linear memory.
 
-every allocation is locked against paging, sits between two inaccessible
-guard pages, and is kept out of core dumps where the host can say so (linux
-does, through MADV_DONTDUMP. darwin and windows have no per-allocation
-exclusion). a host that refuses the lock fails the allocation with
-io_error.OP_LOCK as its operation, never a silent unlocked fallback. a
-host whose contract cannot lock at all (std.system.os.SECRET_LOCKS false)
-serves secret storage only after the program calls accept_unlocked.
+every allocation sits between two inaccessible guard pages, and is kept out of
+core dumps where the host can say so (linux does, through MADV_DONTDUMP.
+darwin and windows have no per-allocation exclusion). wasi can do neither.
+
+allocate and allocate_typed leave the storage to the host's paging, so it can
+reach swap. allocate_locked and allocate_typed_locked lock it in memory. hosts
+allow a process little of that (8 MiB by default on linux), so lock the few
+secrets that need it and not one for every connection. a host that refuses the
+lock, or cannot lock at all (std.system.os.SECRET_LOCKS false), fails the
+allocation with io_error.OP_LOCK as its operation, never a silent unlocked
+fallback.
 
 allocation returns zero-filled storage aligned to at least ALIGN. release
 wipes the whole logical span before the native release and reports success
@@ -51,10 +55,12 @@ Uses types from [`std.io.error`](../io/error.md).
 | Functions | |
 | :--- | :--- |
 | [`typed_aligned`](#typed_aligned) | whether a typed pointer sits on an alignment boundary, read without turning the address into an integer the secrecy rules would refuse |
-| [`accept_unlocked`](#accept_unlocked) | accept secret storage the host cannot lock, on a host whose contract says it cannot (std.system.os.SECRET_LOCKS false) |
+| [`accept_unlocked`](#accept_unlocked) | does nothing |
 | [`allocate`](#allocate) | allocate one zero-initialized secret-welded byte region |
+| [`allocate_locked`](#allocate_locked) | allocate with the region locked in memory, so it never reaches swap |
 | [`deallocate`](#deallocate) | wipe and release one secret-welded byte region |
 | [`allocate_typed`](#allocate_typed) | allocate a zero-initialized typed region without changing T's secrecy shape |
+| [`allocate_typed_locked`](#allocate_typed_locked) | allocate_typed with the region locked in memory, so it never reaches swap |
 | [`deallocate_typed`](#deallocate_typed) | wipe and release a typed region without changing T's secrecy shape |
 | [`borrow_span`](#borrow_span) | resolve a span inside a live borrow |
 | [`borrow_acquire`](#borrow_acquire) | lend welded storage to a handle |
@@ -116,11 +122,10 @@ the address into an integer the secrecy rules would refuse
 pub fun accept_unlocked()
 ```
 
-accept secret storage the host cannot lock, on a host whose contract says it
-cannot (std.system.os.SECRET_LOCKS false). until a program calls this, such a
-host refuses every allocation as UNSUPPORTED with operation OP_LOCK. on a host
-that locks, a refused lock still fails the allocation: this never downgrades
-it
+> **Deprecated**: secret storage is locked only by allocate_locked, so drop the call
+
+does nothing. storage is locked only by allocate_locked and
+allocate_typed_locked, so there is nothing to accept
 
 ### allocate
 
@@ -134,7 +139,21 @@ allocate one zero-initialized secret-welded byte region
 | :--- | :--- |
 | `size` | number of addressable bytes |
 | `out` | receives the logical span owner, nil for zero size, untouched on failure |
-| **returns** | ok, or the refusal: INVALID for a nil out, UNSUPPORTED with OP_LOCK on a host that cannot lock before accept_unlocked, the host's lock refusal with OP_LOCK, or the native mapping error |
+| **returns** | ok, INVALID for a nil out, or the native mapping error |
+
+### allocate_locked
+
+```mach
+pub fun allocate_locked(size: usize, out: **^u8) err[std.io.error.Error]
+```
+
+allocate with the region locked in memory, so it never reaches swap
+
+| Parameter | |
+| :--- | :--- |
+| `size` | number of addressable bytes |
+| `out` | receives the logical span owner, nil for zero size, untouched on failure |
+| **returns** | as allocate, or the refused lock with OP_LOCK: UNSUPPORTED on a host that cannot lock, PERMISSION, or RESOURCE_EXHAUSTED past the host's limit |
 
 ### deallocate
 
@@ -164,6 +183,21 @@ allocate a zero-initialized typed region without changing T's secrecy shape
 | `count` | number of T values |
 | `out` | receives the aligned typed owner, nil for zero count, untouched on failure |
 | **returns** | ok, or the refusal: INVALID for a nil out or a zero-sized T, RANGE for a count whose geometry overflows, and otherwise as allocate |
+
+### allocate_typed_locked
+
+```mach
+pub fun allocate_typed_locked[T](count: usize, out: **T) err[std.io.error.Error]
+```
+
+allocate_typed with the region locked in memory, so it never reaches swap
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | the element type |
+| `count` | number of T values |
+| `out` | receives the aligned typed owner, nil for zero count, untouched on failure |
+| **returns** | as allocate_typed, or the refused lock as allocate_locked reports it |
 
 ### deallocate_typed
 

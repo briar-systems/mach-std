@@ -13,7 +13,8 @@ Source: [`src/system/os/windows/memory.mach`](../../../../../src/system/os/windo
 | [`grow`](#grow) | grow a mapping in place by committing its reservation past it, never moved |
 | [`reserve`](#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
 | [`commit`](#commit) | commit reserved pages read-write, charged against the commit limit |
-| [`map_secret`](#map_secret) | map storage for secret-welded data: span locked bytes between two reserved, uncommitted guard pages, page aligned and zero-filled |
+| [`map_guarded`](#map_guarded) | map storage for secret-welded data: span bytes between two reserved, uncommitted guard pages, page aligned and zero-filled |
+| [`map_secret`](#map_secret) | map_guarded with the span locked in memory |
 | [`reallocate`](#reallocate) | move an allocation into fresh pages of a new size, copying what fits |
 | [`heap_region_base`](#heap_region_base) | the current end of the heap region, reserving the region on first use |
 | [`heap_region_extend`](#heap_region_extend) | commit the heap region up to addr |
@@ -105,18 +106,32 @@ commit reserved pages read-write, charged against the commit limit
 | `size` | bytes to commit |
 | **returns** | 0, or a negative native code |
 
+### map_guarded
+
+```mach
+pub fun map_guarded(span: usize, page: usize, out: *ptr) i64
+```
+
+map storage for secret-welded data: span bytes between two reserved,
+uncommitted guard pages, page aligned and zero-filled
+
+| Parameter | |
+| :--- | :--- |
+| `span` | usable bytes, a nonzero multiple of page |
+| `page` | the page size |
+| `out` | receives the first usable byte, one page past the reservation's start |
+| **returns** | 0, or the negated errno of the step that failed, with nothing mapped |
+
 ### map_secret
 
 ```mach
 pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64
 ```
 
-map storage for secret-welded data: span locked bytes between two reserved,
-uncommitted guard pages, page aligned and zero-filled
+map_guarded with the span locked in memory
 
 VirtualLock keeps the span resident within the process's minimum working
-set, growing it when needed, and a refused lock is reported as one, never
-served unlocked
+set, growing it when needed, and a refused lock is reported as one
 
 | Parameter | |
 | :--- | :--- |

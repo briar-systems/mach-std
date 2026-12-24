@@ -23,9 +23,11 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`stderr`](#stderr) | the handle of the process's standard error |
 | [`working_dir`](#working_dir) | the directory handle that resolves a relative path against the working directory |
 | [`allocate_secret`](#allocate_secret) | a zero-initialized welded region of size bytes, written through out |
-| [`free_secret`](#free_secret) | release a region allocate_secret returned, without wiping it |
+| [`allocate_secret_locked`](#allocate_secret_locked) | allocate_secret with the region locked in memory |
+| [`free_secret`](#free_secret) | release a region allocate_secret or allocate_secret_locked returned, without wiping it |
 | [`allocate_secret_typed`](#allocate_secret_typed) | a zero-initialized region of total bytes typed as T, written through out |
-| [`free_secret_typed`](#free_secret_typed) | release a region allocate_secret_typed returned, without wiping it |
+| [`allocate_secret_locked_typed`](#allocate_secret_locked_typed) | allocate_secret_typed with the region locked in memory |
+| [`free_secret_typed`](#free_secret_typed) | release a region allocate_secret_typed or allocate_secret_locked_typed returned, without wiping it |
 | [`random_fill_secret`](#random_fill_secret) | fill up to RANDOM_FILL_SECRET_MAX welded bytes from the csprng in one call |
 | [`read_at_secret`](#read_at_secret) | one positioned read into welded storage |
 | [`write_at_secret`](#write_at_secret) | one positioned write from welded storage |
@@ -161,13 +163,28 @@ a zero-initialized welded region of size bytes, written through out
 | `out` | receives the result |
 | **returns** | how the allocation came out |
 
+### allocate_secret_locked
+
+```mach
+pub fun allocate_secret_locked(size: usize, out: **^u8) SecretStatus
+```
+
+allocate_secret with the region locked in memory
+
+| Parameter | |
+| :--- | :--- |
+| `size` | the region's size in bytes |
+| `out` | receives the result |
+| **returns** | how the allocation came out, a refused lock included |
+
 ### free_secret
 
 ```mach
 pub fun free_secret(data: *^u8, size: usize) i64
 ```
 
-release a region allocate_secret returned, without wiping it
+release a region allocate_secret or allocate_secret_locked returned, without
+wiping it
 
 | Parameter | |
 | :--- | :--- |
@@ -190,13 +207,29 @@ a zero-initialized region of total bytes typed as T, written through out
 | `out` | receives the result |
 | **returns** | how the allocation came out |
 
+### allocate_secret_locked_typed
+
+```mach
+pub fun allocate_secret_locked_typed[T](total: usize, out: **T) SecretStatus
+```
+
+allocate_secret_typed with the region locked in memory
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | the region's type |
+| `total` | the region's size in bytes |
+| `out` | receives the result |
+| **returns** | how the allocation came out, a refused lock included |
+
 ### free_secret_typed
 
 ```mach
 pub fun free_secret_typed[T](base: *T, total: usize) i64
 ```
 
-release a region allocate_secret_typed returned, without wiping it
+release a region allocate_secret_typed or allocate_secret_locked_typed
+returned, without wiping it
 
 | Parameter | |
 | :--- | :--- |
@@ -1293,7 +1326,7 @@ it, otherwise the name of its kind
 | `grow` | `fun` | [`std.system.os.linux.shared.grow`](os/linux/shared.md#grow), [`std.system.os.darwin.shared.grow`](os/darwin/shared.md#grow), [`std.system.os.windows.memory.grow`](os/windows/memory.md#grow) or [`std.system.os.wasi.shared.grow`](os/wasi/shared.md#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
 | `RANDOM_FILL_SECRET_MAX` | `val` | [`std.system.os.secret.RANDOM_FILL_MAX`](os/secret.md#constants) | the most bytes one random_fill_secret call accepts |
 | `SECRET_ALIGN` | `val` | [`std.system.os.secret.ALIGN`](os/secret.md#constants) | the alignment every secret allocation starts on |
-| `SECRET_LOCKS` | `val` | [`std.system.os.secret.LOCKS`](os/secret.md#constants) | whether this host locks secret pages |
+| `SECRET_LOCKS` | `val` | [`std.system.os.secret.LOCKS`](os/secret.md#constants) | whether this host can lock secret pages, which allocate_secret_locked needs |
 | `SecretStatus` | `rec` | [`std.system.os.secret.Status`](os/secret.md#status) | how a secret allocation ended: a native code, and whether the host refused the lock |
 | `heap_region_base` | `fun` | [`std.system.os.linux.shared.heap_region_base`](os/linux/shared.md#heap_region_base), [`std.system.os.darwin.shared.heap_region_base`](os/darwin/shared.md#heap_region_base), [`std.system.os.windows.memory.heap_region_base`](os/windows/memory.md#heap_region_base) or [`std.memory.linear.heap_region_base`](../memory/linear.md#heap_region_base) | query the current program break via brk(0) |
 | `heap_region_extend` | `fun` | [`std.system.os.linux.shared.heap_region_extend`](os/linux/shared.md#heap_region_extend), [`std.system.os.darwin.shared.heap_region_extend`](os/darwin/shared.md#heap_region_extend), [`std.system.os.windows.memory.heap_region_extend`](os/windows/memory.md#heap_region_extend) or [`std.memory.linear.heap_region_extend`](../memory/linear.md#heap_region_extend) | set the program break to addr via brk |
