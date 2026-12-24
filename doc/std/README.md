@@ -1,6 +1,6 @@
 # std
 
-Version 11.6.0.
+Version 11.7.0.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |

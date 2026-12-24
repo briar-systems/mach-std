@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.7.0] - 2026-12-24
+
 ### Added
 
 - `std.filesystem.observe` takes the metadata and the identity of an open file together, as an `Observation`. Where the host answers both at once (linux, darwin and wasi) that is one system call, and `stat_of` with `identity_of` is two. The OS contract gains `stat_identity` (#1389).
