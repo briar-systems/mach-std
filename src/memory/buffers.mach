@@ -88,6 +88,7 @@ $if (capability.HOSTED) {
 
 $if (capability.HAS_PAGES) {
     use io_error: std.io.error;
+    use std.system.os;
 }
 
 # the most size classes a pool declares
@@ -103,11 +104,16 @@ val SLOT_HELD:             u8    = 1;
 val SLOT_RETAINED:         u8    = 2;
 val DEFAULT_ALIGN:         usize = 16;
 val DEFAULT_SLOTS:         usize = 16;
-val SECRET_SLAB_BYTES:     usize = 4096;
 val SECRET_SLAB_MAX_SLOTS: usize = 64;
 val VIEW_NONE:             u8    = 0;
 val VIEW_BYTES:            u8    = 1;
 val VIEW_TYPED:            u8    = 2;
+
+# the most bytes of a slab that secret chunks of one class share. each slab is a
+# mapping between guard pages, so a larger one takes fewer of both, and a page of
+# it nothing has used costs nothing. on wasi every page is paid for
+$if ($mach.build.sys == $mach.sys.wasi) { val SECRET_SLAB_BYTES: usize = 4096; }
+$or                                     { val SECRET_SLAB_BYTES: usize = 65536; }
 
 # what a caller asks for
 # ---
@@ -818,53 +824,48 @@ fun header_put(pool: *Pool, cls: *ClassState, slab: *SecretSlab) err[A.Error] {
     ret header_free(pool, slab);
 }
 
+# take a free chunk of a class's slabs, or of a new one. a class lists only the
+# slabs that have a free chunk, so the first one serves
 fun slab_acquire(pool: *Pool, cls: *ClassState, out_slab: **SecretSlab, out_slot: *u8) bool {
-    var cursor: *SecretSlab = cls.slabs;
-    for (cursor != nil) {
-        if (cursor.free_mask != 0u64) {
-            val bit: u8 = first_free_bit(cursor.free_mask);
-            cursor.free_mask = cursor.free_mask & ~(1u64 << bit::u64);
-            cursor.live      = cursor.live + 1;
-            @out_slab        = cursor;
-            @out_slot        = bit;
-            ret true;
+    var slab: *SecretSlab = cls.slabs;
+    if (slab == nil) {
+        slab = header_take(pool, cls);
+        if (slab == nil) { ret false; }
+        if (!welded_allocate(pool, cls.slab_bytes, ?slab.welded, ?slab.welded_gen)) {
+            header_put(pool, cls, slab);
+            ret false;
         }
-        cursor = cursor.next;
+        slab.free_mask = secret_slab_mask(cls.slab_slots);
+        slab_link_head(cls, slab);
+        cls.slab_count = cls.slab_count + 1;
     }
-    val slab: *SecretSlab = header_take(pool, cls);
-    if (slab == nil) { ret false; }
-    if (!welded_allocate(pool, cls.slab_bytes, ?slab.welded, ?slab.welded_gen)) {
-        header_put(pool, cls, slab);
-        ret false;
-    }
-    slab.free_mask = secret_slab_mask(cls.slab_slots) & ~1u64;
-    slab.live      = 1;
-    slab_link_head(cls, slab);
-    cls.slab_count = cls.slab_count + 1;
-    @out_slab      = slab;
-    @out_slot      = 0;
+    val bit: u8 = first_free_bit(slab.free_mask);
+    slab.free_mask = slab.free_mask & ~(1u64 << bit::u64);
+    slab.live      = slab.live + 1;
+    if (slab.free_mask == 0u64) { slab_unlink(cls, slab); }
+    @out_slab = slab;
+    @out_slot = bit;
     ret true;
 }
 
+# give a chunk, already wiped, back to its slab, and the slab back to the host
+# when it was the last one live
 fun slab_release(pool: *Pool, cls: *ClassState, slab: *SecretSlab, slot_bit: u8) err[A.Error] {
+    if (slab.free_mask == 0u64) { slab_link_head(cls, slab); }
     slab.free_mask = slab.free_mask | (1u64 << slot_bit::u64);
     slab.live      = slab.live - 1;
-    if (slab.live == 0) {
-        slab_unlink(cls, slab);
-        cls.slab_count = cls.slab_count - 1;
-        val welded: err[A.Error] = secret_release(pool, slab.welded, slab.welded_gen, cls.slab_bytes);
-        val header: err[A.Error] = header_put(pool, cls, slab);
-        ret A.first_refusal(welded, header);
-    }
-    if (slab != cls.slabs) {
-        slab_unlink(cls, slab);
-        slab_link_head(cls, slab);
-    }
-    ret err[A.Error].ok{};
+    if (slab.live != 0) { ret err[A.Error].ok{}; }
+
+    slab_unlink(cls, slab);
+    cls.slab_count = cls.slab_count - 1;
+    val welded: err[A.Error] = welded_release(slab.welded, slab.welded_gen, cls.slab_bytes, true);
+    if (sel welded.err) { pool.release_failures = pool.release_failures + 1; }
+    val header: err[A.Error] = header_put(pool, cls, slab);
+    ret A.first_refusal(welded, header);
 }
 
 fun secret_release(pool: *Pool, index: u32, generation: u32, bytes: usize) err[A.Error] {
-    val released: err[A.Error] = welded_release(index, generation, bytes);
+    val released: err[A.Error] = welded_release(index, generation, bytes, false);
     if (sel released.err) { pool.release_failures = pool.release_failures + 1; }
     ret released;
 }
@@ -2229,13 +2230,21 @@ $if (capability.HAS_PAGES) {
     }
 
     # close the borrow and give the storage back, invalid for a stale borrow
-    fun welded_release(index: u32, generation: u32, size: usize) err[A.Error] {
+    # give storage back to the host, wiped first unless its chunks already were.
+    # wiping it again would touch every page nothing ever used
+    fun welded_release(index: u32, generation: u32, size: usize, wiped: bool) err[A.Error] {
         val borrow:     secret_memory.Borrow = secret_memory.Borrow{index: index, generation: generation};
         val data:       *^u8                 = secret_memory.borrow_data(borrow);
         val err_closed: err[io_error.Error]  = secret_memory.borrow_release(borrow);
         if (data == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
 
-        val err_freed: err[io_error.Error] = secret_memory.deallocate(data, size);
+        var err_freed: err[io_error.Error];
+        if (wiped) {
+            val code: i64 = os.free_secret(data, size);
+            err_freed = err[io_error.Error].ok{};
+            if (code < 0) { err_freed = err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)}; }
+        }
+        or                      { err_freed = secret_memory.deallocate(data, size); }
         if (sel err_freed.err)  { ret err[A.Error].err{A.Error.release{err_freed.err}}; }
         if (sel err_closed.err) { ret err[A.Error].err{A.Error.invalid{}}; }
         ret err[A.Error].ok{};
@@ -2266,7 +2275,7 @@ $or {
         ret nil;
     }
 
-    fun welded_release(index: u32, generation: u32, size: usize) err[A.Error] {
+    fun welded_release(index: u32, generation: u32, size: usize, wiped: bool) err[A.Error] {
         ret err[A.Error].err{A.Error.invalid{}};
     }
 }
@@ -3647,7 +3656,7 @@ $if (capability.HOSTED) {
         key: [32]^u8;
     }
 
-    test buffers__small_secret_class_packs_into_shared_locked_slabs {
+    test buffers__secret_chunks_of_a_class_share_slabs {
         $if (!WELDED) { ret 77; }
         var backing: A.Allocator;
         val made:    err[A.Error] = page.make(?backing);
@@ -3659,17 +3668,17 @@ $if (capability.HOSTED) {
         var pool: Pool;
         if (!init(?pool, config(?classes[0], 2, 1 << 20), ?backing)) { ret 2; }
         fin { dnit(?pool); }
-        if (pool.classes[0].slab_slots != 16 || pool.classes[0].slab_stride != 256) { ret 3; }
-        if (pool.classes[1].slab_stride != 0)                                       { ret 4; }
+        val full: usize = pool.classes[0].slab_slots::usize;
+        if (full < 16 || full > SECRET_SLAB_MAX_SLOTS || pool.classes[0].slab_stride != 256) { ret 3; }
 
         var account: Account;
         if (!is_none(account_init(?pool, ?account, 1, budgets_of(1 << 20), 0))) { ret 5; }
         val req: Request = Request{bytes: 256, align: 16, lane: 0, secret: true};
 
-        # 16 chunks of 256 bytes pack into one 4 KiB locked slab
-        var held: [17]Chunk;
+        # one slab holds as many chunks as it has slots
+        var held: [SECRET_SLAB_MAX_SLOTS + 1]Chunk;
         var i:    usize = 0;
-        for (i < 16) {
+        for (i < full) {
             val got: Acquired = acquire(?pool, ?account, req, false);
             if (!status_ok(got)) { ret 6; }
             held[i] = got.chunk;
@@ -3685,11 +3694,11 @@ $if (capability.HOSTED) {
         }
         if (pool.classes[0].slab_count != 1) { ret 9; }
 
-        # a 17th chunk opens a second slab and works with typed views
+        # one more chunk opens a second slab and works with typed views
         val extra: Acquired = acquire(?pool, ?account, req, false);
         if (!status_ok(extra) || pool.classes[0].slab_count != 2) { ret 10; }
-        held[16] = extra.chunk;
-        val typed: *SecretSlotRecord = secret_typed[SecretSlotRecord](?pool, held[16], 1);
+        held[full] = extra.chunk;
+        val typed: *SecretSlotRecord = secret_typed[SecretSlotRecord](?pool, held[full], 1);
         if (typed == nil || typed.tag != 0) { ret 11; }
         typed.tag    = 0x12345678;
         typed.key[0] = 0xab;
@@ -3697,7 +3706,7 @@ $if (capability.HOSTED) {
         # releasing one slot wipes it without disturbing sibling slots in the same slab
         if (!is_none(release(?pool, ?account, held[0]))) { ret 12; }
         i = 1;
-        for (i < 16) {
+        for (i < full) {
             val view: *^u8 = secret(?pool, held[i]);
             if (view == nil || (view[0]:>u8) != (i + 1)::u8 || (view[255]:>u8) != (i + 1)::u8) { ret 13; }
             i = i + 1;
@@ -3712,7 +3721,7 @@ $if (capability.HOSTED) {
 
         # releasing the entire first slab reclaims it immediately
         i = 0;
-        for (i < 16) {
+        for (i < full) {
             if (!is_none(release(?pool, ?account, held[i]))) { ret 16; }
             i = i + 1;
         }
@@ -3720,9 +3729,9 @@ $if (capability.HOSTED) {
         if (typed.tag != 0x12345678 || (typed.key[0]:>u8) != 0xab) { ret 18; }
 
         # releasing the final chunk reclaims the second slab too
-        if (!is_none(release(?pool, ?account, held[16]))) { ret 19; }
-        if (pool.classes[0].slab_count != 0)              { ret 20; }
-        if (!is_none(account_dnit(?pool, ?account)))      { ret 21; }
+        if (!is_none(release(?pool, ?account, held[full]))) { ret 19; }
+        if (pool.classes[0].slab_count != 0)                { ret 20; }
+        if (!is_none(account_dnit(?pool, ?account)))        { ret 21; }
         ret 0;
     }
 }

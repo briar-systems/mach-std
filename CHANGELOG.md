@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `std.memory.buffers` packs secret chunks of one class into slabs of up to 64 KiB where it used 4 KiB, and classes of up to 32 KiB share slabs too, where those over 2 KiB took a mapping for each chunk. On linux 8000 chunks of 4 KiB take 1025 kernel mappings where they took 16061, and resident memory stays the same. A chunk that shares a slab has another chunk beside it and not a guard page. `std.memory.secret` still guards each allocation. On wasi slabs stay at 4 KiB (#1384).
+
 ## [11.5.0] - 2026-12-24
 
 **If your program relies on secret storage staying out of swap, call `allocate_locked` or `allocate_typed_locked` from now on.** Nothing else has to change (#1382).
