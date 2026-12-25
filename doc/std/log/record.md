@@ -43,6 +43,7 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | [`field_error`](#field_error) | a field carrying an io error |
 | [`level_name`](#level_name) | the name a level renders as in a logfmt record |
 | [`encode`](#encode) | encode one record as logfmt into caller-owned storage, as encode_as does |
+| [`min_truncated`](#min_truncated) | the least limit a record can be truncated to |
 | [`encode_as`](#encode_as) | encode one record into caller-owned storage |
 
 ---
@@ -507,6 +508,19 @@ encode one record as logfmt into caller-owned storage, as encode_as does
 | `limit` | the most bytes a line may take |
 | `policy` | what to do with a longer record |
 | **returns** | the outcome, the bytes written and the size required |
+
+### min_truncated
+
+```mach
+pub fun min_truncated(format: Format) usize
+```
+
+the least limit a record can be truncated to
+
+| Parameter | |
+| :--- | :--- |
+| `format` | how the line is written |
+| **returns** | the bytes a line of the truncated key alone takes |
 
 ### encode_as
 

@@ -95,7 +95,7 @@ make a logger that writes its records in a format
 | `clock` | the clock records are stamped with, borrowed for the logger's life |
 | `min_level` | the least level written |
 | `format` | how records are written |
-| **returns** | the logger, or a refusal as logger gives. invalid also for an unknown format |
+| **returns** | the logger, or a refusal as logger gives. invalid also for an unknown format, and contract for a sink that truncates records to less than min_truncated gives for the format |
 
 ### logger_set_level
 
@@ -292,6 +292,8 @@ write a message at ERROR through the global writer, discarding the report
 | :--- | :--- | :--- | :--- |
 | `MAX_RECORD_BYTES` | `val` | [`std.log.record.MAX_RECORD_BYTES`](log/record.md#constants) | bounds on the line limit encode takes, the least for each format |
 | `MIN_TRUNCATED_BYTES` | `val` | [`std.log.record.MIN_TRUNCATED_BYTES`](log/record.md#constants) |  |
+| `MIN_TRUNCATED_JSON_BYTES` | `val` | [`std.log.record.MIN_TRUNCATED_JSON_BYTES`](log/record.md#constants) |  |
+| `min_truncated` | `fun` | [`std.log.record.min_truncated`](log/record.md#min_truncated) | the least limit a record can be truncated to |
 | `Level` | `def` | [`std.log.record.Level`](log/record.md#level) | severity, OFF above every level a record logs at |
 | `DEBUG` | `val` | [`std.log.record.DEBUG`](log/record.md#constants) |  |
 | `INFO` | `val` | [`std.log.record.INFO`](log/record.md#constants) |  |

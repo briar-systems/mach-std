@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `std.log` writes records as JSON (#1392). `logger_with_format` makes a logger that writes `FORMAT_JSON`, one object on a line with the keys logfmt has, typed values and the level in lowercase. `record.encode_as` encodes one record in either format. The output is valid JSON whatever bytes a message or field holds, and a record cut short is still a whole object. `logger` and `encode` write logfmt as before.
+- `std.log` writes records as JSON (#1392). `logger_with_format` makes a logger that writes `FORMAT_JSON`, one object on a line with the keys logfmt has, typed values and the level in lowercase. `record.encode_as` encodes one record in either format. The output is valid JSON whatever bytes a message or field holds, and a record cut short is still a whole object. `record.min_truncated` gives the least limit a format can be cut to, and a logger is refused for a sink that cuts below it. `logger` and `encode` write logfmt as before.
 
 ## [11.7.0] - 2026-12-24
 
