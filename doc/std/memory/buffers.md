@@ -565,6 +565,8 @@ pub rec Pool {
     made:                bool;
     classes:             [32]ClassState;
     class_count:         usize;
+    ranked:              [32]u8;
+    ranked_from:         [65]u8;
     lanes:               usize;
     global_budget:       usize;
     reserved_total:      usize;
@@ -610,6 +612,8 @@ std's buffer source
 | `made` | `bool` | whether init succeeded and dnit has not run |
 | `classes` | `[32]ClassState` | the declared classes |
 | `class_count` | `usize` | how many |
+| `ranked` | `[32]u8` | the classes by size, the smallest first, and in the order they were declared where sizes are equal |
+| `ranked_from` | `[65]u8` | by the bits of a request's size less one, how many of ranked are too small for any such request |
 | `lanes` | `usize` | budget lanes per account |
 | `global_budget` | `usize` | total bytes the pool may hand out |
 | `reserved_total` | `usize` | bytes reserved by open accounts |
