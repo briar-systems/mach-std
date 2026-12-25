@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.11.0] - 2026-12-25
+
 ### Added
 
 - `std.process.limits.memory` tells the most memory this process may use and how much of it is available now (#1408). It counts a container's limit and those around it, on Linux cgroups of both versions, an address space limit, and on Windows the commit limit and a job's. `os.memory_status` is the contract member behind it, which a bring-your-own-OS implementation has to provide.
