@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `std.math.log2` is one count of leading zeros instead of a search in steps, and `std.memory.table`, the sorts and the Linux huge page allocation use it in place of copies of their own (#1395).
+
 ## [11.8.0] - 2026-12-24
 
 ### Added
