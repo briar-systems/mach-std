@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.12.1] - 2026-12-25
+
 ### Fixed
 
 - A TCP connect or accept that fails as it is started completes with its failure on Windows (#1417). It never completed, so a connect to a host without a route, or to an IPv6 address where there is no IPv6, lasted until its caller gave up.
