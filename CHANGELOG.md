@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.9.0] - 2026-12-24
+
 ### Added
 
 - `sync.channel.receive_run_with` receives every value that is waiting, or as many as the callback has room for, under one lock (#1397).
