@@ -223,6 +223,7 @@ pub rec Contract {
     target_atomic_limit: usize;
     queue_capacity:      usize;
     overload:            OverloadPolicy;
+    batch:               usize;
 }
 ```
 
@@ -238,6 +239,7 @@ every direct adapter still serializes callbacks within this process
 | `target_atomic_limit` | `usize` | bytes the target keeps whole across processes, 0 for none |
 | `queue_capacity` | `usize` | records a queued sink holds |
 | `overload` | `OverloadPolicy` | what a full queue does |
+| `batch` | `usize` | bytes of whole records a queue may hand over in one publication, 0 for a record at a time |
 
 ### PublishFun
 
@@ -263,7 +265,7 @@ publish callbacks must consume or copy the borrowed bytes before returning
 | Field | Type | |
 | :--- | :--- | :--- |
 | `ctx` | `ptr` | what fn_publish takes |
-| `fn_publish` | `PublishFun` | publishes one record |
+| `fn_publish` | `PublishFun` | publishes one record, or as many whole ones as contract.batch allows |
 | `contract` | `Contract` | what the sink promises |
 
 ### Direct
@@ -333,7 +335,7 @@ a snapshot of a queued sink's counters
 | `rejected` | `usize` | records the queue refused |
 | `dropped` | `usize` | records the queue discarded under OVERLOAD_DROP_NEW |
 | `aborted` | `usize` | records handed back by queued_close_abort |
-| `last` | `WriteReport` | the report of the latest downstream publication |
+| `last` | `WriteReport` | the report of the latest downstream publication, which covers every record written in it |
 
 ### Queued
 
@@ -548,7 +550,7 @@ tell whether a delivery contract is consistent
 | Parameter | |
 | :--- | :--- |
 | `contract` | the contract to check |
-| **returns** | true when every enum is known, max_record is nonzero, within MAX_RECORD_BYTES and can hold a truncated line under OVERSIZE_TRUNCATE, and queue_capacity is zero exactly for direct delivery |
+| **returns** | true when every enum is known, max_record is nonzero, within MAX_RECORD_BYTES and can hold a truncated line under OVERSIZE_TRUNCATE, batch is within MAX_RECORD_BYTES, and queue_capacity is zero exactly for direct delivery |
 
 ### queued_contract
 
@@ -710,6 +712,10 @@ uninitialized after any refusal, with the channel released
 
 the downstream sink and every borrowed adapter context outlive queued join
 downstream publication failure is recorded and does not stop queue service
+
+the worker publishes every record that is waiting at once, as far as the
+downstream's contract allows a batch. while records come faster than that it lets
+them gather for up to half a millisecond, or until the queue is half full
 
 | Parameter | |
 | :--- | :--- |
