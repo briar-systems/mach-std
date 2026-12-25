@@ -110,6 +110,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
 | [`set_open_file_limit`](#set_open_file_limit) | set this process's open-file limit |
 | [`locked_memory_limit`](#locked_memory_limit) | read this process's locked-memory limit in bytes |
+| [`memory_status`](#memory_status) | read how much memory this process may use |
 | [`signal_install`](#signal_install) | set the process's disposition of a signal |
 | [`signal_restore`](#signal_restore) | put back a disposition signal_install returned |
 | [`signal_ignored`](#signal_ignored) | whether the process ignores a signal, as one a parent started ignoring it does |
@@ -1878,6 +1879,24 @@ read this process's locked-memory limit in bytes
 | `out` | filled with the limit in force |
 | **returns** | 0, or a negative native code |
 
+### memory_status
+
+```mach
+pub fun memory_status(out: *std.system.os.shared.MemoryStatus) i64
+```
+
+read how much memory this process may use
+
+hw.memsize is the machine's memory, and kern.memorystatus_level the percentage of
+it the kernel holds to be available, free and file-backed pages alike, which is
+what it decides by when it runs short. darwin has no limit around a group of
+processes
+
+| Parameter | |
+| :--- | :--- |
+| `out` | filled with the limit and what is available under it |
+| **returns** | 0, or a negative native code |
+
 ### signal_install
 
 ```mach
@@ -3231,6 +3250,7 @@ a human-readable message for a negated errno
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](../shared.md#processstatus) | canonical process observations |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](../shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](../shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](../shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](../shared.md#constants) | a limit with no bound |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](../shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](../shared.md#waitresult) | what a wait for a child came to |

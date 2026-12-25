@@ -4,6 +4,10 @@
 
 per-process resource limits
 
+`memory` tells how much memory the process may use, which a program that sizes a
+cache or a pool for the machine it is on asks, and one that would rather refuse
+work than run the machine out of memory asks again as it grows.
+
 the open-file limit bounds how many descriptors a process may hold, so a
 server that expects many connections raises it at startup. the limit itself
 is read and set through the os contract; this module holds no OS knowledge
@@ -18,6 +22,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.os`](../system/os
 | [`set_open_files`](#set_open_files) | set the open-file limit |
 | [`raise_open_files`](#raise_open_files) | raise the soft open-file limit as far as this process may, leaving the hard limit unchanged |
 | [`locked_memory`](#locked_memory) | read the locked-memory limit in bytes |
+| [`memory`](#memory) | read how much memory this process may use |
 
 ---
 
@@ -76,11 +81,34 @@ read the locked-memory limit in bytes
 | :--- | :--- |
 | **returns** | the soft and hard limits in force, or the failure. UNSUPPORTED where the platform has no per-process lock limit |
 
+### memory
+
+```mach
+pub fun memory() res[std.system.os.MemoryStatus, std.io.error.Error]
+```
+
+read how much memory this process may use
+
+`limit` is the most it could come to hold, its present memory included: the
+machine's memory, or less where something around the process allows less, such as
+a container. there is always a figure, as the machine's own is one. `available`
+is not a limit but what is left now, and other processes change it at any time.
+
+on linux every cgroup from the process's own to the topmost it can see counts,
+and the address space limit. on windows the page files' commit limit and the
+process's job count. each call reads the host again, which takes a
+fraction of a millisecond on linux
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the limit and what is available under it, or the failure. UNSUPPORTED where the platform tells neither |
+
 ## Forwards
 
 | Name | Kind | From | |
 | :--- | :--- | :--- | :--- |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](../system/os/shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](../system/os/shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](../system/os/shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](../system/os/shared.md#constants) | a limit with no bound |
 

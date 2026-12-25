@@ -148,6 +148,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
 | [`set_open_file_limit`](#set_open_file_limit) | set this process's open-file limit |
 | [`locked_memory_limit`](#locked_memory_limit) | read this process's locked-memory limit in bytes |
+| [`address_space_limit`](#address_space_limit) | read this process's address space limit in bytes |
 | [`pipe`](#pipe) | create a unidirectional pipe, both ends close-on-exec (see set_inheritable) unless an end takes a standard stream's number (see keep_stream) |
 | [`set_inheritable`](#set_inheritable) | choose whether a descriptor stays open across exec |
 | [`signal_install`](#signal_install) | set the process's disposition of a signal |
@@ -2509,6 +2510,19 @@ read this process's locked-memory limit in bytes
 | `out` | filled with the limit in force |
 | **returns** | 0, or a negative native code |
 
+### address_space_limit
+
+```mach
+pub fun address_space_limit(out: *u64) i64
+```
+
+read this process's address space limit in bytes
+
+| Parameter | |
+| :--- | :--- |
+| `out` | receives the soft limit, LIMIT_UNLIMITED for none |
+| **returns** | 0, or a negative native code |
+
 ### pipe
 
 ```mach
@@ -3790,6 +3804,7 @@ return a human-readable message for a negated errno code
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](../shared.md#processstatus) | canonical process observations |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](../shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](../shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](../shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](../shared.md#constants) | a limit with no bound |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](../shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](../shared.md#waitresult) | what a wait for a child came to |

@@ -237,10 +237,12 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](shared.md#processstatus) | one observed change in a child's state |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](shared.md#constants) | a limit with no bound |
 | `open_file_limit` | `fun` | [`std.system.os.linux.shared.open_file_limit`](linux/shared.md#open_file_limit) | read this process's open-file limit |
 | `set_open_file_limit` | `fun` | [`std.system.os.linux.shared.set_open_file_limit`](linux/shared.md#set_open_file_limit) | set this process's open-file limit |
 | `locked_memory_limit` | `fun` | [`std.system.os.linux.shared.locked_memory_limit`](linux/shared.md#locked_memory_limit) | read this process's locked-memory limit in bytes |
+| `memory_status` | `fun` | [`std.system.os.linux.memory.memory_status`](linux/memory.md#memory_status) | read how much memory this process may use |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |

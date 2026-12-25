@@ -96,6 +96,8 @@ Uses types from [`std.allocator`](../allocator.md), [`std.memory.table`](table.m
 | [`dnit`](#dnit) | release every retained chunk and the slot metadata |
 | [`account_init`](#account_init) | open an account |
 | [`account_dnit`](#account_dnit) | close an account holding no chunks, unlinking any registration |
+| [`set_budget`](#set_budget) | change how many bytes the pool may hand out |
+| [`committed`](#committed) | the bytes the pool's accounts hold or have reserved, the least its budget can be |
 | [`acquire`](#acquire) | acquire one chunk |
 | [`acquire_n`](#acquire_n) | acquire every requested chunk or none |
 | [`release`](#release) | give a chunk back |
@@ -714,6 +716,37 @@ when it was woken and closes without having asked again
 | `pool` | the pool |
 | `account` | an open account of this pool |
 | **returns** | none, or misuse |
+
+### set_budget
+
+```mach
+pub fun set_budget(pool: *Pool, budget: usize) Reason
+```
+
+change how many bytes the pool may hand out
+
+a pool that shares a bound with others, or whose bound follows what the host has
+left, is given more as it needs it and gives back what it does not. a higher
+budget wakes every waiter, in order, as it may serve several
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| `budget` | the new global budget |
+| **returns** | none, exhausted when the pool's accounts hold or have reserved more than that, which leaves the budget as it was, or misuse |
+
+### committed
+
+```mach
+pub fun committed(pool: *Pool) usize
+```
+
+the bytes the pool's accounts hold or have reserved, the least its budget can be
+
+| Parameter | |
+| :--- | :--- |
+| `pool` | the pool |
+| **returns** | the bytes, 0 when unmade |
 
 ### acquire
 

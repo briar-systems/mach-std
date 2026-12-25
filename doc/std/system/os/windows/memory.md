@@ -6,6 +6,8 @@ pages: allocation, reservation, protection, locking and file mappings
 
 Source: [`src/system/os/windows/memory.mach`](../../../../../src/system/os/windows/memory.mach)
 
+Uses types from [`std.system.os.shared`](../shared.md).
+
 | Functions | |
 | :--- | :--- |
 | [`allocate`](#allocate) | commit size bytes of fresh zero-filled read-write pages |
@@ -19,6 +21,7 @@ Source: [`src/system/os/windows/memory.mach`](../../../../../src/system/os/windo
 | [`heap_region_base`](#heap_region_base) | the current end of the heap region, reserving the region on first use |
 | [`heap_region_extend`](#heap_region_extend) | commit the heap region up to addr |
 | [`protect`](#protect) | change the protection of a range of pages |
+| [`memory_status`](#memory_status) | read how much memory this process may use |
 | [`lock`](#lock) | keep a range of pages resident with VirtualLock, growing the process working set when the default quota is reached |
 | [`unlock`](#unlock) | release a range lock took |
 | [`advise`](#advise) | accept a memory usage hint, which windows does not act on |
@@ -194,6 +197,24 @@ change the protection of a range of pages
 | `p` | the first page |
 | `size` | the byte count |
 | `prot` | PROT_READ, PROT_WRITE and PROT_EXEC combined, or PROT_NONE |
+| **returns** | 0, or a negative native code |
+
+### memory_status
+
+```mach
+pub fun memory_status(out: *std.system.os.shared.MemoryStatus) i64
+```
+
+read how much memory this process may use
+
+the machine's memory bounds it, and so does what the page files leave to commit,
+since windows refuses an allocation it could not back. a job may bound its
+processes further, as a container does. a job tells its limits and not what its
+processes use, so against them only this process's own memory is counted
+
+| Parameter | |
+| :--- | :--- |
+| `out` | filled with the limit and what is available under it |
 | **returns** | 0, or a negative native code |
 
 ### lock

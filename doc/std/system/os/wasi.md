@@ -194,10 +194,12 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](shared.md#processstatus) | one observed change in a child's state |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](shared.md#constants) | a limit with no bound |
 | `open_file_limit` | `fun` | [`std.system.os.wasi.preview1.open_file_limit`](wasi/preview1.md#open_file_limit) | the preview states no open-file limit, so reading it always fails |
 | `set_open_file_limit` | `fun` | [`std.system.os.wasi.preview1.set_open_file_limit`](wasi/preview1.md#set_open_file_limit) | the preview states no open-file limit, so setting it always fails |
 | `locked_memory_limit` | `fun` | [`std.system.os.wasi.preview1.locked_memory_limit`](wasi/preview1.md#locked_memory_limit) | the preview states no locked-memory limit, so reading it always fails |
+| `memory_status` | `fun` | [`std.system.os.wasi.preview1.memory_status`](wasi/preview1.md#memory_status) | the preview tells nothing of the host's memory, so reading it always fails |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |
