@@ -1,0 +1,470 @@
+# waking the owners a thread runs
+#
+# a thread that drives many owners, such as the connections of a server, runs
+# each one until it has to wait. an owner that waits on something other than its
+# own io leaves a Waker with what it waits for. waking it puts the owner's id on
+# the thread's Queue, and the thread takes the ids and runs the owners again.
+#
+# a Queue belongs to one thread, which makes it, wakes on it and takes from it
+# without a lock. another thread reaches it only through `post`, which also ends
+# the wait of the runtime that the thread sleeps in.
+#
+# a wake is a hint and never carries work. waking an owner that has nothing to do
+# or that is gone costs one wasted step, so an id has to be one the thread can
+# recognise as stale.
+
+use A: std.allocator;
+use std.collections.vector;
+use io_error:   std.io.error;
+use io_runtime: std.io.runtime;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the call of a wake that is for its owner as a whole
+pub val NO_CALL: u32 = 0xffffffff;
+
+# the wakes one thread has yet to take
+#
+# it stays where it is from `init` to `dnit`, since wakers and posts point at it.
+# ---
+# wakes:       the wakes in the order they were made, the queue's own storage
+# inbox_lock:  held over the fields below
+# inbox_head:  the first node another thread posted, nil for none
+# inbox_tail:  the last one
+# inbox_count: how many there are, also read without the lock
+# runtime:     the runtime whose wait a post ends, nil while none is attached
+pub rec Queue {
+    wakes:       vector.Vector[Wake];
+    inbox_lock:  mutex.Mutex;
+    inbox_head:  *Posted;
+    inbox_tail:  *Posted;
+    inbox_count: i64;
+    runtime:     *io_runtime.Runtime;
+}
+
+# one wake as the thread takes it
+# ---
+# owner: the owner to run
+# call:  the owner's own index for the call it is for, or NO_CALL
+pub rec Wake {
+    owner: u64;
+    call:  u32;
+}
+
+# names an owner to wake and the queue of the thread that runs it
+#
+# a plain value that owns nothing. a zeroed one wakes nobody.
+# ---
+# queue: the queue, nil for nobody
+# owner: the owner's id
+# call:  the owner's own index for a call, or NO_CALL
+pub rec Waker {
+    queue: *Queue;
+    owner: u64;
+    call:  u32;
+}
+
+# runs on the queue's thread once it has received a post
+#
+# the node is no longer the queue's, so this may free it or post it again.
+# ---
+# context: the node's context
+pub def Settle: fun(ptr);
+
+# a wake another thread hands over
+#
+# the caller provides it. from a `post` that succeeds until its settle runs it
+# belongs to the queue and stays where it is, unchanged.
+# ---
+# next:    the queue's own link
+# waker:   who to wake
+# settle:  runs when it is received
+# context: handed to settle
+pub rec Posted {
+    next:    *Posted;
+    waker:   Waker;
+    settle:  Settle;
+    context: ptr;
+}
+
+# make a queue with nothing on it and no runtime
+# ---
+# queue: the queue to make, not in use
+# a:     where its storage comes from, which outlives it
+pub fun init(queue: *Queue, a: *A.Allocator) {
+    queue.wakes       = vector.init[Wake](a);
+    queue.inbox_lock  = mutex.make();
+    queue.inbox_head  = nil;
+    queue.inbox_tail  = nil;
+    queue.inbox_count = 0;
+    queue.runtime     = nil;
+}
+
+# release a queue
+#
+# its runtime is detached first, so no post reaches it from then on. wakes that
+# were not taken are dropped. wakers that name it must not be used afterwards.
+# ---
+# queue: the queue
+# ret:   nothing, INVALID while something posted has not been received, or the
+#        allocator's refusal. on either the queue is whole but detached, and
+#        this may be called again
+pub fun dnit(queue: *Queue) err[A.Error] {
+    detach_runtime(queue);
+    if (posted(queue)) { ret err[A.Error].err{A.Error.invalid{}}; }
+    ret vector.dnit[Wake](?queue.wakes);
+}
+
+# name the runtime whose wait a post ends, which lets other threads post
+# ---
+# queue:   the queue
+# runtime: the runtime its thread waits on, which outlives the attachment
+pub fun attach_runtime(queue: *Queue, runtime: *io_runtime.Runtime) {
+    mutex.lock(?queue.inbox_lock);
+    queue.runtime = runtime;
+    mutex.unlock(?queue.inbox_lock);
+}
+
+# let go of the runtime. once this returns no post touches it, so it can be
+# released, and every further post is refused
+# ---
+# queue: the queue
+pub fun detach_runtime(queue: *Queue) {
+    attach_runtime(queue, nil);
+}
+
+# a waker for an owner
+# ---
+# queue: the queue of the thread that runs it
+# owner: its id
+# ret:   the waker
+pub fun waker(queue: *Queue, owner: u64) Waker {
+    ret Waker{queue: queue, owner: owner, call: NO_CALL};
+}
+
+# the same owner's waker for one call it serves, so the wake runs that call and
+# none of its others
+# ---
+# base: the owner's waker
+# call: the owner's own index for the call
+# ret:  the waker
+pub fun for_call(base: Waker, call: u32) Waker {
+    ret Waker{queue: base.queue, owner: base.owner, call: call};
+}
+
+# a waker that wakes nobody
+# ---
+# ret: the waker
+pub fun no_waker() Waker {
+    ret Waker{queue: nil, owner: 0, call: NO_CALL};
+}
+
+# whether a waker names somebody
+# ---
+# value: the waker
+# ret:   false for nil, a zeroed waker and `no_waker`
+pub fun valid(value: *Waker) bool {
+    ret value != nil && value.queue != nil;
+}
+
+# wake an owner, on its own thread
+# ---
+# value: its waker
+# ret:   nothing, INVALID for a waker that names nobody, or the allocator's
+#        refusal. on a refusal the owner is not run, so the caller has to end
+#        its wait another way
+pub fun wake(value: *Waker) err[A.Error] {
+    if (!valid(value)) { ret err[A.Error].err{A.Error.invalid{}}; }
+    val res_pushed: res[usize, A.Error] = vector.push[Wake](?value.queue.wakes,
+        Wake{owner: value.owner, call: value.call});
+    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    ret err[A.Error].ok{};
+}
+
+# wake an owner from any thread
+# ---
+# node: the wake, with its waker, settle and context filled in
+# ret:  nothing, INVALID for a node without a waker or a settle and for a queue
+#       with no runtime, or the runtime's refusal. on any of them nothing was
+#       posted and the node is still the caller's
+pub fun post(node: *Posted) err[io_error.Error] {
+    if (node == nil || node.settle::usize == 0 || !valid(?node.waker)) {
+        ret err[io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_WAKE)};
+    }
+
+    # the runtime is woken under the lock, so it cannot be detached and released
+    # between being read and being woken
+    val queue: *Queue = node.waker.queue;
+    mutex.lock(?queue.inbox_lock);
+    fin { mutex.unlock(?queue.inbox_lock); }
+    if (queue.runtime == nil) {
+        ret err[io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_WAKE)};
+    }
+
+    # linked first, so the thread the wake reaches finds it
+    val last: *Posted = queue.inbox_tail;
+    node.next = nil;
+    append(queue, node, node, 1);
+    val err_woken: err[io_error.Error] = io_runtime.wake(queue.runtime);
+    if (sel err_woken.err) {
+        queue.inbox_tail = last;
+        if (last == nil) { queue.inbox_head = nil; }
+        or               { last.next = nil; }
+        atomic.fetch_sub(?queue.inbox_count, 1);
+    }
+    ret err_woken;
+}
+
+# put a run of nodes behind what is posted, with the lock held
+fun append(queue: *Queue, first: *Posted, last: *Posted, count: i64) {
+    if (queue.inbox_tail == nil) { queue.inbox_head = first; }
+    or                           { queue.inbox_tail.next = first; }
+    queue.inbox_tail = last;
+    atomic.fetch_add(?queue.inbox_count, count);
+}
+
+# queue the wakes other threads posted and settle each, on the queue's thread
+# ---
+# queue: the queue
+# ret:   nothing, or the allocator's refusal. the posts that no wake could be
+#        queued for are then still posted, and the next call goes on with them
+pub fun receive(queue: *Queue) err[A.Error] {
+    if (!posted(queue)) { ret err[A.Error].ok{}; }
+
+    mutex.lock(?queue.inbox_lock);
+    var node: *Posted = queue.inbox_head;
+    var left: i64     = atomic.exchange(?queue.inbox_count, 0);
+    val last: *Posted = queue.inbox_tail;
+    queue.inbox_head = nil;
+    queue.inbox_tail = nil;
+    mutex.unlock(?queue.inbox_lock);
+
+    for (node != nil) {
+        # the wake is queued before the node is given back, so a refusal loses neither
+        val err_woken: err[A.Error] = wake(?node.waker);
+        if (sel err_woken.err) {
+            mutex.lock(?queue.inbox_lock);
+            append(queue, node, last, left);
+            mutex.unlock(?queue.inbox_lock);
+            ret err_woken;
+        }
+        val next: *Posted = node.next;
+        node.settle(node.context);
+        node = next;
+        left = left - 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# whether another thread posted something that has not been received
+# ---
+# queue: the queue
+# ret:   true when `receive` has something to do
+pub fun posted(queue: *Queue) bool {
+    ret atomic.load(?queue.inbox_count) != 0;
+}
+
+# whether the thread has anything to take or to receive, so must not sleep
+# ---
+# queue: the queue
+# ret:   true when there is
+pub fun pending(queue: *Queue) bool {
+    ret queue.wakes.len != 0 || posted(queue);
+}
+
+# take the oldest wakes
+#
+# what other threads posted is among them only once `receive` has run. a wake
+# made while the caller runs these waits for the next take.
+# ---
+# queue:    the queue
+# output:   room for the wakes
+# capacity: how many it has room for
+# ret:      how many were taken
+pub fun take(queue: *Queue, output: *Wake, capacity: usize) usize {
+    var count: usize = queue.wakes.len;
+    if (count > capacity) { count = capacity; }
+    var i: usize = 0;
+    for (i < count) {
+        output[i] = queue.wakes.data[i];
+        i         = i + 1;
+    }
+
+    # the rest moves up
+    val rest: usize = queue.wakes.len - count;
+    i = 0;
+    for (i < rest) {
+        queue.wakes.data[i] = queue.wakes.data[count + i];
+        i                   = i + 1;
+    }
+    queue.wakes.len = rest;
+    ret count;
+}
+
+#[testing]
+use std.allocator.fixed;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.io.lifecycle;
+#[testing]
+use std.sync.thread;
+
+#[testing]
+fun ok_io(outcome: err[io_error.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun ok_closing(outcome: res[lifecycle.CloseResult, io_error.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun ok_memory(outcome: err[A.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun mark(context: ptr) {
+    val settled: *usize = context::*usize;
+    @settled = @settled + 1;
+}
+
+#[testing]
+fun end_runtime(runtime: *io_runtime.Runtime) bool {
+    if (!ok_closing(io_runtime.begin_close(runtime, lifecycle.ABORTIVE, lifecycle.EXPLICIT))) { ret false; }
+    ret ok_io(io_runtime.dnit(runtime));
+}
+
+test take__in_the_order_woken_with_the_call {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var queue: Queue;
+    init(?queue, ?pages);
+    var first:  Waker = waker(?queue, 7);
+    var second: Waker = for_call(waker(?queue, 9), 2);
+    if (!ok_memory(wake(?second)) || !ok_memory(wake(?first)) || !pending(?queue)) { ret 1; }
+
+    var taken: [4]Wake;
+    if (take(?queue, ?taken[0], 1) != 1 || taken[0].owner != 9 || taken[0].call != 2)       { ret 2; }
+    if (take(?queue, ?taken[0], 4) != 1 || taken[0].owner != 7 || taken[0].call != NO_CALL) { ret 3; }
+    if (pending(?queue))                                                                    { ret 4; }
+    var nobody: Waker = no_waker();
+    if (ok_memory(wake(?nobody))) { ret 5; }
+    if (!ok_memory(dnit(?queue))) { ret 6; }
+    ret 0;
+}
+
+#[testing]
+fun post_from_thread(argument: *u8) {
+    post(argument::*Posted);
+}
+
+test post__ends_the_wait_and_settles_on_the_queues_thread {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var runtime: io_runtime.Runtime;
+    if (!ok_io(io_runtime.init(?runtime, ?pages, 1))) { ret 1; }
+    var queue: Queue;
+    init(?queue, ?pages);
+
+    var settled: usize  = 0;
+    var node:    Posted = Posted{waker: waker(?queue, 5), settle: mark, context: (?settled)::ptr};
+    if (ok_io(post(?node))) { ret 2; }
+    attach_runtime(?queue, ?runtime);
+
+    var poster:  thread.Thread;
+    val spawned: thread.Operation = thread.spawn_with(post_from_thread, (?node)::*u8, ?poster);
+    if (sel spawned.err) { ret 3; }
+    var completion: io_runtime.Completion;
+    for (!posted(?queue)) {
+        val res_waited: res[usize, io_error.Error] = io_runtime.wait(?runtime, ?completion, 1, -1);
+        if (sel res_waited.err) { ret 4; }
+    }
+    val joined: thread.Operation = thread.join(?poster);
+    if (sel joined.err) { ret 5; }
+
+    # what is posted keeps the queue until it is received
+    if (ok_memory(dnit(?queue)) || settled != 0) { ret 6; }
+    if (!ok_memory(receive(?queue)))             { ret 7; }
+    if (settled != 1 || posted(?queue))          { ret 8; }
+    var taken: Wake;
+    if (take(?queue, ?taken, 1) != 1 || taken.owner != 5)   { ret 9; }
+    if (!ok_memory(dnit(?queue)) || !end_runtime(?runtime)) { ret 10; }
+    ret 0;
+}
+
+test post__a_runtime_that_refuses_leaves_the_node_the_callers {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var runtime: io_runtime.Runtime;
+    if (!ok_io(io_runtime.init(?runtime, ?pages, 1))) { ret 1; }
+    var queue: Queue;
+    init(?queue, ?pages);
+    attach_runtime(?queue, ?runtime);
+
+    var settled: usize  = 0;
+    var kept:    Posted = Posted{waker: waker(?queue, 1), settle: mark, context: (?settled)::ptr};
+    var refused: Posted = Posted{waker: waker(?queue, 2), settle: mark, context: (?settled)::ptr};
+    if (!ok_io(post(?kept)))    { ret 2; }
+    if (!end_runtime(?runtime)) { ret 3; }
+    if (ok_io(post(?refused)))  { ret 4; }
+
+    if (!ok_memory(receive(?queue)) || settled != 1) { ret 5; }
+    var taken: [2]Wake;
+    if (take(?queue, ?taken[0], 2) != 1 || taken[0].owner != 1) { ret 6; }
+    if (!ok_memory(dnit(?queue)))                               { ret 7; }
+    ret 0;
+}
+
+test receive__a_refusal_keeps_the_posts_it_did_not_reach {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var runtime: io_runtime.Runtime;
+    if (!ok_io(io_runtime.init(?runtime, ?pages, 1))) { ret 1; }
+
+    # room for a few wakes and no more
+    var storage: [256]u8;
+    var state:   fixed.FixedState;
+    var small:   A.Allocator;
+    if (!ok_memory(fixed.make(?small, ?state, ?storage[0], 256))) { ret 8; }
+    var queue: Queue;
+    init(?queue, ?small);
+    attach_runtime(?queue, ?runtime);
+
+    var settled: usize = 0;
+    var nodes:   [64]Posted;
+    var i:       usize = 0;
+    for (i < 64) {
+        nodes[i] = Posted{waker: waker(?queue, i::u64), settle: mark, context: (?settled)::ptr};
+        if (!ok_io(post(?nodes[i]))) { ret 2; }
+        i = i + 1;
+    }
+
+    # each refusal leaves the rest posted, and room lets them through in order
+    var taken:    [64]Wake;
+    var expected: usize = 0;
+    var refusals: usize = 0;
+    for (expected < 64) {
+        if (!ok_memory(receive(?queue))) { refusals = refusals + 1; }
+        val count: usize = take(?queue, ?taken[0], 64);
+        if (count == 0) { ret 3; }
+        i = 0;
+        for (i < count) {
+            if (taken[i].owner != expected::u64) { ret 4; }
+            expected = expected + 1;
+            i        = i + 1;
+        }
+        if (settled != expected) { ret 5; }
+    }
+    if (refusals == 0 || posted(?queue))                    { ret 6; }
+    if (!ok_memory(dnit(?queue)) || !end_runtime(?runtime)) { ret 7; }
+    ret 0;
+}
