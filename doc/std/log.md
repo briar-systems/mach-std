@@ -393,7 +393,7 @@ write a message at ERROR through the global writer, discarding the report
 | `queued_sink` | `fun` | [`std.log.sink.queued`](log/sink.md#queued-1) | initialize a queued sink in place with the default worker thread configuration |
 | `queued_sink_with_config` | `fun` | [`std.log.sink.queued_with_config`](log/sink.md#queued_with_config) | initialize the queued sink in place: queued is address-bound and stays uninitialized after any refusal, with the channel released |
 | `queued_close_drain` | `fun` | [`std.log.sink.queued_close_drain`](log/sink.md#queued_close_drain) | stop accepting records |
-| `queued_close_abort` | `fun` | [`std.log.sink.queued_close_abort`](log/sink.md#queued_close_abort) | abort transfers every unpublished record to caller storage in fifo order |
+| `queued_close_abort` | `fun` | [`std.log.sink.queued_close_abort`](log/sink.md#queued_close_abort) | abort transfers every record still queued to caller storage in fifo order |
 | `queued_join` | `fun` | [`std.log.sink.queued_join`](log/sink.md#queued_join) | wait for the worker after close |
 | `queued_stats` | `fun` | [`std.log.sink.queued_stats`](log/sink.md#queued_stats) | snapshot a queued sink's counters |
 | `queued_thread_error` | `fun` | [`std.log.sink.queued_thread_error`](log/sink.md#queued_thread_error) | the native code of the worker's join failure, 0 when the join succeeded or has not run, ERROR_INVALID for a sink that was never made |

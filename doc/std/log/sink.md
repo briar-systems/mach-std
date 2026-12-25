@@ -53,7 +53,7 @@ Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writ
 | [`queued_with_config`](#queued_with_config) | initialize the queued sink in place: queued is address-bound and stays uninitialized after any refusal, with the channel released |
 | [`queued`](#queued-1) | initialize a queued sink in place with the default worker thread configuration |
 | [`queued_close_drain`](#queued_close_drain) | stop accepting records |
-| [`queued_close_abort`](#queued_close_abort) | abort transfers every unpublished record to caller storage in fifo order |
+| [`queued_close_abort`](#queued_close_abort) | abort transfers every record still queued to caller storage in fifo order |
 | [`queued_join`](#queued_join) | wait for the worker after close |
 | [`queued_stats`](#queued_stats) | snapshot a queued sink's counters |
 | [`queued_thread_error`](#queued_thread_error) | the native code of the worker's join failure, 0 when the join succeeded or has not run, ERROR_INVALID for a sink that was never made |
@@ -715,7 +715,8 @@ downstream publication failure is recorded and does not stop queue service
 
 the worker publishes every record that is waiting at once, as far as the
 downstream's contract allows a batch. while records come faster than that it lets
-them gather for up to half a millisecond, or until the queue is half full
+them gather for about half a millisecond, as finely as the host's timers allow,
+or until the queue is half full
 
 | Parameter | |
 | :--- | :--- |
@@ -767,7 +768,9 @@ stop accepting records. the worker drains what was enqueued. idempotent
 pub fun queued_close_abort(queued: *Queued, rejected_storage: *QueuedRecord, rejected_capacity: usize) Aborted
 ```
 
-abort transfers every unpublished record to caller storage in fifo order
+abort transfers every record still queued to caller storage in fifo order
+
+records the worker has already taken, up to a batch of them, are published
 
 | Parameter | |
 | :--- | :--- |
