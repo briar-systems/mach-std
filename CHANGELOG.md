@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.12.0] - 2026-12-25
+
 ### Added
 
 - `chrono.monotonic.advance` moves a frozen clock by a set amount and leaves waits as they are, for a test whose program waits on another thread (#1412).
