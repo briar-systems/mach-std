@@ -64,6 +64,7 @@
 # trap, backings) must not call back into the pool.
 
 use A: std.allocator;
+use std.math.bits;
 use std.memory;
 use std.memory.table;
 use std.sync.atomic;
@@ -480,6 +481,10 @@ pub rec Snapshot {
 # made:                whether init succeeded and dnit has not run
 # classes:             the declared classes
 # class_count:         how many
+# ranked:              the classes by size, the smallest first, and in the order
+#                      they were declared where sizes are equal
+# ranked_from:         by the bits of a request's size less one, how many of
+#                      ranked are too small for any such request
 # lanes:               budget lanes per account
 # global_budget:       total bytes the pool may hand out
 # reserved_total:      bytes reserved by open accounts
@@ -519,6 +524,8 @@ pub rec Pool {
     made:                bool;
     classes:             [32]ClassState;
     class_count:         usize;
+    ranked:              [32]u8;
+    ranked_from:         [65]u8;
     lanes:               usize;
     global_budget:       usize;
     reserved_total:      usize;
@@ -735,17 +742,21 @@ fun evict_retained(pool: *Pool) bool {
 # nothing and no reservation needs them. retained chunks pinning the top
 # chunks move down first when there is room below
 fun trim_locked(pool: *Pool) {
-    val generation: usize = $offset_of(Slot, generation);
-    for (true) {
-        table.pool_trim_backed(?pool.slot_pool, ?pool.slots, generation, slots_committed(pool));
-        if (pool.slots.chunk_count <= 1) { ret; }
-        val top: usize = pool.slots.chunk_count - 1;
+    for (pool.slots.chunk_count > 1) {
+        val top:       usize = pool.slots.chunk_count - 1;
+        val committed: usize = slots_committed(pool);
         if (held_in(pool, top) != 0 || held_in(pool, top - 1) != 0 ||
-            pool.retained_in[top] + pool.retained_in[top - 1] == 0 ||
-            slots_committed(pool) > table.chunk_start(?pool.slots, top - 1)) { ret; }
-        val free: usize = table.pool_peek(?pool.slot_pool, ?pool.slots);
-        if (free == table.NO_INDEX || table.chunk_of(?pool.slots, free) >= top - 1) { ret; }
-        if (lower_retained(pool) == 0)                                              { ret; }
+            committed > table.chunk_start(?pool.slots, top - 1)) { ret; }
+
+        if (pool.retained_in[top] + pool.retained_in[top - 1] == 0) {
+            val generation: usize = $offset_of(Slot, generation);
+            if (table.pool_trim_backed(?pool.slot_pool, ?pool.slots, generation, committed) == 0) { ret; }
+        }
+        or {
+            val free: usize = table.pool_peek(?pool.slot_pool, ?pool.slots);
+            if (free == table.NO_INDEX || table.chunk_of(?pool.slots, free) >= top - 1) { ret; }
+            if (lower_retained(pool) == 0)                                              { ret; }
+        }
     }
 }
 
@@ -891,19 +902,50 @@ fun slot_release(pool: *Pool, slot: *Slot, bytes: usize, align: usize) err[A.Err
     ret released;
 }
 
+# the bits it takes to write one less than bytes: every size with the same count
+# lies past 2^(count - 1) and up to 2^count
+fun size_bits(bytes: usize) usize {
+    ret (64 - bits.clz(bytes::u64 - 1))::usize;
+}
+
+# put the declared classes in the order requests look through them. a pool's
+# classes do not change once it is made
+fun rank_classes(pool: *Pool) {
+    var count: usize = 0;
+    for (count < pool.class_count) {
+        # a class goes after every one that is no larger
+        val size: usize = pool.classes[count].size;
+        var at:   usize = count;
+        for (at > 0 && pool.classes[pool.ranked[at - 1]::usize].size > size) {
+            pool.ranked[at] = pool.ranked[at - 1];
+            at              = at - 1;
+        }
+        pool.ranked[at] = count::u8;
+        count           = count + 1;
+    }
+
+    var width: usize = 0;
+    var rank:  usize = 0;
+    for (width <= 64) {
+        for (rank < pool.class_count && size_bits(pool.classes[pool.ranked[rank]::usize].size) < width) {
+            rank = rank + 1;
+        }
+        pool.ranked_from[width] = rank::u8;
+        width                   = width + 1;
+    }
+}
+
 # the smallest class serving the request, OVERSIZE when none does
 fun select_class(pool: *Pool, request: Request) u16 {
     val align: usize = effective_align(request.align);
-    var best:  u16   = OVERSIZE;
-    var i:     usize = 0;
-    for (i < pool.class_count) {
-        val cls: *ClassState = ?pool.classes[i];
-        if (cls.secret == request.secret && cls.size >= request.bytes && cls.align >= align) {
-            if (best == OVERSIZE || cls.size < pool.classes[best::usize].size) { best = i::u16; }
-        }
-        i = i + 1;
+    var rank:  usize = pool.ranked_from[size_bits(request.bytes)]::usize;
+    for (rank < pool.class_count) {
+        val index: u8          = pool.ranked[rank];
+        val cls:   *ClassState = ?pool.classes[index::usize];
+        if (cls.size >= request.bytes && cls.secret == request.secret && cls.align >= align) { ret index::u16; }
+        rank = rank + 1;
     }
-    ret best;
+    ret OVERSIZE;
 }
 
 # whether a request is well formed for this pool, the misuse half of acquire
@@ -1283,7 +1325,8 @@ pub fun init(pool: *Pool, config: Config, plain: *A.Allocator) bool {
     if (sel made.err) { ret false; }
     table.pool_make(?pool.slot_pool, $offset_of(Slot, link));
     table.pool_adopt(?pool.slot_pool, ?pool.slots);
-    pool.class_count    = config.class_count;
+    pool.class_count = config.class_count;
+    rank_classes(pool);
     pool.lanes          = config.lanes::usize;
     pool.global_budget  = config.global_budget;
     pool.notify         = config.notify;
@@ -2470,6 +2513,63 @@ $if (capability.HOSTED) {
         if (sel huge.status.ok)                 { ret 54; }
         if (source_measure(nil, ask(100)) != 0) { ret 55; }
         ret 0;
+    }
+
+    # what select_class answers, found by looking at every class
+    #[testing]
+    fun class_by_scan(pool: *Pool, request: Request) u16 {
+        val align: usize = effective_align(request.align);
+        var best:  u16   = OVERSIZE;
+        var i:     usize = 0;
+        for (i < pool.class_count) {
+            val cls: *ClassState = ?pool.classes[i];
+            if (cls.secret == request.secret && cls.size >= request.bytes && cls.align >= align
+                && (best == OVERSIZE || cls.size < pool.classes[best::usize].size)) { best = i::u16; }
+            i = i + 1;
+        }
+        ret best;
+    }
+
+    # classes out of order, of equal sizes, of sizes that are no power of two and
+    # of the least size and the greatest
+    test buffers__a_class_is_found_by_rank_as_by_looking_at_every_one {
+        val greatest: usize     = ~(0::usize);
+        var sizes:    [12]usize = [12]usize{4096, 1, 512, 3000, 512, 65, 4096, greatest, 64, 512, 1500, 16384};
+        var pool:     Pool;
+        for (pool.class_count <= 12) {
+            rank_classes(?pool);
+            var align: usize = 16;
+            for (align <= 64) {
+                var base: usize = 0;
+                for (base <= 14) {
+                    # each size, the one below and the one above, and a few between
+                    var size: usize = 16385;
+                    if (base == 13) { size = 2; }
+                    or (base == 14) { size = greatest / 2; }
+                    if (base < 12)  { size = sizes[base]; }
+                    var offset: usize = 0;
+                    for (offset < 3) {
+                        val bytes: usize = size - 1 + offset;
+                        if (bytes != 0) {
+                            var plain:  Request = Request{bytes: bytes, align: align, lane: 0, secret: false};
+                            var secret: Request = Request{bytes: bytes, align: align, lane: 0, secret: true};
+                            if (select_class(?pool, plain) != class_by_scan(?pool, plain))   { ret 1; }
+                            if (select_class(?pool, secret) != class_by_scan(?pool, secret)) { ret 2; }
+                        }
+                        offset = offset + 1;
+                    }
+                    base = base + 1;
+                }
+                align = align * 2;
+            }
+            if (pool.class_count == 12) { ret 0; }
+            val cls: *ClassState = ?pool.classes[pool.class_count];
+            cls.size         = sizes[pool.class_count];
+            cls.align        = 16 << (pool.class_count % 2);
+            cls.secret       = pool.class_count % 3 == 1;
+            pool.class_count = pool.class_count + 1;
+        }
+        ret 3;
     }
 
     test buffers__a_request_takes_the_smallest_fitting_class_and_oversize_takes_the_rest {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `std.memory.buffers` finds the class for a request from an order made with the pool, and no longer by looking at every class (#1403). The class it finds is the same. A release that leaves nothing to give back finds so in one look.
+
 ## [11.9.0] - 2026-12-24
 
 ### Added
