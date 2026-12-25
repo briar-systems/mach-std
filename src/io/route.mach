@@ -1,0 +1,181 @@
+# routing completions to whoever submitted the operation
+#
+# an io runtime hands a completion back with the context its operation was
+# submitted with, and the thread that waits is rarely the code that submitted.
+# on a routed runtime every context is a Binding: it names the owner of the
+# operation and the function that settles it, so the waiting thread delivers a
+# completion without knowing what it was for.
+#
+# a runtime is routed whole or not at all. a context is an integer to the
+# runtime, so nothing can tell a Binding from another value once it is there.
+# submit every operation with `context` of a Binding, or with zero for one whose
+# completion the waiting thread takes itself.
+
+use io_error:   std.io.error;
+use io_runtime: std.io.runtime;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the most completions one `pump` takes
+val PUMP_COMPLETIONS: usize = 8;
+
+# settles one completion of an owner's
+#
+# it runs on the thread that delivers. it may submit again with the same Binding,
+# and owns whatever the completion hands over, such as an accepted socket.
+# ---
+# owner:      the owner the Binding was made with
+# slot:       which of the owner's operations ended, as the Binding says
+# completion: how it ended
+pub def Settle: fun(ptr, usize, io_runtime.Completion);
+
+# who settles the operations submitted with it
+#
+# its address is the context, so it stays where it is, unchanged, from the
+# submission until the last completion that names it has been delivered. it owns
+# nothing and is dropped without cleanup after that.
+# ---
+# owner:  handed to settle
+# settle: what settles a completion
+# slot:   the owner's own name for the operation, never read here
+pub rec Binding {
+    owner:  ptr;
+    settle: Settle;
+    slot:   usize;
+}
+
+# make a Binding
+# ---
+# owner:  handed to settle, nil when settle needs none
+# settle: what settles a completion
+# slot:   the owner's own name for the operation
+# ret:    the Binding, to be stored where it stays while operations are in flight
+pub fun make(owner: ptr, settle: Settle, slot: usize) Binding {
+    ret Binding{owner: owner, settle: settle, slot: slot};
+}
+
+# the context to submit an operation with
+# ---
+# binding: the Binding that settles it, borrowed until the completion is delivered
+# ret:     the context
+pub fun context(binding: *Binding) usize {
+    ret (binding)::usize;
+}
+
+# hand a completion to its owner
+#
+# the context has to be zero or a Binding's, as on every routed runtime. any
+# other value is read as an address.
+# ---
+# completion: a completion of a routed runtime
+# ret:        false when it names no owner. it is then still the caller's, along
+#             with a socket it may hand over
+pub fun deliver(completion: io_runtime.Completion) bool {
+    if (completion.context == 0) { ret false; }
+    val binding: *Binding = completion.context::*Binding;
+    if (binding.settle::usize == 0) { ret false; }
+    binding.settle(binding.owner, binding.slot, completion);
+    ret true;
+}
+
+# wait once on a routed runtime and deliver what completed
+#
+# for a thread that does nothing but its runtime's operations. each of them is
+# submitted with a Binding: a completion that names no owner is dropped, and a
+# socket it hands over is lost.
+# ---
+# runtime:    the runtime, waited on by this thread alone
+# timeout_ms: relative bound, 0 to collect without blocking, -1 for unbounded
+# ret:        how many completions were taken, or the failure to wait
+pub fun pump(runtime: *io_runtime.Runtime, timeout_ms: i32) res[usize, io_error.Error] {
+    var completions: [PUMP_COMPLETIONS]io_runtime.Completion;
+    val res_taken:   res[usize, io_error.Error] = io_runtime.wait(runtime,
+        ?completions[0], PUMP_COMPLETIONS, timeout_ms);
+    if (sel res_taken.err) { ret res_taken; }
+
+    var i: usize = 0;
+    for (i < res_taken.ok) {
+        deliver(completions[i]);
+        i = i + 1;
+    }
+    ret res_taken;
+}
+
+#[testing]
+use std.allocator;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.chrono.time;
+#[testing]
+use std.io.lifecycle;
+#[testing]
+use std.types.error.err;
+
+#[testing]
+fun ok_io(outcome: err[io_error.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun ok_closing(outcome: res[lifecycle.CloseResult, io_error.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun ok_token(outcome: res[io_runtime.Token, io_error.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+rec Tally {
+    first:  usize;
+    second: usize;
+}
+
+#[testing]
+fun count(owner: ptr, slot: usize, completion: io_runtime.Completion) {
+    val tally: *Tally = owner::*Tally;
+    if (completion.kind != io_runtime.TIMER) { ret; }
+    if (slot == 1)                           { tally.first = tally.first + 1; }
+    or (slot == 2)                           { tally.second = tally.second + 1; }
+}
+
+test pump__each_completion_reaches_its_own_slot {
+    var pages: allocator.Allocator;
+    page.make(?pages);
+    var runtime: io_runtime.Runtime;
+    if (!ok_io(io_runtime.init(?runtime, ?pages, 4))) { ret 1; }
+
+    var tally:  Tally;
+    var first:  Binding      = make((?tally)::ptr, count, 1);
+    var second: Binding      = make((?tally)::ptr, count, 2);
+    val due:    time.Instant = time.Instant{sec: 0, nsec: 0};
+    if (!ok_token(io_runtime.submit_timer(?runtime, due, context(?second)))) { ret 2; }
+    if (!ok_token(io_runtime.submit_timer(?runtime, due, context(?first))))  { ret 3; }
+    if (!ok_token(io_runtime.submit_timer(?runtime, due, context(?second)))) { ret 4; }
+
+    var taken: usize = 0;
+    for (taken < 3) {
+        val res_taken: res[usize, io_error.Error] = pump(?runtime, 1000);
+        if (sel res_taken.err) { ret 5; }
+        taken = taken + res_taken.ok;
+    }
+    if (tally.first != 1 || tally.second != 2) { ret 6; }
+
+    if (!ok_closing(io_runtime.begin_close(?runtime, lifecycle.ABORTIVE, lifecycle.EXPLICIT))) { ret 7; }
+    if (!ok_io(io_runtime.dnit(?runtime)))                                                     { ret 8; }
+    ret 0;
+}
+
+test deliver__a_completion_without_an_owner_stays_the_callers {
+    var completion: io_runtime.Completion;
+    if (deliver(completion)) { ret 1; }
+    var unbound: Binding;
+    completion.context = context(?unbound);
+    if (deliver(completion)) { ret 2; }
+    ret 0;
+}

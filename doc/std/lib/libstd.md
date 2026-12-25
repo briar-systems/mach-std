@@ -53,6 +53,8 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `file` | `module` | [`std.io.file`](../io/file.md) | bounded asynchronous and handle-relative file operations |
 | `io_runtime` | `module` | [`std.io.runtime`](../io/runtime.md) | bounded portable operation-completion ownership |
 | `io_lifecycle` | `module` | [`std.io.lifecycle`](../io/lifecycle.md) | shared resource close and drain state |
+| `io_route` | `module` | [`std.io.route`](../io/route.md) | routing completions to whoever submitted the operation |
+| `io_wake` | `module` | [`std.io.wake`](../io/wake.md) | waking the owners a thread runs |
 | `filesystem` | `module` | [`std.filesystem`](../filesystem.md) | filesystem access over the platform namespace |
 | `fs_transaction` | `module` | [`std.filesystem.transaction`](../filesystem/transaction.md) | cooperative filesystem publication with explicit session ownership |
 | `fs_watch` | `module` | [`std.filesystem.watch`](../filesystem/watch.md) | notices that a directory's names or a file changed, without polling |
@@ -87,6 +89,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `time` | `module` | [`std.chrono.time`](../chrono/time.md) | wall-clock time and monotonic instants with nanosecond precision |
 | `date` | `module` | [`std.chrono.date`](../chrono/date.md) | calendar date and datetime types with civil date math |
 | `chrono_format` | `module` | [`std.chrono.format`](../chrono/format.md) | date and time formatting and reading |
+| `monotonic` | `module` | [`std.chrono.monotonic`](../chrono/monotonic.md) | the monotonic clock as a program that schedules reads it, which a test can stop |
 | `hex` | `module` | [`std.encoding.hex`](../encoding/hex.md) | hexadecimal encoding and decoding |
 | `leb128` | `module` | [`std.encoding.leb128`](../encoding/leb128.md) | little-endian base 128 variable-length integers |
 | `binary` | `module` | [`std.encoding.binary`](../encoding/binary.md) | binary encoding with explicit byte order |

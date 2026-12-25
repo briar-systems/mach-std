@@ -43,6 +43,8 @@ Uses types from [`std.io.error`](../io/error.md).
 | [`time_is_zero`](#time_is_zero) | report whether t represents the zero time instant |
 | [`instant_add`](#instant_add) | return i + d |
 | [`instant_sub`](#instant_sub) | return the duration i - j |
+| [`instant_to_nsec`](#instant_to_nsec) | return i as nanoseconds since the monotonic clock's start |
+| [`instant_from_nsec`](#instant_from_nsec) | return the instant that lies nsec nanoseconds after the monotonic clock's start |
 | [`instant_before`](#instant_before) | report whether i is before j |
 | [`instant_after`](#instant_after) | report whether i is after j |
 | [`instant_equal`](#instant_equal) | report whether i and j are the same instant |
@@ -291,7 +293,7 @@ return t + d
 | :--- | :--- |
 | `t` | base time |
 | `d` | duration to add |
-| **returns** | new Time offset by d |
+| **returns** | new Time offset by d, or the last or first Time when that lies beyond it |
 
 ### time_sub
 
@@ -305,7 +307,7 @@ return the duration t - u
 | :--- | :--- |
 | `t` | minuend time |
 | `u` | subtrahend time |
-| **returns** | duration between t and u |
+| **returns** | duration between t and u, or the longest Duration of its sign when they are more than about 292 years apart |
 
 ### time_before
 
@@ -374,7 +376,7 @@ return i + d
 | :--- | :--- |
 | `i` | base instant |
 | `d` | duration to add |
-| **returns** | the instant offset by d |
+| **returns** | the instant offset by d, or the last or first Instant when that lies beyond it |
 
 ### instant_sub
 
@@ -388,7 +390,36 @@ return the duration i - j
 | :--- | :--- |
 | `i` | minuend instant |
 | `j` | subtrahend instant |
-| **returns** | duration between i and j |
+| **returns** | duration between i and j, or the longest Duration of its sign when they are more than about 292 years apart |
+
+### instant_to_nsec
+
+```mach
+pub fun instant_to_nsec(i: Instant) u64
+```
+
+return i as nanoseconds since the monotonic clock's start
+
+for code that keeps instants as plain counts, where `instant_from_nsec` is the
+way back. two counts compare as their Instants do.
+
+| Parameter | |
+| :--- | :--- |
+| `i` | the instant |
+| **returns** | the nanoseconds, zero for an instant before the start, or the largest u64 when they do not fit, about 584 years in |
+
+### instant_from_nsec
+
+```mach
+pub fun instant_from_nsec(nsec: u64) Instant
+```
+
+return the instant that lies nsec nanoseconds after the monotonic clock's start
+
+| Parameter | |
+| :--- | :--- |
+| `nsec` | the nanoseconds |
+| **returns** | the instant |
 
 ### instant_before
 

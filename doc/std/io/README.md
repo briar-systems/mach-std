@@ -10,8 +10,10 @@
 | [`lifecycle`](lifecycle.md) | shared resource close and drain state |
 | [`opening`](opening.md) | which socket holds each native value, as openings |
 | [`reader`](reader.md) | generic reader interface |
+| [`route`](route.md) | routing completions to whoever submitted the operation |
 | [`runtime`](runtime.md) | bounded portable operation-completion ownership |
 | [`stream`](stream.md) | open files and the standard streams |
+| [`wake`](wake.md) | waking the owners a thread runs |
 | [`writer`](writer.md) | generic writer interface |
 
 | Directory | |

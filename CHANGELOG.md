@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `std.io.wake` is the queue of owners a thread has yet to run again, with the wakers a waiter keeps and a way to post a wake from another thread that ends the wait of the queue's runtime (#1405).
+- `std.io.route` hands a completion to the owner that submitted its operation, so the thread that waits on a runtime need not know what each one was for (#1405).
+- `std.chrono.monotonic` reads the monotonic clock as a program that schedules does, and lets a test freeze it and pass waits on it (#1405). Only what reads it there is frozen.
+- `chrono.time.instant_to_nsec` and `instant_from_nsec` turn an instant into a plain count of nanoseconds and back (#1405).
+
+### Fixed
+
+- `chrono.time` arithmetic stops at the ends of its range instead of wrapping (#1405). An instant more than about 292 years ahead gave a wrong or negative duration from `instant_sub` and `remaining`, so a deadline meant as never could read as already past. `time_add`, `time_sub`, `since` and `until` had the same fault.
+
 ### Changed
 
 - `std.memory.buffers` finds the class for a request from an order made with the pool, and no longer by looking at every class (#1403). The class it finds is the same. A release that leaves nothing to give back finds so in one look.
