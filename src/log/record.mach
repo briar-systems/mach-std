@@ -1,4 +1,4 @@
-# typed structured log records and deterministic logfmt encoding
+# typed structured log records, encoded deterministically as logfmt or JSON
 
 use std.chrono.date.Datetime;
 use std.chrono.date.datetime_from_time;
@@ -9,6 +9,7 @@ use std.chrono.time.Time;
 use io_error: std.io.error;
 use std.memory;
 use std.system.capability;
+use std.text.utf8;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -22,9 +23,17 @@ use std.types.view.view;
 #[testing]
 use std.types.view.view_eq_str;
 
-# bounds on the line limit encode takes
-pub val MAX_RECORD_BYTES:    usize = 8192;
-pub val MIN_TRUNCATED_BYTES: usize = 15;
+# bounds on the line limit encode takes, the least for each format
+pub val MAX_RECORD_BYTES:         usize = 8192;
+pub val MIN_TRUNCATED_BYTES:      usize = 15;
+pub val MIN_TRUNCATED_JSON_BYTES: usize = 19;
+
+# how a record is written, always on one line
+pub def Format: u8;
+# pairs of `key=value`
+pub val FORMAT_LOGFMT: Format = 0;
+# one object, with the level in lowercase and bytes that are not UTF-8 replaced
+pub val FORMAT_JSON: Format = 1;
 
 # severity, OFF above every level a record logs at
 pub def Level: u8;
@@ -141,7 +150,7 @@ pub val OVERSIZE_TRUNCATE: OversizePolicy = 1;
 # invalid: the record, policy, limit or buffer arguments are not encodable
 # buffer:  the caller's buffer cannot hold the encoding; payload is the bytes
 #          the full record needs
-# limit:   the truncation limit is below MIN_TRUNCATED_BYTES
+# limit:   the truncation limit is below the least its format takes
 pub tag EncodeError: u8 {
     invalid;
     buffer: usize;
@@ -174,7 +183,16 @@ pub rec Encoded {
     required: usize;
 }
 
+# one line as it is written, or only measured
+# ---
+# format:  how the line is written
+# data:    receives it
+# len:     bytes the line takes
+# cap:     capacity of data
+# written: bytes in data, len until something has not fit
+# valid:   false once the line cannot be encoded
 rec Cursor {
+    format:  Format;
     data:    *u8;
     len:     usize;
     cap:     usize;
@@ -353,7 +371,7 @@ pub fun field_error(key: str, value: io_error.Error) Field {
     ret field;
 }
 
-# the name a level renders as in a record
+# the name a level renders as in a logfmt record
 # ---
 # level: the level to name
 # ret:   DEBUG, INFO, WARN, ERROR or OFF, or INVALID for any other value
@@ -364,6 +382,16 @@ pub fun level_name(level: Level) str {
     if (level == ERROR) { ret "ERROR"; }
     if (level == OFF)   { ret "OFF"; }
     ret "INVALID";
+}
+
+# the name a level renders as in a JSON record, where platforms look for it in
+# lowercase
+fun level_name_lower(level: Level) str {
+    if (level == DEBUG) { ret "debug"; }
+    if (level == INFO)  { ret "info"; }
+    if (level == WARN)  { ret "warn"; }
+    if (level == ERROR) { ret "error"; }
+    ret "off";
 }
 
 fun precision_valid(precision: Precision) bool {
@@ -384,8 +412,8 @@ fun normalize_time(value: Time, precision: Precision) Time {
     ret normalized;
 }
 
-fun cursor(data: *u8, cap: usize) Cursor {
-    ret Cursor{data: data, len: 0, cap: cap, written: 0, valid: true};
+fun cursor(format: Format, data: *u8, cap: usize) Cursor {
+    ret Cursor{format: format, data: data, len: 0, cap: cap, written: 0, valid: true};
 }
 
 # append bytes, or only count them once something has not fit
@@ -449,6 +477,31 @@ fun put_hex_byte(c: *Cursor, value: u8) {
     put_byte(c, hex[(value & 15)::usize]);
 }
 
+# a byte in quotes that a line may not hold as it is
+fun put_escape(c: *Cursor, byte: u8) {
+    if (byte == '"')  { put_str(c, "\\\""); }
+    or (byte == '\\') { put_str(c, "\\\\"); }
+    or (byte == '\n') { put_str(c, "\\n"); }
+    or (byte == '\r') { put_str(c, "\\r"); }
+    or (byte == '\t') { put_str(c, "\\t"); }
+    or (byte >= 0x80) { put_str(c, "\\ufffd"); }
+    or {
+        if (c.format == FORMAT_JSON) { put_str(c, "\\u00"); }
+        or                           { put_str(c, "\\x"); }
+        put_hex_byte(c, byte);
+    }
+}
+
+# how many bytes at data go out as they are, or 0 for one that is escaped. JSON
+# is UTF-8, so there a byte that is part of no character is escaped too
+fun plain_bytes(format: Format, data: *u8, len: usize) usize {
+    val byte: u8 = data[0];
+    if (byte < 0x20 || byte == 0x7f || byte == '"' || byte == '\\') { ret 0; }
+    if (byte < 0x80 || format != FORMAT_JSON)                       { ret 1; }
+    var codepoint: utf8.Codepoint;
+    ret utf8.decode(data, len, ?codepoint);
+}
+
 fun put_quoted_bytes(c: *Cursor, data: *u8, len: usize) {
     put_byte(c, '"');
     if (data != nil) {
@@ -456,21 +509,14 @@ fun put_quoted_bytes(c: *Cursor, data: *u8, len: usize) {
         var plain: usize = 0;
         var i:     usize = 0;
         for (i < len) {
-            val byte: u8 = data[i];
-            if (byte < 0x20 || byte == 0x7f || byte == '"' || byte == '\\') {
+            val taken: usize = plain_bytes(c.format, ?data[i], len - i);
+            i = i + taken;
+            if (taken == 0) {
                 put(c, ?data[plain], i - plain);
-                plain = i + 1;
-                if (byte == '"')  { put_str(c, "\\\""); }
-                or (byte == '\\') { put_str(c, "\\\\"); }
-                or (byte == '\n') { put_str(c, "\\n"); }
-                or (byte == '\r') { put_str(c, "\\r"); }
-                or (byte == '\t') { put_str(c, "\\t"); }
-                or {
-                    put_str(c, "\\x");
-                    put_hex_byte(c, byte);
-                }
+                put_escape(c, data[i]);
+                i     = i + 1;
+                plain = i;
             }
-            i = i + 1;
         }
         put(c, ?data[plain], len - plain);
     }
@@ -522,13 +568,40 @@ fun record_valid(record: *Record) bool {
     ret true;
 }
 
-fun token_prefix(c: *Cursor, first: bool) {
-    if (!first) { put_byte(c, ' '); }
+fun line_start(c: *Cursor) {
+    if (c.format == FORMAT_JSON) { put_byte(c, '{'); }
+}
+
+fun line_end(c: *Cursor) {
+    if (c.format == FORMAT_JSON) { put_byte(c, '}'); }
+    put_byte(c, '\n');
+}
+
+# the start of a pair, up to its value. an error's pairs are keyed <key>.<part>,
+# and any other has no part
+fun pair_start(c: *Cursor, key: str, part: str, first: bool) {
+    val json: bool = c.format == FORMAT_JSON;
+    if (!first && json) { put_byte(c, ','); }
+    or (!first)         { put_byte(c, ' '); }
+    if (json)           { put_byte(c, '"'); }
+    put_str(c, key);
+    if (part != nil) {
+        put_byte(c, '.');
+        put_str(c, part);
+    }
+    if (json) { put_str(c, "\":"); }
+    or        { put_byte(c, '='); }
+}
+
+# text that needs no escape, which JSON quotes and logfmt does not
+fun put_word(c: *Cursor, data: *u8, len: usize) {
+    if (c.format == FORMAT_JSON) { put_byte(c, '"'); }
+    put(c, data, len);
+    if (c.format == FORMAT_JSON) { put_byte(c, '"'); }
 }
 
 fun timestamp_token(c: *Cursor, record: *Record, first: bool) {
-    token_prefix(c, first);
-    put_str(c, "timestamp=");
+    pair_start(c, "timestamp", nil, first);
     var timestamp:  [64]u8;
     val normalized: Time     = normalize_time(record.timestamp, record.precision);
     val datetime:   Datetime = datetime_from_time(normalized);
@@ -537,30 +610,28 @@ fun timestamp_token(c: *Cursor, record: *Record, first: bool) {
         c.valid = false;
         ret;
     }
-    put(c, (?timestamp)::*u8, len);
+    put_word(c, (?timestamp)::*u8, len);
 }
 
 fun level_token(c: *Cursor, record: *Record, first: bool) {
-    token_prefix(c, first);
-    put_str(c, "level=");
-    put_str(c, level_name(record.level));
+    pair_start(c, "level", nil, first);
+    var name: str = level_name(record.level);
+    if (c.format == FORMAT_JSON) { name = level_name_lower(record.level); }
+    put_word(c, name, str_len(name));
 }
 
 fun message_token(c: *Cursor, record: *Record, first: bool) {
-    token_prefix(c, first);
-    put_str(c, "message=");
+    pair_start(c, "message", nil, first);
     put_quoted(c, record.message);
 }
 
 fun field_token(c: *Cursor, field: *Field, first: bool) {
-    token_prefix(c, first);
     # an error is several pairs, still one token so truncation keeps them together
     if (field.kind == FIELD_ERROR) {
-        error_pairs(c, field.key, field.value.error_value);
+        error_pairs(c, field.key, field.value.error_value, first);
         ret;
     }
-    put_str(c, field.key);
-    put_byte(c, '=');
+    pair_start(c, field.key, nil, first);
 
     if (field.kind == FIELD_I64) { put_i64(c, field.value.i64_value); }
     or (field.kind == FIELD_U64) { put_u64(c, field.value.u64_value); }
@@ -569,35 +640,27 @@ fun field_token(c: *Cursor, field: *Field, first: bool) {
         or                          { put_str(c, "false"); }
     }
     or (field.kind == FIELD_BYTES) {
+        if (c.format == FORMAT_JSON) { put_byte(c, '"'); }
         put_str(c, "0x");
         var i: usize = 0;
         for (i < field.value.bytes_value.len) {
             put_hex_byte(c, field.value.bytes_value.data[i]);
             i = i + 1;
         }
+        if (c.format == FORMAT_JSON) { put_byte(c, '"'); }
     }
     or (field.kind == FIELD_STRING) { put_quoted(c, field.value.string_value); }
     or (field.kind == FIELD_TEXT)   { put_quoted_bytes(c, field.value.text_value.data, field.value.text_value.len); }
 }
 
-# the start of one pair of an error field, keyed <key>.<part>
-fun put_part_key(c: *Cursor, key: str, part: str) {
-    put_str(c, key);
-    put_byte(c, '.');
-    put_str(c, part);
-    put_byte(c, '=');
-}
-
 # an error field as the pairs <key>.kind, <key>.code, <key>.operation and, where
 # the OS layer can translate the code, <key>.message
-fun error_pairs(c: *Cursor, key: str, error: io_error.Error) {
-    put_part_key(c, key, "kind");
+fun error_pairs(c: *Cursor, key: str, error: io_error.Error, first: bool) {
+    pair_start(c, key, "kind", first);
     put_u64(c, error.kind::u64);
-    put_byte(c, ' ');
-    put_part_key(c, key, "code");
+    pair_start(c, key, "code", false);
     put_i64(c, error.code);
-    put_byte(c, ' ');
-    put_part_key(c, key, "operation");
+    pair_start(c, key, "operation", false);
     put_u64(c, error.operation::u64);
     put_error_message(c, key, error);
 }
@@ -608,8 +671,7 @@ $if (capability.HOSTED) {
     use std.system.os;
 
     fun put_error_message(c: *Cursor, key: str, error: io_error.Error) {
-        put_byte(c, ' ');
-        put_part_key(c, key, "message");
+        pair_start(c, key, "message", false);
         put_quoted(c, os.message(error));
     }
 }
@@ -617,33 +679,31 @@ $or {
     fun put_error_message(c: *Cursor, key: str, error: io_error.Error) {}
 }
 
+# a record's tokens are its timestamp, level and message, and then its fields
+val FIRST_FIELD: usize = 3;
+
+fun write_token(c: *Cursor, record: *Record, index: usize) {
+    if (index == 0) { timestamp_token(c, record, true); }
+    or (index == 1) { level_token(c, record, false); }
+    or (index == 2) { message_token(c, record, false); }
+    or              { field_token(c, ?record.fields[index - FIRST_FIELD], false); }
+}
+
 fun full_record(c: *Cursor, record: *Record) {
-    timestamp_token(c, record, true);
-    level_token(c, record, false);
-    message_token(c, record, false);
+    line_start(c);
     var i: usize = 0;
-    for (i < record.field_count) {
-        field_token(c, ?record.fields[i], false);
+    for (i < FIRST_FIELD + record.field_count) {
+        write_token(c, record, i);
         i = i + 1;
     }
-    put_byte(c, '\n');
+    line_end(c);
 }
 
-fun token_size(record: *Record, kind: u8, index: usize, first: bool) usize {
-    var size: Cursor = cursor(nil, 0);
-    if (kind == 0)   { timestamp_token(?size, record, first); }
-    or (kind == 1)   { level_token(?size, record, first); }
-    or (kind == 2)   { message_token(?size, record, first); }
-    or               { field_token(?size, ?record.fields[index], first); }
-    if (!size.valid) { ret 0 - 1; }
-    ret size.len;
-}
-
-fun write_token(c: *Cursor, record: *Record, kind: u8, index: usize, first: bool) {
-    if (kind == 0) { timestamp_token(c, record, first); }
-    or (kind == 1) { level_token(c, record, first); }
-    or (kind == 2) { message_token(c, record, first); }
-    or             { field_token(c, ?record.fields[index], first); }
+# marks a line that lacks tokens, and ends it
+fun truncated_end(c: *Cursor, first: bool) {
+    pair_start(c, "truncated", nil, first);
+    put_str(c, "true");
+    line_end(c);
 }
 
 fun encoded(status: EncodeStatus, len: usize, required: usize) Encoded {
@@ -654,20 +714,42 @@ fun encode_failed(error: EncodeError, required: usize) Encoded {
     ret encoded(EncodeStatus.failed{error}, 0, required);
 }
 
-# encode one record into caller-owned storage
-#
-# reject emits no bytes. truncate retains whole leading tokens and appends
-# truncated=true, so the result remains a complete logfmt line.
+# encode one record as logfmt into caller-owned storage, as encode_as does
 # ---
 # record: the record to encode
+# data:   receives the line
+# cap:    capacity of data
+# limit:  the most bytes a line may take
+# policy: what to do with a longer record
+# ret:    the outcome, the bytes written and the size required
+pub fun encode(record: *Record, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded {
+    ret encode_as(record, FORMAT_LOGFMT, data, cap, limit, policy);
+}
+
+# the least limit a record can be truncated to
+# ---
+# format: how the line is written
+# ret:    the bytes a line of the truncated key alone takes
+pub fun min_truncated(format: Format) usize {
+    if (format == FORMAT_JSON) { ret MIN_TRUNCATED_JSON_BYTES; }
+    ret MIN_TRUNCATED_BYTES;
+}
+
+# encode one record into caller-owned storage
+#
+# reject emits no bytes. truncate retains whole leading tokens and appends a
+# truncated key that is true, so the result remains a complete line.
+# ---
+# record: the record to encode
+# format: how the line is written
 # data:   receives the line. past the bytes written its contents are unspecified,
 #         all of it when none are
 # cap:    capacity of data
 # limit:  the most bytes a line may take
 # policy: what to do with a longer record
 # ret:    the outcome, the bytes written and the size required
-pub fun encode(record: *Record, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded {
-    if (!record_valid(record) || policy > OVERSIZE_TRUNCATE) {
+pub fun encode_as(record: *Record, format: Format, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded {
+    if (!record_valid(record) || format > FORMAT_JSON || policy > OVERSIZE_TRUNCATE) {
         ret encode_failed(EncodeError.invalid{}, 0);
     }
     if (limit == 0 || limit > MAX_RECORD_BYTES) {
@@ -678,7 +760,7 @@ pub fun encode(record: *Record, data: *u8, cap: usize, limit: usize, policy: Ove
     }
 
     # one pass writes the record while it fits and learns its size either way
-    var whole: Cursor = cursor(data, cap);
+    var whole: Cursor = cursor(format, data, cap);
     full_record(?whole, record);
     if (!whole.valid) { ret encode_failed(EncodeError.invalid{}, 0); }
     val required: usize = whole.len;
@@ -690,46 +772,27 @@ pub fun encode(record: *Record, data: *u8, cap: usize, limit: usize, policy: Ove
     if (policy == OVERSIZE_REJECT) {
         ret encoded(EncodeStatus.rejected{}, 0, required);
     }
-    if (limit < MIN_TRUNCATED_BYTES) {
-        ret encode_failed(EncodeError.limit{}, required);
-    }
+    if (limit < min_truncated(format)) { ret encode_failed(EncodeError.limit{}, required); }
     if (limit > cap) {
         ret encode_failed(EncodeError.buffer{required}, required);
     }
 
-    var output:  Cursor = cursor(data, cap);
-    var first:   bool   = true;
-    var stopped: bool   = false;
-    var kind:    u8     = 0;
-    for (kind < 3 && !stopped) {
-        val size:   usize = token_size(record, kind, 0, first);
-        val suffix: usize = 16;
-        if (limit < suffix || size == 0 - 1 || size > limit - suffix || output.len > limit - suffix - size) {
-            stopped = true;
-        }
-        or {
-            write_token(?output, record, kind, 0, first);
-            first = false;
-        }
-        kind = kind + 1;
-    }
+    var ending: Cursor = cursor(format, nil, 0);
+    truncated_end(?ending, false);
 
+    # whole tokens, for as long as the ending fits after them
+    var output: Cursor = cursor(format, data, cap);
+    line_start(?output);
     var i: usize = 0;
-    for (i < record.field_count && !stopped) {
-        val size:   usize = token_size(record, 3, i, first);
-        val suffix: usize = 16;
-        if (limit < suffix || size == 0 - 1 || size > limit - suffix || output.len > limit - suffix - size) {
-            stopped = true;
-        }
-        or {
-            write_token(?output, record, 3, i, first);
-            first = false;
-        }
+    for (i < FIRST_FIELD + record.field_count) {
+        var size: Cursor = cursor(format, nil, 0);
+        write_token(?size, record, i);
+        if (!size.valid || ending.len > limit || size.len > limit - ending.len
+            || output.len > limit - ending.len - size.len) { brk; }
+        write_token(?output, record, i);
         i = i + 1;
     }
-
-    if (first) { put_str(?output, "truncated=true\n"); }
-    or         { put_str(?output, " truncated=true\n"); }
+    truncated_end(?output, i == 0);
     if (!output.valid || output.written != output.len || output.written > limit) {
         ret encode_failed(EncodeError.buffer{required}, required);
     }
@@ -810,6 +873,70 @@ $if (capability.HOSTED) {
         val minimal: Encoded = encode(?record, (?minimum)::*u8, MIN_TRUNCATED_BYTES, MIN_TRUNCATED_BYTES, OVERSIZE_TRUNCATE);
         if (!sel minimal.status.truncated)                                        { ret 6; }
         if (!view_eq_str(view((?minimum)::*u8, minimal.len), "truncated=true\n")) { ret 7; }
+        ret 0;
+    }
+
+    test log_record__json_holds_typed_members {
+        var raw:    [3]u8 = [3]u8{0x00, 0xab, 0xff};
+        var fields: [7]Field;
+        fields[0] = field_i64("signed", (1::u64 << 63)::i64);
+        fields[1] = field_u64("unsigned", (0 - 1)::u64);
+        fields[2] = field_bool("ready", false);
+        fields[3] = field_bytes("body", ?raw[0], 3);
+        fields[4] = field_string("a.b-c", "a\"b\\c\r\t\x01\x7f");
+        fields[5] = field_error("cause", io_error.make(io_error.INVALID, io_error.OP_WRITE));
+        fields[6] = field_string("none", nil);
+        var record: Record  = record_at(time.unix(0, 123456789), PRECISION_MILLIS, WARN, "hello\nworld", ?fields[0], 7);
+        var output: [512]u8;
+        val result: Encoded = encode_as(?record, FORMAT_JSON, ?output[0], 512, 512, OVERSIZE_REJECT);
+        if (!sel result.status.encoded || result.required != result.len) { ret 1; }
+        val expected: str = "{\"timestamp\":\"1970-01-01T00:00:00.123000000Z\",\"level\":\"warn\",\"message\":\"hello\\nworld\",\"signed\":-9223372036854775808,\"unsigned\":18446744073709551615,\"ready\":false,\"body\":\"0x00abff\",\"a.b-c\":\"a\\\"b\\\\c\\r\\t\\u0001\\u007f\",\"cause.kind\":12,\"cause.code\":0,\"cause.operation\":4,\"cause.message\":\"invalid argument\",\"none\":\"\"}\n";
+        if (!view_eq_str(view(?output[0], result.len), expected)) { ret 2; }
+
+        val unknown: Encoded = encode_as(?record, (FORMAT_JSON + 1)::Format, ?output[0], 512, 512, OVERSIZE_REJECT);
+        if (!sel unknown.status.failed)         { ret 3; }
+        if (!sel unknown.status.failed.invalid) { ret 4; }
+        ret 0;
+    }
+
+    # each byte that is part of no character is replaced, and the characters
+    # around it are kept
+    test log_record__json_is_utf8_whatever_a_field_holds {
+        var bytes:  [12]u8 = [12]u8{0xc3, 0xa9, 0xff, 'x', 0xe2, 0x82, 0xf0, 0x9f, 0x98, 0x80, 0xed, 0xa0};
+        var fields: [1]Field;
+        fields[0] = field_text("t", ?bytes[0], 12);
+        var record: Record  = record_at(time.unix(0, 0), PRECISION_SECONDS, INFO, "m", ?fields[0], 1);
+        var output: [256]u8;
+        val result: Encoded = encode_as(?record, FORMAT_JSON, ?output[0], 256, 256, OVERSIZE_REJECT);
+        if (!sel result.status.encoded) { ret 1; }
+        val expected: str = "{\"timestamp\":\"1970-01-01T00:00:00Z\",\"level\":\"info\",\"message\":\"m\",\"t\":\"\xc3\xa9\\ufffdx\\ufffd\\ufffd\xf0\x9f\x98\x80\\ufffd\\ufffd\"}\n";
+        if (!view_eq_str(view(?output[0], result.len), expected)) { ret 2; }
+        ret 0;
+    }
+
+    test log_record__truncated_json_is_a_whole_object {
+        var fields: [2]Field;
+        fields[0] = field_u64("a", 1);
+        fields[1] = field_string("b", "0123456789012345678901234567890123456789");
+        var record: Record = record_at(time.unix(0, 0), PRECISION_SECONDS, ERROR, "m", ?fields[0], 2);
+        var output: [256]u8;
+        val whole:  usize  = encode_as(?record, FORMAT_JSON, ?output[0], 256, 256, OVERSIZE_REJECT).required;
+
+        # at each limit the line fits it, is closed and says what it lacks
+        var limit: usize = MIN_TRUNCATED_JSON_BYTES;
+        for (limit < whole) {
+            val cut: Encoded = encode_as(?record, FORMAT_JSON, ?output[0], 256, limit, OVERSIZE_TRUNCATE);
+            if (!sel cut.status.truncated || cut.len > limit || cut.required != whole)                      { ret 1; }
+            if (output[0] != '{' || !view_eq_str(view(?output[cut.len - 18], 18), "\"truncated\":true}\n")) { ret 2; }
+            limit = limit + 1;
+        }
+        encode_as(?record, FORMAT_JSON, ?output[0], 256, MIN_TRUNCATED_JSON_BYTES, OVERSIZE_TRUNCATE);
+        if (!view_eq_str(view(?output[0], 19), "{\"truncated\":true}\n")) { ret 3; }
+        val last: Encoded = encode_as(?record, FORMAT_JSON, ?output[0], 256, whole - 1, OVERSIZE_TRUNCATE);
+        if (!view_eq_str(view(?output[0], last.len), "{\"timestamp\":\"1970-01-01T00:00:00Z\",\"level\":\"error\",\"message\":\"m\",\"a\":1,\"truncated\":true}\n")) { ret 4; }
+        val tight: Encoded = encode_as(?record, FORMAT_JSON, ?output[0], 256, MIN_TRUNCATED_JSON_BYTES - 1, OVERSIZE_TRUNCATE);
+        if (!sel tight.status.failed)       { ret 5; }
+        if (!sel tight.status.failed.limit) { ret 6; }
         ret 0;
     }
 

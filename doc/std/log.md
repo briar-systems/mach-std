@@ -16,6 +16,7 @@ Uses types from [`std.chrono.time`](chrono/time.md), [`std.io.writer`](io/writer
 | Functions | |
 | :--- | :--- |
 | [`logger`](#logger-1) | make a logger that writes records at min_level and above to output |
+| [`logger_with_format`](#logger_with_format) | make a logger that writes its records in a format |
 | [`logger_set_level`](#logger_set_level) | change the logger's minimum level, ignored for a nil logger or a level past OFF |
 | [`emit`](#emit) | encode and publish one record |
 | [`write_at`](#write_at) | publish one record stamped with a caller-supplied time, sampling no clock |
@@ -42,6 +43,7 @@ pub rec Logger {
     output:    *std.log.sink.Sink;
     clock:     std.log.record.Clock;
     min_level: i64;
+    format:    std.log.record.Format;
 }
 ```
 
@@ -52,6 +54,7 @@ the sink and borrowed clock context must outlive the logger
 | `output` | `*std.log.sink.Sink` | the sink records are published to |
 | `clock` | `std.log.record.Clock` | where each record is stamped from |
 | `min_level` | `i64` | records below it are not published |
+| `format` | `std.log.record.Format` | how records are written, logfmt unless the logger is made otherwise |
 
 ### Made
 
@@ -77,6 +80,22 @@ make a logger that writes records at min_level and above to output
 | `clock` | the clock records are stamped with, borrowed for the logger's life |
 | `min_level` | the least level written |
 | **returns** | the logger. invalid for a nil sink, an invalid clock or a level past OFF, contract for a sink whose contract is inconsistent |
+
+### logger_with_format
+
+```mach
+pub fun logger_with_format(output: *std.log.sink.Sink, clock: std.log.record.Clock, min_level: std.log.record.Level, format: std.log.record.Format) Made
+```
+
+make a logger that writes its records in a format
+
+| Parameter | |
+| :--- | :--- |
+| `output` | the sink, which must outlive the logger |
+| `clock` | the clock records are stamped with, borrowed for the logger's life |
+| `min_level` | the least level written |
+| `format` | how records are written |
+| **returns** | the logger, or a refusal as logger gives. invalid also for an unknown format, and contract for a sink that truncates records to less than min_truncated gives for the format |
 
 ### logger_set_level
 
@@ -271,8 +290,10 @@ write a message at ERROR through the global writer, discarding the report
 
 | Name | Kind | From | |
 | :--- | :--- | :--- | :--- |
-| `MAX_RECORD_BYTES` | `val` | [`std.log.record.MAX_RECORD_BYTES`](log/record.md#constants) | bounds on the line limit encode takes |
+| `MAX_RECORD_BYTES` | `val` | [`std.log.record.MAX_RECORD_BYTES`](log/record.md#constants) | bounds on the line limit encode takes, the least for each format |
 | `MIN_TRUNCATED_BYTES` | `val` | [`std.log.record.MIN_TRUNCATED_BYTES`](log/record.md#constants) |  |
+| `MIN_TRUNCATED_JSON_BYTES` | `val` | [`std.log.record.MIN_TRUNCATED_JSON_BYTES`](log/record.md#constants) |  |
+| `min_truncated` | `fun` | [`std.log.record.min_truncated`](log/record.md#min_truncated) | the least limit a record can be truncated to |
 | `Level` | `def` | [`std.log.record.Level`](log/record.md#level) | severity, OFF above every level a record logs at |
 | `DEBUG` | `val` | [`std.log.record.DEBUG`](log/record.md#constants) |  |
 | `INFO` | `val` | [`std.log.record.INFO`](log/record.md#constants) |  |
@@ -301,6 +322,9 @@ write a message at ERROR through the global writer, discarding the report
 | `Bytes` | `rec` | [`std.log.record.Bytes`](log/record.md#bytes) | a borrowed run of bytes |
 | `Field` | `rec` | [`std.log.record.Field`](log/record.md#field) | keys and borrowed string or byte values must outlive record encoding |
 | `Record` | `rec` | [`std.log.record.Record`](log/record.md#record) | the timestamp is owned by value while message and fields are borrowed |
+| `Format` | `def` | [`std.log.record.Format`](log/record.md#format) | how a record is written, always on one line |
+| `FORMAT_LOGFMT` | `val` | [`std.log.record.FORMAT_LOGFMT`](log/record.md#constants) | pairs of `key=value` |
+| `FORMAT_JSON` | `val` | [`std.log.record.FORMAT_JSON`](log/record.md#constants) | one object, with the level in lowercase and bytes that are not UTF-8 replaced |
 | `OversizePolicy` | `def` | [`std.log.record.OversizePolicy`](log/record.md#oversizepolicy) | what encode does with a record past its limit |
 | `OVERSIZE_REJECT` | `val` | [`std.log.record.OVERSIZE_REJECT`](log/record.md#constants) |  |
 | `OVERSIZE_TRUNCATE` | `val` | [`std.log.record.OVERSIZE_TRUNCATE`](log/record.md#constants) |  |
@@ -318,8 +342,9 @@ write a message at ERROR through the global writer, discarding the report
 | `field_bytes` | `fun` | [`std.log.record.field_bytes`](log/record.md#field_bytes) | a field carrying raw bytes, rendered as hex |
 | `field_string` | `fun` | [`std.log.record.field_string`](log/record.md#field_string) | a field carrying a terminated string, rendered quoted |
 | `field_error` | `fun` | [`std.log.record.field_error`](log/record.md#field_error) | a field carrying an io error |
-| `level_name` | `fun` | [`std.log.record.level_name`](log/record.md#level_name) | the name a level renders as in a record |
-| `encode_record` | `fun` | [`std.log.record.encode`](log/record.md#encode) | encode one record into caller-owned storage |
+| `level_name` | `fun` | [`std.log.record.level_name`](log/record.md#level_name) | the name a level renders as in a logfmt record |
+| `encode_record` | `fun` | [`std.log.record.encode`](log/record.md#encode) | encode one record as logfmt into caller-owned storage, as encode_as does |
+| `encode_record_as` | `fun` | [`std.log.record.encode_as`](log/record.md#encode_as) | encode one record into caller-owned storage |
 | `SinkError` | `tag` | [`std.log.sink.SinkError`](log/sink.md#sinkerror) | every way a sink, a logger or one publication can fail |
 | `Created` | `def` | [`std.log.sink.Created`](log/sink.md#created) | a made sink, or why it could not be made |
 | `Operation` | `def` | [`std.log.sink.Operation`](log/sink.md#operation) | a state operation's outcome |

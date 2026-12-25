@@ -2,7 +2,7 @@
 
 # std.log.record
 
-typed structured log records and deterministic logfmt encoding
+typed structured log records, encoded deterministically as logfmt or JSON
 
 Source: [`src/log/record.mach`](../../../src/log/record.mach)
 
@@ -10,6 +10,7 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`Format`](#format) | `def` | how a record is written, always on one line |
 | [`Level`](#level) | `def` | severity, OFF above every level a record logs at |
 | [`Precision`](#precision) | `def` | how finely a timestamp is written |
 | [`ClockOwnership`](#clockownership) | `def` | whether a clock holds a context |
@@ -40,8 +41,10 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | [`field_string`](#field_string) | a field carrying a terminated string, rendered quoted |
 | [`field_text`](#field_text) | borrowed text with an explicit length, for a view that carries no terminator |
 | [`field_error`](#field_error) | a field carrying an io error |
-| [`level_name`](#level_name) | the name a level renders as in a record |
-| [`encode`](#encode) | encode one record into caller-owned storage |
+| [`level_name`](#level_name) | the name a level renders as in a logfmt record |
+| [`encode`](#encode) | encode one record as logfmt into caller-owned storage, as encode_as does |
+| [`min_truncated`](#min_truncated) | the least limit a record can be truncated to |
+| [`encode_as`](#encode_as) | encode one record into caller-owned storage |
 
 ---
 
@@ -49,8 +52,11 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MAX_RECORD_BYTES` | `usize` | `8192` | bounds on the line limit encode takes |
+| `MAX_RECORD_BYTES` | `usize` | `8192` | bounds on the line limit encode takes, the least for each format |
 | `MIN_TRUNCATED_BYTES` | `usize` | `15` |  |
+| `MIN_TRUNCATED_JSON_BYTES` | `usize` | `19` |  |
+| `FORMAT_LOGFMT` | `Format` | `0` | pairs of `key=value` |
+| `FORMAT_JSON` | `Format` | `1` | one object, with the level in lowercase and bytes that are not UTF-8 replaced |
 | `DEBUG` | `Level` | `0` |  |
 | `INFO` | `Level` | `1` |  |
 | `WARN` | `Level` | `2` |  |
@@ -73,6 +79,14 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | `OVERSIZE_TRUNCATE` | `OversizePolicy` | `1` |  |
 
 ## Types
+
+### Format
+
+```mach
+pub def Format: u8
+```
+
+how a record is written, always on one line
 
 ### Level
 
@@ -248,7 +262,7 @@ every way an encoding can fail; nothing is emitted on any of them
 | :--- | :--- | :--- |
 | `invalid` |  | the record, policy, limit or buffer arguments are not encodable |
 | `buffer` | `usize` | the caller's buffer cannot hold the encoding; payload is the bytes the full record needs |
-| `limit` |  | the truncation limit is below MIN_TRUNCATED_BYTES |
+| `limit` |  | the truncation limit is below the least its format takes |
 
 ### EncodeStatus
 
@@ -471,7 +485,7 @@ a field carrying an io error
 pub fun level_name(level: Level) str
 ```
 
-the name a level renders as in a record
+the name a level renders as in a logfmt record
 
 | Parameter | |
 | :--- | :--- |
@@ -484,14 +498,45 @@ the name a level renders as in a record
 pub fun encode(record: *Record, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded
 ```
 
-encode one record into caller-owned storage
-
-reject emits no bytes. truncate retains whole leading tokens and appends
-truncated=true, so the result remains a complete logfmt line.
+encode one record as logfmt into caller-owned storage, as encode_as does
 
 | Parameter | |
 | :--- | :--- |
 | `record` | the record to encode |
+| `data` | receives the line |
+| `cap` | capacity of data |
+| `limit` | the most bytes a line may take |
+| `policy` | what to do with a longer record |
+| **returns** | the outcome, the bytes written and the size required |
+
+### min_truncated
+
+```mach
+pub fun min_truncated(format: Format) usize
+```
+
+the least limit a record can be truncated to
+
+| Parameter | |
+| :--- | :--- |
+| `format` | how the line is written |
+| **returns** | the bytes a line of the truncated key alone takes |
+
+### encode_as
+
+```mach
+pub fun encode_as(record: *Record, format: Format, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded
+```
+
+encode one record into caller-owned storage
+
+reject emits no bytes. truncate retains whole leading tokens and appends a
+truncated key that is true, so the result remains a complete line.
+
+| Parameter | |
+| :--- | :--- |
+| `record` | the record to encode |
+| `format` | how the line is written |
 | `data` | receives the line. past the bytes written its contents are unspecified, all of it when none are |
 | `cap` | capacity of data |
 | `limit` | the most bytes a line may take |
