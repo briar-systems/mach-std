@@ -6,8 +6,8 @@ the monotonic clock as a program that schedules reads it, which a test can stop
 
 a program that reads every deadline here and passes every wait through
 `wait_ms` can be tested without waiting. a test calls `freeze` before anything
-reads the clock, and time then passes only while `skip_waits` lets it. the two
-exist for tests alone, those of dependent projects included.
+reads the clock, and time then passes only by `advance` and while `skip_waits`
+lets it. the three exist for tests alone, those of dependent projects included.
 
 only what reads this clock is frozen. std's own timers and timed waits read
 `std.chrono.time.instant`, and so does any library that does, and they keep the
