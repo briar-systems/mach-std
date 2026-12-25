@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.10.0] - 2026-12-25
+
 ### Added
 
 - `std.io.wake` is the queue of owners a thread has yet to run again, with the wakers a waiter keeps and a way to post a wake from another thread that ends the wait of the queue's runtime (#1405).
