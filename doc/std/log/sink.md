@@ -53,7 +53,7 @@ Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writ
 | [`queued_with_config`](#queued_with_config) | initialize the queued sink in place: queued is address-bound and stays uninitialized after any refusal, with the channel released |
 | [`queued`](#queued-1) | initialize a queued sink in place with the default worker thread configuration |
 | [`queued_close_drain`](#queued_close_drain) | stop accepting records |
-| [`queued_close_abort`](#queued_close_abort) | abort transfers every unpublished record to caller storage in fifo order |
+| [`queued_close_abort`](#queued_close_abort) | abort transfers every record still queued to caller storage in fifo order |
 | [`queued_join`](#queued_join) | wait for the worker after close |
 | [`queued_stats`](#queued_stats) | snapshot a queued sink's counters |
 | [`queued_thread_error`](#queued_thread_error) | the native code of the worker's join failure, 0 when the join succeeded or has not run, ERROR_INVALID for a sink that was never made |
@@ -223,6 +223,7 @@ pub rec Contract {
     target_atomic_limit: usize;
     queue_capacity:      usize;
     overload:            OverloadPolicy;
+    batch:               usize;
 }
 ```
 
@@ -238,6 +239,7 @@ every direct adapter still serializes callbacks within this process
 | `target_atomic_limit` | `usize` | bytes the target keeps whole across processes, 0 for none |
 | `queue_capacity` | `usize` | records a queued sink holds |
 | `overload` | `OverloadPolicy` | what a full queue does |
+| `batch` | `usize` | bytes of whole records a queue may hand over in one publication, 0 for a record at a time |
 
 ### PublishFun
 
@@ -263,7 +265,7 @@ publish callbacks must consume or copy the borrowed bytes before returning
 | Field | Type | |
 | :--- | :--- | :--- |
 | `ctx` | `ptr` | what fn_publish takes |
-| `fn_publish` | `PublishFun` | publishes one record |
+| `fn_publish` | `PublishFun` | publishes one record, or as many whole ones as contract.batch allows |
 | `contract` | `Contract` | what the sink promises |
 
 ### Direct
@@ -333,7 +335,7 @@ a snapshot of a queued sink's counters
 | `rejected` | `usize` | records the queue refused |
 | `dropped` | `usize` | records the queue discarded under OVERLOAD_DROP_NEW |
 | `aborted` | `usize` | records handed back by queued_close_abort |
-| `last` | `WriteReport` | the report of the latest downstream publication |
+| `last` | `WriteReport` | the report of the latest downstream publication, which covers every record written in it |
 
 ### Queued
 
@@ -548,7 +550,7 @@ tell whether a delivery contract is consistent
 | Parameter | |
 | :--- | :--- |
 | `contract` | the contract to check |
-| **returns** | true when every enum is known, max_record is nonzero, within MAX_RECORD_BYTES and can hold a truncated line under OVERSIZE_TRUNCATE, and queue_capacity is zero exactly for direct delivery |
+| **returns** | true when every enum is known, max_record is nonzero, within MAX_RECORD_BYTES and can hold a truncated line under OVERSIZE_TRUNCATE, batch is within MAX_RECORD_BYTES, and queue_capacity is zero exactly for direct delivery |
 
 ### queued_contract
 
@@ -711,6 +713,11 @@ uninitialized after any refusal, with the channel released
 the downstream sink and every borrowed adapter context outlive queued join
 downstream publication failure is recorded and does not stop queue service
 
+the worker publishes every record that is waiting at once, as far as the
+downstream's contract allows a batch. while records come faster than that it lets
+them gather for about half a millisecond, as finely as the host's timers allow,
+or until the queue is half full
+
 | Parameter | |
 | :--- | :--- |
 | `queued` | the sink state to initialize |
@@ -761,7 +768,9 @@ stop accepting records. the worker drains what was enqueued. idempotent
 pub fun queued_close_abort(queued: *Queued, rejected_storage: *QueuedRecord, rejected_capacity: usize) Aborted
 ```
 
-abort transfers every unpublished record to caller storage in fifo order
+abort transfers every record still queued to caller storage in fifo order
+
+records the worker has already taken, up to a batch of them, are published
 
 | Parameter | |
 | :--- | :--- |

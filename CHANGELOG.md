@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sync.channel.receive_run_with` receives every value that is waiting, or as many as the callback has room for, under one lock (#1397).
+- `sync.channel.gather` sleeps until a number of values are queued, a deadline passes or the channel closes, so a receiver is woken once for many values (#1397).
+- `log.sink.Contract.batch` states how many bytes of whole records a queued sink may hand over in one publication (#1397). Zero, as a contract that does not name it has, keeps one record to a publication.
+
 ### Changed
 
+- A queued sink over the console, a file or a pipe writes every record that is waiting in one write, up to what a pipe keeps whole: 4096 bytes, and 512 on macOS (#1397). On Windows, which states no such size, each record is still a write of its own. `QueueStats` counts each record for itself as before, and a batch written in part does not stop the records after the cut.
+- A queued sink's worker that finds several records waiting lets the next ones gather for about half a millisecond, as finely as the host's timers allow, or until its queue is half full, before it writes them (#1397). Windows waits in whole milliseconds, rounded to the system timer. A record that comes alone is written at once.
+- `queued_close_abort` hands back the records still queued. The ones the worker has taken are written, which is now up to a batch and not one (#1397).
 - `std.math.log2` is one count of leading zeros instead of a search in steps, and `std.memory.table`, the sorts and the Linux huge page allocation use it in place of copies of their own (#1395).
 
 ## [11.8.0] - 2026-12-24

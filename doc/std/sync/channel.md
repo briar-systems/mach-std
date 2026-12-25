@@ -27,6 +27,8 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.sync.cancel`](canc
 | [`send_with`](#send_with) | send by writing the value straight into its slot, sleeping until one is free |
 | [`try_send_with`](#try_send_with) | send_with that never sleeps |
 | [`receive_with`](#receive_with) | receive by reading the oldest value in its slot, sleeping until one is queued |
+| [`receive_run_with`](#receive_run_with) | receive a run of values under one lock, sleeping until one is queued |
+| [`gather`](#gather) | sleep until depth values are queued, the deadline passes or the channel closes, and receive none |
 | [`try_receive`](#try_receive) | the value is carried on the received case only |
 | [`receive`](#receive) | close drains accepted values before receivers observe closure |
 | [`receive_until`](#receive_until) | receive, sleeping no later than an absolute monotonic deadline |
@@ -74,8 +76,8 @@ the outcome of a transfer made in place, which carries no value
 | :--- | :--- | :--- |
 | `invalid` |  | a nil or destroyed channel, or a nil callback |
 | `done` |  | the callback ran on a slot and the transfer is made |
-| `full` |  | no slot was available (try_send_with) |
-| `closed` |  | the channel is closed (and drained, for receive_with) |
+| `full` |  | no slot was available (try_send_with), or the callback had no room for the oldest value (receive_run_with) |
+| `closed` |  | the channel is closed (and drained, for the receivers) |
 
 ### StateError
 
@@ -112,16 +114,18 @@ whether a call made the change it names, or why it was refused
 
 ```mach
 pub rec Channel[T] {
-    storage:     *T;
-    capacity:    usize;
-    head:        usize;
-    len:         usize;
-    open:        bool;
-    initialized: bool;
-    gate:        i64;
-    lock:        std.sync.mutex.Mutex;
-    readable:    std.sync.condition.Condition;
-    writable:    std.sync.condition.Condition;
+    storage:      *T;
+    capacity:     usize;
+    head:         usize;
+    len:          usize;
+    open:         bool;
+    initialized:  bool;
+    gate:         i64;
+    lock:         std.sync.mutex.Mutex;
+    readable:     std.sync.condition.Condition;
+    writable:     std.sync.condition.Condition;
+    gathered:     std.sync.condition.Condition;
+    gather_depth: usize;
 }
 ```
 
@@ -141,6 +145,8 @@ prepare it with make and release it with dnit. the fields are internal.
 | `lock` | `std.sync.mutex.Mutex` | guards every field above except gate |
 | `readable` | `std.sync.condition.Condition` | signalled when a value is queued or the channel closes |
 | `writable` | `std.sync.condition.Condition` | signalled when a slot frees or the channel closes |
+| `gathered` | `std.sync.condition.Condition` | signalled when gather_depth values are queued or the channel closes |
+| `gather_depth` | `usize` | the least depth a gather waits for, 0 when none waits |
 
 ## Functions
 
@@ -268,6 +274,44 @@ so it takes what it needs and must not call back into the channel.
 | `context` | handed to read |
 | `read` | takes what it needs from the slot |
 | **returns** | done, closed once closed and drained, or invalid |
+
+### receive_run_with
+
+```mach
+pub fun receive_run_with[T, C](channel: *Channel[T], context: *C, read: fun(*C, *T) bool) Handoff
+```
+
+receive a run of values under one lock, sleeping until one is queued
+
+read is handed each queued value in its slot, oldest first, until it answers
+false or none is left, and never waits for another. a value it answers false to
+stays queued. it runs under the channel's lock, as for receive_with.
+
+| Parameter | |
+| :--- | :--- |
+| `channel` | channel to receive from |
+| `context` | handed to read |
+| `read` | takes what it needs from the slot, or answers that it has no room |
+| **returns** | done once a value was taken, full when read refused the first, closed once closed and drained, or invalid |
+
+### gather
+
+```mach
+pub fun gather[T](channel: *Channel[T], depth: usize, deadline: std.chrono.time.Instant) usize
+```
+
+sleep until depth values are queued, the deadline passes or the channel closes,
+and receive none
+
+a receiver that gathers before it receives is woken once for many values, where
+one that sleeps in a receive is woken for each.
+
+| Parameter | |
+| :--- | :--- |
+| `channel` | channel to wait on |
+| `depth` | how many values are enough. more than the capacity is the capacity |
+| `deadline` | absolute monotonic instant to stop waiting at |
+| **returns** | how many values were queued as it returned, 0 at once for a nil or destroyed channel or an invalid deadline |
 
 ### try_receive
 
