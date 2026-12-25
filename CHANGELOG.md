@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `std.process.limits.memory` tells the most memory this process may use and how much of it is available now (#1408). It counts a container's limit and those around it, on Linux cgroups of both versions, an address space limit, and on Windows the commit limit and a job's. `os.memory_status` is the contract member behind it, which a bring-your-own-OS implementation has to provide.
+- `buffers.set_budget` changes how many bytes a pool may hand out while it is in use, and `buffers.committed` tells the least it can be (#1408). Raising it wakes the accounts that wait.
+
 ## [11.10.0] - 2026-12-25
 
 ### Added

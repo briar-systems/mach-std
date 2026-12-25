@@ -235,10 +235,12 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](shared.md#processstatus) | one observed change in a child's state |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](shared.md#constants) | a limit with no bound |
 | `open_file_limit` | `fun` | [`std.system.os.windows.process.open_file_limit`](windows/process.md#open_file_limit) | windows has no settable per-process descriptor limit: handles are bounded by kernel memory, so neither query nor set has a faithful answer |
 | `set_open_file_limit` | `fun` | [`std.system.os.windows.process.set_open_file_limit`](windows/process.md#set_open_file_limit) | windows has no settable descriptor limit |
 | `locked_memory_limit` | `fun` | [`std.system.os.windows.process.locked_memory_limit`](windows/process.md#locked_memory_limit) | windows bounds VirtualLock by process working set rather than a fixed rlimit |
+| `memory_status` | `fun` | [`std.system.os.windows.memory.memory_status`](windows/memory.md#memory_status) | read how much memory this process may use |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |

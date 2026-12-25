@@ -16,6 +16,7 @@ The directory's root module is [`std.system.os.linux`](../linux.md).
 | [`aarch64`](aarch64.md) | aarch64-specific linux thread primitives |
 | [`handoff`](handoff.md) | what a new linux thread is handed, and the gate it passes before it runs |
 | [`hosted`](hosted.md) | thread creation in a loader-hosted process |
+| [`memory`](memory.md) | how much memory this process may use, as linux tells it |
 | [`riscv32`](riscv32.md) | riscv32-specific linux thread primitives |
 | [`riscv64`](riscv64.md) | riscv64-specific linux thread primitives |
 | [`shared`](shared.md) | code shared across all linux ISA implementations |

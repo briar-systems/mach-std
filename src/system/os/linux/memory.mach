@@ -1,0 +1,551 @@
+# how much memory this process may use, as linux tells it
+#
+# the machine, the cgroups the process is in and its address space limit each
+# bound it, and the answer is the least of them. a cgroup bounds everything below
+# it, so one of a process's parents may be the one that runs out first, and every
+# level up to the root of the hierarchy the process can see is read. a container
+# is a cgroup, and its limit is the only sign in it that the machine's memory is
+# not all its own
+#
+# everything here is read from files the kernel writes, without an allocator.
+
+$if ($mach.build.sys != $mach.sys.linux) {
+    $error("std.system.os.linux.memory needs the linux target");
+}
+
+use std.system.os.linux.shared;
+use os_shared: std.system.os.shared;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.char.char;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.string.str_view;
+use std.types.view.View;
+use std.types.view.view;
+use std.types.view.view_eq_str;
+use std.types.view.view_starts_with;
+use std.types.view.view_starts_with_str;
+
+# the longest path of a cgroup's file, its terminator included
+val PATH_BYTES: usize = 4096;
+# what the longest name of such a file takes of it, with the slash before it
+val NAME_BYTES: usize = 32;
+# a line longer than this is given cut short. none that is read here is
+val LINE_BYTES: usize = 4096;
+
+# a file read a line at a time
+# ---
+# fd:     the open file
+# buffer: what has been read and not yet given
+# start:  where the next line begins
+# end:    where what has been read ends
+# cut:    whether the rest of a line that was too long has yet to be passed over
+rec Lines {
+    fd:     i32;
+    buffer: [4096]char;
+    start:  usize;
+    end:    usize;
+    cut:    bool;
+}
+
+# how many lines of a group's memory.stat count what can be taken back, at most
+val RECLAIMABLE: usize = 3;
+
+# the names a version of the cgroup interface gives what is read here
+# ---
+# kind:        the file system's type in the mount table
+# limit:       the file of the most the group may use
+# used:        the file of what it uses
+# reclaimable: the lines of its memory.stat that count what the kernel takes back
+#              before it refuses the group memory
+# unified:     whether one hierarchy holds every controller, so none is named
+rec Interface {
+    kind:        str;
+    limit:       str;
+    used:        str;
+    reclaimable: [RECLAIMABLE]str;
+    unified:     bool;
+}
+
+val V1: Interface = Interface{
+    kind:        "cgroup",
+    limit:       "memory.limit_in_bytes",
+    used:        "memory.usage_in_bytes",
+    reclaimable: [3]str{"total_inactive_file", "total_active_file", ""},
+    unified:     false
+};
+val V2: Interface = Interface{
+    kind:        "cgroup2",
+    limit:       "memory.max",
+    used:        "memory.current",
+    reclaimable: [3]str{"inactive_file", "active_file", "slab_reclaimable"},
+    unified:     true
+};
+
+# a directory of the cgroup hierarchy, as a path that is cut shorter to climb it
+# ---
+# text: the path
+# len:  its length
+# root: the length of the part that is the mount point, where the climb ends
+rec Directory {
+    text: [4096]char;
+    len:  usize;
+    root: usize;
+}
+
+# read how much memory this process may use
+# ---
+# out: filled with the limit and what is available under it
+# ret: 0, or a negative native code, ENOTSUP where the kernel tells no figure of
+#      what is available
+pub fun memory_status(out: *os_shared.MemoryStatus) i64 {
+    var status: os_shared.MemoryStatus;
+    var result: i64 = read_machine(?status);
+    if (result < 0) { ret result; }
+    val machine: u64 = status.limit;
+
+    result = read_address_space(?status);
+    if (result < 0) { ret result; }
+
+    var interface: Interface;
+    var directory: Directory;
+    result = find_cgroup(?interface, ?directory);
+    if (result < 0)  { ret result; }
+    if (result != 0) { result = read_cgroups(?interface, ?directory, machine, ?status); }
+    if (result < 0)  { ret result; }
+
+    @out = status;
+    ret 0;
+}
+
+# lower a status to what one more bound leaves
+fun bound(status: *os_shared.MemoryStatus, limit: u64, used: u64) {
+    var available: u64 = 0;
+    if (used < limit)                 { available = limit - used; }
+    if (limit < status.limit)         { status.limit = limit; }
+    if (available < status.available) { status.available = available; }
+}
+
+# the machine's memory, and what the kernel says a program could take without swapping
+fun read_machine(status: *os_shared.MemoryStatus) i64 {
+    var lines:  Lines;
+    var result: i64 = lines_open(?lines, "/proc/meminfo");
+    if (result < 0) { ret result; }
+    fin { shared.close(lines.fd); }
+
+    var found: i64 = 0;
+    var line:  View;
+    for (found < 2) {
+        result = lines_next(?lines, ?line);
+        if (result < 0) { ret result; }
+        # a kernel before 3.14 has no line for what is available
+        if (result == 0) { ret shared.ENOTSUP; }
+        val name:  View = field(?line, ' ');
+        val value: u64  = number(line) * 1024;
+        if (view_eq_str(name, "MemTotal:")) {
+            status.limit = value;
+            found        = found + 1;
+        }
+        if (view_eq_str(name, "MemAvailable:")) {
+            status.available = value;
+            found            = found + 1;
+        }
+    }
+    ret 0;
+}
+
+# the address space limit, against the address space in use
+fun read_address_space(status: *os_shared.MemoryStatus) i64 {
+    var most:   u64;
+    var result: i64 = shared.address_space_limit(?most);
+    if (result < 0)                        { ret result; }
+    if (most == os_shared.LIMIT_UNLIMITED) { ret 0; }
+
+    var pages: u64;
+    result = read_number("/proc/self/statm", ?pages);
+    if (result < 0) { ret result; }
+    bound(status, most, pages * shared.page_size()::u64);
+    ret 0;
+}
+
+# find the directory of the cgroup that bounds this process's memory
+# ---
+# interface: receives the version that has the memory controller
+# directory: receives the group's directory
+# ret:       1, 0 where no cgroup bounds it, or a negative native code
+fun find_cgroup(interface: *Interface, directory: *Directory) i64 {
+    var path:   [4096]char;
+    var length: usize;
+    val result: i64 = find_group(interface, ?path[0], ?length);
+    if (result <= 0) { ret result; }
+    ret find_mount(interface, view(?path[0], length), directory);
+}
+
+# find the path of this process's group within its hierarchy
+#
+# each line is a hierarchy as `id:controllers:path`. the unified one has the id 0
+# and names no controller. where the memory controller is in a hierarchy of its
+# own, that one counts and the unified one has nothing to say about memory
+fun find_group(interface: *Interface, path: *char, length: *usize) i64 {
+    var lines:  Lines;
+    var result: i64 = lines_open(?lines, "/proc/self/cgroup");
+    # a kernel without cgroups
+    if (result == shared.ENOENT) { ret 0; }
+    if (result < 0)              { ret result; }
+    fin { shared.close(lines.fd); }
+
+    var found: i64 = 0;
+    var line:  View;
+    for {
+        result = lines_next(?lines, ?line);
+        if (result < 0)  { ret result; }
+        if (result == 0) { ret found; }
+
+        val id:          View = field(?line, ':');
+        val controllers: View = field(?line, ':');
+        val own:         bool = lists(controllers, "memory");
+        if (!own && !(view_eq_str(id, "0") && controllers.len == 0)) { cnt; }
+        copy(path, line);
+        @length = line.len;
+        found   = 1;
+        if (own) {
+            @interface = V1;
+            ret 1;
+        }
+        @interface = V2;
+    }
+}
+
+# find where a group's directory is, from the mount table
+#
+# a mount shows its hierarchy from some group down, its root. the group's path is
+# told from the top of the hierarchy, so the root's path comes off it first. a
+# group outside what is mounted leaves only the mount itself to read, as in a
+# container that is told its path on the host
+fun find_mount(interface: *Interface, path: View, directory: *Directory) i64 {
+    var lines:  Lines;
+    var result: i64 = lines_open(?lines, "/proc/self/mountinfo");
+    if (result < 0) { ret result; }
+    fin { shared.close(lines.fd); }
+
+    var line: View;
+    for {
+        result = lines_next(?lines, ?line);
+        if (result <= 0)                              { ret result; }
+        if (locate(interface, path, line, directory)) { ret 1; }
+    }
+}
+
+# a group's directory, where a line of the mount table is the mount that holds it
+fun locate(interface: *Interface, path: View, line: View, directory: *Directory) bool {
+    var rest: View  = line;
+    var i:    usize = 0;
+    for (i < 3) {
+        field(?rest, ' ');
+        i = i + 1;
+    }
+    var root: View = field(?rest, ' ');
+    val at:   View = field(?rest, ' ');
+
+    # options come next, any number of them, up to a lone dash
+    for (rest.len != 0) {
+        if (view_eq_str(field(?rest, ' '), "-")) { brk; }
+    }
+    if (!view_eq_str(field(?rest, ' '), interface.kind)) { ret false; }
+    field(?rest, ' ');
+    if (!interface.unified && !lists(rest, "memory")) { ret false; }
+
+    # each path is no longer than the line it came from, but both and a file's name
+    # may be too long together
+    if (at.len > PATH_BYTES - NAME_BYTES) { ret false; }
+    directory.len  = unescape(?directory.text[0], at);
+    directory.root = directory.len;
+    if (view_eq_str(root, "/"))                                                               { root.len = 0; }
+    if (!within(path, root) || directory.len + path.len - root.len > PATH_BYTES - NAME_BYTES) { ret true; }
+    val below: View = view(?path.data[root.len], path.len - root.len);
+    if (view_eq_str(below, "/")) { ret true; }
+    copy(?directory.text[directory.len], below);
+    directory.len = directory.len + below.len;
+    ret true;
+}
+
+# whether a group is a mount's root or below it. a path with a step up leads out of
+# the process's cgroup namespace
+fun within(path: View, root: View) bool {
+    if (view_starts_with_str(path, "/..") || !view_starts_with(path, root)) { ret false; }
+    ret path.len == root.len || path.data[root.len] == '/';
+}
+
+# lower a status to what a group and each of its parents leave
+fun read_cgroups(interface: *Interface, directory: *Directory, machine: u64, status: *os_shared.MemoryStatus) i64 {
+    for {
+        val result: i64 = read_cgroup(interface, directory, machine, status);
+        if (result < 0)        { ret result; }
+        if (!climb(directory)) { ret 0; }
+    }
+}
+
+# cut a directory to its parent
+# ---
+# ret: false at the mount point, which has none
+fun climb(directory: *Directory) bool {
+    if (directory.len <= directory.root) { ret false; }
+    for (directory.len > directory.root && directory.text[directory.len - 1] != '/') {
+        directory.len = directory.len - 1;
+    }
+    if (directory.len > directory.root) { directory.len = directory.len - 1; }
+    ret true;
+}
+
+# lower a status to what one group leaves
+#
+# a limit no less than the machine's memory bounds nothing, which is also how a
+# version 1 group without one reads
+fun read_cgroup(interface: *Interface, directory: *Directory, machine: u64, status: *os_shared.MemoryStatus) i64 {
+    var limit:  u64;
+    var result: i64 = read_number(file_in(directory, interface.limit), ?limit);
+    # the topmost group has no such file, nor has one with the controller off
+    if (result == shared.ENOENT) { ret 0; }
+    if (result < 0)              { ret result; }
+    if (limit >= machine)        { ret 0; }
+
+    var used: u64;
+    result = read_number(file_in(directory, interface.used), ?used);
+    if (result < 0) { ret result; }
+    var spare: u64;
+    result = read_reclaimable(interface, directory, ?spare);
+    if (result < 0)   { ret result; }
+    if (spare > used) { spare = used; }
+    bound(status, limit, used - spare);
+    ret 0;
+}
+
+fun read_reclaimable(interface: *Interface, directory: *Directory, spare: *u64) i64 {
+    var lines:  Lines;
+    var result: i64 = lines_open(?lines, file_in(directory, "memory.stat"));
+    if (result < 0) { ret result; }
+    fin { shared.close(lines.fd); }
+
+    @spare = 0;
+    var line: View;
+    for {
+        result = lines_next(?lines, ?line);
+        if (result <= 0) { ret result; }
+        val name: View  = field(?line, ' ');
+        var i:    usize = 0;
+        for (i < RECLAIMABLE) {
+            if (view_eq_str(name, interface.reclaimable[i])) { @spare = @spare + number(line); }
+            i = i + 1;
+        }
+    }
+}
+
+# the path of a file in a directory, written past the directory's own and good
+# until the next
+fun file_in(directory: *Directory, name: str) str {
+    directory.text[directory.len] = '/';
+    copy(?directory.text[directory.len + 1], view(name, str_len(name) + 1));
+    ret ?directory.text[0];
+}
+
+# the first number of a file, LIMIT_UNLIMITED where it says "max"
+fun read_number(path: str, value: *u64) i64 {
+    var lines:  Lines;
+    var result: i64 = lines_open(?lines, path);
+    if (result < 0) { ret result; }
+    fin { shared.close(lines.fd); }
+
+    var line: View;
+    result = lines_next(?lines, ?line);
+    if (result < 0)               { ret result; }
+    if (view_eq_str(line, "max")) { @value = os_shared.LIMIT_UNLIMITED; }
+    or                            { @value = number(line); }
+    ret 0;
+}
+
+fun lines_open(lines: *Lines, path: str) i64 {
+    val fd: i64 = shared.open(shared.AT_FDCWD, path, shared.O_RDONLY, 0);
+    if (fd < 0) { ret fd; }
+    lines.fd    = fd::i32;
+    lines.start = 0;
+    lines.end   = 0;
+    lines.cut   = false;
+    ret 0;
+}
+
+# the next line, without its end, good until the one after
+# ---
+# ret: 1, 0 at the end of the file, or a negative native code
+fun lines_next(lines: *Lines, line: *View) i64 {
+    for {
+        var i: usize = lines.start;
+        for (i < lines.end && lines.buffer[i] != '\n') { i = i + 1; }
+        val whole: bool = i < lines.end;
+        val full:  bool = lines.start == 0 && lines.end == LINE_BYTES;
+
+        if (whole || full) {
+            @line = view(?lines.buffer[lines.start], i - lines.start);
+            val passed: bool = lines.cut;
+            lines.cut   = !whole;
+            lines.start = i;
+            if (whole)   { lines.start = i + 1; }
+            if (!passed) { ret 1; }
+            cnt;
+        }
+
+        # keep what there is of the line and read on after it
+        val kept: usize = lines.end - lines.start;
+        var k:    usize = 0;
+        for (k < kept) {
+            lines.buffer[k] = lines.buffer[lines.start + k];
+            k               = k + 1;
+        }
+        lines.start = 0;
+        lines.end   = kept;
+        val count: i64 = shared.read(lines.fd, ?lines.buffer[kept], LINE_BYTES - kept);
+        if (count < 0) { ret count; }
+        if (count == 0) {
+            @line       = view(?lines.buffer[0], kept);
+            lines.start = kept;
+            if (kept == 0 || lines.cut) { ret 0; }
+            ret 1;
+        }
+        lines.end = kept + count::usize;
+    }
+}
+
+# take what comes before the next separator off the front of a line, and the
+# separators after it
+fun field(rest: *View, separator: char) View {
+    var end: usize = 0;
+    for (end < rest.len && rest.data[end] != separator) { end = end + 1; }
+    val taken: View = view(rest.data, end);
+    if (end < rest.len) { end = end + 1; }
+    # columns are padded with spaces, and an empty field between colons is one
+    for (separator == ' ' && end < rest.len && rest.data[end] == ' ') { end = end + 1; }
+    rest.data = ?rest.data[end];
+    rest.len  = rest.len - end;
+    ret taken;
+}
+
+# whether a list with commas between has a name in it
+fun lists(list: View, name: str) bool {
+    var rest: View = list;
+    for (rest.len != 0) {
+        if (view_eq_str(field(?rest, ','), name)) { ret true; }
+    }
+    ret false;
+}
+
+# the number a text begins with, 0 for none
+fun number(text: View) u64 {
+    var value: u64   = 0;
+    var i:     usize = 0;
+    for (i < text.len && text.data[i] >= '0' && text.data[i] <= '9') {
+        value = value * 10 + (text.data[i] - '0')::u64;
+        i     = i + 1;
+    }
+    ret value;
+}
+
+fun copy(to: *char, text: View) {
+    var i: usize = 0;
+    for (i < text.len) {
+        to[i] = text.data[i];
+        i     = i + 1;
+    }
+}
+
+# copy a path of the mount table, which writes a space, a tab, a newline and a
+# backslash as three octal digits after a backslash
+# ---
+# ret: the length written
+fun unescape(to: *char, text: View) usize {
+    var from:   usize = 0;
+    var length: usize = 0;
+    for (from < text.len) {
+        to[length] = text.data[from];
+        if (text.data[from] == '\\' && from + 3 < text.len) {
+            to[length] = (text.data[from + 1] - '0') * 64 + (text.data[from + 2] - '0') * 8 + (text.data[from + 3] - '0');
+            from       = from + 3;
+        }
+        length = length + 1;
+        from   = from + 1;
+    }
+    ret length;
+}
+
+#[testing]
+fun placed(interface: *Interface, path: str, line: str, expected: str) bool {
+    var directory: Directory;
+    if (!locate(interface, str_view(path), str_view(line), ?directory)) { ret false; }
+    ret view_eq_str(view(?directory.text[0], directory.len), expected);
+}
+
+test linux_memory__a_groups_directory_is_told_by_its_mount {
+    var v1: Interface = V1;
+    var v2: Interface = V2;
+
+    val whole: str = "47 45 0:31 / /sys/fs/cgroup rw,nosuid shared:7 - cgroup2 cgroup2 rw,nsdelegate";
+    if (!placed(?v2, "/user.slice/a.scope", whole, "/sys/fs/cgroup/user.slice/a.scope")) { ret 1; }
+    if (!placed(?v2, "/", whole, "/sys/fs/cgroup"))                                      { ret 2; }
+    # out of the namespace
+    if (!placed(?v2, "/../other", whole, "/sys/fs/cgroup")) { ret 3; }
+
+    # a container that sees its own group mounted, and its path as the host tells it
+    val part: str = "900 880 0:31 /docker/abc /sys/fs/cgroup ro master:7 shared:9 - cgroup2 cgroup rw";
+    if (!placed(?v2, "/docker/abc", part, "/sys/fs/cgroup"))       { ret 4; }
+    if (!placed(?v2, "/docker/abc/in", part, "/sys/fs/cgroup/in")) { ret 5; }
+    if (!placed(?v2, "/docker/abcd", part, "/sys/fs/cgroup"))      { ret 6; }
+
+    val old: str = "31 23 0:26 / /sys/fs/cgroup/mem\\040ory rw - cgroup cgroup rw,memory";
+    if (!placed(?v1, "/a", old, "/sys/fs/cgroup/mem ory/a"))                                        { ret 7; }
+    if (placed(?v1, "/a", "31 23 0:26 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct", "")) { ret 8; }
+    if (placed(?v2, "/a", "23 1 0:5 / / rw,noatime - btrfs /dev/sda rw,subvol=/memory", ""))        { ret 9; }
+    ret 0;
+}
+
+test linux_memory__a_directory_is_climbed_to_its_mount {
+    var directory: Directory;
+    var v2:        Interface = V2;
+    val line:      View      = str_view("47 45 0:31 / /cg rw - cgroup2 cgroup2 rw");
+    if (!locate(?v2, str_view("/a/bc"), line, ?directory))                                    { ret 1; }
+    if (!climb(?directory) || !view_eq_str(view(?directory.text[0], directory.len), "/cg/a")) { ret 2; }
+    if (!climb(?directory) || !view_eq_str(view(?directory.text[0], directory.len), "/cg"))   { ret 3; }
+    if (climb(?directory))                                                                    { ret 4; }
+    val file: str = file_in(?directory, "memory.max");
+    if (!view_eq_str(str_view(file), "/cg/memory.max")) { ret 5; }
+    ret 0;
+}
+
+test linux_memory__the_least_bound_counts {
+    var status: os_shared.MemoryStatus = os_shared.MemoryStatus{limit: 1000, available: 600};
+    # a group with room to spare, though less than the machine in all
+    bound(?status, 800, 100);
+    if (status.limit != 800 || status.available != 600) { ret 1; }
+    # a larger one above it that others have nearly filled
+    bound(?status, 900, 850);
+    if (status.limit != 800 || status.available != 50) { ret 2; }
+    # past its limit, as one that was lowered is
+    bound(?status, 700, 750);
+    if (status.limit != 700 || status.available != 0) { ret 3; }
+    ret 0;
+}
+
+test linux_memory__a_file_is_read_by_lines {
+    var lines: Lines;
+    if (lines_open(?lines, "/proc/self/mountinfo") < 0) { ret 1; }
+    fin { shared.close(lines.fd); }
+    var line:  View;
+    var count: usize = 0;
+    for (lines_next(?lines, ?line) == 1) {
+        # every line begins with a number and ends with the options of its file system
+        if (number(line) == 0) { ret 2; }
+        count = count + 1;
+    }
+    if (count == 0) { ret 3; }
+    ret 0;
+}

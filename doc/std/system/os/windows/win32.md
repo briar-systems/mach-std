@@ -14,6 +14,9 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`JOBOBJECT_BASIC_LIMIT_INFORMATION`](#jobobject_basic_limit_information) | `rec` | JOBOBJECT_BASIC_LIMIT_INFORMATION: explicit padding pins the win64 layout (64 bytes) the same way spawn's STARTUPINFOW does |
+| [`IO_COUNTERS`](#io_counters) | `rec` | IO_COUNTERS: unused (reserved) by every field we set, carried only because JOBOBJECT_EXTENDED_LIMIT_INFORMATION embeds it and its size affects the offset of the fields after it |
+| [`JOBOBJECT_EXTENDED_LIMIT_INFORMATION`](#jobobject_extended_limit_information) | `rec` |  |
 | [`NtVolumeInformationFun`](#ntvolumeinformationfun) | `def` | NtQueryVolumeInformationFile |
 | [`NtSetInformationFileFun`](#ntsetinformationfilefun) | `def` | NtSetInformationFile |
 | [`NtCreateWaitPacketFun`](#ntcreatewaitpacketfun) | `def` | NtCreateWaitCompletionPacket |
@@ -28,6 +31,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 
 | Functions | |
 | :--- | :--- |
+| [`QueryInformationJobObject`](#queryinformationjobobject) | read what a job holds of one information class, the calling process's own job for 0 |
 | [`GetLastError`](#getlasterror) | the calling thread's last Win32 error |
 | [`SetLastError`](#setlasterror) | set the calling thread's last Win32 error |
 | [`GetStdHandle`](#getstdhandle) | one of the standard stream handles |
@@ -114,6 +118,8 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | `HANDLE_FLAG_INHERIT` | `u32` | `0x00000001` | handle flags |
 | `INVALID_SOCKET` | `usize` | `(-1)::isize::usize` | Winsock2 constants |
 | `SOCKET_ERROR` | `i32` | `-1` |  |
+| `JobObjectExtendedLimitInformation` | `u32` | `9` | the job object information class of a job's limits |
+| `JOBOBJECT_EXTENDED_LIMIT_INFORMATION_SIZE` | `usize` | `144` |  |
 | `HEAP_ZERO_MEMORY` | `u32` | `8` | HeapAlloc flags |
 | `READ_CONTROL_ACCESS` | `u32` | `0x00020000` | access rights over the security of an object, and write access to its data |
 | `WRITE_DAC_ACCESS` | `u32` | `0x00040000` |  |
@@ -121,6 +127,57 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | `FILE_WRITE_DATA_ACCESS` | `u32` | `0x00000002` |  |
 
 ## Types
+
+### JOBOBJECT_BASIC_LIMIT_INFORMATION
+
+```mach
+pub rec JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    PerProcessUserTimeLimit: i64;
+    PerJobUserTimeLimit:     i64;
+    LimitFlags:              u32;
+    _pad0:                   u32;
+    MinimumWorkingSetSize:   usize;
+    MaximumWorkingSetSize:   usize;
+    ActiveProcessLimit:      u32;
+    _pad1:                   u32;
+    Affinity:                usize;
+    PriorityClass:           u32;
+    SchedulingClass:         u32;
+}
+```
+
+JOBOBJECT_BASIC_LIMIT_INFORMATION: explicit padding pins the win64 layout
+(64 bytes) the same way spawn's STARTUPINFOW does.
+
+### IO_COUNTERS
+
+```mach
+pub rec IO_COUNTERS {
+    ReadOperationCount:  u64;
+    WriteOperationCount: u64;
+    OtherOperationCount: u64;
+    ReadTransferCount:   u64;
+    WriteTransferCount:  u64;
+    OtherTransferCount:  u64;
+}
+```
+
+IO_COUNTERS: unused (reserved) by every field we set, carried only because
+JOBOBJECT_EXTENDED_LIMIT_INFORMATION embeds it and its size affects the
+offset of the fields after it.
+
+### JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+
+```mach
+pub rec JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION;
+    IoInfo:                IO_COUNTERS;
+    ProcessMemoryLimit:    usize;
+    JobMemoryLimit:        usize;
+    PeakProcessMemoryUsed: usize;
+    PeakJobMemoryUsed:     usize;
+}
+```
 
 ### NtVolumeInformationFun
 
@@ -254,6 +311,15 @@ pub rec FILE_FS_DEVICE_INFORMATION {
 the device a volume is on, as NtQueryVolumeInformationFile reports it
 
 ## Functions
+
+### QueryInformationJobObject
+
+```mach
+#[library("kernel32")]
+pub ext fun QueryInformationJobObject(p0: isize, p1: u32, p2: ptr, p3: u32, p4: *u32) i32
+```
+
+read what a job holds of one information class, the calling process's own job for 0
 
 ### GetLastError
 

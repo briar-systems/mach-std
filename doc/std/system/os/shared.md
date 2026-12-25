@@ -27,6 +27,7 @@ Source: [`src/system/os/shared.mach`](../../../../src/system/os/shared.mach)
 | [`ProcessWaitError`](#processwaiterror) | `rec` | why a process wait or the release of a child's handle failed |
 | [`FileLimit`](#filelimit) | `rec` | the open-file limit |
 | [`MemoryLimit`](#memorylimit) | `rec` | the locked-memory limit in bytes |
+| [`MemoryStatus`](#memorystatus) | `rec` | how much memory a process may use, in bytes |
 | [`WaitResult`](#waitresult) | `rec` | what a wait for a child came to |
 | [`EnvironmentOf`](#environmentof) | `tag` | the environment a spawn or exec hands its child, its entries in units T |
 | [`Environment`](#environment) | `def` | the environment of a UTF-8 spawn, its entries in UTF-8 |
@@ -391,6 +392,22 @@ the locked-memory limit in bytes
 | :--- | :--- | :--- |
 | `soft` | `u64` | the limit in force |
 | `hard` | `u64` | its ceiling for an unprivileged raise |
+
+### MemoryStatus
+
+```mach
+pub rec MemoryStatus {
+    limit:     u64;
+    available: u64;
+}
+```
+
+how much memory a process may use, in bytes
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `limit` | `u64` | the most it could come to hold: the machine's memory, or less where something around the process allows less |
+| `available` | `u64` | how much more it could take now before the host swaps or refuses it. a file cache the host would drop to make room counts as available |
 
 ### WaitResult
 

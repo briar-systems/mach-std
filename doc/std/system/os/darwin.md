@@ -219,10 +219,12 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](shared.md#processstatus) | one observed change in a child's state |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](shared.md#constants) | a limit with no bound |
 | `open_file_limit` | `fun` | [`std.system.os.darwin.shared.open_file_limit`](darwin/shared.md#open_file_limit) | read this process's open-file limit |
 | `set_open_file_limit` | `fun` | [`std.system.os.darwin.shared.set_open_file_limit`](darwin/shared.md#set_open_file_limit) | set this process's open-file limit |
 | `locked_memory_limit` | `fun` | [`std.system.os.darwin.shared.locked_memory_limit`](darwin/shared.md#locked_memory_limit) | read this process's locked-memory limit in bytes |
+| `memory_status` | `fun` | [`std.system.os.darwin.shared.memory_status`](darwin/shared.md#memory_status) | read how much memory this process may use |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
 | `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |
