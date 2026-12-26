@@ -131,7 +131,8 @@ pub fun spawn(pathname: str, argv: **u8, envp: std.system.os.Environment, opts: 
 spawn a process attached to a new pseudo-terminal
 
 on linux and darwin the child starts in its own session with the PTY slave
-as its controlling terminal and standard streams (0, 1, 2), and SIGPIPE is
+as its controlling terminal and standard streams (0, 1, 2), with the signals a
+terminal raises at their default whatever this process ignores, and SIGPIPE
 restored to default if this process enabled os.ignore_sigpipe(). on windows
 the child is attached to a new ConPTY pseudo console inside its own job
 object.

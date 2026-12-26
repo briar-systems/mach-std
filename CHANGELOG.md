@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A child `std.process.pty` starts on Linux and macOS has the signals a terminal raises at their default (#1424). Where the program that started it ignored `SIGINT`, as one a script puts in the background does, Ctrl-C did nothing in the terminal.
+
 ## [11.13.0] - 2026-12-26
 
 ### Added
