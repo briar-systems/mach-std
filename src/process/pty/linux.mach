@@ -1,0 +1,289 @@
+# linux pseudo-terminal backend (/dev/ptmx + TIOCGPTPEER / TIOCGPTN)
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.isize;
+use std.types.size.usize;
+use std.types.string.str;
+
+use io_error: std.io.error;
+use std.process.pty.posix;
+use std.process.pty.types;
+
+fwd posix.State;
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    use std.system.os;
+    use sys: std.system.os.linux;
+}
+$or {
+    $error("std.process.pty.linux needs the linux target");
+}
+
+val O_NOCTTY:  i32 = 0x100;
+val O_CLOEXEC: i32 = 0x80000;
+
+val TIOCGPGRP:   usize = 0x540F;
+val TIOCSWINSZ:  usize = 0x5414;
+val TIOCSPTLCK:  usize = 0x40045431;
+val TIOCGPTN:    usize = 0x80045430;
+val TIOCGPTPEER: usize = 0x5441;
+
+val SIGINT: i32 = 2;
+val ENOSYS: i64 = -38;
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    val SYS_PPOLL: usize = 271;
+}
+$or ($mach.build.arch == $mach.arch.riscv32) {
+    val SYS_PPOLL: usize = 414;
+}
+$or {
+    val SYS_PPOLL: usize = 73;
+}
+
+val POLLIN:   i16 = 0x0001;
+val POLLOUT:  i16 = 0x0004;
+val POLLERR:  i16 = 0x0008;
+val POLLHUP:  i16 = 0x0010;
+val POLLNVAL: i16 = 0x0020;
+
+rec Winsize {
+    rows:   u16;
+    cols:   u16;
+    xpixel: u16;
+    ypixel: u16;
+}
+
+rec PollFd {
+    fd:      i32;
+    events:  i16;
+    revents: i16;
+}
+
+rec Timespec {
+    sec:  i64;
+    nsec: i64;
+}
+
+# format "/dev/pts/<n>" into out for a PTY master fd
+# ---
+# master: open master fd
+# out:    receives nul-terminated path
+# ret:    0, or negative errno
+fun slave_path_of(master: i32, out: *[128]u8) i64 {
+    var number: u32 = 0;
+    val rc:     i64 = sys.ioctl(master, TIOCGPTN, (?number)::usize);
+    if (rc < 0) { ret rc; }
+
+    val prefix: str   = "/dev/pts/";
+    var at:     usize = 0;
+    for (prefix[at] != 0) {
+        out[0][at] = prefix[at];
+        at         = at + 1;
+    }
+
+    var digits: [16]u8;
+    var count:  usize = 0;
+    var v:      u32   = number;
+    if (v == 0) {
+        digits[0] = '0';
+        count     = 1;
+    }
+    or {
+        for (v > 0) {
+            digits[count] = ('0'::u32 + (v % 10))::u8;
+            count         = count + 1;
+            v             = v / 10;
+        }
+    }
+    for (count > 0) {
+        count      = count - 1;
+        out[0][at] = digits[count];
+        at         = at + 1;
+    }
+    out[0][at] = 0;
+    ret 0;
+}
+
+# open a master/slave PTY pair, sized and unlocked, with O_NONBLOCK and
+# O_CLOEXEC on master
+# ---
+# s:         receives the opened master and slave descriptors (and path if need_path)
+# rows:      initial rows
+# cols:      initial columns
+# need_path: true when caller needs s.slave_path populated (lend)
+# ret:       ok, or the native failure
+pub fun open_pair(s: *posix.State, rows: u16, cols: u16, need_path: bool) err[types.Error] {
+    s.master        = os.INVALID_HANDLE;
+    s.slave         = os.INVALID_HANDLE;
+    s.slave_path[0] = 0;
+
+    val master: i64 = sys.open(sys.AT_FDCWD, "/dev/ptmx", sys.O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+    if (master < 0) { ret err[types.Error].err{types.native_io_err(master, io_error.OP_OPEN)}; }
+
+    var unlock:   i32 = 0;
+    val unlocked: i64 = sys.ioctl(master::i32, TIOCSPTLCK, (?unlock)::usize);
+    if (unlocked < 0) {
+        sys.close(master::i32);
+        ret err[types.Error].err{types.native_io_err(unlocked, io_error.OP_OPEN)};
+    }
+
+    var ws:    Winsize = Winsize{rows: rows, cols: cols, xpixel: 0, ypixel: 0};
+    val sized: i64     = sys.ioctl(master::i32, TIOCSWINSZ, (?ws)::usize);
+    if (sized < 0) {
+        sys.close(master::i32);
+        ret err[types.Error].err{types.native_io_err(sized, io_error.OP_OPTION)};
+    }
+
+    if (need_path) {
+        val pathed: i64 = slave_path_of(master::i32, ?s.slave_path);
+        if (pathed < 0) {
+            sys.close(master::i32);
+            ret err[types.Error].err{types.native_io_err(pathed, io_error.OP_OPEN)};
+        }
+    }
+
+    # prefer TIOCGPTPEER so devpts lookup cannot race; fall back to /dev/pts/<n>
+    # on kernels or emulators that do not implement TIOCGPTPEER
+    var slave: i64 = sys.ioctl(master::i32, TIOCGPTPEER, (sys.O_RDWR | O_NOCTTY | O_CLOEXEC)::usize);
+    if (slave == sys.EINVAL || slave == sys.ENOTSUP || slave == ENOSYS) {
+        if (!need_path) {
+            val pathed: i64 = slave_path_of(master::i32, ?s.slave_path);
+            if (pathed < 0) {
+                sys.close(master::i32);
+                ret err[types.Error].err{types.native_io_err(pathed, io_error.OP_OPEN)};
+            }
+        }
+        slave = sys.open(sys.AT_FDCWD, ?s.slave_path[0], sys.O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+        if (!need_path) { s.slave_path[0] = 0; }
+    }
+    if (slave < 0) {
+        sys.close(master::i32);
+        s.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(slave, io_error.OP_OPEN)};
+    }
+
+    val nb: i64 = posix.set_nonblocking_fd(master::i32);
+    if (nb < 0) {
+        sys.close(slave::i32);
+        sys.close(master::i32);
+        s.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(nb, io_error.OP_OPTION)};
+    }
+
+    s.master = master::usize;
+    s.slave  = slave::usize;
+    ret err[types.Error].ok{};
+}
+
+# spawn a child process onto s.slave, closing s.slave in the parent afterward
+# ---
+# s:        open PTY pair
+# pathname: executable path
+# argv:     null-terminated arguments
+# envp:     child environment
+# cwd:      working directory, or nil to inherit
+# ret:      child PID, or spawn failure
+pub fun spawn_raw(s: *posix.State, pathname: *u8, argv: **u8, envp: os.Environment, cwd: *u8) res[i64, types.Error] {
+    val pid: i64 = sys.spawn_pty(pathname, argv, envp, cwd, s.slave::isize::i32);
+    sys.close(s.slave::isize::i32);
+    s.slave = os.INVALID_HANDLE;
+    if (pid < 0) { ret res[i64, types.Error].err{types.spawn_err(pid)}; }
+    ret res[i64, types.Error].ok{pid};
+}
+
+# resize the PTY window
+# ---
+# s:    open POSIX PTY state
+# rows: new rows (> 0)
+# cols: new columns (> 0)
+# ret:  ok, or the ioctl refusal
+pub fun resize(s: *posix.State, rows: u16, cols: u16) err[types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+    if (rows == 0 || cols == 0)        { ret err[types.Error].err{types.io_err(io_error.INVALID, io_error.OP_OPTION)}; }
+    var ws: Winsize = Winsize{rows: rows, cols: cols, xpixel: 0, ypixel: 0};
+    val rc: i64     = sys.ioctl(s.master::isize::i32, TIOCSWINSZ, (?ws)::usize);
+    if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
+    ret err[types.Error].ok{};
+}
+
+# send Ctrl-C / SIGINT to the terminal's foreground process group
+# ---
+# s:         open POSIX PTY state
+# child_pid: spawned child pid (0 if lent)
+# ret:       ok, or the native failure
+pub fun interrupt(s: *posix.State, child_pid: i64) err[types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+
+    var pgrp: i32 = 0;
+    if (sys.ioctl(s.master::isize::i32, TIOCGPGRP, (?pgrp)::usize) == 0 && pgrp > 0) {
+        val rc: i64 = sys.signal_group(pgrp::i64, SIGINT);
+        if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
+        ret err[types.Error].ok{};
+    }
+
+    if (child_pid > 0) {
+        val rc: i64 = sys.signal_group(child_pid, SIGINT);
+        if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
+        ret err[types.Error].ok{};
+    }
+
+    var etx:     u8                      = 3;
+    val written: res[usize, types.Error] = posix.write(s, ?etx, 1);
+    if (sel written.err) { ret err[types.Error].err{written.err}; }
+    ret err[types.Error].ok{};
+}
+
+# wait for the master PTY to become readable or hang up (EOF), or writable
+# ---
+# s:          open POSIX PTY state
+# for_write:  false to wait for read/hangup, true to wait for write
+# timeout_ms: milliseconds to wait (< 0 indefinite, 0 poll)
+# ret:        true when ready (or EOF/hangup on read), false on timeout, or error
+pub fun wait_ready(s: *posix.State, for_write: bool, timeout_ms: i64) res[bool, types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret res[bool, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+
+    var ev: i16 = POLLIN;
+    if (for_write) { ev = POLLOUT; }
+
+    var start: os.Timespec;
+    if (timeout_ms > 0) { os.monotonic(?start); }
+
+    for {
+        var left: i64 = timeout_ms;
+        if (timeout_ms > 0) { left = posix.remaining_ms(start, timeout_ms); }
+
+        var ts: Timespec;
+        var at: usize = 0;
+        if (left >= 0) {
+            ts.sec  = left / 1000;
+            ts.nsec = (left % 1000) * 1000000;
+            at      = (?ts)::usize;
+        }
+
+        var pfd: PollFd = PollFd{fd: s.master::isize::i32, events: ev, revents: 0};
+        val r:   i64    = sys.syscall5(SYS_PPOLL, (?pfd)::usize, 1, at, 0, 0);
+        if (r == sys.EINTR) {
+            if (timeout_ms == 0)                                              { ret res[bool, types.Error].ok{false}; }
+            if (timeout_ms > 0 && posix.remaining_ms(start, timeout_ms) == 0) { ret res[bool, types.Error].ok{false}; }
+            cnt;
+        }
+        if (r < 0)  { ret res[bool, types.Error].err{types.native_io_err(r, io_error.OP_WAIT)}; }
+        if (r == 0) { ret res[bool, types.Error].ok{false}; }
+
+        if ((pfd.revents & POLLNVAL) != 0) {
+            ret res[bool, types.Error].err{types.native_io_err(sys.EBADF, io_error.OP_WAIT)};
+        }
+        if ((pfd.revents & (ev | POLLHUP)) != 0) {
+            ret res[bool, types.Error].ok{true};
+        }
+        if ((pfd.revents & POLLERR) != 0) {
+            ret res[bool, types.Error].err{types.native_io_err(sys.EIO, io_error.OP_WAIT)};
+        }
+        ret res[bool, types.Error].ok{false};
+    }
+}

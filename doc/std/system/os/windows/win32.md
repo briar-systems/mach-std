@@ -49,6 +49,8 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | [`DeleteFileW`](#deletefilew) | delete a file by path |
 | [`CreateDirectoryW`](#createdirectoryw) | create a directory by path |
 | [`RemoveDirectoryW`](#removedirectoryw) | remove an empty directory by path |
+| [`GetCurrentProcess`](#getcurrentprocess) | the pseudo handle of the calling process |
+| [`DuplicateHandle`](#duplicatehandle) | duplicate a kernel object handle |
 | [`GetCurrentThread`](#getcurrentthread) | the pseudo handle of the calling thread |
 | [`LocalFree`](#localfree) | release memory the system allocated on the local heap |
 | [`WaitOnAddress`](#waitonaddress) | WaitOnAddress / WakeByAddressSingle live in the synch apiset DLL, not kernel32 real windows' kernel32 does not export them (only wine's does), so without the `#[library]` attribute the import binds to kernel32 and the native loader rejects the exe with STATUS_ENTRYPOINT_NOT_FOUND |
@@ -116,6 +118,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | `WAIT_FAILED` | `u32` | `0xFFFFFFFF` |  |
 | `INFINITE` | `u32` | `0xFFFFFFFF` |  |
 | `HANDLE_FLAG_INHERIT` | `u32` | `0x00000001` | handle flags |
+| `DUPLICATE_SAME_ACCESS` | `u32` | `0x00000002` |  |
 | `INVALID_SOCKET` | `usize` | `(-1)::isize::usize` | Winsock2 constants |
 | `SOCKET_ERROR` | `i32` | `-1` |  |
 | `JobObjectExtendedLimitInformation` | `u32` | `9` | the job object information class of a job's limits |
@@ -473,6 +476,25 @@ pub ext fun RemoveDirectoryW(p0: *u16) i32
 ```
 
 remove an empty directory by path
+
+### GetCurrentProcess
+
+```mach
+#[library("kernel32")]
+pub ext fun GetCurrentProcess() isize
+```
+
+the pseudo handle of the calling process
+
+### DuplicateHandle
+
+```mach
+#[library("kernel32")]
+pub ext fun DuplicateHandle(source_process: isize, source: isize, target_process: isize,
+    target: *isize, access: u32, inherit: i32, options: u32) i32
+```
+
+duplicate a kernel object handle
 
 ### GetCurrentThread
 

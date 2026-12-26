@@ -1,0 +1,217 @@
+# darwin pseudo-terminal backend (posix_openpt + grantpt + unlockpt + ptsname_r)
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use io_error: std.io.error;
+use std.process.pty.posix;
+use std.process.pty.types;
+
+fwd posix.State;
+
+$if ($mach.build.sys == $mach.sys.darwin) {
+    use std.system.os;
+    use sys:           std.system.os.darwin;
+    use ls:            std.system.os.darwin.libsystem;
+    use darwin_shared: std.system.os.darwin.shared;
+}
+$or {
+    $error("std.process.pty.darwin needs the darwin target");
+}
+
+val SIGINT: i32 = 2;
+
+# open a master/slave PTY pair, sized and unlocked, with O_NONBLOCK and
+# FD_CLOEXEC on master
+# ---
+# s:         receives the opened master and slave descriptors (and path if need_path)
+# rows:      initial rows
+# cols:      initial columns
+# need_path: true when caller keeps s.slave_path populated (lend)
+# ret:       ok, or the native failure
+pub fun open_pair(s: *posix.State, rows: u16, cols: u16, need_path: bool) err[types.Error] {
+    s.master        = os.INVALID_HANDLE;
+    s.slave         = os.INVALID_HANDLE;
+    s.slave_path[0] = 0;
+
+    val master: i32 = ls.posix_openpt(sys.O_RDWR | ls.O_NOCTTY);
+    if (master < 0) { ret err[types.Error].err{types.native_io_err(ls.fail_errno(), io_error.OP_OPEN)}; }
+
+    if (sys.set_inheritable(master, false) < 0) {
+        val e: i64 = ls.fail_errno();
+        ls.close(master);
+        ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPEN)};
+    }
+
+    if (ls.grantpt(master) != 0 || ls.unlockpt(master) != 0) {
+        val e: i64 = ls.fail_errno();
+        ls.close(master);
+        ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPEN)};
+    }
+
+    val named: i32 = ls.ptsname_r(master, ?s.slave_path[0], types.SLAVE_PATH_CAP);
+    if (named != 0) {
+        ls.close(master);
+        s.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(-(named::i64), io_error.OP_OPEN)};
+    }
+
+    val slave: i32 = ls.openat(sys.AT_FDCWD, ?s.slave_path[0], sys.O_RDWR | ls.O_NOCTTY | darwin_shared.O_CLOEXEC, 0i32);
+    if (!need_path) { s.slave_path[0] = 0; }
+    if (slave < 0) {
+        val e: i64 = ls.fail_errno();
+        ls.close(master);
+        s.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPEN)};
+    }
+
+    var ws: ls.Winsize = ls.Winsize{rows: rows, cols: cols, xpixel: 0, ypixel: 0};
+    if (ls.ioctl(master, ls.TIOCSWINSZ, ?ws) < 0) {
+        val e: i64 = ls.fail_errno();
+        ls.close(slave);
+        ls.close(master);
+        s.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPTION)};
+    }
+
+    val nb: i64 = posix.set_nonblocking_fd(master);
+    if (nb < 0) {
+        ls.close(slave);
+        ls.close(master);
+        s.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(nb, io_error.OP_OPTION)};
+    }
+
+    s.master = master::isize::usize;
+    s.slave  = slave::isize::usize;
+    ret err[types.Error].ok{};
+}
+
+# spawn a child process onto s.slave, closing s.slave in the parent afterward
+# ---
+# s:        open PTY pair
+# pathname: executable path
+# argv:     null-terminated arguments
+# envp:     child environment
+# cwd:      working directory, or nil to inherit
+# ret:      child PID, or spawn failure
+pub fun spawn_raw(s: *posix.State, pathname: *u8, argv: **u8, envp: os.Environment, cwd: *u8) res[i64, types.Error] {
+    val pid: i64 = sys.spawn_pty(pathname, argv, envp, cwd, s.slave::isize::i32);
+    ls.close(s.slave::isize::i32);
+    s.slave = os.INVALID_HANDLE;
+    if (pid < 0) { ret res[i64, types.Error].err{types.spawn_err(pid)}; }
+    ret res[i64, types.Error].ok{pid};
+}
+
+# resize the PTY window
+# ---
+# s:    open POSIX PTY state
+# rows: new rows (> 0)
+# cols: new columns (> 0)
+# ret:  ok, or the ioctl refusal
+pub fun resize(s: *posix.State, rows: u16, cols: u16) err[types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+    if (rows == 0 || cols == 0)        { ret err[types.Error].err{types.io_err(io_error.INVALID, io_error.OP_OPTION)}; }
+    var ws: ls.Winsize = ls.Winsize{rows: rows, cols: cols, xpixel: 0, ypixel: 0};
+    if (ls.ioctl(s.master::isize::i32, ls.TIOCSWINSZ, ?ws) < 0) {
+        ret err[types.Error].err{types.native_io_err(ls.fail_errno(), io_error.OP_OPTION)};
+    }
+    ret err[types.Error].ok{};
+}
+
+# send Ctrl-C / SIGINT to the terminal's foreground process group
+#
+# darwin rejects TIOCGPGRP on a master descriptor outside the session, so when
+# TIOCGPGRP is unavailable and ISIG is active, we send VINTR (typically 0x03)
+# through the line discipline so the kernel signals the active foreground group.
+# ---
+# s:         open POSIX PTY state
+# child_pid: spawned child pid (0 if lent)
+# ret:       ok, or the native failure
+pub fun interrupt(s: *posix.State, child_pid: i64) err[types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+
+    val mfd:  i32 = s.master::isize::i32;
+    var pgrp: i32 = 0;
+    if (ls.ioctl(mfd, ls.TIOCGPGRP, ?pgrp) == 0 && pgrp > 0) {
+        val rc: i64 = sys.signal_group(pgrp::i64, SIGINT);
+        if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
+        ret err[types.Error].ok{};
+    }
+
+    var t: ls.Termios;
+    if (ls.tcgetattr(mfd, ?t) == 0 && (t.lflag & ls.ISIG) != 0 && t.cc[ls.VINTR] != 0xff) {
+        var intr:    u8                      = t.cc[ls.VINTR];
+        val written: res[usize, types.Error] = posix.write(s, ?intr, 1);
+        if (sel written.err) { ret err[types.Error].err{written.err}; }
+        ret err[types.Error].ok{};
+    }
+
+    if (child_pid > 0) {
+        val rc: i64 = sys.signal_group(child_pid, SIGINT);
+        if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
+        ret err[types.Error].ok{};
+    }
+
+    var etx:     u8                      = 3;
+    val written: res[usize, types.Error] = posix.write(s, ?etx, 1);
+    if (sel written.err) { ret err[types.Error].err{written.err}; }
+    ret err[types.Error].ok{};
+}
+
+# wait for the master PTY to become readable or hang up (EOF), or writable
+# ---
+# s:          open POSIX PTY state
+# for_write:  false to wait for read/hangup, true to wait for write
+# timeout_ms: milliseconds to wait (< 0 indefinite, 0 poll)
+# ret:        true when ready (or EOF/hangup on read), false on timeout, or error
+pub fun wait_ready(s: *posix.State, for_write: bool, timeout_ms: i64) res[bool, types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret res[bool, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+
+    var ev: i16 = ls.POLLIN;
+    if (for_write) { ev = ls.POLLOUT; }
+
+    var start: os.Timespec;
+    if (timeout_ms > 0) { os.monotonic(?start); }
+
+    for {
+        var left: i64 = timeout_ms;
+        if (timeout_ms > 0) { left = posix.remaining_ms(start, timeout_ms); }
+
+        var ms: i32 = -1;
+        if (left >= 0x7fffffff) { ms = 0x7fffffff; }
+        or (left >= 0)          { ms = left::i32; }
+
+        var pfd: ls.PollFd = ls.PollFd{fd: s.master::isize::i32, events: ev, revents: 0};
+        val r:   i32       = ls.poll(?pfd, 1, ms);
+        if (r < 0) {
+            val e: i64 = ls.fail_errno();
+            if (e == sys.EINTR) {
+                if (timeout_ms == 0)                                              { ret res[bool, types.Error].ok{false}; }
+                if (timeout_ms > 0 && posix.remaining_ms(start, timeout_ms) == 0) { ret res[bool, types.Error].ok{false}; }
+                cnt;
+            }
+            ret res[bool, types.Error].err{types.native_io_err(e, io_error.OP_WAIT)};
+        }
+        if (r == 0) {
+            if (timeout_ms > 0 && posix.remaining_ms(start, timeout_ms) > 0) { cnt; }
+            ret res[bool, types.Error].ok{false};
+        }
+
+        if ((pfd.revents & ls.POLLNVAL) != 0) {
+            ret res[bool, types.Error].err{types.native_io_err(sys.EBADF, io_error.OP_WAIT)};
+        }
+        if ((pfd.revents & (ev | ls.POLLHUP)) != 0) {
+            ret res[bool, types.Error].ok{true};
+        }
+        if ((pfd.revents & ls.POLLERR) != 0) {
+            ret res[bool, types.Error].err{types.native_io_err(sys.EIO, io_error.OP_WAIT)};
+        }
+        ret res[bool, types.Error].ok{false};
+    }
+}

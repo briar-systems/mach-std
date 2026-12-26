@@ -1,0 +1,154 @@
+# shared POSIX pseudo-terminal logic for linux and darwin
+
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.isize;
+use std.types.size.usize;
+
+use io_error: std.io.error;
+use std.process.pty.types;
+
+$if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+    use std.system.os;
+
+    $if ($mach.build.sys == $mach.sys.linux) {
+        use sys: std.system.os.linux;
+    }
+    $or {
+        use sys: std.system.os.darwin;
+    }
+}
+$or {
+    $error("std.process.pty.posix needs a linux or darwin target");
+}
+
+# POSIX pseudo-terminal descriptor state
+# ---
+# master:     master PTY descriptor, os.INVALID_HANDLE when closed
+# slave:      held slave PTY descriptor for lent pairs, os.INVALID_HANDLE otherwise
+# slave_path: nul-terminated slave device path when lent
+pub rec State {
+    master:     usize;
+    slave:      usize;
+    slave_path: [128]u8;
+}
+
+# enable O_NONBLOCK on a master PTY descriptor
+# ---
+# fd:  the open descriptor
+# ret: 0, or a negative errno
+pub fun set_nonblocking_fd(fd: i32) i64 {
+    $if ($mach.build.sys == $mach.sys.linux) {
+        ret sys.sock_set_nonblocking(fd::isize::usize, true);
+    }
+    $or {
+        val flags: i64 = sys.file_flags(fd);
+        if (flags < 0) { ret flags; }
+        ret sys.set_file_flags(fd, flags::i32 | sys.O_NONBLOCK);
+    }
+}
+
+# read bytes from the master PTY without blocking
+#
+# returns ok{0} at end-of-file (once the slave side has closed and all buffered
+# output is drained: linux reports EIO at EOF on a PTY master, darwin reports 0
+# or EIO). returns WOULD_BLOCK when the slave is still open and nothing is queued.
+# ---
+# s:   the POSIX PTY state
+# buf: destination buffer
+# len: maximum bytes to read
+# ret: bytes read (0 at EOF), or the failure
+pub fun read(s: *State, buf: *u8, len: usize) res[usize, types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
+    if (len == 0)                      { ret res[usize, types.Error].ok{0}; }
+    if (buf == nil)                    { ret res[usize, types.Error].err{types.io_err(io_error.INVALID, io_error.OP_READ)}; }
+
+    var retries: usize = 0;
+    for (retries < sys.EINTR_MAX_RETRIES) {
+        val n: i64 = os.read(s.master, buf, len);
+        if (n > 0)          { ret res[usize, types.Error].ok{n::usize}; }
+        if (n == 0)         { ret res[usize, types.Error].ok{0}; }
+        if (n == sys.EIO)   { ret res[usize, types.Error].ok{0}; }
+        if (n != sys.EINTR) { ret res[usize, types.Error].err{types.native_io_err(n, io_error.OP_READ)}; }
+        retries = retries + 1;
+    }
+    ret res[usize, types.Error].err{types.native_io_err(sys.EINTR, io_error.OP_READ)};
+}
+
+# write bytes to the master PTY without blocking
+# ---
+# s:   the POSIX PTY state
+# buf: source bytes
+# len: bytes to write
+# ret: bytes accepted, or the failure (WOULD_BLOCK when the input buffer is full)
+pub fun write(s: *State, buf: *u8, len: usize) res[usize, types.Error] {
+    if (s.master == os.INVALID_HANDLE) { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WRITE)}; }
+    if (len == 0)                      { ret res[usize, types.Error].ok{0}; }
+    if (buf == nil)                    { ret res[usize, types.Error].err{types.io_err(io_error.INVALID, io_error.OP_WRITE)}; }
+
+    var retries: usize = 0;
+    for (retries < sys.EINTR_MAX_RETRIES) {
+        val n: i64 = os.write(s.master, buf, len);
+        if (n >= 0)         { ret res[usize, types.Error].ok{n::usize}; }
+        if (n != sys.EINTR) { ret res[usize, types.Error].err{types.native_io_err(n, io_error.OP_WRITE)}; }
+        retries = retries + 1;
+    }
+    ret res[usize, types.Error].err{types.native_io_err(sys.EINTR, io_error.OP_WRITE)};
+}
+
+# waitable handle for polling the master PTY for readability
+# ---
+# s:   the POSIX PTY state
+# ret: the Waitable wrapping the master descriptor
+pub fun waitable(s: *State) os.Waitable {
+    ret os.Waitable{native: s.master};
+}
+
+# release the held slave descriptor of a lent PTY pair
+# ---
+# s:   the POSIX PTY state
+# ret: ok, or the close failure
+pub fun release(s: *State) err[types.Error] {
+    if (s.slave == os.INVALID_HANDLE) { ret err[types.Error].ok{}; }
+    val fd: usize = s.slave;
+    s.slave = os.INVALID_HANDLE;
+    val rc: i64 = os.close(fd);
+    if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_CLOSE)}; }
+    ret err[types.Error].ok{};
+}
+
+# close both master and any held slave descriptor
+# ---
+# s:   the POSIX PTY state
+# ret: ok, or the first close failure
+pub fun close(s: *State) err[types.Error] {
+    var first_err: i64 = 0;
+    if (s.slave != os.INVALID_HANDLE) {
+        val r: i64 = os.close(s.slave);
+        s.slave = os.INVALID_HANDLE;
+        if (r < 0) { first_err = r; }
+    }
+    if (s.master != os.INVALID_HANDLE) {
+        val r: i64 = os.close(s.master);
+        s.master = os.INVALID_HANDLE;
+        if (r < 0 && first_err == 0) { first_err = r; }
+    }
+    s.slave_path[0] = 0;
+    if (first_err < 0) { ret err[types.Error].err{types.native_io_err(first_err, io_error.OP_CLOSE)}; }
+    ret err[types.Error].ok{};
+}
+
+# remaining milliseconds until deadline, or 0 if already elapsed
+# ---
+# start:      monotonic start timestamp
+# timeout_ms: original total timeout in milliseconds (> 0)
+# ret:        remaining milliseconds (0 when expired)
+pub fun remaining_ms(start: os.Timespec, timeout_ms: i64) i64 {
+    var now: os.Timespec;
+    if (os.monotonic(?now) < 0) { ret 0; }
+    val elapsed: i64 = (now.sec - start.sec) * 1000 + (now.nsec - start.nsec) / 1000000;
+    val left:    i64 = timeout_ms - elapsed;
+    if (left <= 0) { ret 0; }
+    ret left;
+}

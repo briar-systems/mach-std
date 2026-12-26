@@ -173,6 +173,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `setpgid` | `fun` | [`std.system.os.linux.shared.setpgid`](linux/shared.md#setpgid) | setpgid: set (or join) the process group ID of a process |
 | `getpgid` | `fun` | [`std.system.os.linux.shared.getpgid`](linux/shared.md#getpgid) | getpgid: read the process group ID of a process |
 | `getsid` | `fun` | [`std.system.os.linux.shared.getsid`](linux/shared.md#getsid) | getsid: read the session ID of a process |
+| `signal_group` | `fun` | [`std.system.os.linux.shared.signal_group`](linux/shared.md#signal_group) | send a signal to every process in a group without reaping any of them |
 | `terminate_group` | `fun` | [`std.system.os.linux.shared.terminate_group`](linux/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.linux.shared.kill_group`](linux/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.linux.shared.probe_group`](linux/shared.md#probe_group) | whether any process is left in a group, without signalling it |
@@ -187,6 +188,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `spawn_redirected_in_foreground` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_foreground`](linux/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| `spawn_pty` | `fun` | [`std.system.os.linux.shared.spawn_pty`](linux/shared.md#spawn_pty) | spawn a child attached to a pseudo-terminal slave descriptor, in a new session with that slave as its controlling terminal and standard streams |
 | `terminal_reclaim` | `fun` | [`std.system.os.linux.shared.terminal_reclaim`](linux/shared.md#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
 | `spawn_native` | `fun` | [`std.system.os.linux.shared.spawn`](linux/shared.md#spawn) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
 | `spawn_in_native` | `fun` | [`std.system.os.linux.shared.spawn_in`](linux/shared.md#spawn_in) | create a child process running the given program from `cwd` |

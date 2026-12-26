@@ -101,6 +101,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `rand` | `module` | [`std.rand`](../rand.md) | pseudorandom number generation (xoshiro256**) |
 | `env` | `module` | [`std.process.env`](../process/env.md) | environment variable access |
 | `exec` | `module` | [`std.process.exec`](../process/exec.md) | process spawning and management |
+| `pty` | `module` | [`std.process.pty`](../process/pty.md) | portable pseudo-terminal (PTY) process spawning and control |
 | `events` | `module` | [`std.process.events`](../process/events.md) | portable process lifecycle events |
 | `ip` | `module` | [`std.net.ip`](../net/ip.md) | IP address types and utilities |
 | `socket` | `module` | [`std.net.socket`](../net/socket.md) | portable socket creation, options, and endpoint queries |

@@ -146,6 +146,10 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`writev`](#writev) | write a gather list to a descriptor |
 | [`sendmsg`](#sendmsg) | send a message with optional address and ancillary data |
 | [`recvmsg`](#recvmsg) | receive a message with its address and ancillary data |
+| [`posix_openpt`](#posix_openpt) | open a pseudo-terminal master device |
+| [`grantpt`](#grantpt) | grant access to the slave pseudo-terminal device |
+| [`unlockpt`](#unlockpt) | unlock the slave pseudo-terminal device |
+| [`ptsname_r`](#ptsname_r) | obtain the path of the slave pseudo-terminal device |
 | [`ioctl`](#ioctl) | control a device |
 | [`poll`](#poll) | wait for descriptors to become ready |
 | [`tcgetattr`](#tcgetattr) | read a terminal's settings |
@@ -226,6 +230,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `TCIFLUSH` | `i32` | `1` |  |
 | `ICANON` | `u64` | `0x0100` |  |
 | `ECHO` | `u64` | `0x0008` |  |
+| `VINTR` | `usize` | `8` |  |
 | `VMIN` | `usize` | `16` |  |
 | `VTIME` | `usize` | `17` |  |
 | `IGNBRK` | `u64` | `0x0001` | the rest of the termios bits cfmakeraw clears, from darwin sys/termios.h |
@@ -243,6 +248,10 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `ISIG` | `u64` | `0x0080` |  |
 | `IEXTEN` | `u64` | `0x0400` |  |
 | `TIOCGWINSZ` | `u64` | `0x40087468` | the window-size request, _IOR('t', 104, struct winsize) |
+| `TIOCSWINSZ` | `u64` | `0x80087467` | set the window size, _IOW('t', 103, struct winsize) |
+| `TIOCSCTTY` | `u64` | `0x20007461` | set controlling terminal, _IO('t', 97) |
+| `TIOCGPGRP` | `u64` | `0x40047477` | get foreground process group, _IOR('t', 119, int) |
+| `O_NOCTTY` | `i32` | `0x20000` | do not assign controlling terminal on open |
 | `FIONREAD` | `u64` | `0x4004667F` | the queued-input request, _IOR('f', 127, int) |
 | `POLLIN` | `i16` | `0x0001` |  |
 | `POLLOUT` | `i16` | `0x0004` |  |
@@ -1337,6 +1346,64 @@ receive a message with its address and ancillary data
 | `message` | the buffers to fill, whose lengths and flags are updated |
 | `flags` | MSG_* bits |
 | **returns** | bytes received, 0 at orderly end, or -1 with errno set |
+
+### posix_openpt
+
+```mach
+#[library("libsystem")]
+pub ext fun posix_openpt(flags: i32) i32
+```
+
+open a pseudo-terminal master device
+
+| Parameter | |
+| :--- | :--- |
+| `flags` | O_RDWR, O_NOCTTY, etc. |
+| **returns** | master descriptor, or -1 with errno set |
+
+### grantpt
+
+```mach
+#[library("libsystem")]
+pub ext fun grantpt(fd: i32) i32
+```
+
+grant access to the slave pseudo-terminal device
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | master descriptor |
+| **returns** | 0, or -1 with errno set |
+
+### unlockpt
+
+```mach
+#[library("libsystem")]
+pub ext fun unlockpt(fd: i32) i32
+```
+
+unlock the slave pseudo-terminal device
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | master descriptor |
+| **returns** | 0, or -1 with errno set |
+
+### ptsname_r
+
+```mach
+#[library("libsystem")]
+pub ext fun ptsname_r(fd: i32, buf: *u8, n: usize) i32
+```
+
+obtain the path of the slave pseudo-terminal device
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | master descriptor |
+| `buf` | destination buffer |
+| `n` | buffer size in bytes |
+| **returns** | 0, or an errno value |
 
 ### ioctl
 

@@ -92,6 +92,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`getpgid`](#getpgid) | getpgid: read the process group ID of a process |
 | [`getsid`](#getsid) | getsid: read the session ID of a process |
 | [`terminal_reclaim`](#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
+| [`signal_group`](#signal_group) | send a signal to every process in a group without reaping any of them |
 | [`terminate_group`](#terminate_group) | signal every process in a group without reaping any of them |
 | [`kill_group`](#kill_group) | forcefully stop every process in a group without reaping any of them |
 | [`probe_group`](#probe_group) | whether any process is left in a group, without signalling it |
@@ -106,6 +107,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | [`spawn_redirected_in_foreground`](#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| [`spawn_pty`](#spawn_pty) | spawn a child attached to a pseudo-terminal slave descriptor, in a new session with that slave as its controlling terminal and standard streams |
 | [`getpid`](#getpid) | return the current process ID |
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
 | [`set_open_file_limit`](#set_open_file_limit) | set this process's open-file limit |
@@ -1542,6 +1544,20 @@ whether or not anything is left of the group
 | `group` | the child's group |
 | **returns** | 0, also when the group does not have the terminal, or negative errno |
 
+### signal_group
+
+```mach
+pub fun signal_group(pgid: i64, sig: i32) i64
+```
+
+send a signal to every process in a group without reaping any of them
+
+| Parameter | |
+| :--- | :--- |
+| `pgid` | process group ID (must be > 0, as a negated pgid targets the whole group) |
+| `sig` | signal number (0 to probe, SIGINT, SIGTERM, SIGKILL, etc.) |
+| **returns** | 0 on success, or negative errno |
+
 ### terminate_group
 
 ```mach
@@ -1821,6 +1837,24 @@ child is then merely grouped. terminal_reclaim takes the terminal back
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
 | **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
+
+### spawn_pty
+
+```mach
+pub fun spawn_pty(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, slave_fd: i32) i64
+```
+
+spawn a child attached to a pseudo-terminal slave descriptor, in a new
+session with that slave as its controlling terminal and standard streams
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `slave_fd` | open slave PTY descriptor, closed in the child after redirecting 0..2 |
+| **returns** | child PID on success, or negative errno. the child's sid and pgid equal its pid |
 
 ### getpid
 

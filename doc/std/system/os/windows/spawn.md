@@ -22,6 +22,9 @@ Source: [`src/system/os/windows/spawn.mach`](../../../../../src/system/os/window
 | [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native) | spawn as spawn_redirected_in_grouped does, from nul-terminated UTF-16 given as is |
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed in its own new job object with no console |
 | [`spawn_redirected_in_detached_native`](#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
+| [`spawn_pty_in`](#spawn_pty_in) | spawn a child from UTF-8 strings attached to a ConPTY pseudo console |
+| [`spawn_pty_in_native`](#spawn_pty_in_native) | spawn a child from native UTF-16 strings attached to a ConPTY pseudo console |
+| [`spawn_pty_command_line`](#spawn_pty_command_line) | spawn a program from a verbatim command line attached to a ConPTY pseudo console |
 | [`spawn_command_line`](#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
 | [`spawn_command_line_with`](#spawn_command_line_with) | spawn a program from a verbatim native command line, with redirected streams and a placement |
 | [`terminal_reclaim`](#terminal_reclaim) | every group shares the console on windows, so there is nothing to take back |
@@ -319,6 +322,60 @@ spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as 
 | `stdout_fd` | the child's standard output |
 | `stderr_fd` | the child's standard error |
 | **returns** | the child's process id, or a negative native code |
+
+### spawn_pty_in
+
+```mach
+pub fun spawn_pty_in(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, pty_console: isize, out_proc_dup: *isize) i64
+```
+
+spawn a child from UTF-8 strings attached to a ConPTY pseudo console
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `pty_console` | the HPCON handle from CreatePseudoConsole |
+| `out_proc_dup` | receives a duplicated child process handle |
+| **returns** | child PID on success, or negative errno |
+
+### spawn_pty_in_native
+
+```mach
+pub fun spawn_pty_in_native(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, pty_console: isize, out_proc_dup: *isize) i64
+```
+
+spawn a child from native UTF-16 strings attached to a ConPTY pseudo console
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | nul-terminated path to executable |
+| `argv` | null-terminated array of nul-terminated arguments |
+| `envp` | the child's environment, given native entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `pty_console` | the HPCON handle from CreatePseudoConsole |
+| `out_proc_dup` | receives a duplicated child process handle |
+| **returns** | child PID on success, or negative errno |
+
+### spawn_pty_command_line
+
+```mach
+pub fun spawn_pty_command_line(application: *u8, command_line: *u8, envp: Environment, cwd: *u8, pty_console: isize, out_proc_dup: *isize) i64
+```
+
+spawn a program from a verbatim command line attached to a ConPTY pseudo console
+
+| Parameter | |
+| :--- | :--- |
+| `application` | path to the executable |
+| `command_line` | the complete native command line, program name included |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `pty_console` | the HPCON handle from CreatePseudoConsole |
+| `out_proc_dup` | receives a duplicated child process handle |
+| **returns** | child PID on success, or negative errno |
 
 ### spawn_command_line
 
