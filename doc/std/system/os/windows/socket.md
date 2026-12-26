@@ -25,6 +25,7 @@ Source: [`src/system/os/windows/socket.mach`](../../../../../src/system/os/windo
 | [`sock_shutdown`](#sock_shutdown) | shut down one or both directions of a socket |
 | [`sock_setopt`](#sock_setopt) | set a socket option |
 | [`sock_getopt`](#sock_getopt) | read a socket option |
+| [`sock_unacknowledged`](#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge |
 | [`sock_local_addr`](#sock_local_addr) | the address a socket is bound to |
 | [`sock_remote_addr`](#sock_remote_addr) | the address of a socket's peer |
 | [`sock_set_nonblocking`](#sock_set_nonblocking) | switch a socket between blocking and nonblocking |
@@ -337,6 +338,21 @@ read a socket option
 | `value` | receives the option's native value |
 | `vallen` | the value capacity in, its length out |
 | **returns** | 0, ENOTSUP for SO_UNSUPPORTED, or a negative native code |
+
+### sock_unacknowledged
+
+```mach
+pub fun sock_unacknowledged(fd: usize, output: *u64) i64
+```
+
+how many of the bytes a TCP socket has taken its peer has yet to acknowledge. winsock
+doesn't say: `SIO_TCP_INFO` counts what is in flight and not what waits to be sent
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the native socket |
+| `output` | left as it is |
+| **returns** | ENOTSUP |
 
 ### sock_local_addr
 

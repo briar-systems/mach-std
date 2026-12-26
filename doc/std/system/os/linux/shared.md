@@ -226,6 +226,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sock_shutdown`](#sock_shutdown) | shut down part or all of a socket connection |
 | [`sock_setopt`](#sock_setopt) | set a socket option |
 | [`sock_getopt`](#sock_getopt) | read a socket option |
+| [`sock_unacknowledged`](#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge, whether they have been sent or not |
 | [`sock_local_addr`](#sock_local_addr) | the address a socket is bound to |
 | [`sock_remote_addr`](#sock_remote_addr) | the address of a connected socket's peer |
 | [`sock_inheritable`](#sock_inheritable) | whether a socket stays open across exec |
@@ -3765,6 +3766,21 @@ read a socket option
 | `value` | receives the option value |
 | `vallen` | capacity of value in, its filled length out |
 | **returns** | 0 on success, ENOTSUP for an option this host lacks, or negative errno |
+
+### sock_unacknowledged
+
+```mach
+pub fun sock_unacknowledged(fd: usize, output: *u64) i64
+```
+
+how many of the bytes a TCP socket has taken its peer has yet to acknowledge, whether
+they have been sent or not
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | socket fd |
+| `output` | receives the count |
+| **returns** | 0 on success, or negative errno |
 
 ### sock_local_addr
 

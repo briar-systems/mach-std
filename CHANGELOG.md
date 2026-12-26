@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `socket.acknowledged` tells how many of the bytes written to a TCP socket its peer has acknowledged, on Linux and macOS (#1428). A completed write says only that the host has taken the bytes, and Linux takes megabytes for a peer that reads slowly and is long silent about it, so a program that watches its writes cannot tell that peer from one that has stopped. Windows does not say and refuses with `UNSUPPORTED`. A bring-your-own-OS implementation has to provide `os.sock_unacknowledged`.
+
 ## [11.14.0] - 2026-12-26
 
 ### Added

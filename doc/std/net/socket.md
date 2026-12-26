@@ -31,6 +31,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | [`get_bool`](#get_bool) | read a boolean option |
 | [`set_value`](#set_value) | set an option that takes a number |
 | [`get_value`](#get_value) | read a value option |
+| [`acknowledged`](#acknowledged) | how many of the bytes written to a connected TCP socket its peer has acknowledged |
 | [`set_linger`](#set_linger) | set a socket's SO_LINGER |
 | [`get_linger`](#get_linger) | read a socket's SO_LINGER |
 | [`local_endpoint`](#local_endpoint) | the local endpoint a socket is bound to |
@@ -310,6 +311,26 @@ read a value option
 | `handle` | the socket |
 | `option` | the option |
 | **returns** | the value, or the failure. UNSUPPORTED where the target lacks the option, INVALID when the native value is negative |
+
+### acknowledged
+
+```mach
+pub fun acknowledged(handle: std.io.handle.SocketHandle, written: u64) res[u64, std.io.error.Error]
+```
+
+how many of the bytes written to a connected TCP socket its peer has acknowledged
+
+A write ends once the host has taken its bytes, which may be long before the peer has
+them. The host only knows what is still to be acknowledged, sent or not, so the answer is
+`written` less that, and zero where that is more. It is too low by whatever `written`
+leaves out, such as what a write under way has already passed on. A stream shut for
+writing has its end to deliver too, which linux counts as one byte.
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the socket |
+| `written` | every byte the socket has taken since it was connected |
+| **returns** | the count, or the failure. UNSUPPORTED on windows, which does not say |
 
 ### set_linger
 
