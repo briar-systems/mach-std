@@ -6,7 +6,7 @@ darwin pseudo-terminal backend (posix_openpt + grantpt + unlockpt + ptsname_r + 
 
 Source: [`src/process/pty/darwin.mach`](../../../../src/process/pty/darwin.mach)
 
-Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.types`](types.md), [`std.system.os`](../../system/os.md).
+Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.posix`](posix.md), [`std.process.pty.types`](types.md), [`std.system.os`](../../system/os.md).
 
 | Functions | |
 | :--- | :--- |
@@ -16,6 +16,7 @@ Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.types`](type
 | [`wait_child`](#wait_child) | observe whether the child has exited without reaping it (WNOWAIT) so the leader's PID/PGID stay pinned until Pty.close kills the group and reaps |
 | [`try_read`](#try_read) | read available bytes from PTY output without blocking |
 | [`wait_read`](#wait_read) | wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes |
+| [`close`](#close) | close PtyState, killing the child group and flushing XNU output queues while reaping so ptsclose()/ttywait() cannot hang on an unread OutputState.fd |
 
 ---
 
@@ -113,6 +114,22 @@ wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes
 | `timeout_ms` | milliseconds to wait (\< 0 indefinite, 0 poll) |
 | **returns** | true when read() is ready (data or EOF), false on timeout, or error |
 
+### close
+
+```mach
+pub fun close(p: *std.process.pty.posix.PtyState, child: std.process.exec.Child, should_reap: bool) res[opt[std.process.exec.ExitStatus], std.process.pty.types.Error]
+```
+
+close PtyState, killing the child group and flushing XNU output queues while
+reaping so ptsclose()/ttywait() cannot hang on an unread OutputState.fd
+
+| Parameter | |
+| :--- | :--- |
+| `p` | PTY control state |
+| `child` | child process handle |
+| `should_reap` | true to kill the child group, flush queues, and reap the leader |
+| **returns** | reaped status if should_reap was true, or the first cleanup error |
+
 ## Forwards
 
 | Name | Kind | From | |
@@ -125,7 +142,6 @@ wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes
 | `slave_path` | `fun` | [`std.process.pty.posix.slave_path`](posix.md#slave_path) | the slave device path of a lent PTY, or "" if none |
 | `write` | `fun` | [`std.process.pty.posix.write`](posix.md#write) | write bytes to the master PTY, blocking if the input buffer is full |
 | `interrupt` | `fun` | [`std.process.pty.posix.interrupt`](posix.md#interrupt) | write Ctrl-C (0x03) to the terminal input |
-| `close` | `fun` | [`std.process.pty.posix.close`](posix.md#close) | close master and any held slave descriptor without closing OutputState.fd |
 | `read` | `fun` | [`std.process.pty.posix.read`](posix.md#read) | read bytes from the PTY output descriptor, blocking until data or EOF arrives |
 | `waitable` | `fun` | [`std.process.pty.posix.waitable`](posix.md#waitable) | waitable handle for polling PTY output readability |
 | `close_output` | `fun` | [`std.process.pty.posix.close_output`](posix.md#close_output) | close the independent output descriptor without touching PtyState |

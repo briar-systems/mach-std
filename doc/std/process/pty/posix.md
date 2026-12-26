@@ -6,7 +6,7 @@ shared POSIX pseudo-terminal logic for linux and darwin
 
 Source: [`src/process/pty/posix.mach`](../../../../src/process/pty/posix.mach)
 
-Uses types from [`std.process.pty.types`](types.md), [`std.system.os`](../../system/os.md).
+Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.types`](types.md), [`std.system.os`](../../system/os.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -23,7 +23,8 @@ Uses types from [`std.process.pty.types`](types.md), [`std.system.os`](../../sys
 | [`interrupt`](#interrupt) | write Ctrl-C (0x03) to the terminal input |
 | [`waitable`](#waitable) | waitable handle for polling PTY output readability |
 | [`release`](#release) | release the held slave descriptor of a lent PTY pair |
-| [`close`](#close) | close master and any held slave descriptor without closing OutputState.fd |
+| [`close_handles`](#close_handles) | close master and any held slave descriptor without closing OutputState.fd |
+| [`close`](#close) | close PtyState, killing and reaping the child process group when should_reap is true, without closing OutputState.fd |
 | [`close_output`](#close_output) | close the independent output descriptor without touching PtyState |
 | [`remaining_ms`](#remaining_ms) | remaining milliseconds until deadline, or 0 if already elapsed |
 
@@ -179,10 +180,10 @@ release the held slave descriptor of a lent PTY pair
 | `p` | PTY control state |
 | **returns** | ok, or the close failure |
 
-### close
+### close_handles
 
 ```mach
-pub fun close(p: *PtyState) err[std.process.pty.types.Error]
+pub fun close_handles(p: *PtyState) err[std.process.pty.types.Error]
 ```
 
 close master and any held slave descriptor without closing OutputState.fd
@@ -191,6 +192,22 @@ close master and any held slave descriptor without closing OutputState.fd
 | :--- | :--- |
 | `p` | PTY control state |
 | **returns** | ok, or the first close failure |
+
+### close
+
+```mach
+pub fun close(p: *PtyState, child: std.process.exec.Child, should_reap: bool) res[opt[std.process.exec.ExitStatus], std.process.pty.types.Error]
+```
+
+close PtyState, killing and reaping the child process group when should_reap
+is true, without closing OutputState.fd
+
+| Parameter | |
+| :--- | :--- |
+| `p` | PTY control state |
+| `child` | child process handle |
+| `should_reap` | true to kill the child group and reap the leader |
+| **returns** | reaped status if should_reap was true, or the first cleanup error |
 
 ### close_output
 

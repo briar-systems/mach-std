@@ -228,6 +228,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `MSG_CTRUNC` | `i32` | `0x20` |  |
 | `TCSAFLUSH` | `i32` | `2` |  |
 | `TCIFLUSH` | `i32` | `1` |  |
+| `TCIOFLUSH` | `i32` | `3` |  |
 | `ICANON` | `u64` | `0x0100` |  |
 | `ECHO` | `u64` | `0x0008` |  |
 | `VINTR` | `usize` | `8` |  |

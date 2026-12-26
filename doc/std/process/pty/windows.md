@@ -38,7 +38,7 @@ Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.types`](type
 | [`resize`](#resize) | resize the ConPTY pseudo console |
 | [`interrupt`](#interrupt) | send Ctrl-C (0x03) into the ConPTY input stream |
 | [`wait_child`](#wait_child) | observe whether the child has exited without reaping p.child from std.system.os |
-| [`close`](#close) | close PtyState: mark closing, claim console and in_w under lock, wake read_pump, close in_w + ClosePseudoConsole outside lock, and drop PtyState's ref |
+| [`close`](#close) | close PtyState: kill child job if requested, mark closing, claim console and in_w under lock, close outside lock, reap child, and drop PtyState's ref |
 | [`close_output`](#close_output) | close OutputState immediately without waiting on a live child |
 
 ---
@@ -279,16 +279,18 @@ observe whether the child has exited without reaping p.child from std.system.os
 ### close
 
 ```mach
-pub fun close(p: *PtyState) err[std.process.pty.types.Error]
+pub fun close(p: *PtyState, child: std.process.exec.Child, should_reap: bool) res[opt[std.process.exec.ExitStatus], std.process.pty.types.Error]
 ```
 
-close PtyState: mark closing, claim console and in_w under lock, wake read_pump,
-close in_w + ClosePseudoConsole outside lock, and drop PtyState's ref
+close PtyState: kill child job if requested, mark closing, claim console and
+in_w under lock, close outside lock, reap child, and drop PtyState's ref
 
 | Parameter | |
 | :--- | :--- |
 | `p` | PtyState |
-| **returns** | ok |
+| `child` | child process handle |
+| `should_reap` | true to terminate the job and reap the leader |
+| **returns** | reaped status if should_reap was true, or the first cleanup error |
 
 ### close_output
 

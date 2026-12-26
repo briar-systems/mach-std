@@ -125,7 +125,7 @@ wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes
 | `slave_path` | `fun` | [`std.process.pty.posix.slave_path`](posix.md#slave_path) | the slave device path of a lent PTY, or "" if none |
 | `write` | `fun` | [`std.process.pty.posix.write`](posix.md#write) | write bytes to the master PTY, blocking if the input buffer is full |
 | `interrupt` | `fun` | [`std.process.pty.posix.interrupt`](posix.md#interrupt) | write Ctrl-C (0x03) to the terminal input |
-| `close` | `fun` | [`std.process.pty.posix.close`](posix.md#close) | close master and any held slave descriptor without closing OutputState.fd |
+| `close` | `fun` | [`std.process.pty.posix.close`](posix.md#close) | close PtyState, killing and reaping the child process group when should_reap is true, without closing OutputState.fd |
 | `read` | `fun` | [`std.process.pty.posix.read`](posix.md#read) | read bytes from the PTY output descriptor, blocking until data or EOF arrives |
 | `waitable` | `fun` | [`std.process.pty.posix.waitable`](posix.md#waitable) | waitable handle for polling PTY output readability |
 | `close_output` | `fun` | [`std.process.pty.posix.close_output`](posix.md#close_output) | close the independent output descriptor without touching PtyState |

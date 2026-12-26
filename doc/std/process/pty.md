@@ -397,11 +397,12 @@ pub fun close(p: *Pty) err[Error]
 close the PTY control handle, killing any remaining processes in the child
 group or job and reaping the leader, without closing Output
 
-when close runs on a live spawned child, any thread blocked in Output.read or
-Output.wait_read wakes up and drains remaining buffered output followed by
-ok{0} (EOF) once all slave descriptors close. on a lent PTY without external
-slave holders, closing releases the held slave and lets Output reach EOF as
-well. safe to call multiple times (no-op).
+when close runs on a live spawned child, it terminates the process group and
+may discard unread buffered output so closing never deadlocks on an unread
+Output handle; any thread blocked in Output.read or Output.wait_read wakes up
+and reaches ok{0} (EOF) once all slave descriptors close. on a lent PTY
+without external slave holders, closing releases the held slave and lets
+Output reach EOF as well. safe to call multiple times (no-op).
 
 | Parameter | |
 | :--- | :--- |
