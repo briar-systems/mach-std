@@ -49,6 +49,8 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | [`DeleteFileW`](#deletefilew) | delete a file by path |
 | [`CreateDirectoryW`](#createdirectoryw) | create a directory by path |
 | [`RemoveDirectoryW`](#removedirectoryw) | remove an empty directory by path |
+| [`GetCurrentProcess`](#getcurrentprocess) | the pseudo handle of the calling process |
+| [`DuplicateHandle`](#duplicatehandle) | duplicate a kernel object handle |
 | [`GetCurrentThread`](#getcurrentthread) | the pseudo handle of the calling thread |
 | [`LocalFree`](#localfree) | release memory the system allocated on the local heap |
 | [`WaitOnAddress`](#waitonaddress) | WaitOnAddress / WakeByAddressSingle live in the synch apiset DLL, not kernel32 real windows' kernel32 does not export them (only wine's does), so without the `#[library]` attribute the import binds to kernel32 and the native loader rejects the exe with STATUS_ENTRYPOINT_NOT_FOUND |
@@ -56,6 +58,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | [`WSAGetLastError`](#wsagetlasterror) | the calling thread's last Winsock error |
 | [`ws2_ioctlsocket`](#ws2_ioctlsocket) | control the mode of a socket |
 | [`TerminateProcess`](#terminateprocess) | end a process with an exit code |
+| [`GetExitCodeProcess`](#getexitcodeprocess) | read the termination status of a process |
 | [`WaitForSingleObject`](#waitforsingleobject) | wait until a handle is signalled or a timeout passes |
 | [`GetHandleInformation`](#gethandleinformation) | read the inherit and protect flags of a handle |
 | [`SetHandleInformation`](#sethandleinformation) | set the inherit and protect flags of a handle |
@@ -90,6 +93,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | `FILE_FLAG_OPEN_REPARSE_POINT` | `u32` | `0x00200000` |  |
 | `DELETE_ACCESS` | `u32` | `0x00010000` | access rights and open options more than one module asks for |
 | `SYNCHRONIZE_ACCESS` | `u32` | `0x00100000` |  |
+| `PROCESS_QUERY_LIMITED_INFORMATION` | `u32` | `0x00001000` |  |
 | `FILE_READ_ATTRIBUTES` | `u32` | `0x00000080` |  |
 | `FILE_SYNCHRONOUS_IO_NONALERT` | `u32` | `0x00000020` |  |
 | `FILE_OPEN_FOR_BACKUP_INTENT` | `u32` | `0x00004000` |  |
@@ -474,6 +478,25 @@ pub ext fun RemoveDirectoryW(p0: *u16) i32
 
 remove an empty directory by path
 
+### GetCurrentProcess
+
+```mach
+#[library("kernel32")]
+pub ext fun GetCurrentProcess() isize
+```
+
+the pseudo handle of the calling process
+
+### DuplicateHandle
+
+```mach
+#[library("kernel32")]
+pub ext fun DuplicateHandle(source_process: isize, source: isize, target_process: isize,
+    target: *isize, access: u32, inherit: i32, options: u32) i32
+```
+
+duplicate a kernel object handle
+
 ### GetCurrentThread
 
 ```mach
@@ -541,6 +564,15 @@ pub ext fun TerminateProcess(p0: isize, p1: u32) i32
 ```
 
 end a process with an exit code
+
+### GetExitCodeProcess
+
+```mach
+#[library("kernel32")]
+pub ext fun GetExitCodeProcess(p0: isize, p1: *u32) i32
+```
+
+read the termination status of a process
 
 ### WaitForSingleObject
 

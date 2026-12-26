@@ -172,11 +172,12 @@ rec STARTUPINFOEXW {
 }
 
 # STARTUPINFO flags and sizes, and the attribute that lists inherited handles
-val STARTF_USESTDHANDLES:              u32   = 0x00000100;
-val EXTENDED_STARTUPINFO_PRESENT:      u32   = 0x00080000;
-val PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x20002;
-val STARTUPINFOW_SIZE:                 usize = 104;
-val STARTUPINFOEXW_SIZE:               usize = 112;
+val STARTF_USESTDHANDLES:                u32   = 0x00000100;
+val EXTENDED_STARTUPINFO_PRESENT:        u32   = 0x00080000;
+val PROC_THREAD_ATTRIBUTE_HANDLE_LIST:   usize = 0x20002;
+val PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+val STARTUPINFOW_SIZE:                   usize = 104;
+val STARTUPINFOEXW_SIZE:                 usize = 112;
 
 # the limit that sets a group to die with its job
 val JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000;
@@ -184,12 +185,12 @@ val JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000;
 # the units CreateProcessW takes in a command line, its terminator included
 val COMMAND_LINE_UNITS: usize = 32767;
 
-# create a process from native strings, which Windows copies into the child,
-# with inheritable handles passed down. CreateProcessW may write to the command
-# line, so it is the caller's own buffer, never a caller's argument
-fun create_process(pathname: *u16, cmdline: *u16, flags: u32, environment: ptr, cwd: *u16, startup: *u8, process: *u8) i64 {
+# create a process from native strings, which Windows copies into the child.
+# CreateProcessW may write to the command line, so it is the caller's own
+# buffer, never a caller's argument
+fun create_process(pathname: *u16, cmdline: *u16, inherit: i32, flags: u32, environment: ptr, cwd: *u16, startup: *u8, process: *u8) i64 {
     if (wide_len(cmdline) >= COMMAND_LINE_UNITS) { ret E2BIG; }
-    val ok: i32 = CreateProcessW(pathname, cmdline, nil, nil, 1, flags | CREATE_UNICODE_ENVIRONMENT,
+    val ok: i32 = CreateProcessW(pathname, cmdline, nil, nil, inherit, flags | CREATE_UNICODE_ENVIRONMENT,
         environment, cwd::ptr, startup, process);
     if (ok == 0) { ret last_error(); }
     ret 0;
@@ -469,7 +470,7 @@ fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, 
 
     var pi:           PROCESS_INFORMATION;
     val spawn_result: i64 = create_process(
-        pathname, cmdline, flags,
+        pathname, cmdline, 1, flags,
         env_block, cwd,
         (?six)::*u8, (?pi)::*u8);
     DeleteProcThreadAttributeList((?attr_buf[0])::ptr);
@@ -499,13 +500,50 @@ fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, chi
     var pi: PROCESS_INFORMATION;
     spawn_spin_lock();
     val spawn_result: i64 = create_process(
-        pathname, cmdline, flags,
+        pathname, cmdline, 1, flags,
         env_block, cwd,
         (?si)::*u8, (?pi)::*u8);
     spawn_spin_unlock();
     if (spawn_result < 0)     { ret spawn_result; }
     if (!sel placement.plain) { ret register_child_grouped(pi, child); }
     ret register_child(pi, child);
+}
+
+# create a child attached to a ConPTY pseudo console, in its own job object
+#
+# STARTF_USESTDHANDLES with zeroed standard handles and bInheritHandles = 0
+# prevents redirected handles from a parent process leaking into the child
+# ---
+# pty_console: the HPCON handle from CreatePseudoConsole
+# ret:         child PID on success, or negative errno
+fun create_pty(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, child: *Child, pty_console: isize) i64 {
+    var attr_buf:  [128]u8;
+    var attr_size: usize = 0;
+    InitializeProcThreadAttributeList(nil, 1, 0, ?attr_size);
+    if (attr_size == 0 || attr_size > 128)                                             { ret ENOMEM; }
+    if (InitializeProcThreadAttributeList((?attr_buf[0])::ptr, 1, 0, ?attr_size) == 0) { ret last_error(); }
+    if (UpdateProcThreadAttribute((?attr_buf[0])::ptr, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pty_console::ptr, $size_of(isize), nil, nil) == 0) {
+        val e: i64 = last_error();
+        DeleteProcThreadAttributeList((?attr_buf[0])::ptr);
+        ret e;
+    }
+
+    var six: STARTUPINFOEXW;
+    zero_bytes((?six)::*u8, STARTUPINFOEXW_SIZE);
+    six.StartupInfo.cb      = STARTUPINFOEXW_SIZE::u32;
+    six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    six.lpAttributeList     = (?attr_buf[0])::ptr;
+
+    val flags:        u32 = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
+    var pi:           PROCESS_INFORMATION;
+    val spawn_result: i64 = create_process(
+        pathname, cmdline, 0, flags,
+        env_block, cwd,
+        (?six)::*u8, (?pi)::*u8);
+    DeleteProcThreadAttributeList((?attr_buf[0])::ptr);
+    if (spawn_result < 0) { ret spawn_result; }
+
+    ret register_child_grouped(pi, child);
 }
 
 # create a child process running the given program
@@ -743,6 +781,43 @@ pub fun spawn_redirected_in_detached_native(pathname: *u16, argv: **u16, envp: N
     ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SpawnPlacement.detached{});
 }
 
+# spawn a child with redirected streams, working directory, and explicit placement
+# ---
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       working directory for the child, or nil to inherit
+# stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
+# stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
+# stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
+# placement: child job/console or ConPTY placement
+# ret:       child PID on success, or negative errno
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64 {
+    if (sel placement.pty && placement.pty == 0) { ret EINVAL; }
+    var names:     PROCESS_NAMES;
+    val converted: i64 = process_names(pathname, argv, envp, cwd, ?names);
+    if (converted < 0) { ret converted; }
+    val result: i64 = spawn_native_with(names.path.data, names.args.units, names.envp, names.cwd.data, stdin_fd, stdout_fd, stderr_fd, placement);
+    process_names_dnit(?names);
+    ret result;
+}
+
+# spawn as spawn_with does, from nul-terminated UTF-16 given as is
+# ---
+# pathname:  nul-terminated path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       working directory for the child, or nil to inherit
+# stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
+# stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
+# stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
+# placement: child job/console or ConPTY placement
+# ret:       child PID on success, or negative errno
+pub fun spawn_native_with(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64 {
+    if (sel placement.pty && placement.pty == 0) { ret EINVAL; }
+    ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, placement);
+}
+
 # join a wide argv into the command line every argv spawn runs, by the rules
 # the child's runtime splits it by. a program name holding a double quote has
 # no spelling under those rules and is refused with EINVAL
@@ -756,7 +831,8 @@ fun spawn_argv_in(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u1
 }
 
 # spawn from a writable native command line with redirected streams and a
-# working directory. the shared tail of the argv spawns and spawn_command_line_with
+# placement (including ConPTY). the shared tail of the argv spawns and
+# spawn_command_line_with
 fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64 {
     # inherit is CreateProcessW's NULL environment, the parent's own block
     var env_size:  usize = 0;
@@ -778,7 +854,10 @@ fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *
     }
 
     var r: i64 = 0;
-    if (stdin_fd == -1 && stdout_fd == -1 && stderr_fd == -1) {
+    if (sel placement.pty) {
+        r = create_pty(pathname, cmdline, env_block, cwd, child, placement.pty);
+    }
+    or (stdin_fd == -1 && stdout_fd == -1 && stderr_fd == -1) {
         r = create_inherit(pathname, cmdline, env_block, cwd, child, placement);
     }
     or {
@@ -826,10 +905,11 @@ pub fun spawn_command_line(application: *u8, command_line: *u8, envp: Environmen
 # stdin_fd:     descriptor to install as the child's stdin, or -1 to inherit
 # stdout_fd:    descriptor to install as the child's stdout, or -1 to inherit
 # stderr_fd:    descriptor to install as the child's stderr, or -1 to inherit
-# placement:    whether the child leads its own job object, and has a console
+# placement:    whether the child leads its own job object, has a console, or attaches to ConPTY
 # ret:          child PID on success, or a negative native code
 pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64 {
     if (application == nil || command_line == nil) { ret EINVAL; }
+    if (sel placement.pty && placement.pty == 0)   { ret EINVAL; }
     var path:        PROCESS_WIDE;
     var line:        PROCESS_WIDE;
     var directory:   PROCESS_WIDE;

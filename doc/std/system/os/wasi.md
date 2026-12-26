@@ -162,6 +162,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_grouped`](wasi/preview1.md#spawn_redirected_in_grouped) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in_detached` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_detached`](wasi/preview1.md#spawn_redirected_in_detached) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in_foreground` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_foreground`](wasi/preview1.md#spawn_redirected_in_foreground) | the preview cannot start processes, so this always fails |
+| `spawn_with` | `fun` | [`std.system.os.wasi.preview1.spawn_with`](wasi/preview1.md#spawn_with) | the preview cannot start processes, so this always fails |
 | `terminal_reclaim` | `fun` | [`std.system.os.wasi.preview1.terminal_reclaim`](wasi/preview1.md#terminal_reclaim) | the preview has no process groups, so taking a terminal from one always fails |
 | `spawn_native` | `fun` | [`std.system.os.wasi.preview1.spawn`](wasi/preview1.md#spawn) | the preview cannot start processes, so this always fails |
 | `spawn_in_native` | `fun` | [`std.system.os.wasi.preview1.spawn_in`](wasi/preview1.md#spawn_in) | the preview cannot start processes, so this always fails |
@@ -170,6 +171,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_grouped`](wasi/preview1.md#spawn_redirected_in_grouped) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_detached`](wasi/preview1.md#spawn_redirected_in_detached) | the preview cannot start processes, so this always fails |
 | `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.wasi.preview1.spawn_redirected_in_foreground`](wasi/preview1.md#spawn_redirected_in_foreground) | the preview cannot start processes, so this always fails |
+| `spawn_native_with` | `fun` | [`std.system.os.wasi.preview1.spawn_with`](wasi/preview1.md#spawn_with) | the preview cannot start processes, so this always fails |
 | `spawn_command_line` | `fun` | [`std.system.os.wasi.preview1.spawn_command_line`](wasi/preview1.md#spawn_command_line) | the preview cannot start processes, so this always fails |
 | `spawn_command_line_with` | `fun` | [`std.system.os.wasi.preview1.spawn_command_line_with`](wasi/preview1.md#spawn_command_line_with) | the preview cannot start processes, so this always fails |
 | `getpid` | `fun` | [`std.system.os.wasi.preview1.getpid`](wasi/preview1.md#getpid) | the preview runs one process and knows no other |

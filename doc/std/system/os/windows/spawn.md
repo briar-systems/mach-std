@@ -22,6 +22,8 @@ Source: [`src/system/os/windows/spawn.mach`](../../../../../src/system/os/window
 | [`spawn_redirected_in_grouped_native`](#spawn_redirected_in_grouped_native) | spawn as spawn_redirected_in_grouped does, from nul-terminated UTF-16 given as is |
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed in its own new job object with no console |
 | [`spawn_redirected_in_detached_native`](#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
+| [`spawn_with`](#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
+| [`spawn_native_with`](#spawn_native_with) | spawn as spawn_with does, from nul-terminated UTF-16 given as is |
 | [`spawn_command_line`](#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
 | [`spawn_command_line_with`](#spawn_command_line_with) | spawn a program from a verbatim native command line, with redirected streams and a placement |
 | [`terminal_reclaim`](#terminal_reclaim) | every group shares the console on windows, so there is nothing to take back |
@@ -320,6 +322,46 @@ spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as 
 | `stderr_fd` | the child's standard error |
 | **returns** | the child's process id, or a negative native code |
 
+### spawn_with
+
+```mach
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+spawn a child with redirected streams, working directory, and explicit placement
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
+| `placement` | child job/console or ConPTY placement |
+| **returns** | child PID on success, or negative errno |
+
+### spawn_native_with
+
+```mach
+pub fun spawn_native_with(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+spawn as spawn_with does, from nul-terminated UTF-16 given as is
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | nul-terminated path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
+| `placement` | child job/console or ConPTY placement |
+| **returns** | child PID on success, or negative errno |
+
 ### spawn_command_line
 
 ```mach
@@ -365,7 +407,7 @@ std.process.exec starts the shell with it, and never an ordinary argv spawn
 | `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit |
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
-| `placement` | whether the child leads its own job object, and has a console |
+| `placement` | whether the child leads its own job object, has a console, or attaches to ConPTY |
 | **returns** | child PID on success, or a negative native code |
 
 ### terminal_reclaim

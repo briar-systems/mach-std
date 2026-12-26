@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `std.process.pty` runs a child on a pseudo-terminal on Linux, macOS and Windows (#1420). `spawn`, `spawn_native` and `spawn_shell` give a `Session` of two handles: `Pty` writes, resizes, interrupts, signals and waits, and `Output` reads, so one thread can block in a read while another drives the child. `close` ends every process left in the child's group. `lend` opens a pair with no child, for a program such as a debugger that opens the terminal by its path, and is refused on Windows, which has no such path.
+- `os.SpawnPlacement` has a case `pty`, and `os.spawn_with`, `os.spawn_native_with` and the `_with_placement` spawns of `std.process.exec` take any placement (#1420). A bring-your-own-OS implementation has to provide the two `os` spawns.
+
+### Fixed
+
+- On macOS, `exec.terminate_group` and `exec.kill_group` succeed for a group whose leader has exited and is not reaped yet, as they do on Linux and Windows (#1420). They failed with `EPERM` when nothing else was left in it.
+
 ## [11.12.1] - 2026-12-25
 
 ### Fixed

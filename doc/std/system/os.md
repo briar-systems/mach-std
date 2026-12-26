@@ -80,6 +80,8 @@ Uses types from [`std.io.error`](../io/error.md), [`std.system.file_identity`](f
 | [`spawn_redirected_in_detached_native`](#spawn_redirected_in_detached_native) | spawn_redirected_in_detached from an executable, arguments, environment and directory in native units |
 | [`spawn_redirected_in_foreground`](#spawn_redirected_in_foreground) | spawn_redirected_in with the child leading a new group that has this process's terminal |
 | [`spawn_redirected_in_foreground_native`](#spawn_redirected_in_foreground_native) | spawn_redirected_in_foreground from an executable, arguments, environment and directory in native units |
+| [`spawn_with`](#spawn_with) | spawn with the child's directory, standard handles and placement |
+| [`spawn_native_with`](#spawn_native_with) | spawn_with from an executable, arguments, environment and directory in native units |
 | [`spawn_command_line_with`](#spawn_command_line_with) | spawn_command_line with the child's directory, standard handles and placement |
 | [`pipe`](#pipe) | a unidirectional pipe, neither end inherited across exec (see set_inheritable) unless it takes a standard stream's place |
 | [`set_inheritable`](#set_inheritable) | choose whether a program this process executes keeps a file or pipe handle |
@@ -1096,6 +1098,47 @@ directory in native units
 | `output` | the child's standard output |
 | `error_out` | the child's standard error |
 | **returns** | the child's pid, which names its group, or a negative native code |
+
+### spawn_with
+
+```mach
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: std.system.os.shared.Environment, cwd: *u8, input: usize, output: usize, error_out: usize, placement: std.system.os.shared.SpawnPlacement) i64
+```
+
+spawn with the child's directory, standard handles and placement
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | the nul-terminated path of the executable |
+| `argv` | the nil-terminated arguments, the program's name first |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | the child's working directory, or nil to inherit this process's |
+| `input` | the child's standard input, or INVALID_HANDLE to inherit this process's |
+| `output` | the child's standard output, or INVALID_HANDLE to inherit this process's |
+| `error_out` | the child's standard error, or INVALID_HANDLE to inherit this process's |
+| `placement` | the child's group, terminal, or pseudo-terminal |
+| **returns** | the child's pid, which names its group unless placed plain, or a negative native code |
+
+### spawn_native_with
+
+```mach
+pub fun spawn_native_with(pathname: *Unit, argv: **Unit, envp: std.system.os.shared.NativeEnvironment, cwd: *Unit, input: usize, output: usize, error_out: usize, placement: std.system.os.shared.SpawnPlacement) i64
+```
+
+spawn_with from an executable, arguments, environment and directory in
+native units
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | the executable |
+| `argv` | the arguments, ending in nil |
+| `envp` | the environment |
+| `cwd` | the child's directory |
+| `input` | the child's standard input |
+| `output` | the child's standard output |
+| `error_out` | the child's standard error |
+| `placement` | the child's group, terminal, or pseudo-terminal |
+| **returns** | the child's pid, which names its group unless placed plain, or a negative native code |
 
 ### spawn_command_line_with
 

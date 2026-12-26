@@ -466,6 +466,7 @@ pub tag SpawnPlacement: u8 {
     grouped;
     detached;
     foreground;
+    pty: isize;
 }
 ```
 
@@ -477,6 +478,7 @@ where a spawn puts its child
 | `grouped` |  | leading a new group, a process group on linux and darwin and a job object on windows |
 | `detached` |  | leading a new group, with no terminal |
 | `foreground` |  | leading a new group that has this process's terminal, which every group has on windows, so there it is grouped |
+| `pty` | `isize` | attached to a pseudo-terminal: slave fd on linux and darwin (used as the controlling terminal in a new session), HPCON on windows (inside a new job object) |
 
 ## Functions
 

@@ -14,6 +14,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`Winsize`](#winsize) | `rec` | kernel struct winsize (8 bytes) |
+| [`PollFd`](#pollfd) | `rec` | kernel struct pollfd (8 bytes) |
 | [`stat_t`](#stat_t) | `rec` | stat_t: file metadata, filled from statx on every architecture |
 | [`timespec`](#timespec) | `rec` | time specification with seconds and nanoseconds |
 | [`DirectoryCursor`](#directorycursor) | `rec` | an open enumeration of one directory descriptor's entries |
@@ -143,6 +145,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | [`spawn_redirected_in_foreground`](#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| [`spawn_with`](#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
 | [`running_under_user_emulation`](#running_under_user_emulation) | detect a user-mode emulator such as qemu-user |
 | [`getpid`](#getpid) | return the current process ID |
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
@@ -237,6 +240,8 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
+| `SYS_FCNTL` | `usize` | `72` where `$mach.build.arch == $mach.arch.x86_64`; `25` where `$mach.build.arch == $mach.arch.aarch64 \|\| $mach.build.arch == $mach.arch.riscv64 \|\| $mach.build.arch == $mach.arch.riscv32` | syscall numbers are architecture-specific: x86_64 has its own table, while aarch64, riscv64 and riscv32 share the asm-generic/unistd one, with the few numbers they differ in gated below it |
+| `SYS_WAITID` | `usize` | `247` where `$mach.build.arch == $mach.arch.x86_64`; `95` where `$mach.build.arch == $mach.arch.aarch64 \|\| $mach.build.arch == $mach.arch.riscv64 \|\| $mach.build.arch == $mach.arch.riscv32` | syscall numbers are architecture-specific: x86_64 has its own table, while aarch64, riscv64 and riscv32 share the asm-generic/unistd one, with the few numbers they differ in gated below it |
 | `SYS_FUTEX` | `usize` | `202` where `$mach.build.arch == $mach.arch.x86_64`; `422` where `$mach.build.arch == $mach.arch.aarch64 \|\| $mach.build.arch == $mach.arch.riscv64 \|\| $mach.build.arch == $mach.arch.riscv32` and `$mach.build.arch == $mach.arch.riscv32`; `98` where `$mach.build.arch == $mach.arch.aarch64 \|\| $mach.build.arch == $mach.arch.riscv64 \|\| $mach.build.arch == $mach.arch.riscv32` | syscall numbers are architecture-specific: x86_64 has its own table, while aarch64, riscv64 and riscv32 share the asm-generic/unistd one, with the few numbers they differ in gated below it |
 | `FUTEX_WAIT` | `usize` | `0` | constants identical across linux architectures (asm-generic matches x86_64 for these), declared once at module scope |
 | `FUTEX_WAKE` | `usize` | `1` |  |
@@ -249,6 +254,14 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `CLONE_THREAD` | `usize` | `0x00010000` |  |
 | `CLONE_SYSVSEM` | `usize` | `0x00040000` |  |
 | `CLONE_SETTLS` | `usize` | `0x00080000` |  |
+| `SYS_PPOLL` | `usize` | `271` where `$mach.build.arch == $mach.arch.x86_64`; `414` where `$mach.build.arch == $mach.arch.riscv32`; `73` otherwise | the ppoll syscall number differs between x86_64, riscv32 (time64), and generic arches |
+| `TIOCGWINSZ` | `usize` | `0x5413` |  |
+| `TIOCSWINSZ` | `usize` | `0x5414` |  |
+| `POLLIN` | `i16` | `0x0001` |  |
+| `POLLOUT` | `i16` | `0x0004` |  |
+| `POLLERR` | `i16` | `0x0008` |  |
+| `POLLHUP` | `i16` | `0x0010` |  |
+| `POLLNVAL` | `i16` | `0x0020` |  |
 | `PROT_READ` | `i32` | `1` | the read-only protection, exported for the static-PIE RELRO re-protection in std.runtime.linux.reloc |
 | `ENOSYS` | `i64` | `-38` |  |
 | `separator` | `u8` | `'/'` | path |
@@ -281,6 +294,9 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `WNOHANG` | `i32` | `1` |  |
 | `WUNTRACED` | `i32` | `2` |  |
 | `WCONTINUED` | `i32` | `8` |  |
+| `P_PID` | `usize` | `1` |  |
+| `WEXITED` | `usize` | `4` |  |
+| `WNOWAIT` | `usize` | `0x01000000` |  |
 | `CLOCK_REALTIME` | `i32` | `0` |  |
 | `CLOCK_MONOTONIC` | `i32` | `1` |  |
 | `EPERM` | `i64` | `-1` |  |
@@ -325,12 +341,14 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `ECANCELED` | `i64` | `-125` |  |
 | `EINTR_MAX_RETRIES` | `usize` | `8` |  |
 | `THREAD_STACK_GUARD` | `usize` | `65536` | the inaccessible bytes below every spawned thread's stack, so an overflow faults instead of writing into the mapping below |
+| `O_CLOEXEC` | `usize` | `0x80000` | the close-on-exec flag of open, pipe2 and dup3, one value on every arch here |
 | `AF_INET` | `i32` | `2` |  |
 | `AF_INET6` | `i32` | `10` |  |
 | `SOCK_STREAM` | `i32` | `1` |  |
 | `SOCK_DGRAM` | `i32` | `2` |  |
 | `SOCK_NONBLOCK` | `i32` | `O_NONBLOCK` |  |
 | `SOCK_CLOEXEC` | `i32` | `0x80000` |  |
+| `F_DUPFD_CLOEXEC` | `i32` | `1030` |  |
 | `SOL_SOCKET` | `i32` | `1` |  |
 | `SO_UNSUPPORTED` | `i32` | `-2147483648` |  |
 | `SO_REUSEADDR` | `i32` | `2` |  |
@@ -377,6 +395,31 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | `_pagesz` | `usize` | `0` | the runtime page size in bytes, read from the auxiliary vector (AT_PAGESZ) at program start |
 
 ## Types
+
+### Winsize
+
+```mach
+pub rec Winsize {
+    rows:   u16;
+    cols:   u16;
+    xpixel: u16;
+    ypixel: u16;
+}
+```
+
+kernel struct winsize (8 bytes)
+
+### PollFd
+
+```mach
+pub rec PollFd {
+    fd:      i32;
+    events:  i16;
+    revents: i16;
+}
+```
+
+kernel struct pollfd (8 bytes)
 
 ### stat_t
 
@@ -2438,6 +2481,29 @@ child is then merely grouped. terminal_reclaim takes the terminal back
 | `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit |
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
 | **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
+
+### spawn_with
+
+```mach
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+spawn a child with redirected streams, working directory, and explicit placement
+
+when placement is pty{slave_fd}, any -1 stream defaults to slave_fd and the
+child starts in a new session with slave_fd as its controlling terminal.
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or nil to inherit |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit (or slave_fd for pty) |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit (or slave_fd for pty) |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit (or slave_fd for pty) |
+| `placement` | child group, terminal, or PTY placement |
+| **returns** | child PID on success, or negative errno |
 
 ### running_under_user_emulation
 

@@ -47,6 +47,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `terminate_child` | `fun` | [`std.system.os.windows.child.terminate_child`](child.md#terminate_child) | forcefully stop a spawned child without reaping it |
 | `terminate_group` | `fun` | [`std.system.os.windows.child.terminate_group`](child.md#terminate_group) | terminate every process in a group's job without reaping its child |
 | `probe_group` | `fun` | [`std.system.os.windows.child.probe_group`](child.md#probe_group) | whether any process is left in a group's job |
+| `duplicate_child_handle` | `fun` | [`std.system.os.windows.child.duplicate_child_handle`](child.md#duplicate_child_handle) | duplicate a tracked child's process handle with wait and exit-code query rights so a background watcher can observe exit without racing child_close |
 | `process_watch` | `fun` | [`std.system.os.windows.child.process_watch`](child.md#process_watch) | make the end of the tracked child `pid` a completion on `queue`, so the queue's wait returns once the child ends: a wait completion packet associated with the child's handle (windows 8 and later) carries `context` as its overlapped pointer |
 | `process_unwatch` | `fun` | [`std.system.os.windows.child.process_unwatch`](child.md#process_unwatch) | release a watch process_watch made, whether or not it fired, removing a completion it queued and nobody took |
 | `wait` | `fun` | [`std.system.os.windows.child.wait`](child.md#wait) | wait for a tracked child to end and reap it |
@@ -344,6 +345,8 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.windows.spawn.spawn_redirected_in_detached_native`](spawn.md#spawn_redirected_in_detached_native) | spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is |
 | `spawn_command_line` | `fun` | [`std.system.os.windows.spawn.spawn_command_line`](spawn.md#spawn_command_line) | spawn a program from a verbatim native command line, inheriting the streams |
 | `spawn_command_line_with` | `fun` | [`std.system.os.windows.spawn.spawn_command_line_with`](spawn.md#spawn_command_line_with) | spawn a program from a verbatim native command line, with redirected streams and a placement |
+| `spawn_with` | `fun` | [`std.system.os.windows.spawn.spawn_with`](spawn.md#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
+| `spawn_native_with` | `fun` | [`std.system.os.windows.spawn.spawn_native_with`](spawn.md#spawn_native_with) | spawn as spawn_with does, from nul-terminated UTF-16 given as is |
 | `terminal_reclaim` | `fun` | [`std.system.os.windows.spawn.terminal_reclaim`](spawn.md#terminal_reclaim) | every group shares the console on windows, so there is nothing to take back |
 | `thread_priority` | `fun` | [`std.system.os.windows.thread.thread_priority`](thread.md#thread_priority) | the calling thread's priority level |
 | `set_thread_priority` | `fun` | [`std.system.os.windows.thread.set_thread_priority`](thread.md#set_thread_priority) | move the calling thread to a priority level by its thread priority |

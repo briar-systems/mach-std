@@ -1,0 +1,636 @@
+# windows ConPTY pseudo-terminal backend
+#
+# a pseudo console keeps its output pipe open after the child exits until
+# ClosePseudoConsole is called. a detached watch_exit thread waits on a
+# duplicated child process handle and closes the pseudo console (without holding
+# the lock or setting closing) so buffered >64KB output drains whole to EOF. a
+# detached read_pump thread fills a ring buffer, discarding overflow once closing
+# or output_closed is set so ClosePseudoConsole never hangs waiting on a full
+# pipe, and maintains a manual-reset Win32 Event plus a condition variable for
+# blocking read, try_read, wait_read, and waitable.
+
+use std.memory;
+use std.sync.condition;
+use std.sync.mutex;
+use std.sync.thread;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.isize;
+use std.types.size.usize;
+use std.types.string.str;
+
+use io_error: std.io.error;
+use std.process.exec;
+use std.process.pty.types;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    use std.system.os;
+    use sys:        std.system.os.windows;
+    use win_errors: std.system.os.windows.errors;
+    use std.system.os.windows.win32;
+}
+$or {
+    $error("std.process.pty.windows needs the windows target");
+}
+
+#[library("kernel32")]
+ext fun CreatePseudoConsole(size: u32, input: isize, output: isize, flags: u32, console: *isize) i32;
+#[library("kernel32")]
+ext fun ResizePseudoConsole(console: isize, size: u32) i32;
+#[library("kernel32")]
+ext fun ClosePseudoConsole(console: isize);
+#[library("kernel32")]
+ext fun CreatePipe(read_pipe: *isize, write_pipe: *isize, sa: ptr, size: u32) i32;
+#[library("kernel32")]
+ext fun ReadFile(file: isize, buf: *u8, count: u32, read: *u32, ov: ptr) i32;
+#[library("kernel32")]
+ext fun WriteFile(file: isize, buf: *u8, count: u32, written: *u32, ov: ptr) i32;
+#[library("kernel32")]
+ext fun CreateEventW(sa: ptr, manual_reset: i32, initial_state: i32, name: *u16) isize;
+#[library("kernel32")]
+ext fun SetEvent(event: isize) i32;
+#[library("kernel32")]
+ext fun ResetEvent(event: isize) i32;
+
+val RING_CAP:      usize = 65536;
+val CTRL_C_BYTE:   u8    = 3;
+val WRITE_CAP_MAX: usize = 0x40000000;
+
+# shared ConPTY state refcounted across PtyState, OutputState, watch_exit, and read_pump
+# ---
+# lock:          guards all mutable fields below (never held across blocking OS calls)
+# space:         wakes read_pump when ring space frees or closing/output_closed begins
+# readable:      wakes blocking read when data, EOF, read_err, or output_closed arrives
+# console:       HPCON handle, 0 once claimed for ClosePseudoConsole
+# in_w:          write end of ConPTY input pipe, 0 once claimed for CloseHandle
+# out_r:         read end of ConPTY output pipe, closed on final ref
+# event:         manual-reset Win32 Event, signalled when len > 0 || eof || read_err != 0
+# proc_dup:      duplicated child process handle for watch_exit and wait_child, closed on final ref
+# closing:       true once Pty.close has begun tearing down
+# output_closed: true once Output.close_output has closed the reader side
+# eof:           true once out_r hit broken pipe / 0-byte EOF
+# read_err:      first non-EOF negative errno from ReadFile, 0 for none
+# refs:          reference count; final owner closes remaining handles and frees Shared
+# head:          ring buffer read cursor
+# len:           valid bytes in ring buffer
+# buf:           ring buffer storage
+rec Shared {
+    lock:          mutex.Mutex;
+    space:         condition.Condition;
+    readable:      condition.Condition;
+    console:       isize;
+    in_w:          isize;
+    out_r:         isize;
+    event:         isize;
+    proc_dup:      isize;
+    closing:       bool;
+    output_closed: bool;
+    eof:           bool;
+    read_err:      i64;
+    refs:          u32;
+    head:          usize;
+    len:           usize;
+    buf:           [RING_CAP]u8;
+}
+
+# Windows PTY control handle wrapping refcounted Shared state
+# ---
+# shared: pointer to refcounted ConPTY state, nil when closed
+pub rec PtyState {
+    shared: *Shared;
+}
+
+# Windows PTY output handle wrapping the same refcounted Shared state
+# ---
+# shared: pointer to refcounted ConPTY state, nil when closed
+pub rec OutputState {
+    shared: *Shared;
+}
+
+# pack rows and columns into Win32 COORD (cols low 16 bits, rows high 16 bits)
+fun coord(rows: u16, cols: u16) u32 {
+    ret cols::u32 | (rows::u32 << 16);
+}
+
+# map a Win32 HRESULT from ConPTY APIs to a negative std errno
+fun hresult_to_errno(hr: i32) i64 {
+    val u: u32 = hr::u32;
+    if ((u & 0xFFFF0000) == 0x80070000) { ret win_errors.win32_error(u & 0xFFFF); }
+    ret sys.EIO;
+}
+
+# decrement Shared refcount and destroy handles + storage on the final ref
+fun release_shared(c: *Shared) {
+    mutex.lock(?c.lock);
+    c.refs = c.refs - 1;
+    val last: bool = c.refs == 0;
+    mutex.unlock(?c.lock);
+    if (!last) { ret; }
+
+    if (c.console != 0)  { ClosePseudoConsole(c.console); }
+    if (c.in_w != 0)     { win32.CloseHandle(c.in_w); }
+    if (c.out_r != 0)    { win32.CloseHandle(c.out_r); }
+    if (c.event != 0)    { win32.CloseHandle(c.event); }
+    if (c.proc_dup != 0) { win32.CloseHandle(c.proc_dup); }
+    win32.HeapFree(win32.GetProcessHeap(), 0, c::ptr);
+}
+
+# background thread waiting for child exit so ClosePseudoConsole closes conhost's
+# output pipe end and read_pump drains remaining buffered output to EOF
+fun watch_exit(arg: *u8) {
+    val c: *Shared = arg::*Shared;
+    win32.WaitForSingleObject(c.proc_dup, win32.INFINITE);
+
+    mutex.lock(?c.lock);
+    val hpc: isize = c.console;
+    c.console = 0;
+    mutex.unlock(?c.lock);
+
+    if (hpc != 0) { ClosePseudoConsole(hpc); }
+    release_shared(c);
+}
+
+# background thread draining ConPTY output pipe into the ring buffer, discarding
+# overflow once closing or output_closed is set so ClosePseudoConsole cannot hang
+fun read_pump(arg: *u8) {
+    val c:       *Shared = arg::*Shared;
+    var discard: [4096]u8;
+    for {
+        mutex.lock(?c.lock);
+        for (c.len == RING_CAP && !c.closing && !c.output_closed) {
+            condition.wait(?c.space, ?c.lock);
+        }
+        val pipe:     isize = c.out_r;
+        val into_buf: bool  = !c.output_closed && c.len < RING_CAP;
+        var dst:      *u8   = ?discard[0];
+        var cap_read: usize = 4096;
+        if (into_buf) {
+            val tail:  usize = (c.head + c.len) % RING_CAP;
+            var avail: usize = RING_CAP - c.len;
+            if (avail > RING_CAP - tail) { avail = RING_CAP - tail; }
+            dst      = ?c.buf[tail];
+            cap_read = avail;
+        }
+        mutex.unlock(?c.lock);
+
+        var got: u32 = 0;
+        val ok:  i32 = ReadFile(pipe, dst, cap_read::u32, ?got, nil);
+
+        mutex.lock(?c.lock);
+        if (ok == 0) {
+            val e: i64 = sys.last_error();
+            if (e == sys.EPIPE) { c.eof = true; }
+            or                  { c.read_err = e; }
+            SetEvent(c.event);
+            condition.broadcast(?c.readable);
+            mutex.unlock(?c.lock);
+            brk;
+        }
+        if (got == 0) {
+            c.eof = true;
+            SetEvent(c.event);
+            condition.broadcast(?c.readable);
+            mutex.unlock(?c.lock);
+            brk;
+        }
+        if (into_buf) {
+            c.len = c.len + got::usize;
+            SetEvent(c.event);
+            condition.broadcast(?c.readable);
+        }
+        mutex.unlock(?c.lock);
+    }
+    release_shared(c);
+}
+
+# allocate Shared and create the ConPTY + pipe pair
+fun create_conpty(rows: u16, cols: u16) res[*Shared, types.Error] {
+    var in_r:  isize = win32.INVALID_HANDLE_VALUE;
+    var in_w:  isize = win32.INVALID_HANDLE_VALUE;
+    var out_r: isize = win32.INVALID_HANDLE_VALUE;
+    var out_w: isize = win32.INVALID_HANDLE_VALUE;
+
+    if (CreatePipe(?in_r, ?in_w, nil, 0) == 0) {
+        ret res[*Shared, types.Error].err{types.native_io_err(sys.last_error(), io_error.OP_CREATE)};
+    }
+    if (CreatePipe(?out_r, ?out_w, nil, 0) == 0) {
+        val e: i64 = sys.last_error();
+        win32.CloseHandle(in_r);
+        win32.CloseHandle(in_w);
+        ret res[*Shared, types.Error].err{types.native_io_err(e, io_error.OP_CREATE)};
+    }
+
+    var console: isize = 0;
+    val hr:      i32   = CreatePseudoConsole(coord(rows, cols), in_r, out_w, 0, ?console);
+    win32.CloseHandle(in_r);
+    win32.CloseHandle(out_w);
+    if (hr < 0) {
+        win32.CloseHandle(in_w);
+        win32.CloseHandle(out_r);
+        ret res[*Shared, types.Error].err{types.native_io_err(hresult_to_errno(hr), io_error.OP_CREATE)};
+    }
+
+    val event: isize = CreateEventW(nil, 1, 0, nil);
+    if (event == 0) {
+        val e: i64 = sys.last_error();
+        ClosePseudoConsole(console);
+        win32.CloseHandle(in_w);
+        win32.CloseHandle(out_r);
+        ret res[*Shared, types.Error].err{types.native_io_err(e, io_error.OP_CREATE)};
+    }
+
+    val c: *Shared = win32.HeapAlloc(win32.GetProcessHeap(), win32.HEAP_ZERO_MEMORY, $size_of(Shared))::*Shared;
+    if (c == nil) {
+        win32.CloseHandle(event);
+        ClosePseudoConsole(console);
+        win32.CloseHandle(in_w);
+        win32.CloseHandle(out_r);
+        ret res[*Shared, types.Error].err{types.io_err(io_error.RESOURCE_EXHAUSTED, io_error.OP_CREATE)};
+    }
+
+    c.lock     = mutex.make();
+    c.space    = condition.make();
+    c.readable = condition.make();
+    c.console  = console;
+    c.in_w     = in_w;
+    c.out_r    = out_r;
+    c.event    = event;
+    c.refs     = 2;
+    ret res[*Shared, types.Error].ok{c};
+}
+
+# start the detached exit-watcher and reader-pump threads once attached to a child
+fun start_workers(c: *Shared, proc_dup: isize) err[types.Error] {
+    c.proc_dup = proc_dup;
+
+    mutex.lock(?c.lock);
+    c.refs = c.refs + 1;
+    mutex.unlock(?c.lock);
+
+    var watcher:   thread.Thread;
+    val watch_res: thread.Operation = thread.spawn_with(watch_exit, c::*u8, ?watcher);
+    if (sel watch_res.err) {
+        c.proc_dup = 0;
+        win32.CloseHandle(proc_dup);
+        release_shared(c);
+        ret err[types.Error].err{types.io_err(io_error.RESOURCE_EXHAUSTED, io_error.OP_CREATE)};
+    }
+    thread.detach(?watcher);
+
+    mutex.lock(?c.lock);
+    c.refs = c.refs + 1;
+    mutex.unlock(?c.lock);
+
+    var reader:     thread.Thread;
+    val reader_res: thread.Operation = thread.spawn_with(read_pump, c::*u8, ?reader);
+    if (sel reader_res.err) {
+        release_shared(c);
+        ret err[types.Error].err{types.io_err(io_error.RESOURCE_EXHAUSTED, io_error.OP_CREATE)};
+    }
+    thread.detach(?reader);
+    ret err[types.Error].ok{};
+}
+
+# open ConPTY and hand its HPCON placement to exec.spawn*_with_placement
+# ---
+# p:    receives PtyState holding one ref
+# o:    receives OutputState holding one ref
+# rows: initial rows (> 0)
+# cols: initial columns (> 0)
+# ret:  SpawnPlacement.pty carrying HPCON, or failure
+pub fun open(p: *PtyState, o: *OutputState, rows: u16, cols: u16) res[os.SpawnPlacement, types.Error] {
+    p.shared = nil;
+    o.shared = nil;
+    val res_con: res[*Shared, types.Error] = create_conpty(rows, cols);
+    if (sel res_con.err) { ret res[os.SpawnPlacement, types.Error].err{res_con.err}; }
+    val c: *Shared = res_con.ok;
+    p.shared = c;
+    o.shared = c;
+    ret res[os.SpawnPlacement, types.Error].ok{os.SpawnPlacement.pty{c.console}};
+}
+
+# attach background ConPTY workers to the newly spawned child PID
+# ---
+# p:   open PtyState
+# o:   open OutputState
+# pid: child PID
+# ret: ok, or resource/handle duplication failure
+pub fun attach(p: *PtyState, o: *OutputState, pid: i64) err[types.Error] {
+    val c: *Shared = p.shared;
+    if (c == nil) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_CREATE)}; }
+    val proc_dup: isize = sys.duplicate_child_handle(pid);
+    if (proc_dup == win32.INVALID_HANDLE_VALUE) {
+        ret err[types.Error].err{types.io_err(io_error.NOT_FOUND, io_error.OP_CREATE)};
+    }
+    ret start_workers(c, proc_dup);
+}
+
+# release PtyState and OutputState refs when spawn or attach fails
+# ---
+# p: PtyState
+# o: OutputState
+pub fun abort(p: *PtyState, o: *OutputState) {
+    val err_p: res[opt[exec.ExitStatus], types.Error] = close(p, exec.Child{}, false);
+    val err_o: err[types.Error]                       = close_output(o);
+}
+
+# bare PTY lending is unsupported on Windows (ConPTY has no slave device path)
+# ---
+# p:    unused
+# o:    unused
+# rows: unused
+# cols: unused
+# ret:  UNSUPPORTED
+pub fun lend(p: *PtyState, o: *OutputState, rows: u16, cols: u16) err[types.Error] {
+    ret err[types.Error].err{types.io_err(io_error.UNSUPPORTED, io_error.OP_OPEN)};
+}
+
+# no-op on Windows (lent PTYs are unsupported)
+# ---
+# p:   PtyState
+# ret: ok
+pub fun release(p: *PtyState) err[types.Error] {
+    ret err[types.Error].ok{};
+}
+
+# empty string on Windows (no slave device path)
+# ---
+# p:   PtyState
+# ret: ""
+pub fun slave_path(p: *PtyState) str {
+    ret "";
+}
+
+# copy up to len bytes from the ring buffer while caller holds c.lock
+fun drain_ring_locked(c: *Shared, buf: *u8, len: usize) usize {
+    var take: usize = len;
+    if (take > c.len) { take = c.len; }
+
+    var first: usize = RING_CAP - c.head;
+    if (first > take) { first = take; }
+    memory.copy[u8](buf, ?c.buf[c.head], first);
+    if (take > first) {
+        memory.copy[u8](?buf[first], ?c.buf[0], take - first);
+    }
+
+    c.head = (c.head + take) % RING_CAP;
+    c.len  = c.len - take;
+    if (c.len == 0 && !c.eof && c.read_err == 0) { ResetEvent(c.event); }
+    condition.signal(?c.space);
+    ret take;
+}
+
+# take stored EOF or read error while caller holds c.lock
+fun finish_eof_or_err_locked(c: *Shared) res[usize, types.Error] {
+    if (c.eof) {
+        mutex.unlock(?c.lock);
+        ret res[usize, types.Error].ok{0};
+    }
+    if (c.read_err != 0) {
+        val code: i64 = c.read_err;
+        c.read_err = 0;
+        c.eof      = true;
+        mutex.unlock(?c.lock);
+        ret res[usize, types.Error].err{types.native_io_err(code, io_error.OP_READ)};
+    }
+    mutex.unlock(?c.lock);
+    ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)};
+}
+
+# read buffered output from ConPTY, blocking until bytes or EOF arrive
+# ---
+# o:   open OutputState
+# buf: destination buffer
+# len: maximum bytes to copy
+# ret: bytes copied (0 at EOF), or error
+pub fun read(o: *OutputState, buf: *u8, len: usize) res[usize, types.Error] {
+    val c: *Shared = o.shared;
+    if (c == nil)   { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
+    if (len == 0)   { ret res[usize, types.Error].ok{0}; }
+    if (buf == nil) { ret res[usize, types.Error].err{types.io_err(io_error.INVALID, io_error.OP_READ)}; }
+
+    mutex.lock(?c.lock);
+    for (c.len == 0 && !c.eof && c.read_err == 0 && !c.output_closed) {
+        condition.wait(?c.readable, ?c.lock);
+    }
+    if (c.len > 0) {
+        val take: usize = drain_ring_locked(c, buf, len);
+        mutex.unlock(?c.lock);
+        ret res[usize, types.Error].ok{take};
+    }
+    ret finish_eof_or_err_locked(c);
+}
+
+# read buffered output from ConPTY without blocking
+# ---
+# o:   open OutputState
+# buf: destination buffer
+# len: maximum bytes to copy
+# ret: bytes copied (0 at EOF), or WOULD_BLOCK / error
+pub fun try_read(o: *OutputState, buf: *u8, len: usize) res[usize, types.Error] {
+    val c: *Shared = o.shared;
+    if (c == nil)   { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
+    if (len == 0)   { ret res[usize, types.Error].ok{0}; }
+    if (buf == nil) { ret res[usize, types.Error].err{types.io_err(io_error.INVALID, io_error.OP_READ)}; }
+
+    mutex.lock(?c.lock);
+    if (c.len > 0) {
+        val take: usize = drain_ring_locked(c, buf, len);
+        mutex.unlock(?c.lock);
+        ret res[usize, types.Error].ok{take};
+    }
+    if (c.eof || c.read_err != 0) { ret finish_eof_or_err_locked(c); }
+    mutex.unlock(?c.lock);
+    ret res[usize, types.Error].err{types.io_err(io_error.WOULD_BLOCK, io_error.OP_READ)};
+}
+
+# wait until output bytes or EOF are ready to read, or timeout_ms elapses
+# ---
+# o:          open OutputState
+# timeout_ms: milliseconds to wait (< 0 indefinite, 0 poll)
+# ret:        true when ready (or EOF), false on timeout, or error
+pub fun wait_read(o: *OutputState, timeout_ms: i64) res[bool, types.Error] {
+    val c: *Shared = o.shared;
+    if (c == nil) { ret res[bool, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+
+    mutex.lock(?c.lock);
+    val ready: bool = c.len > 0 || c.eof || c.read_err != 0;
+    mutex.unlock(?c.lock);
+    if (ready)           { ret res[bool, types.Error].ok{true}; }
+    if (timeout_ms == 0) { ret res[bool, types.Error].ok{false}; }
+
+    var wait_ms: u32 = win32.INFINITE;
+    if (timeout_ms > 0) {
+        if (timeout_ms >= 0xFFFFFFFE) { wait_ms = 0xFFFFFFFE; }
+        or                            { wait_ms = timeout_ms::u32; }
+    }
+
+    val r: u32 = win32.WaitForSingleObject(c.event, wait_ms);
+    if (r == win32.WAIT_OBJECT_0) { ret res[bool, types.Error].ok{true}; }
+    if (r == win32.WAIT_TIMEOUT)  { ret res[bool, types.Error].ok{false}; }
+    ret res[bool, types.Error].err{types.native_io_err(sys.last_error(), io_error.OP_WAIT)};
+}
+
+# return the manual-reset Win32 Event handle signalled when output or EOF is ready
+# ---
+# o:   OutputState
+# ret: os.Waitable
+pub fun waitable(o: *OutputState) os.Waitable {
+    if (o.shared == nil) { ret os.Waitable{native: os.INVALID_HANDLE}; }
+    ret os.Waitable{native: o.shared.event::usize};
+}
+
+# write bytes to the ConPTY input pipe (may block when pipe buffer is full)
+# ---
+# p:   open PtyState
+# buf: source bytes
+# len: bytes to write
+# ret: bytes written, or error
+pub fun write(p: *PtyState, buf: *u8, len: usize) res[usize, types.Error] {
+    val c: *Shared = p.shared;
+    if (c == nil)   { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WRITE)}; }
+    if (len == 0)   { ret res[usize, types.Error].ok{0}; }
+    if (buf == nil) { ret res[usize, types.Error].err{types.io_err(io_error.INVALID, io_error.OP_WRITE)}; }
+
+    mutex.lock(?c.lock);
+    val pipe: isize = c.in_w;
+    mutex.unlock(?c.lock);
+    if (pipe == 0) { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WRITE)}; }
+
+    var chunk: usize = len;
+    if (chunk > WRITE_CAP_MAX) { chunk = WRITE_CAP_MAX; }
+    var wrote: u32 = 0;
+    if (WriteFile(pipe, buf, chunk::u32, ?wrote, nil) == 0) {
+        ret res[usize, types.Error].err{types.native_io_err(sys.last_error(), io_error.OP_WRITE)};
+    }
+    ret res[usize, types.Error].ok{wrote::usize};
+}
+
+# resize the ConPTY pseudo console
+# ---
+# p:    open PtyState
+# rows: new rows (> 0)
+# cols: new columns (> 0)
+# ret:  ok, or failure
+pub fun resize(p: *PtyState, rows: u16, cols: u16) err[types.Error] {
+    val c: *Shared = p.shared;
+    if (c == nil)               { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+    if (rows == 0 || cols == 0) { ret err[types.Error].err{types.io_err(io_error.INVALID, io_error.OP_OPTION)}; }
+
+    mutex.lock(?c.lock);
+    var hr: i32 = 0;
+    if (c.console != 0) { hr = ResizePseudoConsole(c.console, coord(rows, cols)); }
+    mutex.unlock(?c.lock);
+    if (hr < 0) { ret err[types.Error].err{types.native_io_err(hresult_to_errno(hr), io_error.OP_OPTION)}; }
+    ret err[types.Error].ok{};
+}
+
+# send Ctrl-C (0x03) into the ConPTY input stream
+# ---
+# p:   open PtyState
+# ret: ok, or write failure
+pub fun interrupt(p: *PtyState) err[types.Error] {
+    var ctrl_c: u8                      = CTRL_C_BYTE;
+    val res_w:  res[usize, types.Error] = write(p, ?ctrl_c, 1);
+    if (sel res_w.err) { ret err[types.Error].err{res_w.err}; }
+    ret err[types.Error].ok{};
+}
+
+# observe whether the child has exited without reaping p.child from std.system.os
+# ---
+# p:    open PtyState
+# pid:  child PID (unused; c.proc_dup pins the process)
+# hang: true to wait until exit, false to poll
+# ret:  some{status} once exited, none if still running under !hang, or error
+pub fun wait_child(p: *PtyState, pid: i64, hang: bool) res[opt[exec.ExitStatus], types.Error] {
+    val c: *Shared = p.shared;
+    if (c == nil || c.proc_dup == 0) {
+        ret res[opt[exec.ExitStatus], types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)};
+    }
+    var timeout: u32 = 0;
+    if (hang) { timeout = win32.INFINITE; }
+
+    val r: u32 = win32.WaitForSingleObject(c.proc_dup, timeout);
+    if (r == win32.WAIT_TIMEOUT) { ret res[opt[exec.ExitStatus], types.Error].ok{opt[exec.ExitStatus].none{}}; }
+    if (r != win32.WAIT_OBJECT_0) {
+        ret res[opt[exec.ExitStatus], types.Error].err{types.native_io_err(sys.last_error(), io_error.OP_WAIT)};
+    }
+
+    var code: u32 = 0;
+    if (win32.GetExitCodeProcess(c.proc_dup, ?code) == 0) {
+        ret res[opt[exec.ExitStatus], types.Error].err{types.native_io_err(sys.last_error(), io_error.OP_WAIT)};
+    }
+    ret res[opt[exec.ExitStatus], types.Error].ok{opt[exec.ExitStatus].some{exec.ExitStatus{kind: os.PROCESS_EXITED, code: code}}};
+}
+
+# close PtyState: kill child job if requested, mark closing, claim console and
+# in_w under lock, close outside lock, reap child, and drop PtyState's ref
+# ---
+# p:           PtyState
+# child:       child process handle
+# should_reap: true to terminate the job and reap the leader
+# ret:         reaped status if should_reap was true, or the first cleanup error
+pub fun close(p: *PtyState, child: exec.Child, should_reap: bool) res[opt[exec.ExitStatus], types.Error] {
+    var first_err: err[types.Error]     = err[types.Error].ok{};
+    var reaped:    opt[exec.ExitStatus] = opt[exec.ExitStatus].none{};
+
+    if (should_reap) {
+        val err_kill: err[exec.Error] = exec.kill_group(child);
+        if (sel err_kill.err) { first_err = err[types.Error].err{types.exec_err(err_kill.err)}; }
+    }
+
+    val c: *Shared = p.shared;
+    if (c != nil) {
+        p.shared = nil;
+
+        mutex.lock(?c.lock);
+        c.closing = true;
+        val con:  isize = c.console;
+        val in_w: isize = c.in_w;
+        c.console = 0;
+        c.in_w    = 0;
+        condition.broadcast(?c.space);
+        mutex.unlock(?c.lock);
+
+        if (in_w != 0) { win32.CloseHandle(in_w); }
+        if (con != 0)  { ClosePseudoConsole(con); }
+
+        release_shared(c);
+    }
+
+    if (should_reap) {
+        val waited: res[exec.ExitStatus, exec.Error] = exec.wait(child);
+        if (sel waited.ok) {
+            reaped = opt[exec.ExitStatus].some{waited.ok};
+        }
+        or {
+            if (!sel first_err.err) { first_err = err[types.Error].err{types.exec_err(waited.err)}; }
+        }
+    }
+
+    if (sel first_err.err) { ret res[opt[exec.ExitStatus], types.Error].err{first_err.err}; }
+    ret res[opt[exec.ExitStatus], types.Error].ok{reaped};
+}
+
+# close OutputState immediately without waiting on a live child
+# ---
+# o:   OutputState
+# ret: ok
+pub fun close_output(o: *OutputState) err[types.Error] {
+    val c: *Shared = o.shared;
+    if (c == nil) { ret err[types.Error].ok{}; }
+    o.shared = nil;
+
+    mutex.lock(?c.lock);
+    c.output_closed = true;
+    condition.broadcast(?c.space);
+    condition.broadcast(?c.readable);
+    mutex.unlock(?c.lock);
+
+    release_shared(c);
+    ret err[types.Error].ok{};
+}
