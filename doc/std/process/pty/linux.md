@@ -2,105 +2,131 @@
 
 # std.process.pty.linux
 
-linux pseudo-terminal backend (/dev/ptmx + TIOCGPTPEER / TIOCGPTN)
+linux pseudo-terminal backend (/dev/ptmx + TIOCGPTPEER / TIOCGPTN + waitid WNOWAIT)
 
 Source: [`src/process/pty/linux.mach`](../../../../src/process/pty/linux.mach)
 
-Uses types from [`std.process.pty.posix`](posix.md), [`std.process.pty.types`](types.md), [`std.system.os`](../../system/os.md).
+Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.types`](types.md), [`std.system.os`](../../system/os.md).
 
 | Functions | |
 | :--- | :--- |
-| [`open_pair`](#open_pair) | open a master/slave PTY pair, sized and unlocked, with O_NONBLOCK and O_CLOEXEC on master |
-| [`spawn_raw`](#spawn_raw) | spawn a child process onto s.slave, closing s.slave in the parent afterward |
+| [`open`](#open) | open a PTY pair for spawning a child and return SpawnPlacement.pty{slave_fd} |
+| [`lend`](#lend) | open a bare lent PTY pair keeping both slave descriptor and slave_path |
 | [`resize`](#resize) | resize the PTY window |
-| [`interrupt`](#interrupt) | send Ctrl-C / SIGINT to the terminal's foreground process group |
-| [`wait_ready`](#wait_ready) | wait for the master PTY to become readable or hang up (EOF), or writable |
+| [`wait_child`](#wait_child) | observe whether the child has exited without reaping it (WNOWAIT) so the leader's PID/PGID stay pinned until Pty.close kills the group and reaps |
+| [`try_read`](#try_read) | read available bytes from PTY output without blocking |
+| [`wait_read`](#wait_read) | wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes |
 
 ---
 
 ## Functions
 
-### open_pair
+### open
 
 ```mach
-pub fun open_pair(s: *std.process.pty.posix.State, rows: u16, cols: u16, need_path: bool) err[std.process.pty.types.Error]
+pub fun open(p: *PtyState, o: *OutputState, rows: u16, cols: u16) res[std.system.os.SpawnPlacement, std.process.pty.types.Error]
 ```
 
-open a master/slave PTY pair, sized and unlocked, with O_NONBLOCK and
-O_CLOEXEC on master
+open a PTY pair for spawning a child and return SpawnPlacement.pty{slave_fd}
 
 | Parameter | |
 | :--- | :--- |
-| `s` | receives the opened master and slave descriptors (and path if need_path) |
-| `rows` | initial rows |
-| `cols` | initial columns |
-| `need_path` | true when caller needs s.slave_path populated (lend) |
-| **returns** | ok, or the native failure |
+| `p` | receives master and slave descriptors |
+| `o` | receives duplicated output descriptor |
+| `rows` | initial rows (> 0) |
+| `cols` | initial columns (> 0) |
+| **returns** | SpawnPlacement.pty carrying the slave fd, or failure |
 
-### spawn_raw
+### lend
 
 ```mach
-pub fun spawn_raw(s: *std.process.pty.posix.State, pathname: *u8, argv: **u8, envp: std.system.os.Environment, cwd: *u8) res[i64, std.process.pty.types.Error]
+pub fun lend(p: *PtyState, o: *OutputState, rows: u16, cols: u16) err[std.process.pty.types.Error]
 ```
 
-spawn a child process onto s.slave, closing s.slave in the parent afterward
+open a bare lent PTY pair keeping both slave descriptor and slave_path
 
 | Parameter | |
 | :--- | :--- |
-| `s` | open PTY pair |
-| `pathname` | executable path |
-| `argv` | null-terminated arguments |
-| `envp` | child environment |
-| `cwd` | working directory, or nil to inherit |
-| **returns** | child PID, or spawn failure |
+| `p` | receives master, held slave, and slave_path |
+| `o` | receives duplicated output descriptor |
+| `rows` | initial rows (> 0) |
+| `cols` | initial columns (> 0) |
+| **returns** | ok, or failure |
 
 ### resize
 
 ```mach
-pub fun resize(s: *std.process.pty.posix.State, rows: u16, cols: u16) err[std.process.pty.types.Error]
+pub fun resize(p: *PtyState, rows: u16, cols: u16) err[std.process.pty.types.Error]
 ```
 
 resize the PTY window
 
 | Parameter | |
 | :--- | :--- |
-| `s` | open POSIX PTY state |
+| `p` | open PTY control state |
 | `rows` | new rows (> 0) |
 | `cols` | new columns (> 0) |
 | **returns** | ok, or the ioctl refusal |
 
-### interrupt
+### wait_child
 
 ```mach
-pub fun interrupt(s: *std.process.pty.posix.State, child_pid: i64) err[std.process.pty.types.Error]
+pub fun wait_child(p: *PtyState, pid: i64, hang: bool) res[opt[std.process.exec.ExitStatus], std.process.pty.types.Error]
 ```
 
-send Ctrl-C / SIGINT to the terminal's foreground process group
+observe whether the child has exited without reaping it (WNOWAIT) so the
+leader's PID/PGID stay pinned until Pty.close kills the group and reaps
 
 | Parameter | |
 | :--- | :--- |
-| `s` | open POSIX PTY state |
-| `child_pid` | spawned child pid (0 if lent) |
-| **returns** | ok, or the native failure |
+| `p` | PTY control state |
+| `pid` | child PID |
+| `hang` | true to block until exit, false to poll with WNOHANG |
+| **returns** | some{status} once exited, none if still running under !hang, or error |
 
-### wait_ready
+### try_read
 
 ```mach
-pub fun wait_ready(s: *std.process.pty.posix.State, for_write: bool, timeout_ms: i64) res[bool, std.process.pty.types.Error]
+pub fun try_read(o: *OutputState, buf: *u8, len: usize) res[usize, std.process.pty.types.Error]
 ```
 
-wait for the master PTY to become readable or hang up (EOF), or writable
+read available bytes from PTY output without blocking
 
 | Parameter | |
 | :--- | :--- |
-| `s` | open POSIX PTY state |
-| `for_write` | false to wait for read/hangup, true to wait for write |
+| `o` | open PTY output state |
+| `buf` | destination buffer |
+| `len` | maximum bytes to read |
+| **returns** | bytes read (0 at EOF), or WOULD_BLOCK / failure |
+
+### wait_read
+
+```mach
+pub fun wait_read(o: *OutputState, timeout_ms: i64) res[bool, std.process.pty.types.Error]
+```
+
+wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes
+
+| Parameter | |
+| :--- | :--- |
+| `o` | open PTY output state |
 | `timeout_ms` | milliseconds to wait (\< 0 indefinite, 0 poll) |
-| **returns** | true when ready (or EOF/hangup on read), false on timeout, or error |
+| **returns** | true when read() is ready (data or EOF), false on timeout, or error |
 
 ## Forwards
 
 | Name | Kind | From | |
 | :--- | :--- | :--- | :--- |
-| `State` | `rec` | [`std.process.pty.posix.State`](posix.md#state) | POSIX pseudo-terminal descriptor state |
+| `PtyState` | `rec` | [`std.process.pty.posix.PtyState`](posix.md#ptystate) | POSIX pseudo-terminal control descriptor state (write, resize, interrupt, lent slave) |
+| `OutputState` | `rec` | [`std.process.pty.posix.OutputState`](posix.md#outputstate) | POSIX pseudo-terminal output descriptor state, independent of PtyState so reading and waiting can proceed concurrently with Pty control and close |
+| `attach` | `fun` | [`std.process.pty.posix.attach`](posix.md#attach) | finish attaching a spawned child to the PTY by closing the parent's copy of the slave descriptor so EOF occurs once the child exits |
+| `abort` | `fun` | [`std.process.pty.posix.abort`](posix.md#abort) | clean up PTY and Output state when a spawn or attach fails |
+| `release` | `fun` | [`std.process.pty.posix.release`](posix.md#release) | release the held slave descriptor of a lent PTY pair |
+| `slave_path` | `fun` | [`std.process.pty.posix.slave_path`](posix.md#slave_path) | the slave device path of a lent PTY, or "" if none |
+| `write` | `fun` | [`std.process.pty.posix.write`](posix.md#write) | write bytes to the master PTY, blocking if the input buffer is full |
+| `interrupt` | `fun` | [`std.process.pty.posix.interrupt`](posix.md#interrupt) | write Ctrl-C (0x03) to the terminal input |
+| `close` | `fun` | [`std.process.pty.posix.close`](posix.md#close) | close master and any held slave descriptor without closing OutputState.fd |
+| `read` | `fun` | [`std.process.pty.posix.read`](posix.md#read) | read bytes from the PTY output descriptor, blocking until data or EOF arrives |
+| `waitable` | `fun` | [`std.process.pty.posix.waitable`](posix.md#waitable) | waitable handle for polling PTY output readability |
+| `close_output` | `fun` | [`std.process.pty.posix.close_output`](posix.md#close_output) | close the independent output descriptor without touching PtyState |
 

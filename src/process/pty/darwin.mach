@@ -1,18 +1,31 @@
-# darwin pseudo-terminal backend (posix_openpt + grantpt + unlockpt + ptsname_r)
+# darwin pseudo-terminal backend (posix_openpt + grantpt + unlockpt + ptsname_r + waitid WNOWAIT)
 
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
+use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.isize;
 use std.types.size.usize;
 
 use io_error: std.io.error;
+use std.process.exec;
 use std.process.pty.posix;
 use std.process.pty.types;
 
-fwd posix.State;
+fwd posix.PtyState;
+fwd posix.OutputState;
+fwd posix.attach;
+fwd posix.abort;
+fwd posix.release;
+fwd posix.slave_path;
+fwd posix.write;
+fwd posix.interrupt;
+fwd posix.close;
+fwd posix.read;
+fwd posix.waitable;
+fwd posix.close_output;
 
 $if ($mach.build.sys == $mach.sys.darwin) {
     use std.system.os;
@@ -24,20 +37,35 @@ $or {
     $error("std.process.pty.darwin needs the darwin target");
 }
 
-val SIGINT: i32 = 2;
+val CLD_EXITED: i32 = 1;
+val CLD_KILLED: i32 = 2;
+val CLD_DUMPED: i32 = 3;
 
-# open a master/slave PTY pair, sized and unlocked, with O_NONBLOCK and
-# FD_CLOEXEC on master
+# darwin siginfo_t prefix (104 bytes on LP64)
+rec WaitSiginfo {
+    signo:  i32;
+    errno:  i32;
+    code:   i32;
+    pid:    i32;
+    uid:    u32;
+    status: i32;
+    tail:   [20]u32;
+}
+
+# open a blocking master/slave PTY pair plus a duplicated close-on-exec
+# output descriptor, sized and unlocked
 # ---
-# s:         receives the opened master and slave descriptors (and path if need_path)
+# p:         receives master, slave (and path if need_path)
+# o:         receives duplicated output descriptor
 # rows:      initial rows
 # cols:      initial columns
-# need_path: true when caller keeps s.slave_path populated (lend)
+# need_path: true when caller keeps p.slave_path populated (lend)
 # ret:       ok, or the native failure
-pub fun open_pair(s: *posix.State, rows: u16, cols: u16, need_path: bool) err[types.Error] {
-    s.master        = os.INVALID_HANDLE;
-    s.slave         = os.INVALID_HANDLE;
-    s.slave_path[0] = 0;
+fun open_pair(p: *posix.PtyState, o: *posix.OutputState, rows: u16, cols: u16, need_path: bool) err[types.Error] {
+    p.master        = os.INVALID_HANDLE;
+    p.slave         = os.INVALID_HANDLE;
+    p.slave_path[0] = 0;
+    o.fd            = os.INVALID_HANDLE;
 
     val master: i32 = ls.posix_openpt(sys.O_RDWR | ls.O_NOCTTY);
     if (master < 0) { ret err[types.Error].err{types.native_io_err(ls.fail_errno(), io_error.OP_OPEN)}; }
@@ -54,19 +82,19 @@ pub fun open_pair(s: *posix.State, rows: u16, cols: u16, need_path: bool) err[ty
         ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPEN)};
     }
 
-    val named: i32 = ls.ptsname_r(master, ?s.slave_path[0], types.SLAVE_PATH_CAP);
+    val named: i32 = ls.ptsname_r(master, ?p.slave_path[0], types.SLAVE_PATH_CAP);
     if (named != 0) {
         ls.close(master);
-        s.slave_path[0] = 0;
+        p.slave_path[0] = 0;
         ret err[types.Error].err{types.native_io_err(-(named::i64), io_error.OP_OPEN)};
     }
 
-    val slave: i32 = ls.openat(sys.AT_FDCWD, ?s.slave_path[0], sys.O_RDWR | ls.O_NOCTTY | darwin_shared.O_CLOEXEC, 0i32);
-    if (!need_path) { s.slave_path[0] = 0; }
+    val slave: i32 = ls.openat(sys.AT_FDCWD, ?p.slave_path[0], sys.O_RDWR | ls.O_NOCTTY | darwin_shared.O_CLOEXEC, 0i32);
+    if (!need_path) { p.slave_path[0] = 0; }
     if (slave < 0) {
         val e: i64 = ls.fail_errno();
         ls.close(master);
-        s.slave_path[0] = 0;
+        p.slave_path[0] = 0;
         ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPEN)};
     }
 
@@ -75,106 +103,120 @@ pub fun open_pair(s: *posix.State, rows: u16, cols: u16, need_path: bool) err[ty
         val e: i64 = ls.fail_errno();
         ls.close(slave);
         ls.close(master);
-        s.slave_path[0] = 0;
+        p.slave_path[0] = 0;
         ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPTION)};
     }
 
-    val nb: i64 = posix.set_nonblocking_fd(master);
-    if (nb < 0) {
+    val out_fd: i32 = ls.fcntl(master, ls.F_DUPFD_CLOEXEC, 3::i32);
+    if (out_fd < 0) {
+        val e: i64 = ls.fail_errno();
         ls.close(slave);
         ls.close(master);
-        s.slave_path[0] = 0;
-        ret err[types.Error].err{types.native_io_err(nb, io_error.OP_OPTION)};
+        p.slave_path[0] = 0;
+        ret err[types.Error].err{types.native_io_err(e, io_error.OP_OPEN)};
     }
 
-    s.master = master::isize::usize;
-    s.slave  = slave::isize::usize;
+    p.master = master::isize::usize;
+    p.slave  = slave::isize::usize;
+    o.fd     = out_fd::isize::usize;
     ret err[types.Error].ok{};
 }
 
-# spawn a child process onto s.slave, closing s.slave in the parent afterward
+# open a PTY pair for spawning a child and return SpawnPlacement.pty{slave_fd}
 # ---
-# s:        open PTY pair
-# pathname: executable path
-# argv:     null-terminated arguments
-# envp:     child environment
-# cwd:      working directory, or nil to inherit
-# ret:      child PID, or spawn failure
-pub fun spawn_raw(s: *posix.State, pathname: *u8, argv: **u8, envp: os.Environment, cwd: *u8) res[i64, types.Error] {
-    val pid: i64 = sys.spawn_pty(pathname, argv, envp, cwd, s.slave::isize::i32);
-    ls.close(s.slave::isize::i32);
-    s.slave = os.INVALID_HANDLE;
-    if (pid < 0) { ret res[i64, types.Error].err{types.spawn_err(pid)}; }
-    ret res[i64, types.Error].ok{pid};
+# p:    receives master and slave descriptors
+# o:    receives duplicated output descriptor
+# rows: initial rows (> 0)
+# cols: initial columns (> 0)
+# ret:  SpawnPlacement.pty carrying the slave fd, or failure
+pub fun open(p: *PtyState, o: *OutputState, rows: u16, cols: u16) res[os.SpawnPlacement, types.Error] {
+    val opened: err[types.Error] = open_pair(p, o, rows, cols, false);
+    if (sel opened.err) { ret res[os.SpawnPlacement, types.Error].err{opened.err}; }
+    ret res[os.SpawnPlacement, types.Error].ok{os.SpawnPlacement.pty{p.slave::isize}};
+}
+
+# open a bare lent PTY pair keeping both slave descriptor and slave_path
+# ---
+# p:    receives master, held slave, and slave_path
+# o:    receives duplicated output descriptor
+# rows: initial rows (> 0)
+# cols: initial columns (> 0)
+# ret:  ok, or failure
+pub fun lend(p: *PtyState, o: *OutputState, rows: u16, cols: u16) err[types.Error] {
+    ret open_pair(p, o, rows, cols, true);
 }
 
 # resize the PTY window
 # ---
-# s:    open POSIX PTY state
+# p:    open PTY control state
 # rows: new rows (> 0)
 # cols: new columns (> 0)
 # ret:  ok, or the ioctl refusal
-pub fun resize(s: *posix.State, rows: u16, cols: u16) err[types.Error] {
-    if (s.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+pub fun resize(p: *PtyState, rows: u16, cols: u16) err[types.Error] {
+    if (p.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
     if (rows == 0 || cols == 0)        { ret err[types.Error].err{types.io_err(io_error.INVALID, io_error.OP_OPTION)}; }
     var ws: ls.Winsize = ls.Winsize{rows: rows, cols: cols, xpixel: 0, ypixel: 0};
-    if (ls.ioctl(s.master::isize::i32, ls.TIOCSWINSZ, ?ws) < 0) {
+    if (ls.ioctl(p.master::isize::i32, ls.TIOCSWINSZ, ?ws) < 0) {
         ret err[types.Error].err{types.native_io_err(ls.fail_errno(), io_error.OP_OPTION)};
     }
     ret err[types.Error].ok{};
 }
 
-# send Ctrl-C / SIGINT to the terminal's foreground process group
-#
-# darwin rejects TIOCGPGRP on a master descriptor outside the session, so when
-# TIOCGPGRP is unavailable and ISIG is active, we send VINTR (typically 0x03)
-# through the line discipline so the kernel signals the active foreground group.
+# observe whether the child has exited without reaping it (WNOWAIT) so the
+# leader's PID/PGID stay pinned until Pty.close kills the group and reaps
 # ---
-# s:         open POSIX PTY state
-# child_pid: spawned child pid (0 if lent)
-# ret:       ok, or the native failure
-pub fun interrupt(s: *posix.State, child_pid: i64) err[types.Error] {
-    if (s.master == os.INVALID_HANDLE) { ret err[types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
+# p:    PTY control state
+# pid:  child PID
+# hang: true to block until exit, false to poll with WNOHANG
+# ret:  some{status} once exited, none if still running under !hang, or error
+pub fun wait_child(p: *PtyState, pid: i64, hang: bool) res[opt[exec.ExitStatus], types.Error] {
+    if (p.master == os.INVALID_HANDLE) { ret res[opt[exec.ExitStatus], types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+    var flags: i32 = ls.WEXITED | ls.WNOWAIT;
+    if (!hang) { flags = flags | sys.WNOHANG; }
 
-    val mfd:  i32 = s.master::isize::i32;
-    var pgrp: i32 = 0;
-    if (ls.ioctl(mfd, ls.TIOCGPGRP, ?pgrp) == 0 && pgrp > 0) {
-        val rc: i64 = sys.signal_group(pgrp::i64, SIGINT);
-        if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
-        ret err[types.Error].ok{};
+    var info: WaitSiginfo;
+    for {
+        info = WaitSiginfo{};
+        if (ls.waitid(ls.P_PID, pid::u32, (?info)::*u8, flags) < 0) {
+            val e: i64 = ls.fail_errno();
+            if (e == sys.EINTR) { cnt; }
+            ret res[opt[exec.ExitStatus], types.Error].err{types.native_io_err(e, io_error.OP_WAIT)};
+        }
+        if (info.pid == 0) { ret res[opt[exec.ExitStatus], types.Error].ok{opt[exec.ExitStatus].none{}}; }
+
+        var st: exec.ExitStatus;
+        if (info.code == CLD_EXITED) { st = exec.ExitStatus{kind: os.PROCESS_EXITED, code: (info.status & 0xff)::u32}; }
+        or (info.code == CLD_KILLED) { st = exec.ExitStatus{kind: os.PROCESS_SIGNALED, signal: info.status & 0x7f, core_dumped: false}; }
+        or (info.code == CLD_DUMPED) { st = exec.ExitStatus{kind: os.PROCESS_SIGNALED, signal: info.status & 0x7f, core_dumped: true}; }
+        or                           { cnt; }
+        ret res[opt[exec.ExitStatus], types.Error].ok{opt[exec.ExitStatus].some{st}};
     }
-
-    var t: ls.Termios;
-    if (ls.tcgetattr(mfd, ?t) == 0 && (t.lflag & ls.ISIG) != 0 && t.cc[ls.VINTR] != 0xff) {
-        var intr:    u8                      = t.cc[ls.VINTR];
-        val written: res[usize, types.Error] = posix.write(s, ?intr, 1);
-        if (sel written.err) { ret err[types.Error].err{written.err}; }
-        ret err[types.Error].ok{};
-    }
-
-    if (child_pid > 0) {
-        val rc: i64 = sys.signal_group(child_pid, SIGINT);
-        if (rc < 0) { ret err[types.Error].err{types.native_io_err(rc, io_error.OP_OPTION)}; }
-        ret err[types.Error].ok{};
-    }
-
-    var etx:     u8                      = 3;
-    val written: res[usize, types.Error] = posix.write(s, ?etx, 1);
-    if (sel written.err) { ret err[types.Error].err{written.err}; }
-    ret err[types.Error].ok{};
 }
 
-# wait for the master PTY to become readable or hang up (EOF), or writable
+# read available bytes from PTY output without blocking
 # ---
-# s:          open POSIX PTY state
-# for_write:  false to wait for read/hangup, true to wait for write
-# timeout_ms: milliseconds to wait (< 0 indefinite, 0 poll)
-# ret:        true when ready (or EOF/hangup on read), false on timeout, or error
-pub fun wait_ready(s: *posix.State, for_write: bool, timeout_ms: i64) res[bool, types.Error] {
-    if (s.master == os.INVALID_HANDLE) { ret res[bool, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+# o:   open PTY output state
+# buf: destination buffer
+# len: maximum bytes to read
+# ret: bytes read (0 at EOF), or WOULD_BLOCK / failure
+pub fun try_read(o: *OutputState, buf: *u8, len: usize) res[usize, types.Error] {
+    if (o.fd == os.INVALID_HANDLE) { ret res[usize, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
+    if (len == 0)                  { ret res[usize, types.Error].ok{0}; }
+    if (buf == nil)                { ret res[usize, types.Error].err{types.io_err(io_error.INVALID, io_error.OP_READ)}; }
 
-    var ev: i16 = ls.POLLIN;
-    if (for_write) { ev = ls.POLLOUT; }
+    val ready: res[bool, types.Error] = wait_read(o, 0);
+    if (sel ready.err) { ret res[usize, types.Error].err{ready.err}; }
+    if (!ready.ok)     { ret res[usize, types.Error].err{types.io_err(io_error.WOULD_BLOCK, io_error.OP_READ)}; }
+    ret posix.read(o, buf, len);
+}
+
+# wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes
+# ---
+# o:          open PTY output state
+# timeout_ms: milliseconds to wait (< 0 indefinite, 0 poll)
+# ret:        true when read() is ready (data or EOF), false on timeout, or error
+pub fun wait_read(o: *OutputState, timeout_ms: i64) res[bool, types.Error] {
+    if (o.fd == os.INVALID_HANDLE) { ret res[bool, types.Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
 
     var start: os.Timespec;
     if (timeout_ms > 0) { os.monotonic(?start); }
@@ -187,7 +229,7 @@ pub fun wait_ready(s: *posix.State, for_write: bool, timeout_ms: i64) res[bool, 
         if (left >= 0x7fffffff) { ms = 0x7fffffff; }
         or (left >= 0)          { ms = left::i32; }
 
-        var pfd: ls.PollFd = ls.PollFd{fd: s.master::isize::i32, events: ev, revents: 0};
+        var pfd: ls.PollFd = ls.PollFd{fd: o.fd::isize::i32, events: ls.POLLIN, revents: 0};
         val r:   i32       = ls.poll(?pfd, 1, ms);
         if (r < 0) {
             val e: i64 = ls.fail_errno();
@@ -206,7 +248,7 @@ pub fun wait_ready(s: *posix.State, for_write: bool, timeout_ms: i64) res[bool, 
         if ((pfd.revents & ls.POLLNVAL) != 0) {
             ret res[bool, types.Error].err{types.native_io_err(sys.EBADF, io_error.OP_WAIT)};
         }
-        if ((pfd.revents & (ev | ls.POLLHUP)) != 0) {
+        if ((pfd.revents & (ls.POLLIN | ls.POLLHUP)) != 0) {
             ret res[bool, types.Error].ok{true};
         }
         if ((pfd.revents & ls.POLLERR) != 0) {
@@ -214,4 +256,12 @@ pub fun wait_ready(s: *posix.State, for_write: bool, timeout_ms: i64) res[bool, 
         }
         ret res[bool, types.Error].ok{false};
     }
+}
+
+test siginfo__layout {
+    if ($size_of(WaitSiginfo) != 104)          { ret 1; }
+    if ($offset_of(WaitSiginfo, code) != 8)    { ret 2; }
+    if ($offset_of(WaitSiginfo, pid) != 12)    { ret 3; }
+    if ($offset_of(WaitSiginfo, status) != 20) { ret 4; }
+    ret 0;
 }

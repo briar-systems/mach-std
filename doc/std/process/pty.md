@@ -8,18 +8,18 @@ spawns a child process attached to a new pseudo-terminal: a session leader
 with a controlling terminal (/dev/ptmx + TIOCSCTTY on linux, posix_openpt +
 TIOCSCTTY on darwin, ConPTY CreatePseudoConsole on windows). also supports
 lending a bare PTY pair (lend + release) so an external program such as a
-debugger can open the slave device path while output streams through the
-master.
+debugger can open the slave device path while output streams through Output.
 
-I/O on the master side is non-blocking: read returns ok{0} at end-of-file
-once the slave closes and all buffered output drains, or Error.io with
-WOULD_BLOCK when nothing is queued yet. wait_read waits with a timeout until
-bytes or EOF are ready, and waitable exposes the underlying os.Waitable for
-multiplexing alongside other handles.
+spawn, spawn_native, spawn_shell, and lend return a Session containing two
+independent handles: Pty (control, input, resize, interrupt, signal, wait,
+close) and Output (read, try_read, wait_read, waitable, reader, close_output).
+one thread can block in Output.read / wait_read while another drives Pty.write,
+resize, interrupt, wait, or close without races or handle-closing hazards.
 
-lifecycle: spawn (or lend), drive I/O and control calls, wait or try_wait for
-the child's ExitStatus, and always close(?p) (e.g. `fin { pty.close(?p); }`)
-to release all handles and reap any unfinished child.
+lifecycle: drive I/O and control calls, call wait or try_wait for ExitStatus
+(which observes exit without reaping the leader so process-group signals remain
+safe), and always close both handles (`close(?s.pty)` kills the child group or
+job and reaps the leader; `close_output(?s.output)` drops the output side).
 
 Source: [`src/process/pty.mach`](../../../src/process/pty.mach)
 
@@ -27,7 +27,9 @@ Uses types from [`std.io.reader`](../io/reader.md), [`std.io.writer`](../io/writ
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Pty`](#pty) | `rec` | a pseudo-terminal and its optional child process |
+| [`Pty`](#pty) | `rec` | pseudo-terminal control handle for input, window size, signals, and child lifetime |
+| [`Output`](#output) | `rec` | independent pseudo-terminal output handle for reading and readiness waiting |
+| [`Session`](#session) | `rec` | paired pseudo-terminal control handle and independent output stream |
 
 | Functions | |
 | :--- | :--- |
@@ -35,23 +37,25 @@ Uses types from [`std.io.reader`](../io/reader.md), [`std.io.writer`](../io/writ
 | [`spawn_native`](#spawn_native) | spawn a process from native units attached to a new pseudo-terminal |
 | [`spawn_shell`](#spawn_shell) | run a command through the host command interpreter on a new pseudo-terminal |
 | [`lend`](#lend) | open a bare pseudo-terminal pair with no child process, keeping the slave open until release so external processes can open slave_path(p) |
-| [`release`](#release) | release the held slave descriptor of a lent PTY so the master reaches EOF once external holders close the slave |
+| [`release`](#release) | release the held slave descriptor of a lent PTY |
 | [`slave_path`](#slave_path) | the slave device path of a lent PTY (e.g. "/dev/pts/4"), or "" if not lent or closed |
 | [`is_lent`](#is_lent) | whether p was created by lend with no child process of its own |
-| [`child`](#child) | the child process handle for a spawned PTY (pid 0 when lent or closed) |
-| [`read`](#read) | read output bytes from the PTY without blocking |
-| [`wait_read`](#wait_read) | wait until output bytes or EOF are ready to read, or timeout_ms passes |
-| [`waitable`](#waitable) | return an os.Waitable for multiplexing PTY readability beside other handles |
-| [`write`](#write) | write bytes to the PTY input without blocking |
-| [`write_all`](#write_all) | write all len bytes from buf to the PTY, waiting if the buffer fills |
+| [`pid`](#pid) | process ID of the PTY child (0 when lent or closed) |
+| [`write`](#write) | write bytes to the PTY input |
+| [`write_all`](#write_all) | write all len bytes from buf to the PTY input |
 | [`resize`](#resize) | notify the PTY of a new terminal window size |
-| [`interrupt`](#interrupt) | send an interrupt (Ctrl-C / SIGINT) to the PTY's foreground process group |
-| [`terminate`](#terminate) | request the child process group to terminate (SIGTERM on POSIX, job termination on Windows) without reaping it |
-| [`kill`](#kill) | forcefully kill the child process group (SIGKILL on POSIX, job termination on Windows) without reaping it |
-| [`try_wait`](#try_wait) | check whether the child has exited without blocking, reaping it if so |
-| [`wait`](#wait) | wait for the child process to exit and reap it |
-| [`close`](#close) | close the PTY, releasing all handles and terminating/reaping any unfinished child |
-| [`reader`](#reader) | adapt a Pty into a std.io.reader.Reader borrowing p until close |
+| [`interrupt`](#interrupt) | send Ctrl-C (0x03) to the PTY input stream |
+| [`terminate`](#terminate) | request the child process group to terminate (SIGTERM on POSIX, job termination on Windows) without reaping the leader |
+| [`kill`](#kill) | forcefully kill the child process group (SIGKILL on POSIX, job termination on Windows) without reaping the leader |
+| [`try_wait`](#try_wait) | check whether the child has exited without blocking and without reaping it |
+| [`wait`](#wait) | wait for the child process to exit without reaping the leader |
+| [`close`](#close) | close the PTY control handle, killing any remaining processes in the child group or job and reaping the leader, without closing Output |
+| [`read`](#read) | read output bytes from the PTY output stream, blocking until bytes or EOF arrive |
+| [`try_read`](#try_read) | read output bytes from the PTY output stream without blocking |
+| [`wait_read`](#wait_read) | wait until output bytes or EOF are ready to read, or timeout_ms passes |
+| [`waitable`](#waitable) | return an os.Waitable for multiplexing Output readability beside other handles |
+| [`close_output`](#close_output) | close the Output handle without touching Pty or waiting on a live child |
+| [`reader`](#reader) | adapt an Output into a blocking std.io.reader.Reader borrowing o until close_output |
 | [`writer`](#writer) | adapt a Pty into a std.io.writer.Writer borrowing p until close |
 
 ---
@@ -62,34 +66,66 @@ Uses types from [`std.io.reader`](../io/reader.md), [`std.io.writer`](../io/writ
 
 ```mach
 pub rec Pty {
-    backend: impl.State;
+    backend: impl.PtyState;
     child:   std.process.exec.Child;
     status:  std.process.exec.ExitStatus;
     open:    bool;
     lent:    bool;
+    exited:  bool;
     reaped:  bool;
 }
 ```
 
-a pseudo-terminal and its optional child process
-
-created by spawn, spawn_native, spawn_shell, or lend, and released by close.
+pseudo-terminal control handle for input, window size, signals, and child lifetime
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `backend` | `impl.State` | OS-specific PTY handle state |
-| `child` | `std.process.exec.Child` | child process handle (pid 0 when lent) |
-| `status` | `std.process.exec.ExitStatus` | cached exit status once reaped |
+| `backend` | `impl.PtyState` | OS-specific PTY control state |
+| `child` | `std.process.exec.Child` | internal child handle (kept unreaped until close so group kill stays safe) |
+| `status` | `std.process.exec.ExitStatus` | cached exit status once exited is true |
 | `open` | `bool` | true between creation and close |
 | `lent` | `bool` | true when created by lend with no child process |
-| `reaped` | `bool` | true once wait or try_wait collected status |
+| `exited` | `bool` | true once wait or try_wait observed child termination |
+| `reaped` | `bool` | true once close reaped the leader |
+
+### Output
+
+```mach
+pub rec Output {
+    backend: impl.OutputState;
+    open:    bool;
+}
+```
+
+independent pseudo-terminal output handle for reading and readiness waiting
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `backend` | `impl.OutputState` | OS-specific PTY output state |
+| `open` | `bool` | true between creation and close_output |
+
+### Session
+
+```mach
+pub rec Session {
+    pty:    Pty;
+    output: Output;
+}
+```
+
+paired pseudo-terminal control handle and independent output stream
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `pty` | `Pty` | control and input handle |
+| `output` | `Output` | output reading and waiting handle |
 
 ## Functions
 
 ### spawn
 
 ```mach
-pub fun spawn(pathname: str, argv: **u8, envp: std.system.os.Environment, opts: Options) res[Pty, Error]
+pub fun spawn(pathname: str, argv: **u8, envp: std.system.os.Environment, opts: Options) res[Session, Error]
 ```
 
 spawn a process attached to a new pseudo-terminal
@@ -106,18 +142,18 @@ object.
 | `argv` | null-terminated argument array |
 | `envp` | the child's environment, given entries or inherited |
 | `opts` | working directory and initial terminal dimensions |
-| **returns** | the open Pty, or an error |
+| **returns** | Session holding Pty and Output, or an error |
 
 ### spawn_native
 
 ```mach
-pub fun spawn_native(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment, opts: NativeOptions) res[Pty, Error]
+pub fun spawn_native(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment, opts: NativeOptions) res[Session, Error]
 ```
 
 spawn a process from native units attached to a new pseudo-terminal
 
-on linux and darwin the native units are bytes and this forwards to spawn.
-on windows the UTF-16 strings reach CreateProcessW unconverted.
+on linux and darwin native units are bytes; on windows UTF-16 strings reach
+CreateProcessW unconverted.
 
 | Parameter | |
 | :--- | :--- |
@@ -125,12 +161,12 @@ on windows the UTF-16 strings reach CreateProcessW unconverted.
 | `argv` | null-terminated array of nul-terminated arguments |
 | `envp` | the child's environment, given native entries or inherited |
 | `opts` | native working directory and initial terminal dimensions |
-| **returns** | the open Pty, or an error |
+| **returns** | Session holding Pty and Output, or an error |
 
 ### spawn_shell
 
 ```mach
-pub fun spawn_shell(command: str, envp: std.system.os.Environment, opts: Options) res[Pty, Error]
+pub fun spawn_shell(command: str, envp: std.system.os.Environment, opts: Options) res[Session, Error]
 ```
 
 run a command through the host command interpreter on a new pseudo-terminal
@@ -143,12 +179,12 @@ on linux and darwin this runs `/bin/sh -c <command>`; on windows it runs
 | `command` | command line for the host shell |
 | `envp` | the child's environment, given entries or inherited |
 | `opts` | working directory and initial terminal dimensions |
-| **returns** | the open Pty, or an error |
+| **returns** | Session holding Pty and Output, or an error |
 
 ### lend
 
 ```mach
-pub fun lend(rows: u16, cols: u16) res[Pty, Error]
+pub fun lend(rows: u16, cols: u16) res[Session, Error]
 ```
 
 open a bare pseudo-terminal pair with no child process, keeping the slave
@@ -160,7 +196,7 @@ returns Error.io with UNSUPPORTED on windows, where ConPTY has no slave path.
 | :--- | :--- |
 | `rows` | initial terminal rows (> 0) |
 | `cols` | initial terminal columns (> 0) |
-| **returns** | the open lent Pty, or an error |
+| **returns** | Session holding lent Pty and Output, or an error |
 
 ### release
 
@@ -168,9 +204,12 @@ returns Error.io with UNSUPPORTED on windows, where ConPTY has no slave path.
 pub fun release(p: *Pty) err[Error]
 ```
 
-release the held slave descriptor of a lent PTY so the master reaches EOF once
-external holders close the slave. safe to call multiple times or on non-lent
-PTYs (no-op)
+release the held slave descriptor of a lent PTY
+
+once all external holders also close their slave descriptors, waiting
+Output.read calls drain remaining buffered output and return ok{0} (EOF),
+and Output.wait_read returns ok{true}. safe to call multiple times or on
+non-lent PTYs (no-op).
 
 | Parameter | |
 | :--- | :--- |
@@ -203,64 +242,18 @@ whether p was created by lend with no child process of its own
 | `p` | the Pty |
 | **returns** | true when lent |
 
-### child
+### pid
 
 ```mach
-pub fun child(p: *Pty) std.process.exec.Child
+pub fun pid(p: *Pty) i64
 ```
 
-the child process handle for a spawned PTY (pid 0 when lent or closed)
+process ID of the PTY child (0 when lent or closed)
 
 | Parameter | |
 | :--- | :--- |
 | `p` | the Pty |
-| **returns** | the exec.Child handle |
-
-### read
-
-```mach
-pub fun read(p: *Pty, buf: *u8, len: usize) res[usize, Error]
-```
-
-read output bytes from the PTY without blocking
-
-returns ok{0} at end-of-file once the child (or all slave holders) has exited
-and all buffered output has been drained. returns Error.io with WOULD_BLOCK
-when no bytes are currently available and the PTY is still open.
-
-| Parameter | |
-| :--- | :--- |
-| `p` | the open Pty |
-| `buf` | destination buffer |
-| `len` | maximum bytes to read |
-| **returns** | bytes read (0 at EOF), or the failure |
-
-### wait_read
-
-```mach
-pub fun wait_read(p: *Pty, timeout_ms: i64) res[bool, Error]
-```
-
-wait until output bytes or EOF are ready to read, or timeout_ms passes
-
-| Parameter | |
-| :--- | :--- |
-| `p` | the open Pty |
-| `timeout_ms` | milliseconds to wait at most (0 to poll, negative to wait indefinitely) |
-| **returns** | true when read() is ready (data or EOF), false on timeout, or error |
-
-### waitable
-
-```mach
-pub fun waitable(p: *Pty) res[std.system.os.Waitable, Error]
-```
-
-return an os.Waitable for multiplexing PTY readability beside other handles
-
-| Parameter | |
-| :--- | :--- |
-| `p` | the open Pty |
-| **returns** | the Waitable (descriptor on POSIX, event handle on Windows), or CLOSED |
+| **returns** | child process ID |
 
 ### write
 
@@ -268,14 +261,17 @@ return an os.Waitable for multiplexing PTY readability beside other handles
 pub fun write(p: *Pty, buf: *u8, len: usize) res[usize, Error]
 ```
 
-write bytes to the PTY input without blocking
+write bytes to the PTY input
+
+may block if the terminal input buffer is full until the child reads or the
+PTY closes.
 
 | Parameter | |
 | :--- | :--- |
 | `p` | the open Pty |
 | `buf` | source bytes |
 | `len` | bytes to write |
-| **returns** | bytes written, or error (WOULD_BLOCK if full on POSIX) |
+| **returns** | bytes written, or error |
 
 ### write_all
 
@@ -283,14 +279,16 @@ write bytes to the PTY input without blocking
 pub fun write_all(p: *Pty, buf: *u8, len: usize) err[Error]
 ```
 
-write all len bytes from buf to the PTY, waiting if the buffer fills
+write all len bytes from buf to the PTY input
+
+may block when the terminal input buffer is full.
 
 | Parameter | |
 | :--- | :--- |
 | `p` | the open Pty |
 | `buf` | source bytes |
 | `len` | exact bytes to write |
-| **returns** | ok, or the first write/wait failure |
+| **returns** | ok, or write failure |
 
 ### resize
 
@@ -313,12 +311,17 @@ notify the PTY of a new terminal window size
 pub fun interrupt(p: *Pty) err[Error]
 ```
 
-send an interrupt (Ctrl-C / SIGINT) to the PTY's foreground process group
+send Ctrl-C (0x03) to the PTY input stream
+
+in canonical/ISIG mode this raises SIGINT / CTRL_C_EVENT for the terminal's
+foreground process group; in raw mode it delivers byte 0x03 directly. use
+terminate or kill to stop the child group unconditionally regardless of
+terminal mode.
 
 | Parameter | |
 | :--- | :--- |
 | `p` | the open Pty |
-| **returns** | ok, or CLOSED / native failure |
+| **returns** | ok, or CLOSED / write failure |
 
 ### terminate
 
@@ -327,7 +330,11 @@ pub fun terminate(p: *Pty) err[Error]
 ```
 
 request the child process group to terminate (SIGTERM on POSIX, job
-termination on Windows) without reaping it
+termination on Windows) without reaping the leader
+
+remains safe even after wait / try_wait observed leader exit because the
+leader is not reaped until close(?p), preventing PID/PGID reuse while
+descendants are still alive.
 
 | Parameter | |
 | :--- | :--- |
@@ -341,7 +348,9 @@ pub fun kill(p: *Pty) err[Error]
 ```
 
 forcefully kill the child process group (SIGKILL on POSIX, job termination on
-Windows) without reaping it
+Windows) without reaping the leader
+
+remains safe even after wait / try_wait observed leader exit until close(?p).
 
 | Parameter | |
 | :--- | :--- |
@@ -354,7 +363,7 @@ Windows) without reaping it
 pub fun try_wait(p: *Pty) res[opt[std.process.exec.ExitStatus], Error]
 ```
 
-check whether the child has exited without blocking, reaping it if so
+check whether the child has exited without blocking and without reaping it
 
 | Parameter | |
 | :--- | :--- |
@@ -367,7 +376,12 @@ check whether the child has exited without blocking, reaping it if so
 pub fun wait(p: *Pty) res[std.process.exec.ExitStatus, Error]
 ```
 
-wait for the child process to exit and reap it
+wait for the child process to exit without reaping the leader
+
+caches ExitStatus so subsequent wait / try_wait calls return it immediately,
+while keeping the leader unreaped until close(?p) so terminate / kill still
+address the process group safely. note: wait can block if the child fills the
+terminal output buffer and nothing is reading from the paired Output handle.
 
 | Parameter | |
 | :--- | :--- |
@@ -380,26 +394,114 @@ wait for the child process to exit and reap it
 pub fun close(p: *Pty) err[Error]
 ```
 
-close the PTY, releasing all handles and terminating/reaping any unfinished
-child. safe to call on an already-closed Pty (no-op)
+close the PTY control handle, killing any remaining processes in the child
+group or job and reaping the leader, without closing Output
+
+when close runs on a live spawned child, any thread blocked in Output.read or
+Output.wait_read wakes up and drains remaining buffered output followed by
+ok{0} (EOF) once all slave descriptors close. on a lent PTY without external
+slave holders, closing releases the held slave and lets Output reach EOF as
+well. safe to call multiple times (no-op).
 
 | Parameter | |
 | :--- | :--- |
 | `p` | the Pty to close |
 | **returns** | ok, or the first cleanup failure |
 
-### reader
+### read
 
 ```mach
-pub fun reader(p: *Pty) std.io.reader.Reader
+pub fun read(o: *Output, buf: *u8, len: usize) res[usize, Error]
 ```
 
-adapt a Pty into a std.io.reader.Reader borrowing p until close
+read output bytes from the PTY output stream, blocking until bytes or EOF arrive
+
+returns ok{0} at end-of-file once the child (and any external slave holders)
+has exited or Pty.close / Pty.release closed the slave side and all buffered
+output has drained.
 
 | Parameter | |
 | :--- | :--- |
-| `p` | open Pty |
-| **returns** | Reader whose read yields ok{n}, eof at child exit, or would_block |
+| `o` | the open Output handle |
+| `buf` | destination buffer |
+| `len` | maximum bytes to read |
+| **returns** | bytes read (0 at EOF), or failure |
+
+### try_read
+
+```mach
+pub fun try_read(o: *Output, buf: *u8, len: usize) res[usize, Error]
+```
+
+read output bytes from the PTY output stream without blocking
+
+returns ok{0} at EOF or Error.io with WOULD_BLOCK when no bytes are ready and
+the stream is still open.
+
+| Parameter | |
+| :--- | :--- |
+| `o` | the open Output handle |
+| `buf` | destination buffer |
+| `len` | maximum bytes to read |
+| **returns** | bytes read (0 at EOF), or WOULD_BLOCK / failure |
+
+### wait_read
+
+```mach
+pub fun wait_read(o: *Output, timeout_ms: i64) res[bool, Error]
+```
+
+wait until output bytes or EOF are ready to read, or timeout_ms passes
+
+returns ok{true} both when bytes are queued and when the slave side closed
+(EOF) after Pty.close, Pty.release, or child exit.
+
+| Parameter | |
+| :--- | :--- |
+| `o` | the open Output handle |
+| `timeout_ms` | milliseconds to wait at most (0 to poll, negative to wait indefinitely) |
+| **returns** | true when read / try_read will not block (data or EOF), false on timeout, or error |
+
+### waitable
+
+```mach
+pub fun waitable(o: *Output) res[std.system.os.Waitable, Error]
+```
+
+return an os.Waitable for multiplexing Output readability beside other handles
+
+| Parameter | |
+| :--- | :--- |
+| `o` | the open Output handle |
+| **returns** | the Waitable (descriptor on POSIX, event handle on Windows), or CLOSED |
+
+### close_output
+
+```mach
+pub fun close_output(o: *Output) err[Error]
+```
+
+close the Output handle without touching Pty or waiting on a live child
+
+safe to call multiple times (no-op).
+
+| Parameter | |
+| :--- | :--- |
+| `o` | the Output handle to close |
+| **returns** | ok, or close failure |
+
+### reader
+
+```mach
+pub fun reader(o: *Output) std.io.reader.Reader
+```
+
+adapt an Output into a blocking std.io.reader.Reader borrowing o until close_output
+
+| Parameter | |
+| :--- | :--- |
+| `o` | open Output |
+| **returns** | Reader whose read blocks until bytes arrive or eof |
 
 ### writer
 

@@ -22,6 +22,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`child_commit`](#child_commit) | bind a node to a spawned process and make it waitable |
 | [`child_locked`](#child_locked) | the committed child with a pid, or nil |
 | [`child_handle`](#child_handle) | the process handle of the child with a pid, or INVALID_HANDLE_VALUE |
+| [`duplicate_child_handle`](#duplicate_child_handle) | duplicate a tracked child's process handle with wait and exit-code query rights so a background watcher can observe exit without racing child_close |
 | [`terminate_child`](#terminate_child) | forcefully stop a spawned child without reaping it |
 | [`terminate_group`](#terminate_group) | terminate every process in a group's job without reaping its child |
 | [`probe_group`](#probe_group) | whether any process is left in a group's job |
@@ -143,6 +144,20 @@ pub fun child_handle(pid: u32) isize
 ```
 
 the process handle of the child with a pid, or INVALID_HANDLE_VALUE
+
+### duplicate_child_handle
+
+```mach
+pub fun duplicate_child_handle(pid: i64) isize
+```
+
+duplicate a tracked child's process handle with wait and exit-code query
+rights so a background watcher can observe exit without racing child_close
+
+| Parameter | |
+| :--- | :--- |
+| `pid` | child process ID returned by spawn |
+| **returns** | duplicated handle (caller owns and closes), or INVALID_HANDLE_VALUE |
 
 ### terminate_child
 

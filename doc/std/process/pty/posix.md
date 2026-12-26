@@ -10,127 +10,200 @@ Uses types from [`std.process.pty.types`](types.md), [`std.system.os`](../../sys
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`State`](#state) | `rec` | POSIX pseudo-terminal descriptor state |
+| [`PtyState`](#ptystate) | `rec` | POSIX pseudo-terminal control descriptor state (write, resize, interrupt, lent slave) |
+| [`OutputState`](#outputstate) | `rec` | POSIX pseudo-terminal output descriptor state, independent of PtyState so reading and waiting can proceed concurrently with Pty control and close |
 
 | Functions | |
 | :--- | :--- |
-| [`set_nonblocking_fd`](#set_nonblocking_fd) | enable O_NONBLOCK on a master PTY descriptor |
-| [`read`](#read) | read bytes from the master PTY without blocking |
-| [`write`](#write) | write bytes to the master PTY without blocking |
-| [`waitable`](#waitable) | waitable handle for polling the master PTY for readability |
+| [`attach`](#attach) | finish attaching a spawned child to the PTY by closing the parent's copy of the slave descriptor so EOF occurs once the child exits |
+| [`abort`](#abort) | clean up PTY and Output state when a spawn or attach fails |
+| [`slave_path`](#slave_path) | the slave device path of a lent PTY, or "" if none |
+| [`read`](#read) | read bytes from the PTY output descriptor, blocking until data or EOF arrives |
+| [`write`](#write) | write bytes to the master PTY, blocking if the input buffer is full |
+| [`interrupt`](#interrupt) | write Ctrl-C (0x03) to the terminal input |
+| [`waitable`](#waitable) | waitable handle for polling PTY output readability |
 | [`release`](#release) | release the held slave descriptor of a lent PTY pair |
-| [`close`](#close) | close both master and any held slave descriptor |
+| [`close`](#close) | close master and any held slave descriptor without closing OutputState.fd |
+| [`close_output`](#close_output) | close the independent output descriptor without touching PtyState |
 | [`remaining_ms`](#remaining_ms) | remaining milliseconds until deadline, or 0 if already elapsed |
 
 ---
 
 ## Types
 
-### State
+### PtyState
 
 ```mach
-pub rec State {
+pub rec PtyState {
     master:     usize;
     slave:      usize;
-    slave_path: [128]u8;
+    slave_path: [types.SLAVE_PATH_CAP]u8;
 }
 ```
 
-POSIX pseudo-terminal descriptor state
+POSIX pseudo-terminal control descriptor state (write, resize, interrupt, lent slave)
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `master` | `usize` | master PTY descriptor, os.INVALID_HANDLE when closed |
-| `slave` | `usize` | held slave PTY descriptor for lent pairs, os.INVALID_HANDLE otherwise |
-| `slave_path` | `[128]u8` | nul-terminated slave device path when lent |
+| `slave` | `usize` | held slave PTY descriptor while spawning or lent, os.INVALID_HANDLE otherwise |
+| `slave_path` | `[types.SLAVE_PATH_CAP]u8` | nul-terminated slave device path when lent |
+
+### OutputState
+
+```mach
+pub rec OutputState {
+    fd: usize;
+}
+```
+
+POSIX pseudo-terminal output descriptor state, independent of PtyState so
+reading and waiting can proceed concurrently with Pty control and close
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `fd` | `usize` | duplicated close-on-exec master PTY descriptor, os.INVALID_HANDLE when closed |
 
 ## Functions
 
-### set_nonblocking_fd
+### attach
 
 ```mach
-pub fun set_nonblocking_fd(fd: i32) i64
+pub fun attach(p: *PtyState, o: *OutputState, pid: i64) err[std.process.pty.types.Error]
 ```
 
-enable O_NONBLOCK on a master PTY descriptor
+finish attaching a spawned child to the PTY by closing the parent's copy of
+the slave descriptor so EOF occurs once the child exits
 
 | Parameter | |
 | :--- | :--- |
-| `fd` | the open descriptor |
-| **returns** | 0, or a negative errno |
+| `p` | open PTY control state |
+| `o` | open PTY output state |
+| `pid` | spawned child PID |
+| **returns** | ok, or close failure |
+
+### abort
+
+```mach
+pub fun abort(p: *PtyState, o: *OutputState)
+```
+
+clean up PTY and Output state when a spawn or attach fails
+
+| Parameter | |
+| :--- | :--- |
+| `p` | PTY control state |
+| `o` | PTY output state |
+
+### slave_path
+
+```mach
+pub fun slave_path(p: *PtyState) str
+```
+
+the slave device path of a lent PTY, or "" if none
+
+| Parameter | |
+| :--- | :--- |
+| `p` | PTY control state |
+| **returns** | borrowed nul-terminated path valid until close |
 
 ### read
 
 ```mach
-pub fun read(s: *State, buf: *u8, len: usize) res[usize, std.process.pty.types.Error]
+pub fun read(o: *OutputState, buf: *u8, len: usize) res[usize, std.process.pty.types.Error]
 ```
 
-read bytes from the master PTY without blocking
+read bytes from the PTY output descriptor, blocking until data or EOF arrives
 
-returns ok{0} at end-of-file (once the slave side has closed and all buffered
-output is drained: linux reports EIO at EOF on a PTY master, darwin reports 0
-or EIO). returns WOULD_BLOCK when the slave is still open and nothing is queued.
+maps both 0 and EIO (linux / darwin master EOF when all slaves close) to ok{0}.
 
 | Parameter | |
 | :--- | :--- |
-| `s` | the POSIX PTY state |
+| `o` | open PTY output state |
 | `buf` | destination buffer |
 | `len` | maximum bytes to read |
-| **returns** | bytes read (0 at EOF), or the failure |
+| **returns** | bytes read (0 at EOF), or the native failure |
 
 ### write
 
 ```mach
-pub fun write(s: *State, buf: *u8, len: usize) res[usize, std.process.pty.types.Error]
+pub fun write(p: *PtyState, buf: *u8, len: usize) res[usize, std.process.pty.types.Error]
 ```
 
-write bytes to the master PTY without blocking
+write bytes to the master PTY, blocking if the input buffer is full
 
 | Parameter | |
 | :--- | :--- |
-| `s` | the POSIX PTY state |
+| `p` | open PTY control state |
 | `buf` | source bytes |
 | `len` | bytes to write |
-| **returns** | bytes accepted, or the failure (WOULD_BLOCK when the input buffer is full) |
+| **returns** | bytes accepted, or the failure |
+
+### interrupt
+
+```mach
+pub fun interrupt(p: *PtyState) err[std.process.pty.types.Error]
+```
+
+write Ctrl-C (0x03) to the terminal input
+
+| Parameter | |
+| :--- | :--- |
+| `p` | open PTY control state |
+| **returns** | ok, or write failure |
 
 ### waitable
 
 ```mach
-pub fun waitable(s: *State) std.system.os.Waitable
+pub fun waitable(o: *OutputState) std.system.os.Waitable
 ```
 
-waitable handle for polling the master PTY for readability
+waitable handle for polling PTY output readability
 
 | Parameter | |
 | :--- | :--- |
-| `s` | the POSIX PTY state |
-| **returns** | the Waitable wrapping the master descriptor |
+| `o` | PTY output state |
+| **returns** | the Waitable wrapping the output descriptor |
 
 ### release
 
 ```mach
-pub fun release(s: *State) err[std.process.pty.types.Error]
+pub fun release(p: *PtyState) err[std.process.pty.types.Error]
 ```
 
 release the held slave descriptor of a lent PTY pair
 
 | Parameter | |
 | :--- | :--- |
-| `s` | the POSIX PTY state |
+| `p` | PTY control state |
 | **returns** | ok, or the close failure |
 
 ### close
 
 ```mach
-pub fun close(s: *State) err[std.process.pty.types.Error]
+pub fun close(p: *PtyState) err[std.process.pty.types.Error]
 ```
 
-close both master and any held slave descriptor
+close master and any held slave descriptor without closing OutputState.fd
 
 | Parameter | |
 | :--- | :--- |
-| `s` | the POSIX PTY state |
+| `p` | PTY control state |
 | **returns** | ok, or the first close failure |
+
+### close_output
+
+```mach
+pub fun close_output(o: *OutputState) err[std.process.pty.types.Error]
+```
+
+close the independent output descriptor without touching PtyState
+
+| Parameter | |
+| :--- | :--- |
+| `o` | PTY output state |
+| **returns** | ok, or close failure |
 
 ### remaining_ms
 

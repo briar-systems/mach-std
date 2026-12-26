@@ -78,6 +78,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `EROFS` | `val` | [`std.system.os.linux.shared.EROFS`](linux/shared.md#constants) |  |
 | `EPIPE` | `val` | [`std.system.os.linux.shared.EPIPE`](linux/shared.md#constants) |  |
 | `ENAMETOOLONG` | `val` | [`std.system.os.linux.shared.ENAMETOOLONG`](linux/shared.md#constants) |  |
+| `ENOSYS` | `val` | [`std.system.os.linux.shared.ENOSYS`](linux/shared.md#constants) |  |
 | `ERANGE` | `val` | [`std.system.os.linux.shared.ERANGE`](linux/shared.md#constants) |  |
 | `ENOTEMPTY` | `val` | [`std.system.os.linux.shared.ENOTEMPTY`](linux/shared.md#constants) |  |
 | `ELOOP` | `val` | [`std.system.os.linux.shared.ELOOP`](linux/shared.md#constants) |  |
@@ -188,7 +189,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `spawn_redirected_in_foreground` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_foreground`](linux/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
-| `spawn_pty` | `fun` | [`std.system.os.linux.shared.spawn_pty`](linux/shared.md#spawn_pty) | spawn a child attached to a pseudo-terminal slave descriptor, in a new session with that slave as its controlling terminal and standard streams |
+| `spawn_with` | `fun` | [`std.system.os.linux.shared.spawn_with`](linux/shared.md#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
 | `terminal_reclaim` | `fun` | [`std.system.os.linux.shared.terminal_reclaim`](linux/shared.md#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
 | `spawn_native` | `fun` | [`std.system.os.linux.shared.spawn`](linux/shared.md#spawn) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
 | `spawn_in_native` | `fun` | [`std.system.os.linux.shared.spawn_in`](linux/shared.md#spawn_in) | create a child process running the given program from `cwd` |
@@ -197,8 +198,26 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_grouped`](linux/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_detached`](linux/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.linux.shared.spawn_redirected_in_foreground`](linux/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| `spawn_native_with` | `fun` | [`std.system.os.linux.shared.spawn_with`](linux/shared.md#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
 | `spawn_command_line` | `fun` | [`std.system.os.linux.shared.spawn_command_line`](linux/shared.md#spawn_command_line) | a program takes an argument array here and no command line, so this always fails |
 | `spawn_command_line_with` | `fun` | [`std.system.os.linux.shared.spawn_command_line_with`](linux/shared.md#spawn_command_line_with) | a program takes an argument array here and no command line, so this always fails |
+| `SYS_PPOLL` | `val` | [`std.system.os.linux.shared.SYS_PPOLL`](linux/shared.md#constants) | the ppoll syscall number differs between x86_64, riscv32 (time64), and generic arches |
+| `SYS_WAITID` | `val` | [`std.system.os.linux.shared.SYS_WAITID`](linux/shared.md#constants) | syscall numbers are architecture-specific: x86_64 has its own table, while aarch64, riscv64 and riscv32 share the asm-generic/unistd one, with the few numbers they differ in gated below it |
+| `SYS_FCNTL` | `val` | [`std.system.os.linux.shared.SYS_FCNTL`](linux/shared.md#constants) | syscall numbers are architecture-specific: x86_64 has its own table, while aarch64, riscv64 and riscv32 share the asm-generic/unistd one, with the few numbers they differ in gated below it |
+| `P_PID` | `val` | [`std.system.os.linux.shared.P_PID`](linux/shared.md#constants) |  |
+| `WEXITED` | `val` | [`std.system.os.linux.shared.WEXITED`](linux/shared.md#constants) |  |
+| `WNOWAIT` | `val` | [`std.system.os.linux.shared.WNOWAIT`](linux/shared.md#constants) |  |
+| `O_CLOEXEC` | `val` | [`std.system.os.linux.shared.O_CLOEXEC`](linux/shared.md#constants) | the close-on-exec flag of open, pipe2 and dup3, one value on every arch here |
+| `F_DUPFD_CLOEXEC` | `val` | [`std.system.os.linux.shared.F_DUPFD_CLOEXEC`](linux/shared.md#constants) |  |
+| `TIOCGWINSZ` | `val` | [`std.system.os.linux.shared.TIOCGWINSZ`](linux/shared.md#constants) |  |
+| `TIOCSWINSZ` | `val` | [`std.system.os.linux.shared.TIOCSWINSZ`](linux/shared.md#constants) |  |
+| `Winsize` | `rec` | [`std.system.os.linux.shared.Winsize`](linux/shared.md#winsize) | kernel struct winsize (8 bytes) |
+| `PollFd` | `rec` | [`std.system.os.linux.shared.PollFd`](linux/shared.md#pollfd) | kernel struct pollfd (8 bytes) |
+| `POLLIN` | `val` | [`std.system.os.linux.shared.POLLIN`](linux/shared.md#constants) |  |
+| `POLLOUT` | `val` | [`std.system.os.linux.shared.POLLOUT`](linux/shared.md#constants) |  |
+| `POLLERR` | `val` | [`std.system.os.linux.shared.POLLERR`](linux/shared.md#constants) |  |
+| `POLLHUP` | `val` | [`std.system.os.linux.shared.POLLHUP`](linux/shared.md#constants) |  |
+| `POLLNVAL` | `val` | [`std.system.os.linux.shared.POLLNVAL`](linux/shared.md#constants) |  |
 | `getpid` | `fun` | [`std.system.os.linux.shared.getpid`](linux/shared.md#getpid) | return the current process ID |
 | `running_under_user_emulation` | `fun` | [`std.system.os.linux.shared.running_under_user_emulation`](linux/shared.md#running_under_user_emulation) | detect a user-mode emulator such as qemu-user |
 | `pipe` | `fun` | [`std.system.os.linux.shared.pipe`](linux/shared.md#pipe) | create a unidirectional pipe, both ends close-on-exec (see set_inheritable) unless an end takes a standard stream's number (see keep_stream) |

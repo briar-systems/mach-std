@@ -107,7 +107,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`spawn_redirected_in_grouped`](#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | [`spawn_redirected_in_detached`](#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
 | [`spawn_redirected_in_foreground`](#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
-| [`spawn_pty`](#spawn_pty) | spawn a child attached to a pseudo-terminal slave descriptor, in a new session with that slave as its controlling terminal and standard streams |
+| [`spawn_with`](#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
 | [`getpid`](#getpid) | return the current process ID |
 | [`open_file_limit`](#open_file_limit) | read this process's open-file limit |
 | [`set_open_file_limit`](#set_open_file_limit) | set this process's open-file limit |
@@ -1838,14 +1838,16 @@ child is then merely grouped. terminal_reclaim takes the terminal back
 | `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit |
 | **returns** | child PID on success, or negative errno. the child's pgid equals its pid |
 
-### spawn_pty
+### spawn_with
 
 ```mach
-pub fun spawn_pty(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, slave_fd: i32) i64
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
 ```
 
-spawn a child attached to a pseudo-terminal slave descriptor, in a new
-session with that slave as its controlling terminal and standard streams
+spawn a child with redirected streams, working directory, and explicit placement
+
+when placement is pty{slave_fd}, any -1 stream defaults to slave_fd and the
+child starts in a new session with slave_fd as its controlling terminal.
 
 | Parameter | |
 | :--- | :--- |
@@ -1853,8 +1855,11 @@ session with that slave as its controlling terminal and standard streams
 | `argv` | null-terminated argument array |
 | `envp` | the child's environment, given entries or inherited |
 | `cwd` | working directory for the child, or nil to inherit |
-| `slave_fd` | open slave PTY descriptor, closed in the child after redirecting 0..2 |
-| **returns** | child PID on success, or negative errno. the child's sid and pgid equal its pid |
+| `stdin_fd` | descriptor to install as the child's stdin, or -1 to inherit (or slave_fd for pty) |
+| `stdout_fd` | descriptor to install as the child's stdout, or -1 to inherit (or slave_fd for pty) |
+| `stderr_fd` | descriptor to install as the child's stderr, or -1 to inherit (or slave_fd for pty) |
+| `placement` | child group, terminal, or PTY placement |
+| **returns** | child PID on success, or negative errno |
 
 ### getpid
 

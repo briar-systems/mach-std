@@ -4,18 +4,18 @@
 # with a controlling terminal (/dev/ptmx + TIOCSCTTY on linux, posix_openpt +
 # TIOCSCTTY on darwin, ConPTY CreatePseudoConsole on windows). also supports
 # lending a bare PTY pair (lend + release) so an external program such as a
-# debugger can open the slave device path while output streams through the
-# master.
+# debugger can open the slave device path while output streams through Output.
 #
-# I/O on the master side is non-blocking: read returns ok{0} at end-of-file
-# once the slave closes and all buffered output drains, or Error.io with
-# WOULD_BLOCK when nothing is queued yet. wait_read waits with a timeout until
-# bytes or EOF are ready, and waitable exposes the underlying os.Waitable for
-# multiplexing alongside other handles.
+# spawn, spawn_native, spawn_shell, and lend return a Session containing two
+# independent handles: Pty (control, input, resize, interrupt, signal, wait,
+# close) and Output (read, try_read, wait_read, waitable, reader, close_output).
+# one thread can block in Output.read / wait_read while another drives Pty.write,
+# resize, interrupt, wait, or close without races or handle-closing hazards.
 #
-# lifecycle: spawn (or lend), drive I/O and control calls, wait or try_wait for
-# the child's ExitStatus, and always close(?p) (e.g. `fin { pty.close(?p); }`)
-# to release all handles and reap any unfinished child.
+# lifecycle: drive I/O and control calls, call wait or try_wait for ExitStatus
+# (which observes exit without reaping the leader so process-group signals remain
+# safe), and always close both handles (`close(?s.pty)` kills the child group or
+# job and reaps the leader; `close_output(?s.output)` drops the output side).
 
 #[testing]
 use std.allocator;
@@ -26,6 +26,14 @@ use std.collections.vector;
 #[testing]
 use std.collections.vector.Vector;
 use std.runtime.native.view.Unit;
+#[testing]
+use std.sync.atomic;
+#[testing]
+use std.sync.condition;
+#[testing]
+use std.sync.mutex;
+#[testing]
+use std.sync.thread;
 use std.system.capability;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -37,7 +45,6 @@ use std.types.size.usize;
 use std.types.string.str;
 #[testing]
 use std.types.string.str_contains;
-use std.types.string.str_is_empty;
 #[testing]
 use std.types.string.str_len;
 
@@ -51,11 +58,9 @@ $if (capability.HAS_PROCESS && capability.HAS_TERMINAL) {
 
     $if ($mach.build.sys == $mach.sys.linux) {
         use impl: std.process.pty.linux;
-        use std.process.pty.posix;
     }
     $or ($mach.build.sys == $mach.sys.darwin) {
         use impl: std.process.pty.darwin;
-        use std.process.pty.posix;
     }
     $or ($mach.build.sys == $mach.sys.windows) {
         use impl: std.process.pty.windows;
@@ -79,29 +84,124 @@ fwd types.DEFAULT_ROWS;
 fwd types.DEFAULT_COLS;
 fwd types.SLAVE_PATH_CAP;
 
-# a pseudo-terminal and its optional child process
-#
-# created by spawn, spawn_native, spawn_shell, or lend, and released by close.
+# pseudo-terminal control handle for input, window size, signals, and child lifetime
 # ---
-# backend: OS-specific PTY handle state
-# child:   child process handle (pid 0 when lent)
-# status:  cached exit status once reaped
+# backend: OS-specific PTY control state
+# child:   internal child handle (kept unreaped until close so group kill stays safe)
+# status:  cached exit status once exited is true
 # open:    true between creation and close
 # lent:    true when created by lend with no child process
-# reaped:  true once wait or try_wait collected status
+# exited:  true once wait or try_wait observed child termination
+# reaped:  true once close reaped the leader
 pub rec Pty {
-    backend: impl.State;
+    backend: impl.PtyState;
     child:   exec.Child;
     status:  exec.ExitStatus;
     open:    bool;
     lent:    bool;
+    exited:  bool;
     reaped:  bool;
 }
 
-# normalize a cwd string to nil when empty so OS spawns inherit cwd
-fun cwd_or_inherit(cwd: str) *u8 {
-    if (str_is_empty(cwd)) { ret nil; }
-    ret cwd::*u8;
+# independent pseudo-terminal output handle for reading and readiness waiting
+# ---
+# backend: OS-specific PTY output state
+# open:    true between creation and close_output
+pub rec Output {
+    backend: impl.OutputState;
+    open:    bool;
+}
+
+# paired pseudo-terminal control handle and independent output stream
+# ---
+# pty:    control and input handle
+# output: output reading and waiting handle
+pub rec Session {
+    pty:    Pty;
+    output: Output;
+}
+
+val SPAWN_KIND_ARGV:   u8 = 0;
+val SPAWN_KIND_NATIVE: u8 = 1;
+val SPAWN_KIND_SHELL:  u8 = 2;
+
+rec SpawnSpec {
+    kind:       u8;
+    pathname:   str;
+    argv:       **u8;
+    envp:       os.Environment;
+    n_pathname: *Unit;
+    n_argv:     **Unit;
+    n_envp:     os.NativeEnvironment;
+    n_cwd:      *Unit;
+    command:    str;
+    cwd:        str;
+    rows:       u16;
+    cols:       u16;
+}
+
+# open a PTY session and spawn the specified target kind in a shared helper
+fun spawn_kind(spec: SpawnSpec) res[Session, Error] {
+    if (spec.kind == SPAWN_KIND_ARGV && (spec.pathname == nil || spec.argv == nil)) {
+        ret res[Session, Error].err{types.exec_err(exec.Error.native{exec.Failure{
+            kind:      io_error.INVALID,
+            operation: os.PROCESS_OP_SPAWN,
+        }})};
+    }
+    if (spec.kind == SPAWN_KIND_NATIVE && (spec.n_pathname == nil || spec.n_argv == nil)) {
+        ret res[Session, Error].err{types.exec_err(exec.Error.native{exec.Failure{
+            kind:      io_error.INVALID,
+            operation: os.PROCESS_OP_SPAWN,
+        }})};
+    }
+    if (spec.kind == SPAWN_KIND_SHELL && spec.command == nil) {
+        ret res[Session, Error].err{types.exec_err(exec.Error.native{exec.Failure{
+            kind:      io_error.INVALID,
+            operation: os.PROCESS_OP_SPAWN,
+        }})};
+    }
+
+    val rows: u16 = types.normalize_rows(spec.rows);
+    val cols: u16 = types.normalize_cols(spec.cols);
+
+    var pty_state: impl.PtyState;
+    var out_state: impl.OutputState;
+    val res_place: res[os.SpawnPlacement, Error] = impl.open(?pty_state, ?out_state, rows, cols);
+    if (sel res_place.err) { ret res[Session, Error].err{res_place.err}; }
+    val placement: os.SpawnPlacement = res_place.ok;
+
+    var res_child: res[exec.Child, exec.Error];
+    if (spec.kind == SPAWN_KIND_ARGV) {
+        res_child = exec.spawn_with_placement(spec.pathname, spec.argv, spec.envp, spec.cwd,
+            os.INVALID_HANDLE, os.INVALID_HANDLE, os.INVALID_HANDLE, placement);
+    }
+    or (spec.kind == SPAWN_KIND_NATIVE) {
+        res_child = exec.spawn_native_with_placement(spec.n_pathname, spec.n_argv, spec.n_envp, spec.n_cwd,
+            os.INVALID_HANDLE, os.INVALID_HANDLE, os.INVALID_HANDLE, placement);
+    }
+    or {
+        res_child = exec.spawn_shell_with_placement(spec.command, spec.envp, spec.cwd,
+            os.INVALID_HANDLE, os.INVALID_HANDLE, os.INVALID_HANDLE, placement);
+    }
+
+    if (sel res_child.err) {
+        impl.abort(?pty_state, ?out_state);
+        ret res[Session, Error].err{types.exec_err(res_child.err)};
+    }
+
+    val c:          exec.Child = res_child.ok;
+    val err_attach: err[Error] = impl.attach(?pty_state, ?out_state, c.pid);
+    if (sel err_attach.err) {
+        exec.kill_group(c);
+        exec.wait(c);
+        impl.abort(?pty_state, ?out_state);
+        ret res[Session, Error].err{err_attach.err};
+    }
+
+    ret res[Session, Error].ok{Session{
+        pty:    Pty{backend: pty_state, child: c, open: true},
+        output: Output{backend: out_state, open: true},
+    }};
 }
 
 # spawn a process attached to a new pseudo-terminal
@@ -116,83 +216,39 @@ fun cwd_or_inherit(cwd: str) *u8 {
 # argv:     null-terminated argument array
 # envp:     the child's environment, given entries or inherited
 # opts:     working directory and initial terminal dimensions
-# ret:      the open Pty, or an error
-pub fun spawn(pathname: str, argv: **u8, envp: os.Environment, opts: Options) res[Pty, Error] {
-    if (pathname == nil || argv == nil) {
-        ret res[Pty, Error].err{types.exec_err(exec.Error.native{exec.Failure{
-            kind:      io_error.INVALID,
-            operation: os.PROCESS_OP_SPAWN,
-        }})};
-    }
-    val rows: u16 = types.normalize_rows(opts.rows);
-    val cols: u16 = types.normalize_cols(opts.cols);
-    val cwd:  *u8 = cwd_or_inherit(opts.cwd);
-
-    $if ($mach.build.sys == $mach.sys.windows) {
-        var state:   impl.State;
-        val res_pid: res[i64, Error] = impl.spawn(?state, pathname, argv, envp, cwd, rows, cols);
-        if (sel res_pid.err) { ret res[Pty, Error].err{res_pid.err}; }
-        val pid: i64 = res_pid.ok;
-        ret res[Pty, Error].ok{Pty{
-            backend: state,
-            child:   exec.Child{pid: pid, pgid: pid, foreground: false},
-            open:    true,
-        }};
-    }
-    $or {
-        var state:      posix.State;
-        val err_opened: err[Error] = impl.open_pair(?state, rows, cols, false);
-        if (sel err_opened.err) { ret res[Pty, Error].err{err_opened.err}; }
-
-        val res_pid: res[i64, Error] = impl.spawn_raw(?state, pathname::*u8, argv, envp, cwd);
-        if (sel res_pid.err) {
-            posix.close(?state);
-            ret res[Pty, Error].err{res_pid.err};
-        }
-        val pid: i64 = res_pid.ok;
-        ret res[Pty, Error].ok{Pty{
-            backend: state,
-            child:   exec.Child{pid: pid, pgid: pid, foreground: false},
-            open:    true,
-        }};
-    }
+# ret:      Session holding Pty and Output, or an error
+pub fun spawn(pathname: str, argv: **u8, envp: os.Environment, opts: Options) res[Session, Error] {
+    ret spawn_kind(SpawnSpec{
+        kind:     SPAWN_KIND_ARGV,
+        pathname: pathname,
+        argv:     argv,
+        envp:     envp,
+        cwd:      opts.cwd,
+        rows:     opts.rows,
+        cols:     opts.cols,
+    });
 }
 
 # spawn a process from native units attached to a new pseudo-terminal
 #
-# on linux and darwin the native units are bytes and this forwards to spawn.
-# on windows the UTF-16 strings reach CreateProcessW unconverted.
+# on linux and darwin native units are bytes; on windows UTF-16 strings reach
+# CreateProcessW unconverted.
 # ---
 # pathname: nul-terminated path to executable in std.runtime.native units
 # argv:     null-terminated array of nul-terminated arguments
 # envp:     the child's environment, given native entries or inherited
 # opts:     native working directory and initial terminal dimensions
-# ret:      the open Pty, or an error
-pub fun spawn_native(pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment, opts: NativeOptions) res[Pty, Error] {
-    $if ($mach.build.sys == $mach.sys.windows) {
-        if (pathname == nil || argv == nil) {
-            ret res[Pty, Error].err{types.io_err(io_error.INVALID, io_error.OP_CREATE)};
-        }
-        val rows: u16   = types.normalize_rows(opts.rows);
-        val cols: u16   = types.normalize_cols(opts.cols);
-        var cwd:  *Unit = opts.cwd;
-        if (cwd != nil && cwd[0] == 0) { cwd = nil; }
-
-        var state:   impl.State;
-        val res_pid: res[i64, Error] = impl.spawn_native(?state, pathname, argv, envp, cwd, rows, cols);
-        if (sel res_pid.err) { ret res[Pty, Error].err{res_pid.err}; }
-        val pid: i64 = res_pid.ok;
-        ret res[Pty, Error].ok{Pty{
-            backend: state,
-            child:   exec.Child{pid: pid, pgid: pid, foreground: false},
-            open:    true,
-        }};
-    }
-    $or {
-        var cwd_str: str = "";
-        if (opts.cwd != nil) { cwd_str = opts.cwd::str; }
-        ret spawn(pathname::str, argv::**u8, envp, Options{cwd: cwd_str, rows: opts.rows, cols: opts.cols});
-    }
+# ret:      Session holding Pty and Output, or an error
+pub fun spawn_native(pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment, opts: NativeOptions) res[Session, Error] {
+    ret spawn_kind(SpawnSpec{
+        kind:       SPAWN_KIND_NATIVE,
+        n_pathname: pathname,
+        n_argv:     argv,
+        n_envp:     envp,
+        n_cwd:      opts.cwd,
+        rows:       opts.rows,
+        cols:       opts.cols,
+    });
 }
 
 # run a command through the host command interpreter on a new pseudo-terminal
@@ -203,38 +259,16 @@ pub fun spawn_native(pathname: *Unit, argv: **Unit, envp: os.NativeEnvironment, 
 # command: command line for the host shell
 # envp:    the child's environment, given entries or inherited
 # opts:    working directory and initial terminal dimensions
-# ret:     the open Pty, or an error
-pub fun spawn_shell(command: str, envp: os.Environment, opts: Options) res[Pty, Error] {
-    if (command == nil) {
-        ret res[Pty, Error].err{types.exec_err(exec.Error.native{exec.Failure{
-            kind:      io_error.INVALID,
-            operation: os.PROCESS_OP_SPAWN,
-        }})};
-    }
-
-    $if ($mach.build.sys == $mach.sys.windows) {
-        val rows: u16 = types.normalize_rows(opts.rows);
-        val cols: u16 = types.normalize_cols(opts.cols);
-        val cwd:  *u8 = cwd_or_inherit(opts.cwd);
-
-        var state:   impl.State;
-        val res_pid: res[i64, Error] = impl.spawn_shell(?state, command, envp, cwd, rows, cols);
-        if (sel res_pid.err) { ret res[Pty, Error].err{res_pid.err}; }
-        val pid: i64 = res_pid.ok;
-        ret res[Pty, Error].ok{Pty{
-            backend: state,
-            child:   exec.Child{pid: pid, pgid: pid, foreground: false},
-            open:    true,
-        }};
-    }
-    $or {
-        var argv: [4]*u8;
-        argv[0] = "/bin/sh";
-        argv[1] = "-c";
-        argv[2] = command;
-        argv[3] = nil;
-        ret spawn("/bin/sh", ?argv[0], envp, opts);
-    }
+# ret:     Session holding Pty and Output, or an error
+pub fun spawn_shell(command: str, envp: os.Environment, opts: Options) res[Session, Error] {
+    ret spawn_kind(SpawnSpec{
+        kind:    SPAWN_KIND_SHELL,
+        command: command,
+        envp:    envp,
+        cwd:     opts.cwd,
+        rows:    opts.rows,
+        cols:    opts.cols,
+    });
 }
 
 # open a bare pseudo-terminal pair with no child process, keeping the slave
@@ -244,40 +278,33 @@ pub fun spawn_shell(command: str, envp: os.Environment, opts: Options) res[Pty, 
 # ---
 # rows: initial terminal rows (> 0)
 # cols: initial terminal columns (> 0)
-# ret:  the open lent Pty, or an error
-pub fun lend(rows: u16, cols: u16) res[Pty, Error] {
+# ret:  Session holding lent Pty and Output, or an error
+pub fun lend(rows: u16, cols: u16) res[Session, Error] {
     if (rows == 0 || cols == 0) {
-        ret res[Pty, Error].err{types.io_err(io_error.INVALID, io_error.OP_OPEN)};
+        ret res[Session, Error].err{types.io_err(io_error.INVALID, io_error.OP_OPEN)};
     }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret res[Pty, Error].err{types.io_err(io_error.UNSUPPORTED, io_error.OP_OPEN)};
-    }
-    $or {
-        var state:      posix.State;
-        val err_opened: err[Error] = impl.open_pair(?state, rows, cols, true);
-        if (sel err_opened.err) { ret res[Pty, Error].err{err_opened.err}; }
-        ret res[Pty, Error].ok{Pty{
-            backend: state,
-            open:    true,
-            lent:    true,
-        }};
-    }
+    var pty_state:  impl.PtyState;
+    var out_state:  impl.OutputState;
+    val err_opened: err[Error] = impl.lend(?pty_state, ?out_state, rows, cols);
+    if (sel err_opened.err) { ret res[Session, Error].err{err_opened.err}; }
+    ret res[Session, Error].ok{Session{
+        pty:    Pty{backend: pty_state, open: true, lent: true},
+        output: Output{backend: out_state, open: true},
+    }};
 }
 
-# release the held slave descriptor of a lent PTY so the master reaches EOF once
-# external holders close the slave. safe to call multiple times or on non-lent
-# PTYs (no-op)
+# release the held slave descriptor of a lent PTY
+#
+# once all external holders also close their slave descriptors, waiting
+# Output.read calls drain remaining buffered output and return ok{0} (EOF),
+# and Output.wait_read returns ok{true}. safe to call multiple times or on
+# non-lent PTYs (no-op).
 # ---
 # p:   the Pty
 # ret: ok, or CLOSED / close failure
 pub fun release(p: *Pty) err[Error] {
     if (p == nil || !p.open) { ret err[Error].err{types.io_err(io_error.CLOSED, io_error.OP_CLOSE)}; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret err[Error].ok{};
-    }
-    $or {
-        ret posix.release(?p.backend);
-    }
+    ret impl.release(?p.backend);
 }
 
 # the slave device path of a lent PTY (e.g. "/dev/pts/4"), or "" if not lent or closed
@@ -286,12 +313,7 @@ pub fun release(p: *Pty) err[Error] {
 # ret: borrowed nul-terminated path valid until close(p)
 pub fun slave_path(p: *Pty) str {
     if (p == nil || !p.open || !p.lent) { ret ""; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret "";
-    }
-    $or {
-        ret (?p.backend.slave_path[0])::str;
-    }
+    ret impl.slave_path(?p.backend);
 }
 
 # whether p was created by lend with no child process of its own
@@ -303,86 +325,37 @@ pub fun is_lent(p: *Pty) bool {
     ret p.lent;
 }
 
-# the child process handle for a spawned PTY (pid 0 when lent or closed)
+# process ID of the PTY child (0 when lent or closed)
 # ---
 # p:   the Pty
-# ret: the exec.Child handle
-pub fun child(p: *Pty) exec.Child {
-    if (p == nil || !p.open) { ret exec.Child{}; }
-    ret p.child;
+# ret: child process ID
+pub fun pid(p: *Pty) i64 {
+    if (p == nil || !p.open) { ret 0; }
+    ret p.child.pid;
 }
 
-# read output bytes from the PTY without blocking
+# write bytes to the PTY input
 #
-# returns ok{0} at end-of-file once the child (or all slave holders) has exited
-# and all buffered output has been drained. returns Error.io with WOULD_BLOCK
-# when no bytes are currently available and the PTY is still open.
-# ---
-# p:   the open Pty
-# buf: destination buffer
-# len: maximum bytes to read
-# ret: bytes read (0 at EOF), or the failure
-pub fun read(p: *Pty, buf: *u8, len: usize) res[usize, Error] {
-    if (p == nil || !p.open) { ret res[usize, Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret impl.read(?p.backend, buf, len);
-    }
-    $or {
-        ret posix.read(?p.backend, buf, len);
-    }
-}
-
-# wait until output bytes or EOF are ready to read, or timeout_ms passes
-# ---
-# p:          the open Pty
-# timeout_ms: milliseconds to wait at most (0 to poll, negative to wait indefinitely)
-# ret:        true when read() is ready (data or EOF), false on timeout, or error
-pub fun wait_read(p: *Pty, timeout_ms: i64) res[bool, Error] {
-    if (p == nil || !p.open) { ret res[bool, Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret impl.wait_read(?p.backend, timeout_ms);
-    }
-    $or {
-        ret impl.wait_ready(?p.backend, false, timeout_ms);
-    }
-}
-
-# return an os.Waitable for multiplexing PTY readability beside other handles
-# ---
-# p:   the open Pty
-# ret: the Waitable (descriptor on POSIX, event handle on Windows), or CLOSED
-pub fun waitable(p: *Pty) res[os.Waitable, Error] {
-    if (p == nil || !p.open) { ret res[os.Waitable, Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret res[os.Waitable, Error].ok{impl.waitable(?p.backend)};
-    }
-    $or {
-        ret res[os.Waitable, Error].ok{posix.waitable(?p.backend)};
-    }
-}
-
-# write bytes to the PTY input without blocking
+# may block if the terminal input buffer is full until the child reads or the
+# PTY closes.
 # ---
 # p:   the open Pty
 # buf: source bytes
 # len: bytes to write
-# ret: bytes written, or error (WOULD_BLOCK if full on POSIX)
+# ret: bytes written, or error
 pub fun write(p: *Pty, buf: *u8, len: usize) res[usize, Error] {
     if (p == nil || !p.open) { ret res[usize, Error].err{types.io_err(io_error.CLOSED, io_error.OP_WRITE)}; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret impl.write(?p.backend, buf, len);
-    }
-    $or {
-        ret posix.write(?p.backend, buf, len);
-    }
+    ret impl.write(?p.backend, buf, len);
 }
 
-# write all len bytes from buf to the PTY, waiting if the buffer fills
+# write all len bytes from buf to the PTY input
+#
+# may block when the terminal input buffer is full.
 # ---
 # p:   the open Pty
 # buf: source bytes
 # len: exact bytes to write
-# ret: ok, or the first write/wait failure
+# ret: ok, or write failure
 pub fun write_all(p: *Pty, buf: *u8, len: usize) err[Error] {
     if (p == nil || !p.open) { ret err[Error].err{types.io_err(io_error.CLOSED, io_error.OP_WRITE)}; }
     if (len == 0)            { ret err[Error].ok{}; }
@@ -391,19 +364,9 @@ pub fun write_all(p: *Pty, buf: *u8, len: usize) err[Error] {
     var sent: usize = 0;
     for (sent < len) {
         val res_w: res[usize, Error] = write(p, ?buf[sent], len - sent);
-        if (sel res_w.ok) {
-            if (res_w.ok == 0) { ret err[Error].err{types.io_err(io_error.IO, io_error.OP_WRITE)}; }
-            sent = sent + res_w.ok;
-            cnt;
-        }
-        $if ($mach.build.sys != $mach.sys.windows) {
-            if (sel res_w.err.io && res_w.err.io.kind == io_error.WOULD_BLOCK) {
-                val res_ready: res[bool, Error] = impl.wait_ready(?p.backend, true, -1);
-                if (sel res_ready.err) { ret err[Error].err{res_ready.err}; }
-                cnt;
-            }
-        }
-        ret err[Error].err{res_w.err};
+        if (sel res_w.err) { ret err[Error].err{res_w.err}; }
+        if (res_w.ok == 0) { ret err[Error].err{types.io_err(io_error.IO, io_error.OP_WRITE)}; }
+        sent = sent + res_w.ok;
     }
     ret err[Error].ok{};
 }
@@ -419,22 +382,26 @@ pub fun resize(p: *Pty, rows: u16, cols: u16) err[Error] {
     ret impl.resize(?p.backend, rows, cols);
 }
 
-# send an interrupt (Ctrl-C / SIGINT) to the PTY's foreground process group
+# send Ctrl-C (0x03) to the PTY input stream
+#
+# in canonical/ISIG mode this raises SIGINT / CTRL_C_EVENT for the terminal's
+# foreground process group; in raw mode it delivers byte 0x03 directly. use
+# terminate or kill to stop the child group unconditionally regardless of
+# terminal mode.
 # ---
 # p:   the open Pty
-# ret: ok, or CLOSED / native failure
+# ret: ok, or CLOSED / write failure
 pub fun interrupt(p: *Pty) err[Error] {
     if (p == nil || !p.open) { ret err[Error].err{types.io_err(io_error.CLOSED, io_error.OP_OPTION)}; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        ret impl.interrupt(?p.backend);
-    }
-    $or {
-        ret impl.interrupt(?p.backend, p.child.pid);
-    }
+    ret impl.interrupt(?p.backend);
 }
 
 # request the child process group to terminate (SIGTERM on POSIX, job
-# termination on Windows) without reaping it
+# termination on Windows) without reaping the leader
+#
+# remains safe even after wait / try_wait observed leader exit because the
+# leader is not reaped until close(?p), preventing PID/PGID reuse while
+# descendants are still alive.
 # ---
 # p:   the open Pty with a spawned child
 # ret: ok, or CLOSED / INVALID (lent) / exec failure
@@ -449,7 +416,9 @@ pub fun terminate(p: *Pty) err[Error] {
 }
 
 # forcefully kill the child process group (SIGKILL on POSIX, job termination on
-# Windows) without reaping it
+# Windows) without reaping the leader
+#
+# remains safe even after wait / try_wait observed leader exit until close(?p).
 # ---
 # p:   the open Pty with a spawned child
 # ret: ok, or CLOSED / INVALID (lent) / exec failure
@@ -463,42 +432,54 @@ pub fun kill(p: *Pty) err[Error] {
     ret err[Error].ok{};
 }
 
-# check whether the child has exited without blocking, reaping it if so
+# check whether the child has exited without blocking and without reaping it
 # ---
 # p:   the open Pty with a spawned child
 # ret: some{status} once exited, none while still running, or error
 pub fun try_wait(p: *Pty) res[opt[exec.ExitStatus], Error] {
     if (p == nil || !p.open) { ret res[opt[exec.ExitStatus], Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
     if (p.lent)              { ret res[opt[exec.ExitStatus], Error].err{types.io_err(io_error.INVALID, io_error.OP_WAIT)}; }
-    if (p.reaped)            { ret res[opt[exec.ExitStatus], Error].ok{opt[exec.ExitStatus].some{p.status}}; }
+    if (p.exited)            { ret res[opt[exec.ExitStatus], Error].ok{opt[exec.ExitStatus].some{p.status}}; }
 
-    val res_w: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(p.child);
-    if (sel res_w.err) { ret res[opt[exec.ExitStatus], Error].err{types.exec_err(res_w.err)}; }
+    val res_w: res[opt[exec.ExitStatus], Error] = impl.wait_child(?p.backend, p.child.pid, false);
+    if (sel res_w.err) { ret res_w; }
     if (sel res_w.ok.some) {
         p.status = res_w.ok.some;
-        p.reaped = true;
+        p.exited = true;
     }
-    ret res[opt[exec.ExitStatus], Error].ok{res_w.ok};
+    ret res_w;
 }
 
-# wait for the child process to exit and reap it
+# wait for the child process to exit without reaping the leader
+#
+# caches ExitStatus so subsequent wait / try_wait calls return it immediately,
+# while keeping the leader unreaped until close(?p) so terminate / kill still
+# address the process group safely. note: wait can block if the child fills the
+# terminal output buffer and nothing is reading from the paired Output handle.
 # ---
 # p:   the open Pty with a spawned child
 # ret: the child's ExitStatus, or error
 pub fun wait(p: *Pty) res[exec.ExitStatus, Error] {
     if (p == nil || !p.open) { ret res[exec.ExitStatus, Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
     if (p.lent)              { ret res[exec.ExitStatus, Error].err{types.io_err(io_error.INVALID, io_error.OP_WAIT)}; }
-    if (p.reaped)            { ret res[exec.ExitStatus, Error].ok{p.status}; }
+    if (p.exited)            { ret res[exec.ExitStatus, Error].ok{p.status}; }
 
-    val res_w: res[exec.ExitStatus, exec.Error] = exec.wait(p.child);
-    if (sel res_w.err) { ret res[exec.ExitStatus, Error].err{types.exec_err(res_w.err)}; }
-    p.status = res_w.ok;
-    p.reaped = true;
+    val res_w: res[opt[exec.ExitStatus], Error] = impl.wait_child(?p.backend, p.child.pid, true);
+    if (sel res_w.err)      { ret res[exec.ExitStatus, Error].err{res_w.err}; }
+    if (!sel res_w.ok.some) { ret res[exec.ExitStatus, Error].err{types.io_err(io_error.OTHER, io_error.OP_WAIT)}; }
+    p.status = res_w.ok.some;
+    p.exited = true;
     ret res[exec.ExitStatus, Error].ok{p.status};
 }
 
-# close the PTY, releasing all handles and terminating/reaping any unfinished
-# child. safe to call on an already-closed Pty (no-op)
+# close the PTY control handle, killing any remaining processes in the child
+# group or job and reaping the leader, without closing Output
+#
+# when close runs on a live spawned child, any thread blocked in Output.read or
+# Output.wait_read wakes up and drains remaining buffered output followed by
+# ok{0} (EOF) once all slave descriptors close. on a lent PTY without external
+# slave holders, closing releases the held slave and lets Output reach EOF as
+# well. safe to call multiple times (no-op).
 # ---
 # p:   the Pty to close
 # ret: ok, or the first cleanup failure
@@ -506,46 +487,95 @@ pub fun close(p: *Pty) err[Error] {
     if (p == nil || !p.open) { ret err[Error].ok{}; }
     p.open = false;
 
-    var close_err: err[Error] = err[Error].ok{};
-    $if ($mach.build.sys == $mach.sys.windows) {
-        close_err = impl.close(?p.backend);
+    var first_err: err[Error] = err[Error].ok{};
+    if (!p.lent && !p.reaped && p.child.pid > 0) {
+        val err_kill: err[exec.Error] = exec.kill_group(p.child);
+        if (sel err_kill.err) { first_err = err[Error].err{types.exec_err(err_kill.err)}; }
     }
-    $or {
-        close_err = posix.close(?p.backend);
-    }
+
+    val close_err: err[Error] = impl.close(?p.backend);
+    if (sel close_err.err && !sel first_err.err) { first_err = close_err; }
 
     if (!p.lent && !p.reaped && p.child.pid > 0) {
-        val probe: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(p.child);
-        var done:  bool                                  = false;
-        if (sel probe.ok) {
-            val maybe: opt[exec.ExitStatus] = probe.ok;
-            if (sel maybe.some) {
-                p.status = maybe.some;
-                p.reaped = true;
-                done     = true;
-            }
+        val waited: res[exec.ExitStatus, exec.Error] = exec.wait(p.child);
+        if (sel waited.ok) {
+            if (!p.exited) { p.status = waited.ok; }
+            p.exited = true;
+            p.reaped = true;
         }
-        if (!done) {
-            exec.kill_group(p.child);
-            val waited: res[exec.ExitStatus, exec.Error] = exec.wait(p.child);
-            if (sel waited.ok) {
-                p.status = waited.ok;
-                p.reaped = true;
-            }
-            or {
-                val had_err: bool = sel close_err.err;
-                if (!had_err) {
-                    close_err = err[Error].err{types.exec_err(waited.err)};
-                }
-            }
+        or {
+            if (!sel first_err.err) { first_err = err[Error].err{types.exec_err(waited.err)}; }
         }
     }
 
-    ret close_err;
+    ret first_err;
 }
 
-fun pty_reader_read(ctx: ptr, buf: *u8, len: usize) res[usize, m_reader.ReadError] {
-    val res_r: res[usize, Error] = read(ctx::*Pty, buf, len);
+# read output bytes from the PTY output stream, blocking until bytes or EOF arrive
+#
+# returns ok{0} at end-of-file once the child (and any external slave holders)
+# has exited or Pty.close / Pty.release closed the slave side and all buffered
+# output has drained.
+# ---
+# o:   the open Output handle
+# buf: destination buffer
+# len: maximum bytes to read
+# ret: bytes read (0 at EOF), or failure
+pub fun read(o: *Output, buf: *u8, len: usize) res[usize, Error] {
+    if (o == nil || !o.open) { ret res[usize, Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
+    ret impl.read(?o.backend, buf, len);
+}
+
+# read output bytes from the PTY output stream without blocking
+#
+# returns ok{0} at EOF or Error.io with WOULD_BLOCK when no bytes are ready and
+# the stream is still open.
+# ---
+# o:   the open Output handle
+# buf: destination buffer
+# len: maximum bytes to read
+# ret: bytes read (0 at EOF), or WOULD_BLOCK / failure
+pub fun try_read(o: *Output, buf: *u8, len: usize) res[usize, Error] {
+    if (o == nil || !o.open) { ret res[usize, Error].err{types.io_err(io_error.CLOSED, io_error.OP_READ)}; }
+    ret impl.try_read(?o.backend, buf, len);
+}
+
+# wait until output bytes or EOF are ready to read, or timeout_ms passes
+#
+# returns ok{true} both when bytes are queued and when the slave side closed
+# (EOF) after Pty.close, Pty.release, or child exit.
+# ---
+# o:          the open Output handle
+# timeout_ms: milliseconds to wait at most (0 to poll, negative to wait indefinitely)
+# ret:        true when read / try_read will not block (data or EOF), false on timeout, or error
+pub fun wait_read(o: *Output, timeout_ms: i64) res[bool, Error] {
+    if (o == nil || !o.open) { ret res[bool, Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+    ret impl.wait_read(?o.backend, timeout_ms);
+}
+
+# return an os.Waitable for multiplexing Output readability beside other handles
+# ---
+# o:   the open Output handle
+# ret: the Waitable (descriptor on POSIX, event handle on Windows), or CLOSED
+pub fun waitable(o: *Output) res[os.Waitable, Error] {
+    if (o == nil || !o.open) { ret res[os.Waitable, Error].err{types.io_err(io_error.CLOSED, io_error.OP_WAIT)}; }
+    ret res[os.Waitable, Error].ok{impl.waitable(?o.backend)};
+}
+
+# close the Output handle without touching Pty or waiting on a live child
+#
+# safe to call multiple times (no-op).
+# ---
+# o:   the Output handle to close
+# ret: ok, or close failure
+pub fun close_output(o: *Output) err[Error] {
+    if (o == nil || !o.open) { ret err[Error].ok{}; }
+    o.open = false;
+    ret impl.close_output(?o.backend);
+}
+
+fun output_reader_read(ctx: ptr, buf: *u8, len: usize) res[usize, m_reader.ReadError] {
+    val res_r: res[usize, Error] = read(ctx::*Output, buf, len);
     if (sel res_r.ok) { ret res[usize, m_reader.ReadError].ok{res_r.ok}; }
     val e: Error = res_r.err;
     if (sel e.io) { ret res[usize, m_reader.ReadError].err{m_reader.native_failure(0, e.io)}; }
@@ -560,12 +590,12 @@ fun pty_writer_write(ctx: ptr, buf: *u8, len: usize) res[usize, m_writer.WriteEr
     ret res[usize, m_writer.WriteError].err{m_writer.native_failure(0, io_error.make(io_error.OTHER, io_error.OP_WRITE))};
 }
 
-# adapt a Pty into a std.io.reader.Reader borrowing p until close
+# adapt an Output into a blocking std.io.reader.Reader borrowing o until close_output
 # ---
-# p:   open Pty
-# ret: Reader whose read yields ok{n}, eof at child exit, or would_block
-pub fun reader(p: *Pty) m_reader.Reader {
-    ret m_reader.Reader{ctx: p::ptr, fn_read: pty_reader_read};
+# o:   open Output
+# ret: Reader whose read blocks until bytes arrive or eof
+pub fun reader(o: *Output) m_reader.Reader {
+    ret m_reader.Reader{ctx: o::ptr, fn_read: output_reader_read};
 }
 
 # adapt a Pty into a std.io.writer.Writer borrowing p until close
@@ -596,64 +626,24 @@ fun is_ok(r: err[Error]) bool {
     ret sel r.ok;
 }
 
-# drain all PTY output until EOF into a Vector[u8], using wait_read between reads
+# drain all Output until EOF into a Vector[u8] using blocking read
 #[testing]
-fun drain_output(p: *Pty, out: *Vector[u8], timeout_ms: i64) bool {
+fun drain_output(o: *Output, out: *Vector[u8]) bool {
     var buf: [1024]u8;
     for {
-        val res_r: res[usize, Error] = read(p, ?buf[0], 1024);
-        if (sel res_r.ok) {
-            if (res_r.ok == 0) { ret true; }
-            var i: usize = 0;
-            for (i < res_r.ok) {
-                val pushed: res[usize, allocator.Error] = vector.push[u8](out, buf[i]);
-                if (sel pushed.err) { ret false; }
-                i = i + 1;
-            }
-            cnt;
+        val res_r: res[usize, Error] = read(o, ?buf[0], 1024);
+        if (sel res_r.err) { ret false; }
+        if (res_r.ok == 0) { ret true; }
+        var i: usize = 0;
+        for (i < res_r.ok) {
+            val pushed: res[usize, allocator.Error] = vector.push[u8](out, buf[i]);
+            if (sel pushed.err) { ret false; }
+            i = i + 1;
         }
-        if (is_io_kind(res_r.err, io_error.WOULD_BLOCK)) {
-            if (!is_ready(wait_read(p, timeout_ms))) { ret false; }
-            cnt;
-        }
-        ret false;
     }
 }
 
-# read PTY output until needle appears in out, or timeout_ms per wait expires
-#[testing]
-fun read_until_contains(p: *Pty, out: *Vector[u8], needle: str, timeout_ms: i64) bool {
-    var buf: [512]u8;
-    for {
-        # ensure nul-terminated for str_contains
-        val nlen: usize = out.len;
-        if (nlen > 0) {
-            val res_push: res[usize, allocator.Error] = vector.push[u8](out, 0);
-            if (sel res_push.err) { ret false; }
-            out.len = nlen;
-            if (str_contains((out.data)::str, needle)) { ret true; }
-        }
-
-        val res_r: res[usize, Error] = read(p, ?buf[0], 512);
-        if (sel res_r.ok) {
-            if (res_r.ok == 0) { ret false; }
-            var i: usize = 0;
-            for (i < res_r.ok) {
-                val pushed: res[usize, allocator.Error] = vector.push[u8](out, buf[i]);
-                if (sel pushed.err) { ret false; }
-                i = i + 1;
-            }
-            cnt;
-        }
-        if (is_io_kind(res_r.err, io_error.WOULD_BLOCK)) {
-            if (!is_ready(wait_read(p, timeout_ms))) { ret false; }
-            cnt;
-        }
-        ret false;
-    }
-}
-
-# verify out contains needle as a substring
+# check whether out contains needle as a substring
 #[testing]
 fun vec_contains(out: *Vector[u8], needle: str) bool {
     val n: usize = str_len(needle);
@@ -665,6 +655,70 @@ fun vec_contains(out: *Vector[u8], needle: str) bool {
         for (j < n && out.data[i + j] == needle[j]) { j = j + 1; }
         if (j == n) { ret true; }
         i = i + 1;
+    }
+    ret false;
+}
+
+# read Output until needle appears in out, or timeout_ms per wait expires
+#[testing]
+fun read_until_contains(o: *Output, out: *Vector[u8], needle: str, timeout_ms: i64) bool {
+    var buf: [512]u8;
+    for {
+        if (vec_contains(out, needle)) { ret true; }
+        val res_r: res[usize, Error] = try_read(o, ?buf[0], 512);
+        if (sel res_r.ok) {
+            if (res_r.ok == 0) { ret false; }
+            var i: usize = 0;
+            for (i < res_r.ok) {
+                val pushed: res[usize, allocator.Error] = vector.push[u8](out, buf[i]);
+                if (sel pushed.err) { ret false; }
+                i = i + 1;
+            }
+            cnt;
+        }
+        if (is_io_kind(res_r.err, io_error.WOULD_BLOCK)) {
+            if (!is_ready(wait_read(o, timeout_ms))) { ret false; }
+            cnt;
+        }
+        ret false;
+    }
+}
+
+# parse non-negative decimal integer following prefix in out, or -1 if missing
+#[testing]
+fun parse_tagged_pid(out: *Vector[u8], prefix: str) i64 {
+    val plen: usize = str_len(prefix);
+    if (out.len < plen) { ret -1; }
+    var i: usize = 0;
+    for (i + plen <= out.len) {
+        var j: usize = 0;
+        for (j < plen && out.data[i + j] == prefix[j]) { j = j + 1; }
+        if (j == plen) {
+            var pos: usize = i + plen;
+            var acc: i64   = 0;
+            var any: bool  = false;
+            for (pos < out.len && out.data[pos] >= '0' && out.data[pos] <= '9') {
+                any = true;
+                acc = acc * 10 + (out.data[pos] - '0')::i64;
+                pos = pos + 1;
+            }
+            if (any) { ret acc; }
+            ret -1;
+        }
+        i = i + 1;
+    }
+    ret -1;
+}
+
+# wait up to timeout_ms for a process group to vanish (os.probe_group == NOT_FOUND)
+#[testing]
+fun await_group_gone(group: i64, timeout_ms: i64) bool {
+    var elapsed: i64 = 0;
+    for (elapsed <= timeout_ms) {
+        val probed: i64 = os.probe_group(group);
+        if (os.error_kind(probed) == io_error.NOT_FOUND) { ret true; }
+        os.sleep(5000000);
+        elapsed = elapsed + 5;
     }
     ret false;
 }
@@ -689,28 +743,35 @@ test pty__spawn_child_has_controlling_terminal_and_stdio_are_ttys {
     fin { vector.dnit[u8](?out); }
 
     $if ($mach.build.sys == $mach.sys.windows) {
-        val res_p: res[Pty, Error] = spawn_shell("echo conpty_ok", os.Environment.inherit{}, options());
-        if (sel res_p.err) { ret 2; }
-        var p: Pty = res_p.ok;
-        fin { close(?p); }
+        val res_s: res[Session, Error] = spawn_shell("echo conpty_ok", os.Environment.inherit{}, options());
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
 
-        if (!drain_output(?p, ?out, 5000))    { ret 3; }
-        if (!vec_contains(?out, "conpty_ok")) { ret 4; }
-        val res_st: res[exec.ExitStatus, Error] = wait(?p);
-        if (sel res_st.err) { ret 5; }
+        if (is_lent(?s.pty) || pid(?s.pty) <= 0) { ret 3; }
+        if (!drain_output(?s.output, ?out))      { ret 4; }
+        if (!vec_contains(?out, "conpty_ok"))    { ret 5; }
+        val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
+        if (sel res_st.err) { ret 6; }
         val st: exec.ExitStatus = res_st.ok;
-        if (!exec.exited(st) || exec.code(st) != 0) { ret 6; }
+        if (!exec.exited(st) || exec.code(st) != 0) { ret 7; }
     }
     $or {
-        val res_p: res[Pty, Error] = spawn_shell("test -t 0 && test -t 1 && test -t 2 && tty", os.Environment.inherit{}, options());
-        if (sel res_p.err) { ret 2; }
-        var p: Pty = res_p.ok;
-        fin { close(?p); }
+        val res_s: res[Session, Error] = spawn_shell("test -t 0 && test -t 1 && test -t 2 && tty", os.Environment.inherit{}, options());
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
 
-        if (is_lent(?p) || child(?p).pid <= 0) { ret 3; }
-        if (!drain_output(?p, ?out, 5000))     { ret 4; }
-        if (!vec_contains(?out, "/dev/"))      { ret 5; }
-        val res_st: res[exec.ExitStatus, Error] = wait(?p);
+        if (is_lent(?s.pty) || pid(?s.pty) <= 0) { ret 3; }
+        if (!drain_output(?s.output, ?out))      { ret 4; }
+        if (!vec_contains(?out, "/dev/"))        { ret 5; }
+        val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
         if (sel res_st.err) { ret 6; }
         val st: exec.ExitStatus = res_st.ok;
         if (!exec.exited(st) || exec.code(st) != 0) { ret 7; }
@@ -718,7 +779,7 @@ test pty__spawn_child_has_controlling_terminal_and_stdio_are_ttys {
     ret 0;
 }
 
-test pty__interactive_write_nonblocking_read_wait_and_eof {
+test pty__interactive_write_try_read_wait_and_eof {
     var a:             allocator.Allocator;
     val err_page_made: err[allocator.Error] = page.make(?a);
     if (sel err_page_made.err) { ret 1; }
@@ -729,20 +790,22 @@ test pty__interactive_write_nonblocking_read_wait_and_eof {
     $if ($mach.build.sys == $mach.sys.windows) {
         cmd = "echo ready & set /p line= & call echo reply:%line% & exit /b 7";
     }
-    val res_p: res[Pty, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
-    if (sel res_p.err) { ret 2; }
-    var p: Pty = res_p.ok;
-    fin { close(?p); }
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 2; }
+    var s: Session = res_s.ok;
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
 
-    val res_wb: res[os.Waitable, Error] = waitable(?p);
+    val res_wb: res[os.Waitable, Error] = waitable(?s.output);
     if (sel res_wb.err)                        { ret 3; }
     if (res_wb.ok.native == os.INVALID_HANDLE) { ret 3; }
 
-    if (!read_until_contains(?p, ?out, "ready", 5000)) { ret 4; }
+    if (!read_until_contains(?s.output, ?out, "ready", 5000)) { ret 4; }
 
-    # nothing else queued yet: nonblocking read reports WOULD_BLOCK
     var probe:    [16]u8;
-    val res_idle: res[usize, Error] = read(?p, ?probe[0], 16);
+    val res_idle: res[usize, Error] = try_read(?s.output, ?probe[0], 16);
     if (sel res_idle.ok) {
         if (res_idle.ok == 0) { ret 5; }
     }
@@ -754,17 +817,16 @@ test pty__interactive_write_nonblocking_read_wait_and_eof {
     $if ($mach.build.sys == $mach.sys.windows) {
         input = "hello_pty\r\n";
     }
-    if (!is_ok(write_all(?p, input, str_len(input)))) { ret 7; }
+    if (!is_ok(write_all(?s.pty, input, str_len(input)))) { ret 7; }
 
-    if (!drain_output(?p, ?out, 5000))          { ret 8; }
+    if (!drain_output(?s.output, ?out))         { ret 8; }
     if (!vec_contains(?out, "reply:hello_pty")) { ret 9; }
 
-    # subsequent read after EOF stays 0
-    val res_eof2: res[usize, Error] = read(?p, ?probe[0], 16);
+    val res_eof2: res[usize, Error] = read(?s.output, ?probe[0], 16);
     if (sel res_eof2.err) { ret 10; }
     if (res_eof2.ok != 0) { ret 10; }
 
-    val res_st: res[exec.ExitStatus, Error] = wait(?p);
+    val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
     if (sel res_st.err) { ret 11; }
     val st: exec.ExitStatus = res_st.ok;
     if (!exec.exited(st) || exec.code(st) != 7) { ret 12; }
@@ -782,19 +844,22 @@ test pty__resize_updates_terminal_dimensions {
         var opts: Options = options();
         opts.rows = 30;
         opts.cols = 100;
-        val res_p: res[Pty, Error] = spawn_shell("echo ready & set /p dummy= & exit 0", os.Environment.inherit{}, opts);
-        if (sel res_p.err) { ret 2; }
-        var p: Pty = res_p.ok;
-        fin { close(?p); }
+        val res_s: res[Session, Error] = spawn_shell("echo ready & set /p dummy= & exit 0", os.Environment.inherit{}, opts);
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
 
-        if (!read_until_contains(?p, ?out, "ready", 5000)) { ret 3; }
-        if (!is_ok(resize(?p, 42, 132)))                   { ret 4; }
-        val err_bad: err[Error] = resize(?p, 0, 80);
+        if (!read_until_contains(?s.output, ?out, "ready", 5000)) { ret 3; }
+        if (!is_ok(resize(?s.pty, 42, 132)))                      { ret 4; }
+        val err_bad: err[Error] = resize(?s.pty, 0, 80);
         if (sel err_bad.ok)                             { ret 5; }
         if (!is_io_kind(err_bad.err, io_error.INVALID)) { ret 5; }
-        if (!is_ok(write_all(?p, "\r\n", 2)))           { ret 6; }
-        if (!drain_output(?p, ?out, 5000))              { ret 7; }
-        val res_st: res[exec.ExitStatus, Error] = wait(?p);
+        if (!is_ok(write_all(?s.pty, "\r\n", 2)))       { ret 6; }
+        if (!drain_output(?s.output, ?out))             { ret 7; }
+        val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
         if (sel res_st.err) { ret 8; }
         val st: exec.ExitStatus = res_st.ok;
         if (!exec.exited(st) || exec.code(st) != 0) { ret 8; }
@@ -803,34 +868,37 @@ test pty__resize_updates_terminal_dimensions {
         var opts: Options = options();
         opts.rows = 30;
         opts.cols = 100;
-        val res_p: res[Pty, Error] = spawn_shell(
+        val res_s: res[Session, Error] = spawn_shell(
             "command -v stty >/dev/null 2>&1 || exit 77; stty size; echo ready; read dummy; stty size",
             os.Environment.inherit{},
             opts,
         );
-        if (sel res_p.err) { ret 2; }
-        var p: Pty = res_p.ok;
-        fin { close(?p); }
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
 
-        if (!read_until_contains(?p, ?out, "ready", 5000)) {
-            val res_skip: res[exec.ExitStatus, Error] = wait(?p);
+        if (!read_until_contains(?s.output, ?out, "ready", 5000)) {
+            val res_skip: res[exec.ExitStatus, Error] = wait(?s.pty);
             if (sel res_skip.ok) {
                 val st_skip: exec.ExitStatus = res_skip.ok;
                 if (exec.exited(st_skip) && exec.code(st_skip) == 77) { ret 77; }
             }
             ret 3;
         }
-        if (!vec_contains(?out, "30 100")) { ret 4; }
-        if (!is_ok(resize(?p, 42, 132)))   { ret 5; }
-        val err_bad: err[Error] = resize(?p, 0, 80);
+        if (!vec_contains(?out, "30 100"))   { ret 4; }
+        if (!is_ok(resize(?s.pty, 42, 132))) { ret 5; }
+        val err_bad: err[Error] = resize(?s.pty, 0, 80);
         if (sel err_bad.ok)                             { ret 6; }
         if (!is_io_kind(err_bad.err, io_error.INVALID)) { ret 6; }
 
-        if (!is_ok(write_all(?p, "\n", 1))) { ret 7; }
-        if (!drain_output(?p, ?out, 5000))  { ret 8; }
-        if (!vec_contains(?out, "42 132"))  { ret 9; }
+        if (!is_ok(write_all(?s.pty, "\n", 1))) { ret 7; }
+        if (!drain_output(?s.output, ?out))     { ret 8; }
+        if (!vec_contains(?out, "42 132"))      { ret 9; }
 
-        val res_st: res[exec.ExitStatus, Error] = wait(?p);
+        val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
         if (sel res_st.err) { ret 10; }
         val st: exec.ExitStatus = res_st.ok;
         if (!exec.exited(st) || exec.code(st) != 0) { ret 10; }
@@ -838,74 +906,119 @@ test pty__resize_updates_terminal_dimensions {
     ret 0;
 }
 
-test pty__interrupt_and_terminate_and_kill_stop_children {
+test pty__interrupt_delivers_ctrl_c {
     var a:             allocator.Allocator;
     val err_page_made: err[allocator.Error] = page.make(?a);
     if (sel err_page_made.err) { ret 1; }
     var out: Vector[u8] = vector.init[u8](?a);
     fin { vector.dnit[u8](?out); }
 
-    $if ($mach.build.sys != $mach.sys.windows) {
-        val res_int: res[Pty, Error] = spawn_shell(
+    $if ($mach.build.sys == $mach.sys.windows) {
+        val res_s: res[Session, Error] = spawn_shell("echo running & ping -n 30 127.0.0.1 >nul", os.Environment.inherit{}, options());
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
+        if (!read_until_contains(?s.output, ?out, "running", 5000)) { ret 3; }
+        if (!is_ok(interrupt(?s.pty)))                              { ret 4; }
+        if (!is_ok(terminate(?s.pty)))                              { ret 5; }
+        val st: res[exec.ExitStatus, Error] = wait(?s.pty);
+        if (sel st.err) { ret 6; }
+        ret 0;
+    }
+    $or {
+        val res_s: res[Session, Error] = spawn_shell(
             "trap 'echo caught_sigint; exit 42' INT; echo ready; while :; do sleep 1; done",
             os.Environment.inherit{},
             options(),
         );
-        if (sel res_int.err) { ret 2; }
-        var p_int: Pty = res_int.ok;
-        fin { close(?p_int); }
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
 
-        if (!read_until_contains(?p_int, ?out, "ready", 5000)) { ret 3; }
-        if (!is_ok(interrupt(?p_int)))                         { ret 4; }
-        if (!drain_output(?p_int, ?out, 5000))                 { ret 5; }
-        if (!vec_contains(?out, "caught_sigint"))              { ret 6; }
-        val st_int: res[exec.ExitStatus, Error] = wait(?p_int);
+        if (!read_until_contains(?s.output, ?out, "ready", 5000)) { ret 3; }
+        if (!is_ok(interrupt(?s.pty)))                            { ret 4; }
+        if (!drain_output(?s.output, ?out))                       { ret 5; }
+        if (!vec_contains(?out, "caught_sigint"))                 { ret 6; }
+        val st_int: res[exec.ExitStatus, Error] = wait(?s.pty);
         if (sel st_int.err) { ret 7; }
         val s_int: exec.ExitStatus = st_int.ok;
         if (!exec.exited(s_int) || exec.code(s_int) != 42) { ret 7; }
+        ret 0;
     }
+}
+
+test pty__terminate_stops_running_child {
+    var a:             allocator.Allocator;
+    val err_page_made: err[allocator.Error] = page.make(?a);
+    if (sel err_page_made.err) { ret 1; }
+    var out: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?out); }
 
     var sleep_cmd: str = "echo running; sleep 30";
     $if ($mach.build.sys == $mach.sys.windows) {
         sleep_cmd = "echo running & ping -n 30 127.0.0.1 >nul";
     }
-    val res_term: res[Pty, Error] = spawn_shell(sleep_cmd, os.Environment.inherit{}, options());
-    if (sel res_term.err) { ret 8; }
-    var p_term: Pty = res_term.ok;
-    fin { close(?p_term); }
+    val res_s: res[Session, Error] = spawn_shell(sleep_cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 2; }
+    var s: Session = res_s.ok;
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
 
-    out.len = 0;
-    if (!read_until_contains(?p_term, ?out, "running", 5000)) { ret 9; }
-    val res_tw: res[opt[exec.ExitStatus], Error] = try_wait(?p_term);
-    if (sel res_tw.err) { ret 10; }
+    if (!read_until_contains(?s.output, ?out, "running", 5000)) { ret 3; }
+    val res_tw: res[opt[exec.ExitStatus], Error] = try_wait(?s.pty);
+    if (sel res_tw.err) { ret 4; }
     val tw_opt: opt[exec.ExitStatus] = res_tw.ok;
-    if (sel tw_opt.some) { ret 10; }
-    $if ($mach.build.sys == $mach.sys.windows) {
-        if (!is_ok(interrupt(?p_term))) { ret 11; }
-    }
-    if (!is_ok(terminate(?p_term))) { ret 12; }
+    if (sel tw_opt.some) { ret 4; }
 
-    val st_term: res[exec.ExitStatus, Error] = wait(?p_term);
-    if (sel st_term.err) { ret 13; }
+    if (!is_ok(terminate(?s.pty))) { ret 5; }
+    val st_term: res[exec.ExitStatus, Error] = wait(?s.pty);
+    if (sel st_term.err) { ret 6; }
     $if ($mach.build.sys != $mach.sys.windows) {
-        if (!exec.signaled(st_term.ok)) { ret 14; }
+        if (!exec.signaled(st_term.ok)) { ret 7; }
     }
-    if (!drain_output(?p_term, ?out, 5000)) { ret 15; }
-
-    # kill stops a running child as well
-    val res_kill: res[Pty, Error] = spawn_shell(sleep_cmd, os.Environment.inherit{}, options());
-    if (sel res_kill.err) { ret 16; }
-    var p_kill: Pty = res_kill.ok;
-    fin { close(?p_kill); }
-    out.len = 0;
-    if (!read_until_contains(?p_kill, ?out, "running", 5000)) { ret 17; }
-    if (!is_ok(kill(?p_kill)))                                { ret 18; }
-    val st_kill: res[exec.ExitStatus, Error] = wait(?p_kill);
-    if (sel st_kill.err) { ret 19; }
+    if (!drain_output(?s.output, ?out)) { ret 8; }
     ret 0;
 }
 
-test pty__cwd_env_and_sigpipe_restoration {
+test pty__kill_stops_running_child {
+    var a:             allocator.Allocator;
+    val err_page_made: err[allocator.Error] = page.make(?a);
+    if (sel err_page_made.err) { ret 1; }
+    var out: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?out); }
+
+    var sleep_cmd: str = "echo running; sleep 30";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        sleep_cmd = "echo running & ping -n 30 127.0.0.1 >nul";
+    }
+    val res_s: res[Session, Error] = spawn_shell(sleep_cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 2; }
+    var s: Session = res_s.ok;
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
+
+    if (!read_until_contains(?s.output, ?out, "running", 5000)) { ret 3; }
+    if (!is_ok(kill(?s.pty)))                                   { ret 4; }
+    val st_kill: res[exec.ExitStatus, Error] = wait(?s.pty);
+    if (sel st_kill.err) { ret 5; }
+    $if ($mach.build.sys != $mach.sys.windows) {
+        if (!exec.signaled(st_kill.ok)) { ret 6; }
+    }
+    if (!drain_output(?s.output, ?out)) { ret 7; }
+    ret 0;
+}
+
+test pty__cwd_applies_in_child {
     var a:             allocator.Allocator;
     val err_page_made: err[allocator.Error] = page.make(?a);
     if (sel err_page_made.err) { ret 1; }
@@ -919,70 +1032,116 @@ test pty__cwd_env_and_sigpipe_restoration {
     var opts: Options = options();
     opts.cwd = os.scratch_dir(?scratch);
 
+    var cmd: str = "pwd";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        cmd = "cd";
+    }
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, opts);
+    if (sel res_s.err) { ret 3; }
+    var s: Session = res_s.ok;
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
+
+    if (!drain_output(?s.output, ?out)) { ret 4; }
+    if (!vec_contains(?out, opts.cwd))  { ret 5; }
+    val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
+    if (sel res_st.err) { ret 6; }
+    val st: exec.ExitStatus = res_st.ok;
+    if (!exec.exited(st) || exec.code(st) != 0) { ret 6; }
+    ret 0;
+}
+
+test pty__environment_passes_given_vars {
+    var a:             allocator.Allocator;
+    val err_page_made: err[allocator.Error] = page.make(?a);
+    if (sel err_page_made.err) { ret 1; }
+    var out: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?out); }
+
     $if ($mach.build.sys == $mach.sys.windows) {
         var envp: [3]usize;
         envp[0] = ("MACH_PTY_ENV=val123")::usize;
         envp[1] = ("SystemRoot=C:\\Windows")::usize;
         envp[2] = 0;
-        val res_p: res[Pty, Error] = spawn_shell("cd & echo env=%MACH_PTY_ENV%", os.Environment.given{(?envp[0])::**u8}, opts);
-        if (sel res_p.err) { ret 3; }
-        var p: Pty = res_p.ok;
-        fin { close(?p); }
-        if (!drain_output(?p, ?out, 5000))     { ret 4; }
-        if (!vec_contains(?out, "env=val123")) { ret 5; }
-        if (!vec_contains(?out, opts.cwd))     { ret 6; }
-        val res_st: res[exec.ExitStatus, Error] = wait(?p);
-        if (sel res_st.err) { ret 7; }
+        val res_s: res[Session, Error] = spawn_shell("echo env=%MACH_PTY_ENV%", os.Environment.given{(?envp[0])::**u8}, options());
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
+        if (!drain_output(?s.output, ?out))    { ret 3; }
+        if (!vec_contains(?out, "env=val123")) { ret 4; }
+        val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
+        if (sel res_st.err) { ret 5; }
         val st: exec.ExitStatus = res_st.ok;
-        if (!exec.exited(st) || exec.code(st) != 0) { ret 7; }
+        if (!exec.exited(st) || exec.code(st) != 0) { ret 5; }
     }
     $or {
         var envp: [2]usize;
         envp[0] = ("MACH_PTY_ENV=val123")::usize;
         envp[1] = 0;
-        val res_p: res[Pty, Error] = spawn_shell("pwd; echo env=$MACH_PTY_ENV", os.Environment.given{(?envp[0])::**u8}, opts);
-        if (sel res_p.err) { ret 3; }
-        var p: Pty = res_p.ok;
-        fin { close(?p); }
-        if (!drain_output(?p, ?out, 5000))     { ret 4; }
-        if (!vec_contains(?out, "env=val123")) { ret 5; }
-        if (!vec_contains(?out, opts.cwd))     { ret 6; }
-        val res_st: res[exec.ExitStatus, Error] = wait(?p);
-        if (sel res_st.err) { ret 7; }
+        val res_s: res[Session, Error] = spawn_shell("echo env=$MACH_PTY_ENV", os.Environment.given{(?envp[0])::**u8}, options());
+        if (sel res_s.err) { ret 2; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
+        if (!drain_output(?s.output, ?out))    { ret 3; }
+        if (!vec_contains(?out, "env=val123")) { ret 4; }
+        val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
+        if (sel res_st.err) { ret 5; }
         val st: exec.ExitStatus = res_st.ok;
-        if (!exec.exited(st) || exec.code(st) != 0) { ret 7; }
-
-        # ignoring SIGPIPE in the parent via os.ignore_sigpipe() must still
-        # leave a PTY child with SIGPIPE at its default disposition
-        if (os.signal_install(13, 0, 0, false, nil) < 0) { ret 8; }
-        if (os.ignore_sigpipe() < 0)                     { ret 9; }
-        val res_sp: res[Pty, Error] = spawn_shell("kill -PIPE $$", os.Environment.inherit{}, options());
-        if (sel res_sp.err) { ret 10; }
-        var p_sp: Pty = res_sp.ok;
-        fin { close(?p_sp); }
-        val st_sp: res[exec.ExitStatus, Error] = wait(?p_sp);
-        if (sel st_sp.err) { ret 11; }
-        val s_sp: exec.ExitStatus = st_sp.ok;
-        if (!exec.signaled(s_sp) || exec.signal(s_sp) != 13) { ret 11; }
+        if (!exec.exited(st) || exec.code(st) != 0) { ret 5; }
     }
     ret 0;
 }
 
+test pty__sigpipe_restoration_in_child {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        if (os.signal_install(13, 0, 0, false, nil) < 0) { ret 1; }
+        if (os.ignore_sigpipe() < 0)                     { ret 2; }
+
+        val res_s: res[Session, Error] = spawn_shell("kill -PIPE $$", os.Environment.inherit{}, options());
+        if (sel res_s.err) { ret 3; }
+        var s: Session = res_s.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
+
+        val st_sp: res[exec.ExitStatus, Error] = wait(?s.pty);
+        if (sel st_sp.err) { ret 4; }
+        val s_sp: exec.ExitStatus = st_sp.ok;
+        if (!exec.signaled(s_sp) || exec.signal(s_sp) != 13) { ret 5; }
+        ret 0;
+    }
+}
+
 test pty__lend_and_release_behavior {
     $if ($mach.build.sys == $mach.sys.windows) {
-        val res_l: res[Pty, Error] = lend(25, 90);
+        val res_l: res[Session, Error] = lend(25, 90);
         if (sel res_l.ok)                                 { ret 1; }
         if (!is_io_kind(res_l.err, io_error.UNSUPPORTED)) { ret 1; }
         ret 0;
     }
     $or {
-        val res_l: res[Pty, Error] = lend(25, 90);
+        val res_l: res[Session, Error] = lend(25, 90);
         if (sel res_l.err) { ret 1; }
-        var p: Pty = res_l.ok;
-        fin { close(?p); }
+        var s: Session = res_l.ok;
+        fin {
+            close_output(?s.output);
+            close(?s.pty);
+        }
 
-        if (!is_lent(?p) || child(?p).pid != 0) { ret 2; }
-        val spath: str = slave_path(?p);
+        if (!is_lent(?s.pty) || pid(?s.pty) != 0) { ret 2; }
+        val spath: str = slave_path(?s.pty);
         if (str_len(spath) == 0) { ret 3; }
 
         var slave_fd: usize = os.INVALID_HANDLE;
@@ -992,115 +1151,399 @@ test pty__lend_and_release_behavior {
         os.close(slave_fd);
         if (w != str_len(msg)::i64) { ret 5; }
 
-        if (!is_ready(wait_read(?p, 5000))) { ret 6; }
+        if (!is_ready(wait_read(?s.output, 5000))) { ret 6; }
         var buf:   [64]u8;
-        val res_r: res[usize, Error] = read(?p, ?buf[0], 63);
+        val res_r: res[usize, Error] = read(?s.output, ?buf[0], 63);
         if (sel res_r.err) { ret 7; }
         if (res_r.ok == 0) { ret 7; }
         buf[res_r.ok] = 0;
         if (!str_contains((?buf[0])::str, "lent_hello")) { ret 8; }
 
         # while release() has not been called, the held slave keeps the PTY open
-        val res_held: res[usize, Error] = read(?p, ?buf[0], 63);
+        val res_held: res[usize, Error] = try_read(?s.output, ?buf[0], 63);
         if (sel res_held.ok)                                 { ret 9; }
         if (!is_io_kind(res_held.err, io_error.WOULD_BLOCK)) { ret 9; }
 
-        if (!is_ok(release(?p))) { ret 10; }
-        # second release is a safe no-op
-        if (!is_ok(release(?p))) { ret 11; }
+        if (!is_ok(release(?s.pty))) { ret 10; }
+        if (!is_ok(release(?s.pty))) { ret 11; }
 
-        if (!is_ready(wait_read(?p, 2000))) { ret 12; }
-        val res_eof: res[usize, Error] = read(?p, ?buf[0], 63);
+        if (!is_ready(wait_read(?s.output, 2000))) { ret 12; }
+        val res_eof: res[usize, Error] = read(?s.output, ?buf[0], 63);
         if (sel res_eof.err) { ret 13; }
         if (res_eof.ok != 0) { ret 13; }
         ret 0;
     }
 }
 
-test pty__reader_writer_adapters_and_closed_refusals {
+test pty__reader_writer_adapters {
     var cmd: str = "read line; echo via_rw:$line";
     $if ($mach.build.sys == $mach.sys.windows) {
         cmd = "set /p line= & call echo via_rw:%line%";
     }
-    val res_p: res[Pty, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
-    if (sel res_p.err) { ret 1; }
-    var p: Pty = res_p.ok;
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 1; }
+    var s: Session = res_s.ok;
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
 
-    var wr:   m_writer.Writer = writer(?p);
-    var rd:   m_reader.Reader = reader(?p);
+    var wr:   m_writer.Writer = writer(?s.pty);
+    var rd:   m_reader.Reader = reader(?s.output);
     var line: str             = "adapter\n";
     $if ($mach.build.sys == $mach.sys.windows) {
         line = "adapter\r\n";
     }
     val err_wr: err[m_writer.WriteError] = m_writer.write_str(?wr, line);
-    if (sel err_wr.err) {
-        close(?p);
-        ret 2;
-    }
+    if (sel err_wr.err) { ret 2; }
 
     var a:             allocator.Allocator;
     val err_page_made: err[allocator.Error] = page.make(?a);
-    if (sel err_page_made.err) {
-        close(?p);
+    if (sel err_page_made.err) { ret 3; }
+    val res_all: res[Vector[u8], m_reader.ReadError] = m_reader.read_all(?a, ?rd);
+    if (sel res_all.err) { ret 4; }
+    var out: Vector[u8] = res_all.ok;
+    fin { vector.dnit[u8](?out); }
+
+    if (!vec_contains(?out, "via_rw:adapter")) { ret 5; }
+    val res_w: res[exec.ExitStatus, Error] = wait(?s.pty);
+    if (sel res_w.err) { ret 6; }
+    ret 0;
+}
+
+test pty__closed_handles_refuse_operations {
+    var cmd:   str                 = "echo ok";
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 1; }
+    var s: Session = res_s.ok;
+
+    if (!is_ok(close(?s.pty))) {
+        close_output(?s.output);
+        ret 2;
+    }
+    if (!is_ok(close(?s.pty))) {
+        close_output(?s.output);
         ret 3;
     }
+    if (!is_ok(close_output(?s.output))) { ret 4; }
+    if (!is_ok(close_output(?s.output))) { ret 5; }
+
+    var buf:       [4]u8;
+    val r_closed:  res[usize, Error]                = read(?s.output, ?buf[0], 1);
+    val tr_closed: res[usize, Error]                = try_read(?s.output, ?buf[0], 1);
+    val wr_closed: res[bool, Error]                 = wait_read(?s.output, 0);
+    val wb_closed: res[os.Waitable, Error]          = waitable(?s.output);
+    val w_closed:  res[usize, Error]                = write(?s.pty, ?buf[0], 1);
+    val tw_closed: res[opt[exec.ExitStatus], Error] = try_wait(?s.pty);
+    val wt_closed: res[exec.ExitStatus, Error]      = wait(?s.pty);
+
+    if (!sel r_closed.err)                                    { ret 6; }
+    if (!sel tr_closed.err)                                   { ret 7; }
+    if (!sel wr_closed.err)                                   { ret 8; }
+    if (!sel wb_closed.err)                                   { ret 9; }
+    if (!sel w_closed.err)                                    { ret 10; }
+    if (is_ok(resize(?s.pty, 24, 80)))                        { ret 11; }
+    if (is_ok(interrupt(?s.pty)))                             { ret 12; }
+    if (is_ok(terminate(?s.pty)))                             { ret 13; }
+    if (is_ok(kill(?s.pty)))                                  { ret 14; }
+    if (!sel tw_closed.err)                                   { ret 15; }
+    if (!sel wt_closed.err)                                   { ret 16; }
+    if (str_len(slave_path(?s.pty)) != 0 || pid(?s.pty) != 0) { ret 17; }
+    ret 0;
+}
+
+test pty__large_output_exceeding_ring_read_after_child_exit {
+    var a:             allocator.Allocator;
+    val err_page_made: err[allocator.Error] = page.make(?a);
+    if (sel err_page_made.err) { ret 1; }
     var out: Vector[u8] = vector.init[u8](?a);
     fin { vector.dnit[u8](?out); }
 
-    # read via m_reader.read, waiting on WOULD_BLOCK
-    var buf: [256]u8;
+    # emit >90KB (exceeds ConPTY's 65536-byte ring buffer) plus an end marker
+    var cmd: str = "i=0; s='0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd'; while [ $i -lt 1200 ]; do printf '%s\\n' \"$s\"; i=$((i+1)); done; echo LARGE_END";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        cmd = "(for /L %i in (1,1,1200) do @echo 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd) & echo LARGE_END";
+    }
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 2; }
+    var s: Session = res_s.ok;
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
+
+    if (!drain_output(?s.output, ?out))   { ret 3; }
+    if (out.len <= 65536)                 { ret 4; }
+    if (!vec_contains(?out, "LARGE_END")) { ret 5; }
+
+    val res_st: res[exec.ExitStatus, Error] = wait(?s.pty);
+    if (sel res_st.err) { ret 6; }
+    val st: exec.ExitStatus = res_st.ok;
+    if (!exec.exited(st) || exec.code(st) != 0) { ret 7; }
+    ret 0;
+}
+
+test pty__close_with_unread_backed_up_output {
+    var cmd: str = "while :; do echo flood_line_0123456789abcdef0123456789abcdef; done";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        cmd = "for /L %i in (1,1,200000) do @echo flood_line_0123456789abcdef0123456789abcdef";
+    }
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 1; }
+    var s: Session = res_s.ok;
+
+    # wait until output is confirmed queued and unread rather than sleeping blindly
+    if (!is_ready(wait_read(?s.output, 5000))) {
+        close_output(?s.output);
+        close(?s.pty);
+        ret 2;
+    }
+
+    # closing Pty while unread output is backed up must not hang
+    val err_close: err[Error] = close(?s.pty);
+    val err_out:   err[Error] = close_output(?s.output);
+    if (!is_ok(err_close)) { ret 3; }
+    if (!is_ok(err_out))   { ret 4; }
+    ret 0;
+}
+
+test pty__descendant_ignoring_sighup_killed_by_close {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        # verify wait before close still terminates job-bound child cleanly
+        val res_s: res[Session, Error] = spawn_shell("cmd /c exit 0", os.Environment.inherit{}, options());
+        if (sel res_s.err) { ret 1; }
+        var s:  Session                     = res_s.ok;
+        val st: res[exec.ExitStatus, Error] = wait(?s.pty);
+        if (sel st.err) {
+            close_output(?s.output);
+            close(?s.pty);
+            ret 2;
+        }
+        if (!is_ok(close(?s.pty))) {
+            close_output(?s.output);
+            ret 3;
+        }
+        if (!is_ok(close_output(?s.output))) { ret 4; }
+        ret 0;
+    }
+    $or {
+        var a:             allocator.Allocator;
+        val err_page_made: err[allocator.Error] = page.make(?a);
+        if (sel err_page_made.err) { ret 1; }
+        var out: Vector[u8] = vector.init[u8](?a);
+        fin { vector.dnit[u8](?out); }
+
+        # case 1: close without prior wait kills SIGHUP-immune grandchild
+        val res_s1: res[Session, Error] = spawn_shell(
+            "trap '' HUP; sleep 45 </dev/null >/dev/null 2>&1 & echo GPID:$!; exit 0",
+            os.Environment.inherit{},
+            options(),
+        );
+        if (sel res_s1.err) { ret 2; }
+        var s1: Session = res_s1.ok;
+        if (!read_until_contains(?s1.output, ?out, "GPID:", 5000)) {
+            close_output(?s1.output);
+            close(?s1.pty);
+            ret 3;
+        }
+        val group1: i64 = pid(?s1.pty);
+        val gpid1:  i64 = parse_tagged_pid(?out, "GPID:");
+        if (group1 <= 0 || gpid1 <= 0 || os.probe_group(group1) != 0) {
+            close_output(?s1.output);
+            close(?s1.pty);
+            ret 4;
+        }
+        if (!is_ok(close(?s1.pty))) {
+            close_output(?s1.output);
+            ret 5;
+        }
+        if (!is_ok(close_output(?s1.output))) { ret 6; }
+        if (!await_group_gone(group1, 2000))  { ret 7; }
+
+        # case 2: wait observes leader exit without reaping, so close still kills grandchild
+        out.len = 0;
+        val res_s2: res[Session, Error] = spawn_shell(
+            "trap '' HUP; sleep 45 </dev/null >/dev/null 2>&1 & echo GPID:$!; exit 0",
+            os.Environment.inherit{},
+            options(),
+        );
+        if (sel res_s2.err) { ret 8; }
+        var s2: Session = res_s2.ok;
+        if (!read_until_contains(?s2.output, ?out, "GPID:", 5000)) {
+            close_output(?s2.output);
+            close(?s2.pty);
+            ret 9;
+        }
+        val group2: i64 = pid(?s2.pty);
+        val gpid2:  i64 = parse_tagged_pid(?out, "GPID:");
+        if (group2 <= 0 || gpid2 <= 0) {
+            close_output(?s2.output);
+            close(?s2.pty);
+            ret 10;
+        }
+        val st2: res[exec.ExitStatus, Error] = wait(?s2.pty);
+        if (sel st2.err) {
+            close_output(?s2.output);
+            close(?s2.pty);
+            ret 11;
+        }
+        val s2_exit: exec.ExitStatus = st2.ok;
+        if (!exec.exited(s2_exit) || exec.code(s2_exit) != 0) {
+            close_output(?s2.output);
+            close(?s2.pty);
+            ret 12;
+        }
+        # leader has exited, yet group2 still holds the SIGHUP-immune descendant
+        if (os.probe_group(group2) != 0) {
+            close_output(?s2.output);
+            close(?s2.pty);
+            ret 13;
+        }
+        if (!is_ok(close(?s2.pty))) {
+            close_output(?s2.output);
+            ret 14;
+        }
+        if (!is_ok(close_output(?s2.output))) { ret 15; }
+        if (!await_group_gone(group2, 2000))  { ret 16; }
+        ret 0;
+    }
+}
+
+#[testing]
+rec ConcurrentReadState {
+    output:  *Output;
+    out:     *Vector[u8];
+    lock:    mutex.Mutex;
+    changed: condition.Condition;
+    done:    bool;
+    had_err: bool;
+}
+
+#[testing]
+fun concurrent_read_worker(arg: *u8) {
+    val st:  *ConcurrentReadState = arg::*ConcurrentReadState;
+    var buf: [512]u8;
     for {
-        val rr: res[usize, m_reader.ReadError] = m_reader.read(?rd, ?buf[0], 256);
-        if (sel rr.ok) {
-            var i: usize = 0;
-            for (i < rr.ok) {
-                vector.push[u8](?out, buf[i]);
-                i = i + 1;
-            }
-            cnt;
+        val rr: res[usize, Error] = read(st.output, ?buf[0], 512);
+        mutex.lock(?st.lock);
+        if (sel rr.err) {
+            st.had_err = true;
+            st.done    = true;
+            condition.broadcast(?st.changed);
+            mutex.unlock(?st.lock);
+            ret;
         }
-        val rerr: m_reader.ReadError = rr.err;
-        if (sel rerr.eof) { brk; }
-        if (sel rerr.would_block) {
-            if (!is_ready(wait_read(?p, 5000))) {
-                close(?p);
-                ret 4;
-            }
-            cnt;
+        if (rr.ok == 0) {
+            st.done = true;
+            condition.broadcast(?st.changed);
+            mutex.unlock(?st.lock);
+            ret;
         }
-        close(?p);
+        var i: usize = 0;
+        for (i < rr.ok) {
+            vector.push[u8](st.out, buf[i]);
+            i = i + 1;
+        }
+        condition.broadcast(?st.changed);
+        mutex.unlock(?st.lock);
+    }
+}
+
+#[testing]
+fun wait_worker_contains(st: *ConcurrentReadState, needle: str) bool {
+    mutex.lock(?st.lock);
+    for (!st.done && !vec_contains(st.out, needle)) {
+        condition.wait(?st.changed, ?st.lock);
+    }
+    val ok: bool = !st.had_err && vec_contains(st.out, needle);
+    mutex.unlock(?st.lock);
+    ret ok;
+}
+
+test pty__concurrent_blocking_read_with_write_resize_and_close {
+    var a:             allocator.Allocator;
+    val err_page_made: err[allocator.Error] = page.make(?a);
+    if (sel err_page_made.err) { ret 1; }
+    var out: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?out); }
+
+    var cmd: str = "echo READY; while IFS= read -r line; do echo ECHO:$line; done";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        cmd = "echo READY & (for /L %i in (1,1,10) do @set /p line= & call echo ECHO:%line%)";
+    }
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 2; }
+    var s: Session = res_s.ok;
+
+    var state: ConcurrentReadState = ConcurrentReadState{
+        output:  ?s.output,
+        out:     ?out,
+        lock:    mutex.make(),
+        changed: condition.make(),
+    };
+    var worker:  thread.Thread;
+    val started: thread.Operation = thread.spawn_with(concurrent_read_worker, (?state)::*u8, ?worker);
+    if (sel started.err) {
+        close_output(?s.output);
+        close(?s.pty);
+        ret 3;
+    }
+
+    if (!wait_worker_contains(?state, "READY")) {
+        close(?s.pty);
+        thread.join(?worker);
+        close_output(?s.output);
+        ret 4;
+    }
+
+    var msg1: str = "ping1\n";
+    var msg2: str = "ping2\n";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        msg1 = "ping1\r\n";
+        msg2 = "ping2\r\n";
+    }
+    if (!is_ok(write_all(?s.pty, msg1, str_len(msg1)))) {
+        close(?s.pty);
+        thread.join(?worker);
+        close_output(?s.output);
         ret 5;
     }
-    if (!vec_contains(?out, "via_rw:adapter")) {
-        close(?p);
+    if (!wait_worker_contains(?state, "ECHO:ping1")) {
+        close(?s.pty);
+        thread.join(?worker);
+        close_output(?s.output);
         ret 6;
     }
-    val res_w: res[exec.ExitStatus, Error] = wait(?p);
-    if (sel res_w.err) {
-        close(?p);
+
+    if (!is_ok(resize(?s.pty, 35, 110))) {
+        close(?s.pty);
+        thread.join(?worker);
+        close_output(?s.output);
         ret 7;
     }
+    if (!is_ok(write_all(?s.pty, msg2, str_len(msg2)))) {
+        close(?s.pty);
+        thread.join(?worker);
+        close_output(?s.output);
+        ret 8;
+    }
+    if (!wait_worker_contains(?state, "ECHO:ping2")) {
+        close(?s.pty);
+        thread.join(?worker);
+        close_output(?s.output);
+        ret 9;
+    }
 
-    if (!is_ok(close(?p))) { ret 8; }
-    # double close is ok
-    if (!is_ok(close(?p))) { ret 9; }
+    # close Pty while worker is blocked in Output.read; worker must observe EOF (ok{0}) cleanly
+    if (!is_ok(close(?s.pty))) {
+        thread.join(?worker);
+        close_output(?s.output);
+        ret 10;
+    }
+    thread.join(?worker);
 
-    val r_closed:  res[usize, Error]                = read(?p, ?buf[0], 1);
-    val w_closed:  res[usize, Error]                = write(?p, ?buf[0], 1);
-    val wr_closed: res[bool, Error]                 = wait_read(?p, 0);
-    val wb_closed: res[os.Waitable, Error]          = waitable(?p);
-    val tw_closed: res[opt[exec.ExitStatus], Error] = try_wait(?p);
-    val wt_closed: res[exec.ExitStatus, Error]      = wait(?p);
-    if (!sel r_closed.err)            { ret 10; }
-    if (!sel w_closed.err)            { ret 11; }
-    if (!sel wr_closed.err)           { ret 12; }
-    if (!sel wb_closed.err)           { ret 13; }
-    if (is_ok(resize(?p, 24, 80)))    { ret 14; }
-    if (is_ok(interrupt(?p)))         { ret 15; }
-    if (is_ok(terminate(?p)))         { ret 16; }
-    if (is_ok(kill(?p)))              { ret 17; }
-    if (!sel tw_closed.err)           { ret 18; }
-    if (!sel wt_closed.err)           { ret 19; }
-    if (str_len(slave_path(?p)) != 0) { ret 20; }
+    val closed_out: err[Error] = close_output(?s.output);
+    if (!is_ok(closed_out))           { ret 11; }
+    if (state.had_err || !state.done) { ret 12; }
     ret 0;
 }

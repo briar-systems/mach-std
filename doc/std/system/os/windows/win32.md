@@ -58,6 +58,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | [`WSAGetLastError`](#wsagetlasterror) | the calling thread's last Winsock error |
 | [`ws2_ioctlsocket`](#ws2_ioctlsocket) | control the mode of a socket |
 | [`TerminateProcess`](#terminateprocess) | end a process with an exit code |
+| [`GetExitCodeProcess`](#getexitcodeprocess) | read the termination status of a process |
 | [`WaitForSingleObject`](#waitforsingleobject) | wait until a handle is signalled or a timeout passes |
 | [`GetHandleInformation`](#gethandleinformation) | read the inherit and protect flags of a handle |
 | [`SetHandleInformation`](#sethandleinformation) | set the inherit and protect flags of a handle |
@@ -92,6 +93,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | `FILE_FLAG_OPEN_REPARSE_POINT` | `u32` | `0x00200000` |  |
 | `DELETE_ACCESS` | `u32` | `0x00010000` | access rights and open options more than one module asks for |
 | `SYNCHRONIZE_ACCESS` | `u32` | `0x00100000` |  |
+| `PROCESS_QUERY_LIMITED_INFORMATION` | `u32` | `0x00001000` |  |
 | `FILE_READ_ATTRIBUTES` | `u32` | `0x00000080` |  |
 | `FILE_SYNCHRONOUS_IO_NONALERT` | `u32` | `0x00000020` |  |
 | `FILE_OPEN_FOR_BACKUP_INTENT` | `u32` | `0x00004000` |  |
@@ -563,6 +565,15 @@ pub ext fun TerminateProcess(p0: isize, p1: u32) i32
 ```
 
 end a process with an exit code
+
+### GetExitCodeProcess
+
+```mach
+#[library("kernel32")]
+pub ext fun GetExitCodeProcess(p0: isize, p1: *u32) i32
+```
+
+read the termination status of a process
 
 ### WaitForSingleObject
 

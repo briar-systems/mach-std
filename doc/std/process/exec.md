@@ -30,12 +30,15 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.duration`](../c
 | [`run_shell`](#run_shell) | run a command through the host command interpreter, from `cwd` |
 | [`spawn_shell`](#spawn_shell) | start a command through the host command interpreter, from `cwd` |
 | [`spawn_shell_with_options`](#spawn_shell_with_options) | start a command through the host command interpreter without waiting, as `options` describes |
+| [`spawn_shell_with_placement`](#spawn_shell_with_placement) | start a command through the host command interpreter with explicit OS placement |
 | [`output`](#output-1) | run a process and collect its complete standard output |
 | [`output_native`](#output_native) | run a process from native units and collect its stdout, as output does (see spawn_native) |
 | [`spawn_options`](#spawn_options) | the options of a plain spawn: this process's directory, every stream inherited, and this process's group and terminal |
 | [`spawn_with_options`](#spawn_with_options) | start a process without waiting, as `options` describes |
+| [`spawn_with_placement`](#spawn_with_placement) | start a process without waiting, with explicit OS placement |
 | [`native_spawn_options`](#native_spawn_options) | the native options of a plain spawn, as spawn_options gives them |
 | [`spawn_native_with_options`](#spawn_native_with_options) | start a process without waiting, from an executable, arguments, environment and working directory in std.runtime.native units, as `options` describes |
+| [`spawn_native_with_placement`](#spawn_native_with_placement) | start a process from native units without waiting, with explicit OS placement |
 | [`spawn_native`](#spawn_native) | start a process from native units without waiting (see spawn_native_with_options) |
 | [`spawn`](#spawn) | start a process without waiting |
 | [`spawn_redirected`](#spawn_redirected) | start a process without waiting, with its stdout and/or stderr bound to caller-supplied descriptors, stdin inherited (see SpawnOptions) |
@@ -445,6 +448,25 @@ terminate_group or kill_group: terminate_child ends only the interpreter.
 | `options` | directory, stream redirections, grouping, detachment and terminal (see SpawnOptions) |
 | **returns** | the running interpreter, whose pgid names the group when grouped, detached or foreground, or the refusal |
 
+### spawn_shell_with_placement
+
+```mach
+pub fun spawn_shell_with_placement(command: str, envp: std.system.os.Environment, cwd: str, stdin_fd: usize, stdout_fd: usize, stderr_fd: usize, at: std.system.os.SpawnPlacement) res[Child, Error]
+```
+
+start a command through the host command interpreter with explicit OS placement
+
+| Parameter | |
+| :--- | :--- |
+| `command` | the command line to run |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | working directory for the child, or empty to inherit |
+| `stdin_fd` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
+| `stdout_fd` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
+| `stderr_fd` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
+| `at` | child group, terminal, or PTY placement |
+| **returns** | the running interpreter, or the refusal |
+
 ### output
 
 ```mach
@@ -516,6 +538,26 @@ the windows shell does not read its line as an argument array.
 | `options` | directory, stream redirections, grouping, detachment and terminal (see SpawnOptions) |
 | **returns** | child handle, whose pgid names the group when grouped, detached or foreground, or the spawn failure |
 
+### spawn_with_placement
+
+```mach
+pub fun spawn_with_placement(pathname: str, argv: **u8, envp: std.system.os.Environment, cwd: str, stdin_fd: usize, stdout_fd: usize, stderr_fd: usize, at: std.system.os.SpawnPlacement) res[Child, Error]
+```
+
+start a process without waiting, with explicit OS placement
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | path to executable |
+| `argv` | null-terminated argument array |
+| `envp` | the child's environment, given entries or inherited |
+| `cwd` | directory to run in, or empty to inherit this process's |
+| `stdin_fd` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
+| `stdout_fd` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
+| `stderr_fd` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
+| `at` | child group, terminal, or PTY placement |
+| **returns** | child handle, or the spawn failure |
+
 ### native_spawn_options
 
 ```mach
@@ -550,6 +592,26 @@ windows it converts each string once and runs this
 | `envp` | the child's environment, given native entries or inherited |
 | `options` | directory, stream redirections, grouping, detachment and terminal |
 | **returns** | child handle, whose pgid names the group when grouped, detached or foreground, or the spawn failure |
+
+### spawn_native_with_placement
+
+```mach
+pub fun spawn_native_with_placement(pathname: *Unit, argv: **Unit, envp: std.system.os.NativeEnvironment, cwd: *Unit, stdin_fd: usize, stdout_fd: usize, stderr_fd: usize, at: std.system.os.SpawnPlacement) res[Child, Error]
+```
+
+start a process from native units without waiting, with explicit OS placement
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | nul-terminated path to executable |
+| `argv` | null-terminated array of nul-terminated arguments |
+| `envp` | the child's environment, given native entries or inherited |
+| `cwd` | nul-terminated directory to run in, or nil or empty to inherit |
+| `stdin_fd` | handle for the child's stdin, or os.INVALID_HANDLE to inherit |
+| `stdout_fd` | handle for the child's stdout, or os.INVALID_HANDLE to inherit |
+| `stderr_fd` | handle for the child's stderr, or os.INVALID_HANDLE to inherit |
+| `at` | child group, terminal, or PTY placement |
+| **returns** | child handle, or the spawn failure |
 
 ### spawn_native
 

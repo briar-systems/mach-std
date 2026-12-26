@@ -80,6 +80,7 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`environment_name_compare`](#environment_name_compare) | compare complete variable names, byte by byte |
 | [`environment_name_compare_native`](#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
 | [`known_folder`](#known_folder) | this host registers no folders by id, so naming one always fails |
+| [`spawn_with`](#spawn_with) | the preview cannot start processes, so this always fails |
 | [`spawn_command_line`](#spawn_command_line) | the preview cannot start processes, so this always fails |
 | [`spawn_command_line_with`](#spawn_command_line_with) | the preview cannot start processes, so this always fails |
 | [`terminate`](#terminate) | exit the process with the given code |
@@ -892,6 +893,26 @@ this host registers no folders by id, so naming one always fails
 | `id` | unused |
 | `buf` | unused |
 | `size` | unused |
+| **returns** | ENOTSUP |
+
+### spawn_with
+
+```mach
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: SpawnPlacement) i64
+```
+
+the preview cannot start processes, so this always fails
+
+| Parameter | |
+| :--- | :--- |
+| `pathname` | unused |
+| `argv` | unused |
+| `envp` | unused |
+| `cwd` | unused |
+| `stdin_fd` | unused |
+| `stdout_fd` | unused |
+| `stderr_fd` | unused |
+| `placement` | unused |
 | **returns** | ENOTSUP |
 
 ### spawn_command_line
