@@ -231,7 +231,6 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `TCIOFLUSH` | `i32` | `3` |  |
 | `ICANON` | `u64` | `0x0100` |  |
 | `ECHO` | `u64` | `0x0008` |  |
-| `VINTR` | `usize` | `8` |  |
 | `VMIN` | `usize` | `16` |  |
 | `VTIME` | `usize` | `17` |  |
 | `IGNBRK` | `u64` | `0x0001` | the rest of the termios bits cfmakeraw clears, from darwin sys/termios.h |
@@ -251,7 +250,6 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | `TIOCGWINSZ` | `u64` | `0x40087468` | the window-size request, _IOR('t', 104, struct winsize) |
 | `TIOCSWINSZ` | `u64` | `0x80087467` | set the window size, _IOW('t', 103, struct winsize) |
 | `TIOCSCTTY` | `u64` | `0x20007461` | set controlling terminal, _IO('t', 97) |
-| `TIOCGPGRP` | `u64` | `0x40047477` | get foreground process group, _IOR('t', 119, int) |
 | `O_NOCTTY` | `i32` | `0x20000` | do not assign controlling terminal on open |
 | `FIONREAD` | `u64` | `0x4004667F` | the queued-input request, _IOR('f', 127, int) |
 | `POLLIN` | `i16` | `0x0001` |  |

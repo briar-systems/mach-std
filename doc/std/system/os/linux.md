@@ -174,7 +174,6 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `setpgid` | `fun` | [`std.system.os.linux.shared.setpgid`](linux/shared.md#setpgid) | setpgid: set (or join) the process group ID of a process |
 | `getpgid` | `fun` | [`std.system.os.linux.shared.getpgid`](linux/shared.md#getpgid) | getpgid: read the process group ID of a process |
 | `getsid` | `fun` | [`std.system.os.linux.shared.getsid`](linux/shared.md#getsid) | getsid: read the session ID of a process |
-| `signal_group` | `fun` | [`std.system.os.linux.shared.signal_group`](linux/shared.md#signal_group) | send a signal to every process in a group without reaping any of them |
 | `terminate_group` | `fun` | [`std.system.os.linux.shared.terminate_group`](linux/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.linux.shared.kill_group`](linux/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.linux.shared.probe_group`](linux/shared.md#probe_group) | whether any process is left in a group, without signalling it |

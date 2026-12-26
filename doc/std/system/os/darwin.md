@@ -156,7 +156,6 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `setpgid` | `fun` | [`std.system.os.darwin.shared.setpgid`](darwin/shared.md#setpgid) | setpgid: set (or join) the process group ID of a process |
 | `getpgid` | `fun` | [`std.system.os.darwin.shared.getpgid`](darwin/shared.md#getpgid) | getpgid: read the process group ID of a process |
 | `getsid` | `fun` | [`std.system.os.darwin.shared.getsid`](darwin/shared.md#getsid) | getsid: read the session ID of a process |
-| `signal_group` | `fun` | [`std.system.os.darwin.shared.signal_group`](darwin/shared.md#signal_group) | send a signal to every process in a group without reaping any of them |
 | `terminate_group` | `fun` | [`std.system.os.darwin.shared.terminate_group`](darwin/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.darwin.shared.kill_group`](darwin/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
 | `probe_group` | `fun` | [`std.system.os.darwin.shared.probe_group`](darwin/shared.md#probe_group) | whether any process is left in a group, without signalling it |
@@ -186,8 +185,6 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `getpid` | `fun` | [`std.system.os.darwin.shared.getpid`](darwin/shared.md#getpid) | return the current process ID |
 | `pipe` | `fun` | [`std.system.os.darwin.shared.pipe`](darwin/shared.md#pipe) | create a unidirectional pipe, both ends close-on-exec (see set_inheritable) unless an end takes a standard stream's number (see keep_stream) |
 | `set_inheritable` | `fun` | [`std.system.os.darwin.shared.set_inheritable`](darwin/shared.md#set_inheritable) | choose whether a descriptor stays open across exec |
-| `file_flags` | `fun` | [`std.system.os.darwin.shared.file_flags`](darwin/shared.md#file_flags) | read a descriptor's file-status flags (access mode, O_APPEND, O_NONBLOCK) |
-| `set_file_flags` | `fun` | [`std.system.os.darwin.shared.set_file_flags`](darwin/shared.md#set_file_flags) | set a descriptor's file-status flags |
 | `ignore_sigpipe` | `fun` | [`std.system.os.darwin.shared.ignore_sigpipe`](darwin/shared.md#ignore_sigpipe) | ignore SIGPIPE for this process |
 | `SignalAction` | `rec` | [`std.system.os.darwin.shared.SignalAction`](darwin/shared.md#signalaction) | one signal's whole disposition, in libSystem's layout |
 | `signal_install` | `fun` | [`std.system.os.darwin.shared.signal_install`](darwin/shared.md#signal_install) | set the process's disposition of a signal |

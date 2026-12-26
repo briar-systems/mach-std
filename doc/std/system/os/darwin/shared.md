@@ -92,7 +92,6 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`getpgid`](#getpgid) | getpgid: read the process group ID of a process |
 | [`getsid`](#getsid) | getsid: read the session ID of a process |
 | [`terminal_reclaim`](#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
-| [`signal_group`](#signal_group) | send a signal to every process in a group without reaping any of them |
 | [`terminate_group`](#terminate_group) | signal every process in a group without reaping any of them |
 | [`kill_group`](#kill_group) | forcefully stop every process in a group without reaping any of them |
 | [`probe_group`](#probe_group) | whether any process is left in a group, without signalling it |
@@ -1543,20 +1542,6 @@ whether or not anything is left of the group
 | :--- | :--- |
 | `group` | the child's group |
 | **returns** | 0, also when the group does not have the terminal, or negative errno |
-
-### signal_group
-
-```mach
-pub fun signal_group(pgid: i64, sig: i32) i64
-```
-
-send a signal to every process in a group without reaping any of them
-
-| Parameter | |
-| :--- | :--- |
-| `pgid` | process group ID (must be > 0, as a negated pgid targets the whole group) |
-| `sig` | signal number (0 to probe, SIGINT, SIGTERM, SIGKILL, etc.) |
-| **returns** | 0 on success, or negative errno |
 
 ### terminate_group
 

@@ -24,7 +24,6 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.process.exec`](../exe
 | [`io_err`](#io_err) | build an io Error from a portable kind and operation |
 | [`native_io_err`](#native_io_err) | build an io Error from a negative native errno code and operation |
 | [`exec_err`](#exec_err) | wrap an exec.Error |
-| [`spawn_err`](#spawn_err) | build an exec Failure from a negative native errno code during spawn |
 
 ---
 
@@ -169,12 +168,4 @@ pub fun exec_err(e: std.process.exec.Error) Error
 ```
 
 wrap an exec.Error
-
-### spawn_err
-
-```mach
-pub fun spawn_err(code: i64) Error
-```
-
-build an exec Failure from a negative native errno code during spawn
 

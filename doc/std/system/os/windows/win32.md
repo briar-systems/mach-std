@@ -120,7 +120,6 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 | `WAIT_FAILED` | `u32` | `0xFFFFFFFF` |  |
 | `INFINITE` | `u32` | `0xFFFFFFFF` |  |
 | `HANDLE_FLAG_INHERIT` | `u32` | `0x00000001` | handle flags |
-| `DUPLICATE_SAME_ACCESS` | `u32` | `0x00000002` |  |
 | `INVALID_SOCKET` | `usize` | `(-1)::isize::usize` | Winsock2 constants |
 | `SOCKET_ERROR` | `i32` | `-1` |  |
 | `JobObjectExtendedLimitInformation` | `u32` | `9` | the job object information class of a job's limits |
