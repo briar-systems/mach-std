@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.14.0] - 2026-12-26
+
 ### Added
 
 - `pty.close_ended` closes a terminal whose child has ended and leaves what the child started running, such as a server a shell left in the background, where `close` ends it (#1423). It is refused with `BUSY` while the child runs.
