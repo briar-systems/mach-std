@@ -97,6 +97,7 @@ Uses types from [`std.system.file_identity`](../../file_identity.md), [`std.syst
 | [`terminal_reclaim`](#terminal_reclaim) | the preview has no process groups, so taking a terminal from one always fails |
 | [`terminate_group`](#terminate_group) | the preview has no process groups, so signalling one always fails |
 | [`kill_group`](#kill_group) | the preview has no process groups, so stopping one always fails |
+| [`release_group`](#release_group) | the preview has no process groups, so letting go of one always fails |
 | [`probe_group`](#probe_group) | the preview has no process groups, so looking for one always fails |
 | [`wait`](#wait) | the preview has no child processes, so waiting always fails |
 | [`wait_pid`](#wait_pid) | the preview has no child processes, so waiting always fails |
@@ -1157,6 +1158,19 @@ pub fun kill_group(group: i64) i64
 ```
 
 the preview has no process groups, so stopping one always fails
+
+| Parameter | |
+| :--- | :--- |
+| `group` | unused |
+| **returns** | ENOTSUP |
+
+### release_group
+
+```mach
+pub fun release_group(group: i64) i64
+```
+
+the preview has no process groups, so letting go of one always fails
 
 | Parameter | |
 | :--- | :--- |

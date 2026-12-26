@@ -50,6 +50,7 @@ Uses types from [`std.allocator`](../allocator.md), [`std.chrono.duration`](../c
 | [`terminate_child`](#terminate_child) | forcefully stop a child without reaping it |
 | [`terminate_group`](#terminate_group) | signal every process in a child's group, reaching descendants that spawned their own children in turn |
 | [`kill_group`](#kill_group) | forcefully stop every process in a child's group without reaping any of them |
+| [`release_group`](#release_group) | let the other processes of a child's group outlive it |
 | [`group_alive`](#group_alive) | whether any process is left in a child's group, the child itself included until it is reaped |
 | [`reclaim_terminal`](#reclaim_terminal) | take the terminal back from a foreground child's group (SpawnOptions.foreground) |
 | [`wait`](#wait) | wait for a child process to exit |
@@ -818,6 +819,23 @@ member processes remain individually waitable afterward.
 | `child` | child handle from a grouped spawn |
 | **returns** | the native failure, which keeps the child with the caller |
 
+### release_group
+
+```mach
+pub fun release_group(child: Child) err[Error]
+```
+
+let the other processes of a child's group outlive it
+
+called before the child is reaped. on windows reaping it ends every process left
+in its group, and after this it does not. elsewhere they go on running either way.
+`ungrouped` when `child` was not spawned grouped (child.pgid == 0).
+
+| Parameter | |
+| :--- | :--- |
+| `child` | child handle from a grouped spawn |
+| **returns** | the native failure, which keeps the child with the caller |
+
 ### group_alive
 
 ```mach
@@ -828,7 +846,7 @@ whether any process is left in a child's group, the child itself included
 until it is reaped
 
 nothing is signalled. on windows reaping the child closes its job, which
-ends every process left in it.
+ends every process left in it that release_group did not let go on.
 `ungrouped` when `child` was not spawned grouped (child.pgid == 0).
 
 | Parameter | |

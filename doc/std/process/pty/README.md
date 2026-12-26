@@ -19,7 +19,8 @@ resize, interrupt, wait, or close without races or handle-closing hazards.
 lifecycle: drive I/O and control calls, call wait or try_wait for ExitStatus
 (which observes exit without reaping the leader so process-group signals remain
 safe), and always close both handles (`close(?s.pty)` kills the child group or
-job and reaps the leader; `close_output(?s.output)` drops the output side).
+job and reaps the leader; `close_ended(?s.pty)` reaps a leader that has ended and
+spares the rest of its group; `close_output(?s.output)` drops the output side).
 
 The directory's root module is [`std.process.pty`](../pty.md).
 

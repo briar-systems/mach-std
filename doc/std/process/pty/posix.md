@@ -24,7 +24,7 @@ Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.types`](type
 | [`waitable`](#waitable) | waitable handle for polling PTY output readability |
 | [`release`](#release) | release the held slave descriptor of a lent PTY pair |
 | [`close_handles`](#close_handles) | close master and any held slave descriptor without closing OutputState.fd |
-| [`close`](#close) | close PtyState, killing and reaping the child process group when should_reap is true, without closing OutputState.fd |
+| [`close`](#close) | close PtyState, reaping the child when should_reap is true, without closing OutputState.fd |
 | [`close_output`](#close_output) | close the independent output descriptor without touching PtyState |
 | [`remaining_ms`](#remaining_ms) | remaining milliseconds until deadline, or 0 if already elapsed |
 
@@ -199,14 +199,16 @@ close master and any held slave descriptor without closing OutputState.fd
 pub fun close(p: *PtyState, child: std.process.exec.Child, should_reap: bool) res[opt[std.process.exec.ExitStatus], std.process.pty.types.Error]
 ```
 
-close PtyState, killing and reaping the child process group when should_reap
-is true, without closing OutputState.fd
+close PtyState, reaping the child when should_reap is true, without closing
+OutputState.fd
+
+the child has ended or was killed, or reaping it waits for it to end.
 
 | Parameter | |
 | :--- | :--- |
 | `p` | PTY control state |
 | `child` | child process handle |
-| `should_reap` | true to kill the child group and reap the leader |
+| `should_reap` | true to reap the leader |
 | **returns** | reaped status if should_reap was true, or the first cleanup error |
 
 ### close_output

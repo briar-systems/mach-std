@@ -15,7 +15,8 @@
 # lifecycle: drive I/O and control calls, call wait or try_wait for ExitStatus
 # (which observes exit without reaping the leader so process-group signals remain
 # safe), and always close both handles (`close(?s.pty)` kills the child group or
-# job and reaps the leader; `close_output(?s.output)` drops the output side).
+# job and reaps the leader; `close_ended(?s.pty)` reaps a leader that has ended and
+# spares the rest of its group; `close_output(?s.output)` drops the output side).
 
 #[testing]
 use std.allocator;
@@ -395,7 +396,8 @@ pub fun try_wait(p: *Pty) res[opt[exec.ExitStatus], Error] {
 # caches ExitStatus so subsequent wait / try_wait calls return it immediately,
 # while keeping the leader unreaped until close(?p) so terminate / kill still
 # address the process group safely. note: wait can block if the child fills the
-# terminal output buffer and nothing is reading from the paired Output handle.
+# terminal output buffer and nothing is reading from the paired Output handle. on
+# darwin any unread output is enough: the child does not end until it is read.
 # ---
 # p:   the open Pty with a spawned child
 # ret: the child's ExitStatus, or error
@@ -426,6 +428,47 @@ pub fun wait(p: *Pty) res[exec.ExitStatus, Error] {
 # ret: ok, or the first cleanup failure
 pub fun close(p: *Pty) err[Error] {
     if (p == nil || !p.open) { ret err[Error].ok{}; }
+    if (p.lent || p.reaped)  { ret let_go(p); }
+
+    # the terminal is let go of and the leader reaped even where the kill is refused
+    val killed: err[Error] = kill(p);
+    val closed: err[Error] = let_go(p);
+    if (sel killed.err) { ret killed; }
+    ret closed;
+}
+
+# close the PTY control handle of a child that has ended, reaping it, and leave
+# what it started running
+#
+# close ends every process left in the child's group. this ends none, so a server
+# a shell left in the background goes on. a process still attached to the terminal
+# loses it, which on windows ends it. on a lent PTY this is close.
+#
+# wait need not have been called. while the child runs this is refused, and the
+# session is as it was. on darwin a child runs until its output is read, so read
+# Output to its end first. safe to call multiple times (no-op).
+# ---
+# p:   the Pty to close
+# ret: ok, BUSY while the child runs, or the first cleanup failure
+pub fun close_ended(p: *Pty) err[Error] {
+    if (p == nil || !p.open) { ret err[Error].ok{}; }
+    if (p.lent || p.reaped)  { ret let_go(p); }
+
+    val ended: res[opt[exec.ExitStatus], Error] = try_wait(p);
+    if (sel ended.err)     { ret err[Error].err{ended.err}; }
+    if (sel ended.ok.none) { ret err[Error].err{types.io_err(io_error.BUSY, io_error.OP_CLOSE)}; }
+
+    # reaping the child must not end the rest of its group
+    val released: err[exec.Error] = exec.release_group(p.child);
+    if (sel released.err) { ret err[Error].err{types.exec_err(released.err)}; }
+    ret let_go(p);
+}
+
+# close an open PTY's handles and reap its child, which has ended or was killed
+# ---
+# p:   the open Pty, closed from here on
+# ret: ok, or the first cleanup failure
+fun let_go(p: *Pty) err[Error] {
     p.open = false;
 
     val should_reap: bool                             = !p.lent && !p.reaped && p.child.pid > 0;
@@ -1343,6 +1386,59 @@ test pty__descendant_ignoring_sighup_killed_by_close {
         if (!await_group_gone(group2, 2000))  { ret 16; }
         ret 0;
     }
+}
+
+test pty__close_ended_refuses_a_running_child_and_spares_what_it_left {
+    var a:             allocator.Allocator;
+    val err_page_made: err[allocator.Error] = page.make(?a);
+    if (sel err_page_made.err) { ret 1; }
+    var out: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?out); }
+
+    # the child leaves a process of its group behind, off the terminal. windows has its
+    # own test of that, by the job
+    var cmd: str = "trap '' HUP; sleep 45 </dev/null >/dev/null 2>&1 & echo READY; read x; exit 7";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        cmd = "echo READY& set /p x=& exit 7";
+    }
+    val res_s: res[Session, Error] = spawn_shell(cmd, os.Environment.inherit{}, options());
+    if (sel res_s.err) { ret 2; }
+    var s:     Session = res_s.ok;
+    val group: i64     = pid(?s.pty);
+    fin {
+        close_output(?s.output);
+        close(?s.pty);
+    }
+    if (!read_until_contains(?s.output, ?out, "READY", 5000)) { ret 3; }
+
+    # refused while it runs, with the session still usable
+    val early: err[Error] = close_ended(?s.pty);
+    if (!sel early.err)                        { ret 4; }
+    if (!is_io_kind(early.err, io_error.BUSY)) { ret 5; }
+    if (!is_ok(write_all(?s.pty, "\r", 1)))    { ret 6; }
+    if (!drain_output(?s.output, ?out))        { ret 7; }
+
+    # the end of the output can come before the child's
+    var tries: usize = 0;
+    for (s.pty.open && tries < 1000) {
+        val closed: err[Error] = close_ended(?s.pty);
+        if (sel closed.err) {
+            if (!is_io_kind(closed.err, io_error.BUSY)) { ret 8; }
+            os.sleep(5000000);
+        }
+        tries = tries + 1;
+    }
+    if (s.pty.open || !s.pty.reaped)                                { ret 9; }
+    if (!exec.exited(s.pty.status) || exec.code(s.pty.status) != 7) { ret 10; }
+
+    # both closes do nothing from here
+    if (!is_ok(close_ended(?s.pty)) || !is_ok(close(?s.pty))) { ret 11; }
+    $if ($mach.build.sys != $mach.sys.windows) {
+        if (os.probe_group(group) != 0)     { ret 12; }
+        if (os.kill_group(group) != 0)      { ret 13; }
+        if (!await_group_gone(group, 2000)) { ret 14; }
+    }
+    ret 0;
 }
 
 #[testing]

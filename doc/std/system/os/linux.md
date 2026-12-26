@@ -176,6 +176,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `getsid` | `fun` | [`std.system.os.linux.shared.getsid`](linux/shared.md#getsid) | getsid: read the session ID of a process |
 | `terminate_group` | `fun` | [`std.system.os.linux.shared.terminate_group`](linux/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.linux.shared.kill_group`](linux/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
+| `release_group` | `fun` | [`std.system.os.linux.shared.release_group`](linux/shared.md#release_group) | let the processes of a group outlive the child that leads it |
 | `probe_group` | `fun` | [`std.system.os.linux.shared.probe_group`](linux/shared.md#probe_group) | whether any process is left in a group, without signalling it |
 | `process_watch` | `fun` | [`std.system.os.linux.shared.process_watch`](linux/shared.md#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends |
 | `process_unwatch` | `fun` | [`std.system.os.linux.shared.process_unwatch`](linux/shared.md#process_unwatch) | release a watch process_watch made, whether or not it fired |

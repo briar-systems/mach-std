@@ -154,6 +154,7 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `terminate_child` | `fun` | [`std.system.os.wasi.preview1.terminate_child`](wasi/preview1.md#terminate_child) | the preview has no child processes, so this always fails |
 | `terminate_group` | `fun` | [`std.system.os.wasi.preview1.terminate_group`](wasi/preview1.md#terminate_group) | the preview has no process groups, so signalling one always fails |
 | `kill_group` | `fun` | [`std.system.os.wasi.preview1.kill_group`](wasi/preview1.md#kill_group) | the preview has no process groups, so stopping one always fails |
+| `release_group` | `fun` | [`std.system.os.wasi.preview1.release_group`](wasi/preview1.md#release_group) | the preview has no process groups, so letting go of one always fails |
 | `probe_group` | `fun` | [`std.system.os.wasi.preview1.probe_group`](wasi/preview1.md#probe_group) | the preview has no process groups, so looking for one always fails |
 | `spawn` | `fun` | [`std.system.os.wasi.preview1.spawn`](wasi/preview1.md#spawn) | the preview cannot start processes, so this always fails |
 | `spawn_in` | `fun` | [`std.system.os.wasi.preview1.spawn_in`](wasi/preview1.md#spawn_in) | the preview cannot start processes, so this always fails |

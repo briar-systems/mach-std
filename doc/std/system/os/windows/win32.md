@@ -31,6 +31,7 @@ Source: [`src/system/os/windows/win32.mach`](../../../../../src/system/os/window
 
 | Functions | |
 | :--- | :--- |
+| [`SetInformationJobObject`](#setinformationjobobject) | set what a job holds of one information class |
 | [`QueryInformationJobObject`](#queryinformationjobobject) | read what a job holds of one information class, the calling process's own job for 0 |
 | [`GetLastError`](#getlasterror) | the calling thread's last Win32 error |
 | [`SetLastError`](#setlasterror) | set the calling thread's last Win32 error |
@@ -315,6 +316,15 @@ pub rec FILE_FS_DEVICE_INFORMATION {
 the device a volume is on, as NtQueryVolumeInformationFile reports it
 
 ## Functions
+
+### SetInformationJobObject
+
+```mach
+#[library("kernel32")]
+pub ext fun SetInformationJobObject(p0: isize, p1: u32, p2: ptr, p3: u32) i32
+```
+
+set what a job holds of one information class
 
 ### QueryInformationJobObject
 

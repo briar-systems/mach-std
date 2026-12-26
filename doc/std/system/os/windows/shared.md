@@ -46,6 +46,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `WCONTINUED` | `val` | [`std.system.os.windows.child.WCONTINUED`](child.md#constants) |  |
 | `terminate_child` | `fun` | [`std.system.os.windows.child.terminate_child`](child.md#terminate_child) | forcefully stop a spawned child without reaping it |
 | `terminate_group` | `fun` | [`std.system.os.windows.child.terminate_group`](child.md#terminate_group) | terminate every process in a group's job without reaping its child |
+| `release_group` | `fun` | [`std.system.os.windows.child.release_group`](child.md#release_group) | let the processes in a group's job outlive its child |
 | `probe_group` | `fun` | [`std.system.os.windows.child.probe_group`](child.md#probe_group) | whether any process is left in a group's job |
 | `duplicate_child_handle` | `fun` | [`std.system.os.windows.child.duplicate_child_handle`](child.md#duplicate_child_handle) | duplicate a tracked child's process handle with wait and exit-code query rights so a background watcher can observe exit without racing child_close |
 | `process_watch` | `fun` | [`std.system.os.windows.child.process_watch`](child.md#process_watch) | make the end of the tracked child `pid` a completion on `queue`, so the queue's wait returns once the child ends: a wait completion packet associated with the child's handle (windows 8 and later) carries `context` as its overlapped pointer |
