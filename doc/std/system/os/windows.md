@@ -304,6 +304,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `sock_shutdown` | `fun` | [`std.system.os.windows.socket.sock_shutdown`](windows/socket.md#sock_shutdown) | shut down one or both directions of a socket |
 | `sock_setopt` | `fun` | [`std.system.os.windows.socket.sock_setopt`](windows/socket.md#sock_setopt) | set a socket option |
 | `sock_getopt` | `fun` | [`std.system.os.windows.socket.sock_getopt`](windows/socket.md#sock_getopt) | read a socket option |
+| `sock_unacknowledged` | `fun` | [`std.system.os.windows.socket.sock_unacknowledged`](windows/socket.md#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge |
 | `sock_local_addr` | `fun` | [`std.system.os.windows.socket.sock_local_addr`](windows/socket.md#sock_local_addr) | the address a socket is bound to |
 | `sock_remote_addr` | `fun` | [`std.system.os.windows.socket.sock_remote_addr`](windows/socket.md#sock_remote_addr) | the address of a socket's peer |
 | `sock_inheritable` | `fun` | [`std.system.os.windows.socket.sock_inheritable`](windows/socket.md#sock_inheritable) | whether child processes inherit a socket |

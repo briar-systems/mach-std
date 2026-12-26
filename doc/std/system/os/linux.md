@@ -348,6 +348,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `sock_shutdown` | `fun` | [`std.system.os.linux.shared.sock_shutdown`](linux/shared.md#sock_shutdown) | shut down part or all of a socket connection |
 | `sock_setopt` | `fun` | [`std.system.os.linux.shared.sock_setopt`](linux/shared.md#sock_setopt) | set a socket option |
 | `sock_getopt` | `fun` | [`std.system.os.linux.shared.sock_getopt`](linux/shared.md#sock_getopt) | read a socket option |
+| `sock_unacknowledged` | `fun` | [`std.system.os.linux.shared.sock_unacknowledged`](linux/shared.md#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge, whether they have been sent or not |
 | `sock_local_addr` | `fun` | [`std.system.os.linux.shared.sock_local_addr`](linux/shared.md#sock_local_addr) | the address a socket is bound to |
 | `sock_remote_addr` | `fun` | [`std.system.os.linux.shared.sock_remote_addr`](linux/shared.md#sock_remote_addr) | the address of a connected socket's peer |
 | `sock_inheritable` | `fun` | [`std.system.os.linux.shared.sock_inheritable`](linux/shared.md#sock_inheritable) | whether a socket stays open across exec |

@@ -321,6 +321,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `sock_shutdown` | `fun` | [`std.system.os.windows.socket.sock_shutdown`](socket.md#sock_shutdown) | shut down one or both directions of a socket |
 | `sock_setopt` | `fun` | [`std.system.os.windows.socket.sock_setopt`](socket.md#sock_setopt) | set a socket option |
 | `sock_getopt` | `fun` | [`std.system.os.windows.socket.sock_getopt`](socket.md#sock_getopt) | read a socket option |
+| `sock_unacknowledged` | `fun` | [`std.system.os.windows.socket.sock_unacknowledged`](socket.md#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge |
 | `sock_local_addr` | `fun` | [`std.system.os.windows.socket.sock_local_addr`](socket.md#sock_local_addr) | the address a socket is bound to |
 | `sock_remote_addr` | `fun` | [`std.system.os.windows.socket.sock_remote_addr`](socket.md#sock_remote_addr) | the address of a socket's peer |
 | `CONNECT_PENDING` | `val` | [`std.system.os.windows.socket.CONNECT_PENDING`](socket.md#constants) | what sock_connect_begin and sock_connect_poll return while the connect is in flight |

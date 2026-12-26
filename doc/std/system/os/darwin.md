@@ -298,6 +298,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `sock_shutdown` | `fun` | [`std.system.os.darwin.shared.sock_shutdown`](darwin/shared.md#sock_shutdown) | shut down one or both directions of a socket |
 | `sock_setopt` | `fun` | [`std.system.os.darwin.shared.sock_setopt`](darwin/shared.md#sock_setopt) | set a socket option |
 | `sock_getopt` | `fun` | [`std.system.os.darwin.shared.sock_getopt`](darwin/shared.md#sock_getopt) | read a socket option |
+| `sock_unacknowledged` | `fun` | [`std.system.os.darwin.shared.sock_unacknowledged`](darwin/shared.md#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge, whether they have been sent or not |
 | `sock_local_addr` | `fun` | [`std.system.os.darwin.shared.sock_local_addr`](darwin/shared.md#sock_local_addr) | read a socket's local address |
 | `sock_remote_addr` | `fun` | [`std.system.os.darwin.shared.sock_remote_addr`](darwin/shared.md#sock_remote_addr) | read a connected socket's peer address |
 | `sock_inheritable` | `fun` | [`std.system.os.darwin.shared.sock_inheritable`](darwin/shared.md#sock_inheritable) | whether a child process would inherit a socket |
