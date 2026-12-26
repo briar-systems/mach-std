@@ -16,7 +16,7 @@ Uses types from [`std.process.exec`](../exec.md), [`std.process.pty.posix`](posi
 | [`wait_child`](#wait_child) | observe whether the child has exited without reaping it (WNOWAIT) so the leader's PID/PGID stay pinned until Pty.close kills the group and reaps |
 | [`try_read`](#try_read) | read available bytes from PTY output without blocking |
 | [`wait_read`](#wait_read) | wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes |
-| [`close`](#close) | close PtyState, killing the child group and flushing XNU output queues while reaping so ptsclose()/ttywait() cannot hang on an unread OutputState.fd |
+| [`close`](#close) | close PtyState, flushing XNU output queues while a killed child is reaped so ptsclose()/ttywait() cannot hang on an unread OutputState.fd |
 
 ---
 
@@ -120,14 +120,16 @@ wait until PTY output has readable bytes or hangup (EOF), or timeout_ms passes
 pub fun close(p: *std.process.pty.posix.PtyState, child: std.process.exec.Child, should_reap: bool) res[opt[std.process.exec.ExitStatus], std.process.pty.types.Error]
 ```
 
-close PtyState, killing the child group and flushing XNU output queues while
-reaping so ptsclose()/ttywait() cannot hang on an unread OutputState.fd
+close PtyState, flushing XNU output queues while a killed child is reaped so
+ptsclose()/ttywait() cannot hang on an unread OutputState.fd
+
+the output of a child that already ended is not flushed.
 
 | Parameter | |
 | :--- | :--- |
 | `p` | PTY control state |
 | `child` | child process handle |
-| `should_reap` | true to kill the child group, flush queues, and reap the leader |
+| `should_reap` | true to reap the leader |
 | **returns** | reaped status if should_reap was true, or the first cleanup error |
 
 ## Forwards

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `pty.close_ended` closes a terminal whose child has ended and leaves what the child started running, such as a server a shell left in the background, where `close` ends it (#1423). It is refused with `BUSY` while the child runs.
+- `exec.release_group`, and `os.release_group` under it, let the rest of a child's group outlive the child on Windows, where reaping the child ends it (#1423). A bring-your-own-OS implementation has to provide the `os` one.
+
 ### Fixed
 
 - A child `std.process.pty` starts on Linux and macOS has the signals a terminal raises at their default (#1424). Where the program that started it ignored `SIGINT`, as one a script puts in the background does, Ctrl-C did nothing in the terminal.

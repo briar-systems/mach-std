@@ -19,7 +19,8 @@ resize, interrupt, wait, or close without races or handle-closing hazards.
 lifecycle: drive I/O and control calls, call wait or try_wait for ExitStatus
 (which observes exit without reaping the leader so process-group signals remain
 safe), and always close both handles (`close(?s.pty)` kills the child group or
-job and reaps the leader; `close_output(?s.output)` drops the output side).
+job and reaps the leader; `close_ended(?s.pty)` reaps a leader that has ended and
+spares the rest of its group; `close_output(?s.output)` drops the output side).
 
 Source: [`src/process/pty.mach`](../../../src/process/pty.mach)
 
@@ -50,6 +51,7 @@ Uses types from [`std.io.reader`](../io/reader.md), [`std.io.writer`](../io/writ
 | [`try_wait`](#try_wait) | check whether the child has exited without blocking and without reaping it |
 | [`wait`](#wait) | wait for the child process to exit without reaping the leader |
 | [`close`](#close) | close the PTY control handle, killing any remaining processes in the child group or job and reaping the leader, without closing Output |
+| [`close_ended`](#close_ended) | close the PTY control handle of a child that has ended, reaping it, and leave what it started running |
 | [`read`](#read) | read output bytes from the PTY output stream, blocking until bytes or EOF arrive |
 | [`try_read`](#try_read) | read output bytes from the PTY output stream without blocking |
 | [`wait_read`](#wait_read) | wait until output bytes or EOF are ready to read, or timeout_ms passes |
@@ -382,7 +384,8 @@ wait for the child process to exit without reaping the leader
 caches ExitStatus so subsequent wait / try_wait calls return it immediately,
 while keeping the leader unreaped until close(?p) so terminate / kill still
 address the process group safely. note: wait can block if the child fills the
-terminal output buffer and nothing is reading from the paired Output handle.
+terminal output buffer and nothing is reading from the paired Output handle. on
+darwin any unread output is enough: the child does not end until it is read.
 
 | Parameter | |
 | :--- | :--- |
@@ -409,6 +412,28 @@ Output reach EOF as well. safe to call multiple times (no-op).
 | :--- | :--- |
 | `p` | the Pty to close |
 | **returns** | ok, or the first cleanup failure |
+
+### close_ended
+
+```mach
+pub fun close_ended(p: *Pty) err[Error]
+```
+
+close the PTY control handle of a child that has ended, reaping it, and leave
+what it started running
+
+close ends every process left in the child's group. this ends none, so a server
+a shell left in the background goes on. a process still attached to the terminal
+loses it, which on windows ends it. on a lent PTY this is close.
+
+wait need not have been called. while the child runs this is refused, and the
+session is as it was. on darwin a child runs until its output is read, so read
+Output to its end first. safe to call multiple times (no-op).
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the Pty to close |
+| **returns** | ok, BUSY while the child runs, or the first cleanup failure |
 
 ### read
 

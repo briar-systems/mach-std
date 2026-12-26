@@ -25,6 +25,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`duplicate_child_handle`](#duplicate_child_handle) | duplicate a tracked child's process handle with wait and exit-code query rights so a background watcher can observe exit without racing child_close |
 | [`terminate_child`](#terminate_child) | forcefully stop a spawned child without reaping it |
 | [`terminate_group`](#terminate_group) | terminate every process in a group's job without reaping its child |
+| [`release_group`](#release_group) | let the processes in a group's job outlive its child |
 | [`probe_group`](#probe_group) | whether any process is left in a group's job |
 | [`process_watch`](#process_watch) | make the end of the tracked child `pid` a completion on `queue`, so the queue's wait returns once the child ends: a wait completion packet associated with the child's handle (windows 8 and later) carries `context` as its overlapped pointer |
 | [`process_unwatch`](#process_unwatch) | release a watch process_watch made, whether or not it fired, removing a completion it queued and nobody took |
@@ -197,6 +198,22 @@ an empty group on posix.
 | `group` | the group token from a grouped spawn |
 | **returns** | 0, also for a group already empty, ESRCH once its child is reaped, or another negative errno |
 
+### release_group
+
+```mach
+pub fun release_group(group: i64) i64
+```
+
+let the processes in a group's job outlive its child
+
+the job loses its kill-on-close limit, so reaping the child, which closes the
+job, ends none of them. until then the group can still be terminated.
+
+| Parameter | |
+| :--- | :--- |
+| `group` | the group token from a grouped spawn |
+| **returns** | 0, ESRCH once its child is reaped, or another negative errno |
+
 ### probe_group
 
 ```mach
@@ -206,7 +223,8 @@ pub fun probe_group(group: i64) i64
 whether any process is left in a group's job
 
 reaping the group's child closes its job, and the job's kill-on-close limit
-ends every process left in it, so a group whose child is gone has none left.
+ends every process left in it, so a group whose child is gone has none left
+that can be found here, those release_group let go on included.
 
 | Parameter | |
 | :--- | :--- |

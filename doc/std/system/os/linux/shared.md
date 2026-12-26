@@ -133,6 +133,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`terminal_reclaim`](#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
 | [`terminate_group`](#terminate_group) | signal every process in a group without reaping any of them |
 | [`kill_group`](#kill_group) | forcefully stop every process in a group without reaping any of them |
+| [`release_group`](#release_group) | let the processes of a group outlive the child that leads it |
 | [`probe_group`](#probe_group) | whether any process is left in a group, without signalling it |
 | [`process_watch`](#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends |
 | [`process_unwatch`](#process_unwatch) | release a watch process_watch made, whether or not it fired |
@@ -2218,6 +2219,21 @@ individually waitable.
 | :--- | :--- |
 | `pgid` | process group ID (must be > 0) |
 | **returns** | 0 on success, or negative errno |
+
+### release_group
+
+```mach
+pub fun release_group(pgid: i64) i64
+```
+
+let the processes of a group outlive the child that leads it
+
+reaping a child leaves the rest of its group running, so there is nothing to undo.
+
+| Parameter | |
+| :--- | :--- |
+| `pgid` | process group ID (must be > 0) |
+| **returns** | 0, or EINVAL |
 
 ### probe_group
 
