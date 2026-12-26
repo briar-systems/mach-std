@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An accepted socket has the blocking and inheritance the caller asks for, and nothing of its listener's (#1433). On macOS a blocking socket accepted from a nonblocking listener was nonblocking, so a write that should have waited failed with `WOULD_BLOCK`. On Windows a socket asked to be inheritable was not.
+
 ## [11.15.0] - 2026-12-26
 
 ### Added

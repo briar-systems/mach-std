@@ -162,6 +162,8 @@ A wake costs system calls, so an owner whose queue only ever waits in its own po
 
 A send on a socket whose peer is gone, or whose sending side is shut down, returns a code `error_kind` classifies as `CLOSED`, `RESET` or `ABORTED` and never raises `SIGPIPE`, whatever the process's disposition is. linux passes `MSG_NOSIGNAL` on every send, so `sock_send` takes a socket and not any other descriptor. darwin sets `SO_NOSIGPIPE` on every socket `sock_create` and `sock_accept` make, so a socket std did not make keeps the setting it came with. windows has no such signal. `ignore_sigpipe` is for pipes and files, whose writes have no such setting.
 
+`sock_accept_flags` gives the accepted socket the blocking and inheritance it is asked for, and nothing of its listener's. darwin and windows hand the listener's on, so there both are set whichever way they are wanted.
+
 `sock_unacknowledged` counts the bytes a TCP socket has taken that its peer has not acknowledged, those not sent yet included. A host that counts only what is in flight returns `ENOTSUP`, as windows does, since the bytes left out would read as acknowledged.
 
 `SO_REUSEPORT` is not one behaviour. linux spreads a port's connections and datagrams across the sockets bound to it. darwin binds them all and delivers everything to the last one bound, and windows has no such option, so `net.socket` refuses it with `UNSUPPORTED`. `std.system.capability.REUSE_PORT_BALANCES` reads true on linux and false everywhere else, so a multi-worker server can choose its policy without naming an OS.
