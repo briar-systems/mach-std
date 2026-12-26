@@ -324,7 +324,7 @@ A write ends once the host has taken its bytes, which may be long before the pee
 them. The host only knows what is still to be acknowledged, sent or not, so the answer is
 `written` less that, and zero where that is more. It is too low by whatever `written`
 leaves out, such as what a write under way has already passed on. A stream shut for
-writing has its end to deliver too, which counts as one byte.
+writing has its end to deliver too, which linux counts as one byte.
 
 | Parameter | |
 | :--- | :--- |
