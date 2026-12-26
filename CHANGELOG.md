@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.13.0] - 2026-12-26
+
 ### Added
 
 - `std.process.pty` runs a child on a pseudo-terminal on Linux, macOS and Windows (#1420). `spawn`, `spawn_native` and `spawn_shell` give a `Session` of two handles: `Pty` writes, resizes, interrupts, signals and waits, and `Output` reads, so one thread can block in a read while another drives the child. `close` ends every process left in the child's group. `lend` opens a pair with no child, for a program such as a debugger that opens the terminal by its path, and is refused on Windows, which has no such path.
