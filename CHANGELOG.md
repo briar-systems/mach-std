@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sink.queued_bytes` makes a queued log sink over bytes the caller gives it, which holds each record at its own length and as many as fit (#1402). A queue over `QueuedRecord` slots takes 8 KiB for a record however short it is, so 2 MiB is 256 records there and about 6,800 of 300 bytes here. `Contract.queue_bytes` tells how many bytes such a queue holds.
+- `sink.queued_abort` stops a queue and leaves the records it had not published in it, and `sink.queued_take` reads them one at a time (#1402).
+- `log.logger_with_line` makes a logger for a sink that takes records longer than 8 KiB, which encodes them in a `log.Line` of the caller's (#1432).
+
+### Changed
+
+- A log record is as long as its sink's `max_record` allows (#1432). `record.encode_as` and a sink's contract refused a limit past `MAX_RECORD_BYTES`, which is now only the longest line a logger writes with no memory given to it. The global logger, which has no sink, keeps it as its limit.
+- Senders that wait for room in a queue made with `OVERLOAD_BLOCK` are let in as they came (#1402). A long record could otherwise wait behind short ones for as long as they arrived.
+
+### Deprecated
+
+- `sink.queued`, `sink.queued_with_config` and `sink.queued_close_abort`, which take slots, for `sink.queued_bytes`, `sink.queued_abort` and `sink.queued_take` (#1402). They work as they did, and go in the next major release.
+
 ## [11.15.1] - 2026-12-26
 
 ### Fixed
