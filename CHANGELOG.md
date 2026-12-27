@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.16.0] - 2026-12-27
+
 ### Added
 
 - `sink.queued_bytes` makes a queued log sink over bytes the caller gives it, which holds each record at its own length and as many as fit (#1402). A queue over `QueuedRecord` slots takes 8 KiB for a record however short it is, so 2 MiB is 256 records there and about 6,800 of 300 bytes here. `Contract.queue_bytes` tells how many bytes such a queue holds.
