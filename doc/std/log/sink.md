@@ -6,14 +6,15 @@ serialized record sinks with direct atomic publication
 
 Source: [`src/log/sink.mach`](../../../src/log/sink.mach)
 
-Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writer.md), [`std.log.record`](record.md), [`std.sync.channel`](../sync/channel.md), [`std.sync.condition`](../sync/condition.md), [`std.sync.mutex`](../sync/mutex.md), [`std.sync.thread`](../sync/thread.md).
+Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writer.md), [`std.log.record`](record.md), [`std.log.ring`](ring.md), [`std.sync.channel`](../sync/channel.md), [`std.sync.condition`](../sync/condition.md), [`std.sync.mutex`](../sync/mutex.md), [`std.sync.thread`](../sync/thread.md).
 
 | Type | | |
 | :--- | :--- | :--- |
 | [`SinkError`](#sinkerror) | `tag` | every way a sink, a logger or one publication can fail |
 | [`Created`](#created) | `def` | a made sink, or why it could not be made |
 | [`Operation`](#operation) | `def` | a state operation's outcome |
-| [`Aborted`](#aborted) | `def` | an abort's outcome: the undelivered records transferred to the caller |
+| [`Aborted`](#aborted) | `def` | an abort's outcome: how many undelivered records are the caller's |
+| [`Taken`](#taken) | `def` | a record read back from an aborted queue: its length, or none when all are read |
 | [`WriteStatus`](#writestatus) | `tag` | the outcome of one publication |
 | [`WriteReport`](#writereport) | `rec` | offered is the full logical size before truncation persisted is the byte count confirmed by the adapter |
 | [`Delivery`](#delivery) | `def` | whether a publication is written by its caller or handed to a queue |
@@ -23,9 +24,9 @@ Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writ
 | [`PublishFun`](#publishfun) | `def` | a custom sink's publish callback: its context and the encoded record |
 | [`Sink`](#sink) | `rec` | sink ctx is borrowed and must outlive every publish publish callbacks must consume or copy the borrowed bytes before returning |
 | [`Direct`](#direct) | `rec` | direct sinks must remain at a stable address and must not be copied in use reinitialization requires every current publication to stop first existing sinks retarget to the new adapter but retain their copied contract and must be discarded direct owns no resources and requires no destruction |
-| [`QueuedRecord`](#queuedrecord) | `rec` | one encoded record held in a queued sink's storage |
+| [`QueuedRecord`](#queuedrecord) | `rec` | the storage queued and queued_with_config take for one record, as long as the longest they accept, and one record queued_close_abort hands back |
 | [`QueueStats`](#queuestats) | `rec` | a snapshot of a queued sink's counters |
-| [`Queued`](#queued) | `rec` | queued and its caller-owned records remain stable through join |
+| [`Queued`](#queued) | `rec` | queued and its caller-owned storage remain stable through join |
 
 | Functions | |
 | :--- | :--- |
@@ -41,7 +42,7 @@ Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writ
 | [`cause`](#cause) | the cause carried by a report, or none for the cases that have no failure |
 | [`report_write`](#report_write) | fold a writer outcome into a report: the persisted prefix is kept and the writer's failure is the cause |
 | [`contract_valid`](#contract_valid) | tell whether a delivery contract is consistent |
-| [`queued_contract`](#queued_contract) | describe a bounded queued delivery contract |
+| [`queued_contract`](#queued_contract) | describe the delivery contract of a queue that holds a number of records |
 | [`make`](#make) | construct a sink from an implementation and a validated contract |
 | [`publish`](#publish) | publish one encoded record through a sink and check the adapter kept its contract |
 | [`custom`](#custom) | ctx is borrowed and must outlive direct and every sink created from it the custom callback is serialized by direct before each invocation |
@@ -50,9 +51,12 @@ Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writ
 | [`file`](#file) | the caller owns the file handle and closes it only after sink use stops regular files guarantee one in-process callback but no cross-process limit |
 | [`pipe_target_atomic_limit`](#pipe_target_atomic_limit) | the byte count a pipe write is atomic across processes on the build target |
 | [`pipe`](#pipe) | linux pipe writes through 4096 bytes are cross-process atomic darwin exposes the posix minimum of 512 bytes through this contract windows anonymous byte pipes publish once but expose no portable byte limit the caller owns the pipe handle and closes it only after sink use stops |
-| [`queued_with_config`](#queued_with_config) | initialize the queued sink in place: queued is address-bound and stays uninitialized after any refusal, with the channel released |
-| [`queued`](#queued-1) | initialize a queued sink in place with the default worker thread configuration |
+| [`queued_bytes`](#queued_bytes) | initialize a queued sink in place, over bytes: it holds as many records as fit |
+| [`queued_with_config`](#queued_with_config) | initialize a queued sink in place, over slots: it holds a number of records, and takes a slot of MAX_RECORD_BYTES for each however short they are |
+| [`queued`](#queued-1) | queued_with_config with the default worker thread configuration |
 | [`queued_close_drain`](#queued_close_drain) | stop accepting records |
+| [`queued_abort`](#queued_abort) | stop accepting and publishing records |
+| [`queued_take`](#queued_take) | read the oldest record an abort left, and remove it |
 | [`queued_close_abort`](#queued_close_abort) | abort transfers every record still queued to caller storage in fifo order |
 | [`queued_join`](#queued_join) | wait for the worker after close |
 | [`queued_stats`](#queued_stats) | snapshot a queued sink's counters |
@@ -74,6 +78,7 @@ Uses types from [`std.io.stream`](../io/stream.md), [`std.io.writer`](../io/writ
 | `ADAPTER_PIPE` | `AdapterKind` | `1` |  |
 | `ADAPTER_FILE` | `AdapterKind` | `2` |  |
 | `ADAPTER_CUSTOM` | `AdapterKind` | `3` |  |
+| `QUEUED_OVERHEAD` | `usize` | `ring.OVERHEAD` | bytes a record takes in a queued sink's storage beside its own |
 
 ## Types
 
@@ -139,7 +144,15 @@ a state operation's outcome
 pub def Aborted: res[usize, SinkError]
 ```
 
-an abort's outcome: the undelivered records transferred to the caller
+an abort's outcome: how many undelivered records are the caller's
+
+### Taken
+
+```mach
+pub def Taken: res[opt[usize], SinkError]
+```
+
+a record read back from an aborted queue: its length, or none when all are read
 
 ### WriteStatus
 
@@ -224,6 +237,7 @@ pub rec Contract {
     queue_capacity:      usize;
     overload:            OverloadPolicy;
     batch:               usize;
+    queue_bytes:         usize;
 }
 ```
 
@@ -237,9 +251,10 @@ every direct adapter still serializes callbacks within this process
 | `oversize` | `std.log.record.OversizePolicy` | what happens to a longer one |
 | `adapter` | `AdapterKind` | what the sink writes to |
 | `target_atomic_limit` | `usize` | bytes the target keeps whole across processes, 0 for none |
-| `queue_capacity` | `usize` | records a queued sink holds |
+| `queue_capacity` | `usize` | records a queued sink holds, 0 for one that holds bytes |
 | `overload` | `OverloadPolicy` | what a full queue does |
 | `batch` | `usize` | bytes of whole records a queue may hand over in one publication, 0 for a record at a time |
+| `queue_bytes` | `usize` | bytes of records a queued sink holds, each taking QUEUED_OVERHEAD beside its own, 0 for one that holds a number of them |
 
 ### PublishFun
 
@@ -302,7 +317,8 @@ pub rec QueuedRecord {
 }
 ```
 
-one encoded record held in a queued sink's storage
+the storage queued and queued_with_config take for one record, as long as the
+longest they accept, and one record queued_close_abort hands back
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -334,54 +350,63 @@ a snapshot of a queued sink's counters
 | `failed` | `usize` | records the downstream sink failed or refused |
 | `rejected` | `usize` | records the queue refused |
 | `dropped` | `usize` | records the queue discarded under OVERLOAD_DROP_NEW |
-| `aborted` | `usize` | records handed back by queued_close_abort |
+| `aborted` | `usize` | records an abort kept from the downstream sink |
 | `last` | `WriteReport` | the report of the latest downstream publication, which covers every record written in it |
 
 ### Queued
 
 ```mach
 pub rec Queued {
-    queue:       std.sync.channel.Channel[QueuedRecord];
+    records:     std.log.ring.Ring;
+    capacity:    usize;
+    line:        *u8;
     downstream:  *Sink;
     worker:      std.sync.thread.Thread;
+    max_record:  usize;
+    batch:       usize;
     overload:    OverloadPolicy;
-    enqueued:    i64;
-    persisted:   i64;
-    partial:     i64;
-    failed:      i64;
-    rejected:    i64;
-    dropped:     i64;
-    aborted:     i64;
-    last:        WriteReport;
+    stats:       QueueStats;
     lock:        std.sync.mutex.Mutex;
-    state_lock:  std.sync.mutex.Mutex;
+    readable:    std.sync.condition.Condition;
+    writable:    std.sync.condition.Condition;
     joined:      std.sync.condition.Condition;
+    tickets:     usize;
+    turn:        usize;
+    state:       WorkerState;
+    open:        bool;
+    aborted:     bool;
     initialized: bool;
     join_state:  i64;
     join_error:  std.sync.thread.ThreadError;
 }
 ```
 
-queued and its caller-owned records remain stable through join
+queued and its caller-owned storage remain stable through join
+
+prepare it with queued_bytes and release it with queued_dnit. the fields are
+internal
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `queue` | `std.sync.channel.Channel[QueuedRecord]` | records awaiting the worker |
+| `records` | `std.log.ring.Ring` | records awaiting the worker |
+| `capacity` | `usize` | how many records may wait, 0 for as many as fit |
+| `line` | `*u8` | where the worker puts the records it publishes, nil for its stack |
 | `downstream` | `*Sink` | the sink the worker publishes to |
 | `worker` | `std.sync.thread.Thread` | the worker thread |
+| `max_record` | `usize` | bytes a record may take |
+| `batch` | `usize` | bytes several records may take together in one publication |
 | `overload` | `OverloadPolicy` | what a full queue does |
-| `enqueued` | `i64` | records accepted |
-| `persisted` | `i64` | records written whole |
-| `partial` | `i64` | records written in part |
-| `failed` | `i64` | records the downstream failed |
-| `rejected` | `i64` | records refused |
-| `dropped` | `i64` | records dropped for room |
-| `aborted` | `i64` | records given up unpublished |
-| `last` | `WriteReport` | the latest publication's report |
-| `lock` | `std.sync.mutex.Mutex` | guards the counters and last |
-| `state_lock` | `std.sync.mutex.Mutex` | guards the join state |
+| `stats` | `QueueStats` | the counters, and the latest publication's report |
+| `lock` | `std.sync.mutex.Mutex` | guards every field |
+| `readable` | `std.sync.condition.Condition` | signalled when the worker has something to wake for |
+| `writable` | `std.sync.condition.Condition` | signalled when room or a turn frees |
 | `joined` | `std.sync.condition.Condition` | signalled when the join settles |
-| `initialized` | `bool` | queued_with_config succeeded |
+| `tickets` | `usize` | turns given out to senders that wait for room |
+| `turn` | `usize` | the ticket whose turn it is, tickets when none waits |
+| `state` | `WorkerState` | what the worker is doing |
+| `open` | `bool` | records are accepted |
+| `aborted` | `bool` | the records left are the caller's, and the worker takes no more |
+| `initialized` | `bool` | true between queued_bytes and queued_dnit |
 | `join_state` | `i64` | how far the join has got |
 | `join_error` | `std.sync.thread.ThreadError` | why the join failed |
 
@@ -550,7 +575,7 @@ tell whether a delivery contract is consistent
 | Parameter | |
 | :--- | :--- |
 | `contract` | the contract to check |
-| **returns** | true when every enum is known, max_record is nonzero, within MAX_RECORD_BYTES and can hold a truncated line under OVERSIZE_TRUNCATE, batch is within MAX_RECORD_BYTES, and queue_capacity is zero exactly for direct delivery |
+| **returns** | true when every enum is known, max_record is nonzero and can hold a truncated line under OVERSIZE_TRUNCATE, and a queued contract, and no direct one, has either queue_capacity or queue_bytes |
 
 ### queued_contract
 
@@ -558,7 +583,7 @@ tell whether a delivery contract is consistent
 pub fun queued_contract(max_record: usize, oversize: std.log.record.OversizePolicy, capacity: usize, overload: OverloadPolicy, adapter: AdapterKind, target_atomic_limit: usize) res[Contract, SinkError]
 ```
 
-describe a bounded queued delivery contract
+describe the delivery contract of a queue that holds a number of records
 
 | Parameter | |
 | :--- | :--- |
@@ -701,17 +726,22 @@ the caller owns the pipe handle and closes it only after sink use stops
 | `oversize` | what happens to a longer one |
 | **returns** | the sink over direct, or why it is refused |
 
-### queued_with_config
+### queued_bytes
 
 ```mach
-pub fun queued_with_config(queued: *Queued, storage: *QueuedRecord, capacity: usize, downstream: *Sink, max_record: usize, oversize: std.log.record.OversizePolicy, overload: OverloadPolicy, config: *std.sync.thread.Config) Created
+pub fun queued_bytes(queued: *Queued, storage: *u8, storage_len: usize, downstream: *Sink, max_record: usize, oversize: std.log.record.OversizePolicy, overload: OverloadPolicy, config: *std.sync.thread.Config) Created
 ```
 
-initialize the queued sink in place: queued is address-bound and stays
-uninitialized after any refusal, with the channel released
+initialize a queued sink in place, over bytes: it holds as many records as fit
 
-the downstream sink and every borrowed adapter context outlive queued join
+queued is address-bound and stays uninitialized after any refusal. the downstream
+sink and every borrowed adapter context outlive queued join
 downstream publication failure is recorded and does not stop queue service
+
+storage is where the records wait, each taking QUEUED_OVERHEAD beside its own
+bytes, and where the worker puts the ones it is publishing. the latter takes
+max_record, or the downstream's batch where that is more, and the rest must hold
+one record of max_record. the queue takes no other memory for them
 
 the worker publishes every record that is waiting at once, as far as the
 downstream's contract allows a batch. while records come faster than that it lets
@@ -720,11 +750,36 @@ or until the queue is half full
 
 | Parameter | |
 | :--- | :--- |
+| `queued` | the queue to initialize, which must stay at a stable address through join |
+| `storage` | caller-owned bytes, which must outlive join |
+| `storage_len` | how many there are |
+| `downstream` | the direct sink the worker publishes to |
+| `max_record` | the longest record accepted, at most the downstream's max_record |
+| `oversize` | what to do with a record past max_record |
+| `overload` | what to do with a record there is no room for. senders that wait for room are let in as they came |
+| `config` | how the worker thread is made, nil for the default |
+| **returns** | the queued sink, or why it is refused. contract also when storage is too small |
+
+### queued_with_config
+
+```mach
+pub fun queued_with_config(queued: *Queued, storage: *QueuedRecord, capacity: usize, downstream: *Sink, max_record: usize, oversize: std.log.record.OversizePolicy, overload: OverloadPolicy, config: *std.sync.thread.Config) Created
+```
+
+> **Deprecated**: use queued_bytes, which stores each record at its own length
+
+initialize a queued sink in place, over slots: it holds a number of records, and
+takes a slot of MAX_RECORD_BYTES for each however short they are
+
+as queued_bytes in all else
+
+| Parameter | |
+| :--- | :--- |
 | `queued` | the sink state to initialize |
 | `storage` | capacity record slots |
 | `capacity` | records the queue holds |
 | `downstream` | the sink the worker publishes to |
-| `max_record` | bytes a record may take |
+| `max_record` | bytes a record may take, at most MAX_RECORD_BYTES |
 | `oversize` | what happens to a longer one |
 | `overload` | what a full queue does |
 | `config` | how the worker thread is made |
@@ -736,7 +791,9 @@ or until the queue is half full
 pub fun queued(queued: *Queued, storage: *QueuedRecord, capacity: usize, downstream: *Sink, max_record: usize, oversize: std.log.record.OversizePolicy, overload: OverloadPolicy) Created
 ```
 
-initialize a queued sink in place with the default worker thread configuration
+> **Deprecated**: use queued_bytes, which stores each record at its own length
+
+queued_with_config with the default worker thread configuration
 
 | Parameter | |
 | :--- | :--- |
@@ -762,11 +819,44 @@ stop accepting records. the worker drains what was enqueued. idempotent
 | `queued` | the queued sink |
 | **returns** | how the close went |
 
+### queued_abort
+
+```mach
+pub fun queued_abort(queued: *Queued) Aborted
+```
+
+stop accepting and publishing records. the ones still waiting are the caller's to
+read with queued_take, until queued_dnit
+
+records the worker has already taken, up to a batch of them, are published
+
+| Parameter | |
+| :--- | :--- |
+| `queued` | the queued sink |
+| **returns** | how many records wait to be read |
+
+### queued_take
+
+```mach
+pub fun queued_take(queued: *Queued, data: *u8, cap: usize) Taken
+```
+
+read the oldest record an abort left, and remove it
+
+| Parameter | |
+| :--- | :--- |
+| `queued` | the queued sink, aborted |
+| `data` | receives the record |
+| `cap` | capacity of data. the queue's max_record is enough for any |
+| **returns** | the record's length, or none once all are read. invalid for a queue that is not aborted, and too_large with the record's length when it is longer than cap, which leaves it to be read |
+
 ### queued_close_abort
 
 ```mach
 pub fun queued_close_abort(queued: *Queued, rejected_storage: *QueuedRecord, rejected_capacity: usize) Aborted
 ```
+
+> **Deprecated**: use queued_abort, and queued_take for each record
 
 abort transfers every record still queued to caller storage in fifo order
 
@@ -827,7 +917,9 @@ has not run, ERROR_INVALID for a sink that was never made
 pub fun queued_dnit(queued: *Queued) Operation
 ```
 
-release the queue after a completed join. refused while joiners wait
+release the queue after a completed join. refused while callers wait in it
+
+records an abort left and nothing has read are given up
 
 | Parameter | |
 | :--- | :--- |

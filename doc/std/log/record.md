@@ -52,8 +52,8 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MAX_RECORD_BYTES` | `usize` | `8192` | bounds on the line limit encode takes, the least for each format |
-| `MIN_TRUNCATED_BYTES` | `usize` | `15` |  |
+| `MAX_RECORD_BYTES` | `usize` | `8192` | the longest line a logger writes with no memory given to it |
+| `MIN_TRUNCATED_BYTES` | `usize` | `15` | the least line limit encode takes to truncate, for each format |
 | `MIN_TRUNCATED_JSON_BYTES` | `usize` | `19` |  |
 | `FORMAT_LOGFMT` | `Format` | `0` | pairs of `key=value` |
 | `FORMAT_JSON` | `Format` | `1` | one object, with the level in lowercase and bytes that are not UTF-8 replaced |
