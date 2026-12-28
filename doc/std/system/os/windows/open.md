@@ -20,6 +20,7 @@ Source: [`src/system/os/windows/open.mach`](../../../../../src/system/os/windows
 | [`handle_path`](#handle_path) | the path the system has for an open object, whatever name it was reached by |
 | [`native_parent`](#native_parent) | locate the entry a path names, as openat resolves one: an absolute path whatever dirfd is, and a relative one walked from dirfd a component at a time, through links and dot entries |
 | [`open_root_utf8`](#open_root_utf8) | open_root_native for a UTF-8 path, converted once |
+| [`native_open_path`](#native_open_path) | open what a path names by CreateFileW, sharing it for every use |
 | [`open_root_native`](#open_root_native) | open a directory by a wide path, resolved by the W API |
 | [`open_relative_utf8`](#open_relative_utf8) | open one utf-8 component from a pinned directory descriptor |
 | [`open_relative_native`](#open_relative_native) | open one wide component from a pinned directory descriptor |
@@ -187,6 +188,24 @@ open_root_native for a UTF-8 path, converted once
 | :--- | :--- |
 | `path` | the path, nul-terminated UTF-8 |
 | **returns** | the new descriptor, or a negative native code |
+
+### native_open_path
+
+```mach
+pub fun native_open_path(path: *u16, desired: u32, security: ptr, creation: u32, attributes: u32, output: *isize) i64
+```
+
+open what a path names by CreateFileW, sharing it for every use
+
+| Parameter | |
+| :--- | :--- |
+| `path` | the path, resolved by the W API |
+| `desired` | the access rights |
+| `security` | the attributes a created object receives, nil for the inherited default |
+| `creation` | the CREATE_*, OPEN_* or TRUNCATE_* disposition |
+| `attributes` | FILE_ATTRIBUTE_* and FILE_FLAG_* |
+| `output` | receives the handle, written only on success |
+| **returns** | 0, or a negative native code |
 
 ### open_root_native
 

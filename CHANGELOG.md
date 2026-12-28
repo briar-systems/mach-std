@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A path of 260 characters or more works on windows in every filesystem call, and as the executable of a spawn, with no manifest and no registry setting (#1431). It is given to Win32 in the `\\?\` form, once absolute and normal, and a shorter path is given as it was. A directory is made past 247 characters the same way. The working directory and the directory a child starts in keep the short limit, which windows applies in either form.
+
 ## [11.16.0] - 2026-12-27
 
 ### Added
