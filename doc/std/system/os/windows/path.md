@@ -224,7 +224,9 @@ the path to give a W API for path, made next to the call
 the path itself wherever it fits the call once absolute. a longer one goes
 verbatim, which holds up to 32767 units, and since a verbatim path is not
 parsed it is made absolute and normal first, as the call does with any other.
-a path the system cannot make absolute is left for the call to refuse
+a long path under \\??\\ goes under \\\\?\\, since CreateDirectoryW holds only that
+one to no limit. a path the system cannot make absolute is left for the call to
+refuse
 
 | Parameter | |
 | :--- | :--- |
