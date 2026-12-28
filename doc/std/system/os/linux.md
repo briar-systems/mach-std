@@ -379,6 +379,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `watch_drop` | `fun` | [`std.system.os.linux.shared.watch_drop`](linux/shared.md#watch_drop) | end a watch, whose slot its caller may then release |
 | `watch_read` | `fun` | [`std.system.os.linux.shared.watch_read`](linux/shared.md#watch_read) | read the notices waiting, without waiting for one |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.linux.shared.sock_set_rcvtimeo`](linux/shared.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
+| `sock_wait_readable` | `fun` | [`std.system.os.linux.shared.sock_wait_readable`](linux/shared.md#sock_wait_readable) | wait until a receive on a socket would not block, or the time passes |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.linux.shared.DNS_HOSTS_PATH`](linux/shared.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.linux.shared.random_fill`](linux/shared.md#random_fill) | random |
 | `thread_spawn` | `fun` | [`std.system.os.linux.thread.thread_spawn`](linux/thread.md#thread_spawn) | threads |

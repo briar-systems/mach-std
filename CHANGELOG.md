@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `tcp.stream_wait_readable`, `udp.socket_wait_readable` and `socket.wait_readable` wait for a bounded time until a receive would not block, and leave the socket as it was (#1411). A read timeout does not on Windows, where Winsock documents a socket whose receive timed out as fit only to be closed, which the docs of `stream_set_read_timeout` and `socket_set_read_timeout` now say. A bring-your-own-OS implementation has to provide `os.sock_wait_readable`.
+
+### Fixed
+
+- `std.net.resolve.lookup` receives only from a socket that is readable (#1411). It received in slices of 10 ms by a read timeout and went on with the same socket after each that ran out, which Winsock does not support. Only a program that calls `lookup.query_name` or `lookup.resolve_name` itself ran this on Windows.
+
 ## [11.16.0] - 2026-12-27
 
 ### Added

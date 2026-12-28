@@ -24,6 +24,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | [`send_to`](#send_to) | send a datagram to a remote endpoint |
 | [`recv_from`](#recv_from) | receive a datagram and populate the source endpoint |
 | [`socket_set_read_timeout`](#socket_set_read_timeout) | bound blocking reads on a UDP socket to a timeout |
+| [`socket_wait_readable`](#socket_wait_readable) | wait until a receive on a UDP socket would not block, or the time passes |
 | [`socket_close`](#socket_close) | close a UDP socket |
 
 ---
@@ -181,13 +182,32 @@ bound blocking reads on a UDP socket to a timeout
 
 sets SO_RCVTIMEO on the socket. after ms elapses with no datagram pending, a
 recv_from returns a normalized timeout or would-block error. ms == 0
-restores indefinite blocking.
+restores indefinite blocking. on windows a receive that timed out leaves the
+socket in an indeterminate state, and it is then only to be closed.
+socket_wait_readable bounds a wait for a caller that goes on with the socket
+after it.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | the socket to bound reads on |
 | `ms` | timeout in milliseconds, or 0 for no timeout |
 | **returns** | ok on success, or the failure |
+
+### socket_wait_readable
+
+```mach
+pub fun socket_wait_readable(s: *Socket, ms: u64) res[bool, std.io.error.Error]
+```
+
+wait until a receive on a UDP socket would not block, or the time passes
+
+nothing is received, and the socket can be waited on again on every target
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the socket to wait on, with no other reader taking what arrives |
+| `ms` | milliseconds to wait at most, 0 to only look |
+| **returns** | true when recv_from would not block, whether it gives a datagram or a failure, false when the time passed, or the wait's own failure. INTERRUPTED when a signal ended it |
 
 ### socket_close
 
