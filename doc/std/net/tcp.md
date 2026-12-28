@@ -31,6 +31,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | [`stream_remote_endpoint`](#stream_remote_endpoint) | the remote endpoint of a stream |
 | [`stream_read`](#stream_read) | read bytes from a TCP stream |
 | [`stream_set_read_timeout`](#stream_set_read_timeout) | bound blocking reads on a TCP stream to a timeout |
+| [`stream_wait_readable`](#stream_wait_readable) | wait until a read on a TCP stream would not block, or the time passes |
 | [`stream_write`](#stream_write) | write bytes to a TCP stream |
 | [`stream_shutdown`](#stream_shutdown) | shut down part or all of a TCP stream |
 | [`stream_close`](#stream_close) | close a TCP stream |
@@ -301,12 +302,31 @@ bound blocking reads on a TCP stream to a timeout
 sets SO_RCVTIMEO on the stream. after ms elapses with no data pending, a
 stream_read returns a normalized timeout or would-block error after the
 interval, distinct from a peer close. ms == 0 restores indefinite blocking.
+on windows a read that timed out leaves the connection in an indeterminate
+state, and the stream is then only to be closed. stream_wait_readable bounds a
+wait for a caller that goes on with the stream after it.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | the stream to bound reads on |
 | `ms` | timeout in milliseconds, or 0 for no timeout |
 | **returns** | ok on success, or the failure |
+
+### stream_wait_readable
+
+```mach
+pub fun stream_wait_readable(s: *Stream, ms: u64) res[bool, std.io.error.Error]
+```
+
+wait until a read on a TCP stream would not block, or the time passes
+
+nothing is read, and the stream can be waited on again on every target
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the stream to wait on, with no other reader taking what arrives |
+| `ms` | milliseconds to wait at most, 0 to only look |
+| **returns** | true when stream_read would not block, whether it gives data, the peer's close or a failure, false when the time passed, or the wait's own failure. INTERRUPTED when a signal ended it |
 
 ### stream_write
 

@@ -32,6 +32,7 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.handle`](../io/handle
 | [`set_value`](#set_value) | set an option that takes a number |
 | [`get_value`](#get_value) | read a value option |
 | [`acknowledged`](#acknowledged) | how many of the bytes written to a connected TCP socket its peer has acknowledged |
+| [`wait_readable`](#wait_readable) | wait until a receive on a socket would not block, or the time passes |
 | [`set_linger`](#set_linger) | set a socket's SO_LINGER |
 | [`get_linger`](#get_linger) | read a socket's SO_LINGER |
 | [`local_endpoint`](#local_endpoint) | the local endpoint a socket is bound to |
@@ -331,6 +332,24 @@ writing has its end to deliver too, which linux counts as one byte.
 | `handle` | the socket |
 | `written` | every byte the socket has taken since it was connected |
 | **returns** | the count, or the failure. UNSUPPORTED on windows, which does not say |
+
+### wait_readable
+
+```mach
+pub fun wait_readable(handle: std.io.handle.SocketHandle, ms: u64) res[bool, std.io.error.Error]
+```
+
+wait until a receive on a socket would not block, or the time passes
+
+nothing is received and the socket is left as it was, so a caller can wait on it again
+and again. a read timeout does not allow that on windows, where a receive that timed out
+leaves the socket fit only to be closed
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the socket, with no other reader taking what arrives |
+| `ms` | milliseconds to wait at most, 0 to only look |
+| **returns** | true when a receive would not block, whether it gives data, the end of the stream or a failure, false when the time passed, or the wait's own failure. INTERRUPTED when a signal ended it |
 
 ### set_linger
 

@@ -330,6 +330,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `sock_connect_poll` | `fun` | [`std.system.os.windows.socket.sock_connect_poll`](socket.md#sock_connect_poll) | ask whether a connect sock_connect_begin started has settled, without waiting |
 | `sock_inheritable` | `fun` | [`std.system.os.windows.socket.sock_inheritable`](socket.md#sock_inheritable) | whether child processes inherit a socket |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.windows.socket.sock_set_rcvtimeo`](socket.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
+| `sock_wait_readable` | `fun` | [`std.system.os.windows.socket.sock_wait_readable`](socket.md#sock_wait_readable) | wait until a receive on a socket would not block, or the time passes |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.windows.socket.DNS_HOSTS_PATH`](socket.md#constants) | the system's hosts file |
 | `spawn` | `fun` | [`std.system.os.windows.spawn.spawn`](spawn.md#spawn) | create a child process running the given program |
 | `spawn_grouped` | `fun` | [`std.system.os.windows.spawn.spawn_grouped`](spawn.md#spawn_grouped) | create a child process running the given program, placed in its own new job object (see spawn_redirected_in_grouped) |

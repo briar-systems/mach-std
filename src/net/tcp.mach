@@ -3,7 +3,6 @@
 use io_error:  std.io.error;
 use io_handle: std.io.handle;
 use std.system.capability;
-#[testing]
 use std.types.bool.bool;
 use std.types.bool.false;
 #[testing]
@@ -296,6 +295,9 @@ pub fun stream_read(s: *Stream, buf: *u8, len: usize) res[usize, io_error.Error]
 # sets SO_RCVTIMEO on the stream. after ms elapses with no data pending, a
 # stream_read returns a normalized timeout or would-block error after the
 # interval, distinct from a peer close. ms == 0 restores indefinite blocking.
+# on windows a read that timed out leaves the connection in an indeterminate
+# state, and the stream is then only to be closed. stream_wait_readable bounds a
+# wait for a caller that goes on with the stream after it.
 # ---
 # s:   the stream to bound reads on
 # ms:  timeout in milliseconds, or 0 for no timeout
@@ -306,6 +308,19 @@ pub fun stream_set_read_timeout(s: *Stream, ms: u64) err[io_error.Error] {
         ret err[io_error.Error].err{os.error(code, io_error.OP_OPTION)};
     }
     ret err[io_error.Error].ok{};
+}
+
+# wait until a read on a TCP stream would not block, or the time passes
+#
+# nothing is read, and the stream can be waited on again on every target
+# ---
+# s:   the stream to wait on, with no other reader taking what arrives
+# ms:  milliseconds to wait at most, 0 to only look
+# ret: true when stream_read would not block, whether it gives data, the peer's
+#      close or a failure, false when the time passed, or the wait's own
+#      failure. INTERRUPTED when a signal ended it
+pub fun stream_wait_readable(s: *Stream, ms: u64) res[bool, io_error.Error] {
+    ret socket_api.wait_readable(s.handle, ms);
 }
 
 # write bytes to a TCP stream
@@ -682,7 +697,17 @@ test tcp__an_accepted_socket_takes_no_flags_from_its_listener {
     ret 0;
 }
 
-test tcp__read_timeout_bounds_a_blocking_read {
+# whether a wait of ms on a stream ends with it readable, or not, as expected
+#[testing]
+fun waits_readable(s: *Stream, ms: u64, expected: bool) bool {
+    val res_waited: res[bool, io_error.Error] = stream_wait_readable(s, ms);
+    ret sel res_waited.ok && res_waited.ok == expected;
+}
+
+# a wait leaves the stream as it was, and is over for data as for the peer's close,
+# but not for urgent data, which a read does not return.
+# a read that timed out leaves it fit only to be closed on windows, so that comes last
+test tcp__waits_and_read_timeouts_bound_a_blocking_read {
     $if ($mach.build.sys == $mach.sys.windows) {
         # loopback connect/accept plus SO_RCVTIMEO semantics are unreliable under
         # wine (winsock is emulated). skip until run on genuine windows.
@@ -719,34 +744,48 @@ test tcp__read_timeout_bounds_a_blocking_read {
     var rc:  i32 = 0;
     var buf: [8]u8;
 
-    # a bounded read with nothing pending must time out, not block forever.
-    val err_stream_set_read_timeout: err[io_error.Error] = stream_set_read_timeout(?server, 100);
-    if (sel err_stream_set_read_timeout.err) { rc = 1; }
+    # nothing is pending, twice over
+    if (!waits_readable(?server, 0, false))             { rc = 2; }
+    if (rc == 0 && !waits_readable(?server, 20, false)) { rc = 3; }
+
+    # an urgent byte is no data for a read
     if (rc == 0) {
-        val res_stream_read: res[usize, io_error.Error] = stream_read(?server, ?buf[0], 8);
-        if (sel res_stream_read.err) {
-            if (res_stream_read.err.kind != io_error.TIMEOUT && res_stream_read.err.kind != io_error.WOULD_BLOCK) { rc = 1; }
-        }
-        or {
-            rc = 1;
-        }
+        val MSG_OOB: i32 = 1;
+        var urgent:  u8  = '!';
+        if (os.sock_sendto(client.handle.value, ?urgent, 1, MSG_OOB, nil, 0) != 1) { rc = 12; }
     }
+    if (rc == 0 && !waits_readable(?server, 20, false)) { rc = 13; }
 
     # a read with data pending returns the data.
     if (rc == 0) {
         val payload:          str                        = "hi";
         val res_stream_write: res[usize, io_error.Error] = stream_write(?client, payload::*u8, 2);
-        if (!(sel res_stream_write.ok && res_stream_write.ok == 2)) { rc = 1; }
+        if (!(sel res_stream_write.ok && res_stream_write.ok == 2)) { rc = 4; }
     }
+    if (rc == 0 && !waits_readable(?server, 10000, true)) { rc = 5; }
     if (rc == 0) {
         val res_stream_read: res[usize, io_error.Error] = stream_read(?server, ?buf[0], 8);
-        if (!(sel res_stream_read.ok && res_stream_read.ok == 2) || buf[0] != 'h' || buf[1] != 'i') { rc = 1; }
+        if (!(sel res_stream_read.ok && res_stream_read.ok == 2) || buf[0] != 'h' || buf[1] != 'i') { rc = 6; }
+    }
+
+    # a bounded read with nothing pending must time out, not block forever.
+    if (rc == 0 && refused(stream_set_read_timeout(?server, 100))) { rc = 7; }
+    if (rc == 0) {
+        val res_stream_read: res[usize, io_error.Error] = stream_read(?server, ?buf[0], 8);
+        if (sel res_stream_read.err) {
+            if (res_stream_read.err.kind != io_error.TIMEOUT && res_stream_read.err.kind != io_error.WOULD_BLOCK) { rc = 8; }
+        }
+        or {
+            rc = 9;
+        }
     }
 
     # ms == 0 restores indefinite blocking (the call must succeed).
-    if (rc == 0 && refused(stream_set_read_timeout(?server, 0))) { rc = 1; }
+    if (rc == 0 && refused(stream_set_read_timeout(?server, 0))) { rc = 10; }
 
+    # the other end has read nothing, so its peer's close is what ends its wait
     stream_close(?server);
+    if (rc == 0 && !waits_readable(?client, 10000, true)) { rc = 11; }
     stream_close(?client);
     listener_close(?ln);
     ret rc;
