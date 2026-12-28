@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `filesystem.symlink` makes a link on windows whose relative target holds `..` and whose own path starts with `\\?\` (#1441). It was refused with `EINVAL`, because the target's dots went unresolved into a path win32 does not parse.
+
 ## [11.17.0] - 2026-12-28
 
 ### Added

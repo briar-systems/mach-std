@@ -30,6 +30,7 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`wide_verbatim`](#wide_verbatim) | a verbatim path reaches the object manager unparsed, so only \\ separates it |
 | [`wide_root`](#wide_root) | the units of an absolute path that name its root: the drive, the share, or what follows \\\\?\\, \\??\\ and \\\\.\\, without the separator after it, and none for a path at the root of the current drive |
 | [`call_path`](#call_path) | the path to give a W API for path, made next to the call |
+| [`verbatim_dots_resolve`](#verbatim_dots_resolve) | resolve the dot entries of what was joined onto a verbatim path, in place |
 | [`rooted_separator`](#rooted_separator) | whether a unit separates the components of an absolute path |
 | [`path_is_abs`](#path_is_abs) | whether a path starts at a root or a drive |
 
@@ -234,6 +235,23 @@ refuse
 | `limit` | the units the call takes, PATH_UNITS or DIRECTORY_PATH_UNITS |
 | `out` | receives the path, borrowed or owned, released with native_path_release |
 | **returns** | 0, or ENOMEM, which leaves nothing to release |
+
+### verbatim_dots_resolve
+
+```mach
+pub fun verbatim_dots_resolve(path: *u16, from: usize)
+```
+
+resolve the dot entries of what was joined onto a verbatim path, in place
+
+win32 parses no verbatim path, so a dot entry in one is a name like any other.
+what was joined on is resolved here, and the names before it stay as they are
+unless a ".." drops them. the root is never dropped
+
+| Parameter | |
+| :--- | :--- |
+| `path` | the nul-terminated verbatim path, only '\\\\' between its components |
+| `from` | the unit the joined part starts at, just past a separator |
 
 ### rooted_separator
 
