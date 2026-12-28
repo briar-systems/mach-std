@@ -27,8 +27,8 @@ pub fun read_link_native(path: *u16, buf: *u16, size: usize) i64
 read the target the symlink or directory junction at path holds, in UTF-16 units
 
 a relative target is as it was stored. an absolute one is stored under the
-object manager's \\??\\, which no win32 path has, so it is given as a drive or
-UNC path, or under \\\\?\\ where it names a volume by neither
+object manager's \\??\\, so it is given as a drive or UNC path, or under \\\\?\\
+where it names a volume by neither
 
 | Parameter | |
 | :--- | :--- |
