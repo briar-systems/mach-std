@@ -353,6 +353,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `sock_accept_context` | `fun` | [`std.system.os.windows.overlapped.sock_accept_context`](windows/overlapped.md#sock_accept_context) | give a socket AcceptEx accepted its listener's context |
 | `sock_connect_context` | `fun` | [`std.system.os.windows.overlapped.sock_connect_context`](windows/overlapped.md#sock_connect_context) | update a socket ConnectEx connected to its connected context |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.windows.socket.sock_set_rcvtimeo`](windows/socket.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
+| `sock_wait_readable` | `fun` | [`std.system.os.windows.socket.sock_wait_readable`](windows/socket.md#sock_wait_readable) | wait until a receive on a socket would not block, or the time passes |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.windows.socket.DNS_HOSTS_PATH`](windows/socket.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.windows.entropy.random_fill`](windows/entropy.md#random_fill) | random |
 | `thread_spawn` | `fun` | [`std.system.os.windows.thread.thread_spawn`](windows/thread.md#thread_spawn) | threads |

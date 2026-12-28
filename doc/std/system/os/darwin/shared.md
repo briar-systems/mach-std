@@ -196,6 +196,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sock_remote_addr`](#sock_remote_addr) | read a connected socket's peer address |
 | [`sock_inheritable`](#sock_inheritable) | whether a child process would inherit a socket |
 | [`sock_set_rcvtimeo`](#sock_set_rcvtimeo) | set the receive timeout on a socket |
+| [`sock_wait_readable`](#sock_wait_readable) | wait until a receive on a socket would not block, or the time passes |
 | [`random_fill`](#random_fill) | fill a buffer with cryptographic random bytes via getentropy |
 | [`clock_gettime`](#clock_gettime) | read a clock into a timespec |
 | [`error_message`](#error_message) | a human-readable message for a negated errno |
@@ -3249,6 +3250,22 @@ the low word and the padding stays zero, so the byte image matches the linux
 | `fd` | socket fd |
 | `ms` | timeout in milliseconds, or 0 for no timeout |
 | **returns** | 0 on success, or negative errno |
+
+### sock_wait_readable
+
+```mach
+pub fun sock_wait_readable(fd: usize, ms: u64) i64
+```
+
+wait until a receive on a socket would not block, or the time passes
+
+nothing is received and the socket is left as it was, so it can be waited on again
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the native socket |
+| `ms` | milliseconds to wait at most, capped at 0x7fffffff, 0 to only look |
+| **returns** | 1 when a receive would not block, a failure the socket holds and the end of its stream included, 0 when the time passed, or negative errno, EINTR for a wait a signal ended |
 
 ### random_fill
 

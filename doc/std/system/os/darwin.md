@@ -329,6 +329,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `watch_read` | `fun` | [`std.system.os.darwin.shared.watch_read`](darwin/shared.md#watch_read) | read the notices waiting, without waiting for one |
 | `watch_add_native` | `fun` | [`std.system.os.darwin.shared.watch_add`](darwin/shared.md#watch_add) | watch what path names against dirfd, as kind says |
 | `sock_set_rcvtimeo` | `fun` | [`std.system.os.darwin.shared.sock_set_rcvtimeo`](darwin/shared.md#sock_set_rcvtimeo) | set the receive timeout on a socket |
+| `sock_wait_readable` | `fun` | [`std.system.os.darwin.shared.sock_wait_readable`](darwin/shared.md#sock_wait_readable) | wait until a receive on a socket would not block, or the time passes |
 | `DNS_HOSTS_PATH` | `val` | [`std.system.os.darwin.shared.DNS_HOSTS_PATH`](darwin/shared.md#constants) | dns |
 | `random_fill` | `fun` | [`std.system.os.darwin.shared.random_fill`](darwin/shared.md#random_fill) | random |
 | `thread_spawn` | `fun` | [`std.system.os.darwin.shared.thread_spawn`](darwin/shared.md#thread_spawn) | threads |
