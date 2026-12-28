@@ -26,9 +26,9 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | [`wide_ends_in_dots`](#wide_ends_in_dots) | whether a path ends in a dot entry, and so names a directory by no name of its own |
 | [`wide_component`](#wide_component) | a single wide component names one entry: not empty, not a dot entry, and free of nul, separators and the stream delimiter |
 | [`wide_separator`](#wide_separator) | whether a unit separates path components |
-| [`wide_absolute`](#wide_absolute) | an absolute path names its object without any directory handle, as on posix: drive-rooted (C:\\x), root-relative (\\x, on the current drive), UNC (\\\\server\\share\\x), verbatim (\\\\?\\) and device (\\\\.\\) |
+| [`wide_absolute`](#wide_absolute) | an absolute path names its object without any directory handle, as on posix: drive-rooted (C:\\x), root-relative (\\x, on the current drive), UNC (\\\\server\\share\\x), verbatim (\\\\?\\ or \\??\\) and device (\\\\.\\) |
 | [`wide_verbatim`](#wide_verbatim) | a verbatim path reaches the object manager unparsed, so only \\ separates it |
-| [`wide_root`](#wide_root) | the units of an absolute path that name its root: the drive, the share, or what follows \\\\?\\ and \\\\.\\, without the separator after it, and none for a path at the root of the current drive |
+| [`wide_root`](#wide_root) | the units of an absolute path that name its root: the drive, the share, or what follows \\\\?\\, \\??\\ and \\\\.\\, without the separator after it, and none for a path at the root of the current drive |
 | [`call_path`](#call_path) | the path to give a W API for path, made next to the call |
 | [`rooted_separator`](#rooted_separator) | whether a unit separates the components of an absolute path |
 | [`path_is_abs`](#path_is_abs) | whether a path starts at a root or a drive |
@@ -192,7 +192,7 @@ pub fun wide_absolute(path: *u16) bool
 
 an absolute path names its object without any directory handle, as on
 posix: drive-rooted (C:\\x), root-relative (\\x, on the current drive), UNC
-(\\\\server\\share\\x), verbatim (\\\\?\\) and device (\\\\.\\)
+(\\\\server\\share\\x), verbatim (\\\\?\\ or \\??\\) and device (\\\\.\\)
 
 ### wide_verbatim
 
@@ -200,7 +200,8 @@ posix: drive-rooted (C:\\x), root-relative (\\x, on the current drive), UNC
 pub fun wide_verbatim(path: *u16) bool
 ```
 
-a verbatim path reaches the object manager unparsed, so only \\ separates it
+a verbatim path reaches the object manager unparsed, so only \\ separates it. it
+starts with \\\\?\\, or with \\??\\, the object manager's own name for the same place
 
 ### wide_root
 
@@ -209,7 +210,7 @@ pub fun wide_root(path: *u16) usize
 ```
 
 the units of an absolute path that name its root: the drive, the share, or
-what follows \\\\?\\ and \\\\.\\, without the separator after it, and none for a
+what follows \\\\?\\, \\??\\ and \\\\.\\, without the separator after it, and none for a
 path at the root of the current drive
 
 ### call_path
