@@ -11,6 +11,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | Type | | |
 | :--- | :--- | :--- |
 | [`Pending`](#pending) | `rec` | a system lookup its caller may stop waiting for |
+| [`Gathered`](#gathered) | `rec` | the distinct addresses one lookup gathers, in the order it finds them |
 | [`Host`](#host) | `tag` | what a query's host is before any name is looked up |
 
 | Functions | |
@@ -22,11 +23,15 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | [`pending_wait`](#pending_wait) | wait for the completion under a scope, asking the scope at least every POLL_MSEC |
 | [`pending_done`](#pending_done) | publish that the completion has stored its result, waking a waiting caller |
 | [`pending_release`](#pending_release) | let go of one reference |
+| [`allocation_error`](#allocation_error) | the error for an allocator's refusal |
 | [`clear`](#clear) | empty a resolution without freeing anything and give it an owner |
 | [`dnit`](#dnit) | release the resolution's storage, attempting both buffers |
 | [`allocate_endpoints`](#allocate_endpoints) | allocate endpoint storage for a resolution from its allocator |
 | [`endpoint_equal`](#endpoint_equal) | whether two endpoints are one |
 | [`collect_address`](#collect_address) | append an address to a fixed collection unless it is already held |
+| [`gathered_make`](#gathered_make) | make an empty collection |
+| [`gathered_reserve`](#gathered_reserve) | make room for more addresses, as far as the limit leaves use for them |
+| [`gathered_dnit`](#gathered_dnit) | give back the storage a collection took from its owner |
 | [`valid`](#valid) | check a resolution's fields are consistent with each other |
 | [`within_limits`](#within_limits) | check a valid resolution's storage stays within the caller's limits |
 | [`deduplicate`](#deduplicate) | drop repeated endpoints, keeping each first occurrence in its order |
@@ -70,6 +75,34 @@ and the completion touches nothing of the caller's
 | :--- | :--- | :--- |
 | `state` | `u32` | RUNNING until the completion has stored its result, then DONE. the word the caller waits on |
 | `refs` | `i64` | the references still held, 2 when made |
+
+### Gathered
+
+```mach
+pub rec Gathered {
+    items:    *std.net.ip.Addr;
+    capacity: usize;
+    count:    usize;
+    limit:    usize;
+    owner:    *std.allocator.Allocator;
+    is_grown: bool;
+}
+```
+
+the distinct addresses one lookup gathers, in the order it finds them
+
+they start in storage the lookup's own frame has, which an ordinary answer
+fits, and move to the owner's once there are more. nothing is gathered further
+past the limit than the one address that shows it is passed
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `items` | `*std.net.ip.Addr` | the addresses |
+| `capacity` | `usize` | slots in items |
+| `count` | `usize` | addresses held |
+| `limit` | `usize` | the most the lookup may report, which a count above it exceeds |
+| `owner` | `*std.allocator.Allocator` | the allocator more storage comes from, or nil for a collection that keeps to its first slots and drops the rest |
+| `is_grown` | `bool` | items is the owner's |
 
 ### Host
 
@@ -179,6 +212,19 @@ let go of one reference
 | `pending` | the lookup, not to be used again by this holder |
 | **returns** | true for the last, whose holder frees the request and any result in it |
 
+### allocation_error
+
+```mach
+pub fun allocation_error(failure: std.allocator.Error) std.net.resolve.types.Error
+```
+
+the error for an allocator's refusal
+
+| Parameter | |
+| :--- | :--- |
+| `failure` | the refusal |
+| **returns** | OUT_OF_MEMORY, SYSTEM_FAILURE with the system's code for a refused release, or INVALID for a call the allocator does not take |
+
 ### clear
 
 ```mach
@@ -256,6 +302,48 @@ dropped
 | `count` | addresses already held |
 | `addr` | the address to add |
 | **returns** | addresses held afterwards |
+
+### gathered_make
+
+```mach
+pub fun gathered_make(items: *std.net.ip.Addr, capacity: usize, limit: usize, owner: *std.allocator.Allocator) Gathered
+```
+
+make an empty collection
+
+| Parameter | |
+| :--- | :--- |
+| `items` | its first storage, which outlives it |
+| `capacity` | slots in items |
+| `limit` | the most the lookup may report |
+| `owner` | the allocator more storage comes from, or nil to keep to items |
+| **returns** | the collection, which gathered_dnit ends |
+
+### gathered_reserve
+
+```mach
+pub fun gathered_reserve(gathered: *Gathered, extra: usize) err[std.net.resolve.types.Error]
+```
+
+make room for more addresses, as far as the limit leaves use for them
+
+| Parameter | |
+| :--- | :--- |
+| `gathered` | the collection |
+| `extra` | how many addresses may follow |
+| **returns** | ok, also when a collection without an owner has less room than that, or the allocator refusal, with the collection as it was |
+
+### gathered_dnit
+
+```mach
+pub fun gathered_dnit(gathered: *Gathered)
+```
+
+give back the storage a collection took from its owner
+
+| Parameter | |
+| :--- | :--- |
+| `gathered` | the collection, not to be used again |
 
 ### valid
 

@@ -7,6 +7,7 @@
 # resolver's own policy, how long one request waits before the next server is
 # tried, and never outlasts the scope
 
+use std.allocator;
 use std.chrono.duration;
 use std.chrono.time;
 use std.crypto.rand;
@@ -17,6 +18,7 @@ use std.memory;
 use std.net.ip;
 use std.net.resolve.conf;
 use std.net.resolve.shared;
+use std.net.resolve.types;
 use std.net.resolve.wire;
 use socket_api: std.net.socket;
 use std.net.tcp;
@@ -29,13 +31,14 @@ use std.sync.thread;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
 
-# the most addresses one lookup keeps
+# the most addresses an Answer keeps
 pub val MAX_ADDRS: usize = 32;
 
 # how a lookup ended
@@ -49,8 +52,11 @@ pub val MAX_ADDRS: usize = 32;
 #            nil scope)
 pub tag Outcome: u8 { found; no_name; temporary; failed; ended: cancel.Reason; }
 
-# a completed lookup: addresses in the order their responses arrived, each
-# response's records in answer order, and the canonical name
+# a completed lookup in fixed storage: addresses in the order their responses
+# arrived, each response's records in answer order, and the canonical name
+#
+# the responses share its places, so a host with MAX_ADDRS addresses of one kind
+# may have none of the other here. resolve_all keeps every one
 # ---
 # addrs:            the distinct addresses found, at most MAX_ADDRS
 # count:            valid entries in addrs
@@ -63,6 +69,34 @@ pub rec Answer {
     count:            usize;
     canonical:        [254]u8;
     canonical_length: usize;
+}
+
+# what a lookup gathers, as an Answer has it but in storage that may grow
+# ---
+# addresses:        where the distinct addresses go, which the caller made and ends
+# canonical:        254 bytes for the canonical name, as Answer describes it
+# canonical_length: text length of canonical, 0 when there is none
+# refused:          kind NO_ERROR, or the allocator refusal that ended the lookup
+pub rec Found {
+    addresses:        *shared.Gathered;
+    canonical:        *u8;
+    canonical_length: usize;
+    refused:          types.Error;
+}
+
+# make a lookup's result empty
+# ---
+# addresses: where its addresses go
+# canonical: 254 bytes for its canonical name
+# ret:       the result, which borrows both
+pub fun found_make(addresses: *shared.Gathered, canonical: *u8) Found {
+    canonical[0] = 0;
+    ret Found{
+        addresses:        addresses,
+        canonical:        canonical,
+        canonical_length: 0,
+        refused:          shared.error(types.NO_ERROR, 0),
+    };
 }
 
 rec Pending {
@@ -116,22 +150,32 @@ fun visit_deadline(timeout_ms: u64) opt[time.Instant] {
     ret opt[time.Instant].some{time.instant_add(res_started.ok, (timeout_ms::i64) * duration.MILLISECOND)};
 }
 
-fun collect(answer: *Answer, addrs: *ip.Addr, count: usize) {
-    var i: usize = 0;
-    for (i < count) {
-        answer.count = shared.collect_address(?answer.addrs[0], MAX_ADDRS, answer.count, addrs[i]);
-        i            = i + 1;
+# parse a message as the response to a pending query, its addresses going behind
+# those the lookup has. they count once the response is absorbed. a refused
+# allocation is kept in found.refused
+# ---
+# ret: whether the message answers the query
+fun read_response(message: *u8, length: usize, pending: *Pending, found: *Found, parsed: *wire.Parsed) bool {
+    val addresses:    *shared.Gathered = found.addresses;
+    val err_reserved: err[types.Error] = shared.gathered_reserve(addresses, wire.address_bound(message, length, pending.qtype));
+    if (sel err_reserved.err) {
+        found.refused = err_reserved.err;
+        ret false;
     }
+    ret wire.parse(message, length, pending.id, pending.qtype, ?addresses.items[addresses.count],
+        addresses.capacity - addresses.count, found.canonical, 254, parsed);
 }
 
-# absorb one parsed response into the pending query and the answer. a
+# absorb one parsed response into the pending query and the result. a
 # failure code leaves the query unanswered for the next server
-fun absorb(pending: *Pending, parsed: *wire.Parsed, addrs: *ip.Addr, answer: *Answer) {
+fun absorb(pending: *Pending, parsed: *wire.Parsed, found: *Found) {
     if (parsed.rcode == wire.RCODE_OK) {
         pending.answered   = true;
         pending.found_name = true;
-        collect(answer, addrs, parsed.addr_count);
-        if (parsed.canonical_length != 0) { answer.canonical_length = parsed.canonical_length; }
+        # no query is answered twice and each asks for its own kind, so none of
+        # these is held already
+        found.addresses.count = found.addresses.count + parsed.addr_count;
+        if (parsed.canonical_length != 0) { found.canonical_length = parsed.canonical_length; }
         ret;
     }
     if (parsed.rcode == wire.RCODE_NXDOMAIN) {
@@ -139,12 +183,32 @@ fun absorb(pending: *Pending, parsed: *wire.Parsed, addrs: *ip.Addr, answer: *An
     }
 }
 
+# read as many bytes of a TCP answer as asked for
+# ---
+# ret: readable once they are there, lapsed when the server sends no more in
+#      time, or ended with the scope
+fun read_exactly(stream: *tcp.Stream, buf: *u8, length: usize, scope: *cancel.Scope, deadline: time.Instant) Wait {
+    var received: usize = 0;
+    for (received < length) {
+        val wait: Wait = wait_readable(stream.handle, scope, deadline);
+        if (!sel wait.readable) { ret wait; }
+        val res_stream_read: res[usize, io_error.Error] = tcp.stream_read(stream, ?buf[received], length - received);
+        if (sel res_stream_read.err) {
+            if (io_error.retryable(res_stream_read.err)) { cnt; }
+            ret Wait.lapsed{};
+        }
+        if (res_stream_read.ok == 0) { ret Wait.lapsed{}; }
+        received = received + res_stream_read.ok;
+    }
+    ret Wait.readable{};
+}
+
 # retry one truncated query over TCP against the same server, waiting at most
 # timeout_ms for its answer
 # ---
 # ret: active when the retry ran to its end, whether or not it answered the
 #      query, or the reason the scope ended it
-fun exchange_tcp(server: ip.Endpoint, pending: *Pending, timeout_ms: u64, scope: *cancel.Scope, answer: *Answer) cancel.Reason {
+fun exchange_tcp(server: ip.Endpoint, pending: *Pending, timeout_ms: u64, scope: *cancel.Scope, found: *Found) cancel.Reason {
     val opt_deadline: opt[time.Instant] = visit_deadline(timeout_ms);
     # an unreadable clock cannot bound the wait, so the retry ends as if it lapsed
     if (sel opt_deadline.none) { ret cancel.Reason.active{}; }
@@ -177,34 +241,36 @@ fun exchange_tcp(server: ip.Endpoint, pending: *Pending, timeout_ms: u64, scope:
         sent = sent + n;
     }
 
-    var response: [4096]u8;
-    var received: usize = 0;
-    var expected: usize = 2;
-    for (received < expected) {
-        val wait: Wait = wait_readable(stream.handle, scope, opt_deadline.some);
-        if (sel wait.ended)  { ret wait.ended; }
-        if (sel wait.lapsed) { ret cancel.Reason.active{}; }
-        val res_stream_read: res[usize, io_error.Error] = tcp.stream_read(?stream, ?response[received], expected - received);
-        if (sel res_stream_read.err) {
-            if (io_error.retryable(res_stream_read.err)) { cnt; }
+    var prefix: [2]u8;
+    val sized:  Wait = read_exactly(?stream, ?prefix[0], 2, scope, opt_deadline.some);
+    if (sel sized.ended)  { ret sized.ended; }
+    if (sel sized.lapsed) { ret cancel.Reason.active{}; }
+    val length: usize = (prefix[0]::usize << 8) | prefix[1]::usize;
+    if (length < wire.HEADER_LENGTH) { ret cancel.Reason.active{}; }
+
+    # an ordinary answer fits this frame, and a longer one comes from the owner
+    var near:    [4096]u8;
+    var message: *u8                  = ?near[0];
+    val owner:   *allocator.Allocator = found.addresses.owner;
+    val is_long: bool                 = length > wire.MAX_MESSAGE;
+    if (is_long) {
+        if (owner == nil) { ret cancel.Reason.active{}; }
+        val res_allocated: res[*u8, allocator.Error] = allocator.allocate[u8](owner, length);
+        if (sel res_allocated.err) {
+            found.refused = shared.allocation_error(res_allocated.err);
             ret cancel.Reason.active{};
         }
-        val n: usize = res_stream_read.ok;
-        if (n == 0) { ret cancel.Reason.active{}; }
-        received = received + n;
-        if (received == 2 && expected == 2) {
-            val body: usize = (response[0]::usize << 8) | response[1]::usize;
-            if (body < wire.HEADER_LENGTH || body > wire.MAX_MESSAGE - 2) { ret cancel.Reason.active{}; }
-            expected = body + 2;
-        }
+        message = res_allocated.ok;
+    }
+    fin {
+        if (is_long) { allocator.deallocate[u8](owner, message, length); }
     }
 
-    var addrs:  [32]ip.Addr;
+    val answered: Wait = read_exactly(?stream, message, length, scope, opt_deadline.some);
+    if (sel answered.ended)  { ret answered.ended; }
+    if (sel answered.lapsed) { ret cancel.Reason.active{}; }
     var parsed: wire.Parsed;
-    if (!wire.parse(?response[2], received - 2, pending.id, pending.qtype, ?addrs[0], 32,
-        ?answer.canonical[0], 254, ?parsed)) { ret cancel.Reason.active{}; }
-    if (parsed.truncated) { ret cancel.Reason.active{}; }
-    absorb(pending, ?parsed, ?addrs[0], answer);
+    if (read_response(message, length, pending, found, ?parsed) && !parsed.truncated) { absorb(pending, ?parsed, found); }
     ret cancel.Reason.active{};
 }
 
@@ -213,7 +279,7 @@ fun exchange_tcp(server: ip.Endpoint, pending: *Pending, timeout_ms: u64, scope:
 # or timeout_ms lapses
 # ---
 # ret: active when the visit ran to its end, or the reason the scope ended it
-fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeout_ms: u64, scope: *cancel.Scope, answer: *Answer) cancel.Reason {
+fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeout_ms: u64, scope: *cancel.Scope, found: *Found) cancel.Reason {
     val why: cancel.Reason = shared.scope_reason(scope);
     if (!sel why.active) { ret why; }
     var res_created: res[udp.Socket, io_error.Error];
@@ -265,21 +331,21 @@ fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeo
                 i = i + 1;
                 cnt;
             }
-            var addrs:  [32]ip.Addr;
             var parsed: wire.Parsed;
-            if (!wire.parse(?response[0], length, pending[i].id, pending[i].qtype, ?addrs[0], 32,
-                ?answer.canonical[0], 254, ?parsed)) {
+            if (!read_response(?response[0], length, ?pending[i], found, ?parsed)) {
+                if (found.refused.kind != types.NO_ERROR) { ret why; }
                 i = i + 1;
                 cnt;
             }
             if (parsed.truncated && parsed.rcode == wire.RCODE_OK) {
-                val retried: cancel.Reason = exchange_tcp(server, ?pending[i], timeout_ms, scope, answer);
-                if (!sel retried.active) { ret retried; }
+                val retried: cancel.Reason = exchange_tcp(server, ?pending[i], timeout_ms, scope, found);
+                if (!sel retried.active)                  { ret retried; }
+                if (found.refused.kind != types.NO_ERROR) { ret why; }
                 pending[i].settled = true;
                 outstanding        = outstanding - 1;
                 brk;
             }
-            absorb(?pending[i], ?parsed, ?addrs[0], answer);
+            absorb(?pending[i], ?parsed, found);
             pending[i].settled = true;
             outstanding        = outstanding - 1;
             brk;
@@ -288,22 +354,12 @@ fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeo
     ret why;
 }
 
-# query one fully-composed name (hostname, optionally suffixed by a search
-# domain) for the requested families across the configured nameservers
-# ---
-# config:   the resolver policy
-# scope:    bounds and cancels the lookup
-# hostname: the name to ask for
-# domain:   a search domain to append, or nil
-# want_v4:  ask for A records
-# want_v6:  ask for AAAA records
-# answer:   filled with what was found, meaningful when the outcome is found
-# ret:      how the lookup ended
-pub fun query_name(config: *conf.Config, scope: *cancel.Scope, hostname: str, domain: *u8,
-    want_v4: bool, want_v6: bool, answer: *Answer) Outcome {
-    answer.count            = 0;
-    answer.canonical[0]     = 0;
-    answer.canonical_length = 0;
+# ask for one fully-composed name, as query_name does, into storage that may grow
+fun ask(config: *conf.Config, scope: *cancel.Scope, hostname: str, domain: *u8,
+    want_v4: bool, want_v6: bool, found: *Found) Outcome {
+    found.addresses.count  = 0;
+    found.canonical[0]     = 0;
+    found.canonical_length = 0;
     if (config.nameserver_count == 0 || (!want_v4 && !want_v6)) { ret Outcome.failed{}; }
 
     var pending:       [2]Pending;
@@ -345,14 +401,15 @@ pub fun query_name(config: *conf.Config, scope: *cancel.Scope, hostname: str, do
             if (!outstanding) { brk; }
             val index: usize         = (start + server) % config.nameserver_count;
             val why:   cancel.Reason = exchange(config.nameservers[index], ?pending[0], pending_count,
-                config.timeout_ms, scope, answer);
-            if (!sel why.active) { ret Outcome.ended{why}; }
+                config.timeout_ms, scope, found);
+            if (!sel why.active)                      { ret Outcome.ended{why}; }
+            if (found.refused.kind != types.NO_ERROR) { ret Outcome.failed{}; }
             server = server + 1;
         }
         attempt = attempt + 1;
     }
 
-    if (answer.count != 0) { ret Outcome.found{}; }
+    if (found.addresses.count != 0) { ret Outcome.found{}; }
     var all_answered: bool = true;
     i = 0;
     for (i < pending_count) {
@@ -373,8 +430,8 @@ fun count_dots(hostname: str, length: usize) usize {
     ret dots;
 }
 
-fun compose_canonical(answer: *Answer, hostname: str, domain: *u8) {
-    if (answer.canonical_length != 0) { ret; }
+fun compose_canonical(found: *Found, hostname: str, domain: *u8) {
+    if (found.canonical_length != 0) { ret; }
     val host_length: usize = str_len(hostname);
     var length:      usize = host_length;
     if (hostname[host_length - 1] == '.') { length = length - 1; }
@@ -387,19 +444,19 @@ fun compose_canonical(answer: *Answer, hostname: str, domain: *u8) {
     if (total + 1 > 254) { ret; }
     var i: usize = 0;
     for (i < length) {
-        answer.canonical[i] = hostname[i];
-        i                   = i + 1;
+        found.canonical[i] = hostname[i];
+        i                  = i + 1;
     }
     if (domain_length != 0) {
-        answer.canonical[length] = '.';
-        i                        = 0;
+        found.canonical[length] = '.';
+        i                       = 0;
         for (i < domain_length) {
-            answer.canonical[length + 1 + i] = domain[i];
-            i                                = i + 1;
+            found.canonical[length + 1 + i] = domain[i];
+            i                               = i + 1;
         }
     }
-    answer.canonical[total] = 0;
-    answer.canonical_length = total;
+    found.canonical[total] = 0;
+    found.canonical_length = total;
 }
 
 # resolve a hostname applying the search-domain and ndots policy: a name at
@@ -413,9 +470,11 @@ fun compose_canonical(answer: *Answer, hostname: str, domain: *u8) {
 # hostname: the name to resolve
 # want_v4:  ask for A records
 # want_v6:  ask for AAAA records
-# answer:   filled with what was found, meaningful when the outcome is found
+# found:    a made result, filled with every address of both kinds up to one past
+#           its limit, meaningful when the outcome is found. an outcome of failed
+#           is an allocator refusal when found.refused says so
 # ret:      how the lookup ended
-pub fun resolve_name(config: *conf.Config, scope: *cancel.Scope, hostname: str, want_v4: bool, want_v6: bool, answer: *Answer) Outcome {
+pub fun resolve_all(config: *conf.Config, scope: *cancel.Scope, hostname: str, want_v4: bool, want_v6: bool, found: *Found) Outcome {
     val length: usize = str_len(hostname);
     if (length == 0) { ret Outcome.no_name{}; }
     val qualified:     bool = hostname[length - 1] == '.';
@@ -423,26 +482,70 @@ pub fun resolve_name(config: *conf.Config, scope: *cancel.Scope, hostname: str, 
         || config.search_count == 0;
 
     if (literal_first) {
-        val literal: Outcome = query_name(config, scope, hostname, nil, want_v4, want_v6, answer);
-        if (sel literal.found)                 { compose_canonical(answer, hostname, nil); }
+        val literal: Outcome = ask(config, scope, hostname, nil, want_v4, want_v6, found);
+        if (sel literal.found)                 { compose_canonical(found, hostname, nil); }
         if (!sel literal.no_name || qualified) { ret literal; }
     }
     var i: usize = 0;
     for (i < config.search_count) {
         val domain: *u8 = conf.search_domain(config, i);
         if (length + 1 + str_len(domain) <= 253) {
-            val searched: Outcome = query_name(config, scope, hostname, domain, want_v4, want_v6, answer);
-            if (sel searched.found)    { compose_canonical(answer, hostname, domain); }
+            val searched: Outcome = ask(config, scope, hostname, domain, want_v4, want_v6, found);
+            if (sel searched.found)    { compose_canonical(found, hostname, domain); }
             if (!sel searched.no_name) { ret searched; }
         }
         i = i + 1;
     }
     if (!literal_first) {
-        val last: Outcome = query_name(config, scope, hostname, nil, want_v4, want_v6, answer);
-        if (sel last.found) { compose_canonical(answer, hostname, nil); }
+        val last: Outcome = ask(config, scope, hostname, nil, want_v4, want_v6, found);
+        if (sel last.found) { compose_canonical(found, hostname, nil); }
         ret last;
     }
     ret Outcome.no_name{};
+}
+
+fun gathered_in(answer: *Answer) shared.Gathered {
+    ret shared.gathered_make(?answer.addrs[0], MAX_ADDRS, MAX_ADDRS, nil);
+}
+
+# query one fully-composed name (hostname, optionally suffixed by a search
+# domain) for the requested families across the configured nameservers
+# ---
+# config:   the resolver policy
+# scope:    bounds and cancels the lookup
+# hostname: the name to ask for
+# domain:   a search domain to append, or nil
+# want_v4:  ask for A records
+# want_v6:  ask for AAAA records
+# answer:   filled with what was found, meaningful when the outcome is found
+# ret:      how the lookup ended
+pub fun query_name(config: *conf.Config, scope: *cancel.Scope, hostname: str, domain: *u8,
+    want_v4: bool, want_v6: bool, answer: *Answer) Outcome {
+    var gathered: shared.Gathered = gathered_in(answer);
+    var found:    Found           = found_make(?gathered, ?answer.canonical[0]);
+    val outcome:  Outcome         = ask(config, scope, hostname, domain, want_v4, want_v6, ?found);
+    answer.count            = gathered.count;
+    answer.canonical_length = found.canonical_length;
+    ret outcome;
+}
+
+# resolve_all into an answer's fixed storage, which keeps the first MAX_ADDRS
+# addresses and takes no message above wire.MAX_MESSAGE bytes
+# ---
+# config:   the resolver policy
+# scope:    bounds and cancels the whole search
+# hostname: the name to resolve
+# want_v4:  ask for A records
+# want_v6:  ask for AAAA records
+# answer:   filled with what was found, meaningful when the outcome is found
+# ret:      how the lookup ended
+pub fun resolve_name(config: *conf.Config, scope: *cancel.Scope, hostname: str, want_v4: bool, want_v6: bool, answer: *Answer) Outcome {
+    var gathered: shared.Gathered = gathered_in(answer);
+    var found:    Found           = found_make(?gathered, ?answer.canonical[0]);
+    val outcome:  Outcome         = resolve_all(config, scope, hostname, want_v4, want_v6, ?found);
+    answer.count            = gathered.count;
+    answer.canonical_length = found.canonical_length;
+    ret outcome;
 }
 
 # the UDP side of a loopback nameserver. ports are used again, so a datagram
@@ -459,11 +562,13 @@ rec Nameserver {
     stop:   i64;
 }
 
-# a nameserver thread's work: how many queries it answers, and how
+# a nameserver thread's work: how many queries it answers, how, and with how many
+# addresses each
 #[testing]
-rec Stub {
+pub rec Stub {
     nameserver: Nameserver;
     requests:   usize;
+    records:    usize;
     rcode:      u8;
     truncate:   bool;
 }
@@ -471,7 +576,7 @@ rec Stub {
 # a root scope whose deadline bounds one test's lookups, far inside the
 # harness's own limit
 #[testing]
-fun bounded(scope: *cancel.Scope, msec: i64) bool {
+pub fun bounded(scope: *cancel.Scope, msec: i64) bool {
     val res_now: time.InstantClock = time.instant();
     if (sel res_now.err) { ret false; }
     val deadline: time.Instant     = time.instant_add(res_now.ok, msec * duration.MILLISECOND);
@@ -538,53 +643,37 @@ fun drained(silent: *udp.Socket) usize {
     ret queries;
 }
 
+# answer a query with as many addresses as records says, 255 at most, that differ in
+# their last byte
 #[testing]
-fun stub_answer(request: *u8, length: usize, response: *u8, rcode: u8, truncate: bool) usize {
-    var i: usize = 0;
-    for (i < length) {
-        response[i] = request[i];
-        i           = i + 1;
-    }
+fun stub_answer(request: *u8, length: usize, response: *u8, rcode: u8, truncate: bool, records: usize) usize {
+    memory.raw_copy(response, request, length);
     response[2] = 0x81;
     if (truncate) { response[2] = 0x83; }
     response[3] = 0x80 | rcode;
     if (rcode != 0 || truncate) { ret length; }
     val qtype: u16 = (request[length - 4]::u16 << 8) | request[length - 3]::u16;
-    response[7] = 1;
+    response[7] = records::u8;
+
+    # the question's name, the type, the internet class, a minute to live, the length
+    # and the address
+    var v4:     [16]u8 = [16]u8{0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 0};
+    var v6:     [28]u8 = [28]u8{0xC0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    var record: *u8    = ?v4[0];
+    var size:   usize  = 16;
+    if (qtype == wire.TYPE_AAAA) {
+        record = ?v6[0];
+        size   = 28;
+    }
     var pos: usize = length;
-    response[pos]     = 0xC0;
-    response[pos + 1] = 12;
-    response[pos + 2] = (qtype >> 8)::u8;
-    response[pos + 3] = qtype::u8;
-    response[pos + 4] = 0;
-    response[pos + 5] = 1;
-    response[pos + 6] = 0;
-    response[pos + 7] = 0;
-    response[pos + 8] = 0;
-    response[pos + 9] = 60;
-    pos               = pos + 10;
-    if (qtype == wire.TYPE_A) {
-        response[pos]     = 0;
-        response[pos + 1] = 4;
-        response[pos + 2] = 192;
-        response[pos + 3] = 0;
-        response[pos + 4] = 2;
-        response[pos + 5] = 55;
-        ret pos + 6;
+    var i:   usize = 0;
+    for (i < records) {
+        record[size - 1] = i::u8 + 1;
+        memory.raw_copy(?response[pos], record, size);
+        pos = pos + size;
+        i   = i + 1;
     }
-    response[pos]     = 0;
-    response[pos + 1] = 16;
-    var j: usize = 0;
-    for (j < 16) {
-        response[pos + 2 + j] = 0;
-        j                     = j + 1;
-    }
-    response[pos + 2]  = 0x20;
-    response[pos + 3]  = 0x01;
-    response[pos + 4]  = 0x0D;
-    response[pos + 5]  = 0xB8;
-    response[pos + 17] = 0x55;
-    ret pos + 18;
+    ret pos;
 }
 
 #[testing]
@@ -596,23 +685,25 @@ fun stub_run(argument: *u8) {
         var source:  ip.Endpoint;
         val length:  usize = nameserver_query(?stub.nameserver, ?request[0], ?source);
         if (length == 0) { ret; }
-        var response:        [512]u8;
-        val response_length: usize = stub_answer(?request[0], length, ?response[0], stub.rcode, stub.truncate);
+        var response:        [4096]u8;
+        val response_length: usize = stub_answer(?request[0], length, ?response[0], stub.rcode, stub.truncate, stub.records);
         udp.send_to(?stub.nameserver.socket, ?response[0], response_length, source);
         served = served + 1;
     }
 }
 
-# start a stub on a port of its own and make the configuration that asks it once
+# start a stub on a port of its own, which answers so many queries with so many
+# addresses each, and make the configuration that asks it once
 # ---
 # ret: 0 with the stub running, which stub_stop ends, 1 when it has no socket,
 #      2 when its port cannot be read, 3 when its thread did not start
 #[testing]
-fun stub_start(stub: *Stub, asked: str, requests: usize, rcode: u8, worker: *thread.Thread, config: *conf.Config) i32 {
+pub fun stub_start(stub: *Stub, asked: str, requests: usize, rcode: u8, records: usize, worker: *thread.Thread, config: *conf.Config) i32 {
     val res_bound: res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
     if (sel res_bound.err) { ret 1; }
     stub.nameserver = Nameserver{socket: res_bound.ok, asked: asked};
     stub.requests   = requests;
+    stub.records    = records;
     stub.rcode      = rcode;
     stub.truncate   = false;
     val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?stub.nameserver.socket);
@@ -633,7 +724,7 @@ fun stub_start(stub: *Stub, asked: str, requests: usize, rcode: u8, worker: *thr
 }
 
 #[testing]
-fun stub_stop(stub: *Stub, worker: *thread.Thread) {
+pub fun stub_stop(stub: *Stub, worker: *thread.Thread) {
     nameserver_stop(?stub.nameserver);
     thread.join(worker);
     udp.socket_close(?stub.nameserver.socket);
@@ -645,7 +736,7 @@ test resolve_lookup__stub_nameserver_nxdomain {
     var stub:    Stub;
     var worker:  thread.Thread;
     var config:  conf.Config;
-    val started: i32 = stub_start(?stub, "missing.example", 2, wire.RCODE_NXDOMAIN, ?worker, ?config);
+    val started: i32 = stub_start(?stub, "missing.example", 2, wire.RCODE_NXDOMAIN, 1, ?worker, ?config);
     if (started != 0) { ret 20 + started; }
     var answer:  Answer;
     val outcome: Outcome = query_name(?config, ?scope, "missing.example", nil, true, true, ?answer);
@@ -661,7 +752,7 @@ test resolve_lookup__search_domain_applies_before_literal_for_bare_names {
     var stub:    Stub;
     var worker:  thread.Thread;
     var config:  conf.Config;
-    val started: i32 = stub_start(?stub, "bare.corp", 2, 0, ?worker, ?config);
+    val started: i32 = stub_start(?stub, "bare.corp", 2, 0, 1, ?worker, ?config);
     if (started != 0) { ret 20 + started; }
     val slot: *u8 = conf.search_domain(?config, 0);
     slot[0]             = 'c';
@@ -698,7 +789,7 @@ fun tcp_stub_run(argument: *u8) {
         val length:  usize = nameserver_query(?stub.nameserver, ?request[0], ?source);
         if (length == 0) { ret; }
         var response:        [512]u8;
-        val response_length: usize = stub_answer(?request[0], length, ?response[0], 0, true);
+        val response_length: usize = stub_answer(?request[0], length, ?response[0], 0, true, 1);
         udp.send_to(?stub.nameserver.socket, ?response[0], response_length, source);
         served = served + 1;
     }
@@ -726,7 +817,7 @@ fun tcp_stub_run(argument: *u8) {
         }
         if (received == expected) {
             var response: [512]u8;
-            val body:     usize = stub_answer(?framed[2], received - 2, ?response[2], 0, false);
+            val body:     usize = stub_answer(?framed[2], received - 2, ?response[2], 0, false, 1);
             response[0] = (body >> 8)::u8;
             response[1] = body::u8;
             var written: usize = 0;
@@ -952,15 +1043,15 @@ test resolve_lookup__a_tcp_retry_leaves_no_scope_behind_while_a_sibling_cancel_r
 }
 
 test resolve_lookup__canonical_composition {
-    var answer: Answer;
-    answer.canonical_length = 0;
-    answer.canonical[0]     = 0;
-    compose_canonical(?answer, "web", "example.test");
-    if (answer.canonical_length != 16)                             { ret 1; }
-    if (answer.canonical[3] != '.' || answer.canonical[15] != 't') { ret 2; }
-    answer.canonical_length = 0;
-    compose_canonical(?answer, "host.example.", nil);
-    if (answer.canonical_length != 12 || answer.canonical[11] != 'e') { ret 3; }
+    var answer:   Answer;
+    var gathered: shared.Gathered = gathered_in(?answer);
+    var found:    Found           = found_make(?gathered, ?answer.canonical[0]);
+    compose_canonical(?found, "web", "example.test");
+    if (found.canonical_length != 16)                            { ret 1; }
+    if (found.canonical[3] != '.' || found.canonical[15] != 't') { ret 2; }
+    found.canonical_length = 0;
+    compose_canonical(?found, "host.example.", nil);
+    if (found.canonical_length != 12 || found.canonical[11] != 'e') { ret 3; }
     ret 0;
 }
 
@@ -975,7 +1066,7 @@ test resolve_lookup__dotted_names_go_literal_first_and_a_timeout_ends_the_search
     var stub:    Stub;
     var worker:  thread.Thread;
     var config:  conf.Config;
-    val started: i32 = stub_start(?stub, "web.example", 1, 0, ?worker, ?config);
+    val started: i32 = stub_start(?stub, "web.example", 1, 0, 1, ?worker, ?config);
     if (started != 0) { ret 20 + started; }
     val slot: *u8 = conf.search_domain(?config, 0);
     slot[0]             = 'c';
@@ -1041,9 +1132,9 @@ fun spoofer_run(argument: *u8) {
     val length:  usize    = nameserver_query(?spoofer.server, ?request[0], ?source);
     if (length == 0) { ret; }
     var response:      [512]u8;
-    val denial_length: usize = stub_answer(?request[0], length, ?response[0], wire.RCODE_NXDOMAIN, false);
+    val denial_length: usize = stub_answer(?request[0], length, ?response[0], wire.RCODE_NXDOMAIN, false, 1);
     udp.send_to(?spoofer.other, ?response[0], denial_length, source);
-    val answer_length: usize = stub_answer(?request[0], length, ?response[0], 0, false);
+    val answer_length: usize = stub_answer(?request[0], length, ?response[0], 0, false, 1);
     udp.send_to(?spoofer.server.socket, ?response[0], answer_length, source);
 }
 
