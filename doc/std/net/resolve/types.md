@@ -144,7 +144,7 @@ caps on what one resolution may allocate
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `max_endpoints` | `usize` | the most endpoints a resolution may hold |
+| `max_endpoints` | `usize` | the most endpoints a resolution may hold. a host with more distinct ones is refused as OVERLOADED, and none of them is reported |
 | `max_canonical_name_bytes` | `usize` | the most bytes a canonical name may take, its terminator included |
 
 ### Resolution

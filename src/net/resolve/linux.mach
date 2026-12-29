@@ -27,6 +27,8 @@ use service_names: std.net.resolve.service;
 use std.net.resolve.shared;
 use std.net.resolve.types;
 use std.sync.cancel;
+#[testing]
+use std.sync.thread;
 use std.types.bool.bool;
 use std.types.error.err;
 use std.types.option.opt;
@@ -54,6 +56,46 @@ fun outcome_error(outcome: lookup.Outcome) types.Error {
     if (sel outcome.temporary) { ret shared.error(types.TEMPORARY, 0); }
     if (sel outcome.ended)     { ret shared.ended(outcome.ended); }
     ret shared.error(types.SYSTEM_FAILURE, 0);
+}
+
+# gather the hosts file's addresses for a lookup. one with more of them than the
+# storage holds is read again with twice the room
+# ---
+# ret: ok, or the hosts file failure or allocator refusal
+fun gather_hosts(gathered: *shared.Gathered, hostname: str, want_v4: bool, want_v6: bool, canonical: *u8) err[types.Error] {
+    for {
+        var hosts_lookup: hosts.Lookup = hosts.Lookup{
+            hostname:           hostname,
+            want_v4:            want_v4,
+            want_v6:            want_v6,
+            addrs:              gathered.items,
+            capacity:           gathered.capacity,
+            count:              0,
+            canonical:          canonical,
+            canonical_capacity: 254,
+        };
+        val res_collected: res[usize, io_error.Error] = hosts.collect(?hosts_lookup);
+        if (sel res_collected.err) { ret err[types.Error].err{shared.error(types.SYSTEM_FAILURE, res_collected.err.code)}; }
+        gathered.count = res_collected.ok;
+        if (gathered.count < gathered.capacity || gathered.count > gathered.limit) { ret err[types.Error].ok{}; }
+        val err_reserved: err[types.Error] = shared.gathered_reserve(gathered, gathered.capacity);
+        if (sel err_reserved.err) { ret err_reserved; }
+    }
+}
+
+# order gathered addresses and fill the resolution with them. more than the
+# limit are refused before any is asked a route for
+# ---
+# canonical: the canonical name, or empty for the query's host
+# ret:       as shared.deliver
+fun deliver_gathered(query: *types.Query, limits: types.ResultLimits, output: *types.Resolution,
+    gathered: *shared.Gathered, port: u16, canonical: str) types.Error {
+    if (gathered.count > limits.max_endpoints) { ret shared.error(types.OVERLOADED, 0); }
+    val err_sorted: err[allocator.Error] = order.sort_all(gathered.items, gathered.count, output.allocator);
+    if (sel err_sorted.err) { ret shared.allocation_error(err_sorted.err); }
+    var name: str = canonical;
+    if (name[0] == 0) { name = query.host; }
+    ret shared.deliver(query, limits, output, gathered.items, gathered.count, port, 0, name);
 }
 
 # resolve a query with a given policy instead of /etc/resolv.conf
@@ -89,35 +131,20 @@ pub fun resolve_with_config(scope: *cancel.Scope, query: *types.Query, owner: *a
         ret shared.deliver(query, limits, output, ?addrs[0], count, port, 0, query.host);
     }
 
+    var gathered: shared.Gathered = shared.gathered_make(?addrs[0], 32, limits.max_endpoints, owner);
+    fin { shared.gathered_dnit(?gathered); }
     var canonical: [254]u8;
     canonical[0] = 0;
-    var hosts_lookup: hosts.Lookup = hosts.Lookup{
-        hostname:           query.host,
-        want_v4:            want_v4,
-        want_v6:            want_v6,
-        addrs:              ?addrs[0],
-        capacity:           32,
-        count:              0,
-        canonical:          ?canonical[0],
-        canonical_capacity: 254,
-    };
-    val res_collected: res[usize, io_error.Error] = hosts.collect(?hosts_lookup);
-    if (sel res_collected.err) { ret shared.error(types.SYSTEM_FAILURE, res_collected.err.code); }
-    val hosts_count: usize = res_collected.ok;
-    if (hosts_count != 0) {
-        order.sort(?addrs[0], hosts_count);
-        var name: str = query.host;
-        if (canonical[0] != 0) { name = ?canonical[0]; }
-        ret shared.deliver(query, limits, output, ?addrs[0], hosts_count, port, 0, name);
-    }
+    val err_hosts: err[types.Error] = gather_hosts(?gathered, query.host, want_v4, want_v6, ?canonical[0]);
+    if (sel err_hosts.err)   { ret err_hosts.err; }
+    if (gathered.count != 0) { ret deliver_gathered(query, limits, output, ?gathered, port, ?canonical[0]); }
 
-    var answer:  lookup.Answer;
-    val outcome: lookup.Outcome = lookup.resolve_name(config, scope, query.host, want_v4, want_v6, ?answer);
-    if (!sel outcome.found) { ret outcome_error(outcome); }
-    order.sort(?answer.addrs[0], answer.count);
-    var name: str = query.host;
-    if (answer.canonical_length != 0) { name = ?answer.canonical[0]; }
-    ret shared.deliver(query, limits, output, ?answer.addrs[0], answer.count, port, 0, name);
+    var found:   lookup.Found   = lookup.found_make(?gathered, ?canonical[0]);
+    val outcome: lookup.Outcome = lookup.resolve_all(config, scope, query.host, want_v4, want_v6, ?found);
+    if (found.refused.kind != types.NO_ERROR) { ret found.refused; }
+    if (!sel outcome.found)                   { ret outcome_error(outcome); }
+    if (found.canonical_length == 0)          { canonical[0] = 0; }
+    ret deliver_gathered(query, limits, output, ?gathered, port, ?canonical[0]);
 }
 
 # resolve a query with the policy loaded from /etc/resolv.conf
@@ -249,5 +276,43 @@ test resolve_linux__family_or_service_mismatch_is_a_name_miss {
     query = query_of("localhost", "no-such-service-name", types.ANY_FAMILY, types.NUMERIC_SERVICE);
     val service: types.Error = resolve_with_config(?scope, ?query, ?owner, limits(), ?output, ?config);
     if (service.kind != types.NO_NAME) { ret 2; }
+    ret 0;
+}
+
+# neither kind of address takes the other's place, and a host with one more than
+# the limit is refused whole
+test resolve_linux__a_long_answer_keeps_both_kinds_up_to_the_limit {
+    var owner: allocator.Allocator;
+    page.make(?owner);
+    var scope: cancel.Scope;
+    if (!lookup.bounded(?scope, 2000)) { ret 1; }
+    fin { cancel.dnit(?scope); }
+    var stub:    lookup.Stub;
+    var worker:  thread.Thread;
+    var config:  conf.Config;
+    val started: i32 = lookup.stub_start(?stub, "many.example", 4, 0, 40, ?worker, ?config);
+    if (started != 0) { ret 20 + started; }
+
+    var query:  types.Query        = query_of("many.example", nil, types.ANY_FAMILY, 0);
+    var caps:   types.ResultLimits = types.ResultLimits{max_endpoints: 80, max_canonical_name_bytes: 256};
+    var output: types.Resolution;
+    val whole:  types.Error        = resolve_with_config(?scope, ?query, ?owner, caps, ?output, ?config);
+    var of_v6:  usize              = 0;
+    var i:      usize              = 0;
+    for (i < output.len) {
+        if (output.endpoints[i].addr.is_v6 != 0) { of_v6 = of_v6 + 1; }
+        i = i + 1;
+    }
+    val total: usize = output.len;
+    val freed: bool  = released(?output);
+
+    caps.max_endpoints = 79;
+    val refused: types.Error = resolve_with_config(?scope, ?query, ?owner, caps, ?output, ?config);
+    lookup.stub_stop(?stub, ?worker);
+
+    if (whole.kind != types.NO_ERROR)     { ret 2; }
+    if (total != 80 || of_v6 != 40)       { ret 3; }
+    if (!freed)                           { ret 4; }
+    if (refused.kind != types.OVERLOADED) { ret 5; }
     ret 0;
 }

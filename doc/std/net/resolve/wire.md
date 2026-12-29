@@ -15,6 +15,7 @@ Uses types from [`std.net.ip`](../ip.md).
 | Functions | |
 | :--- | :--- |
 | [`build_query`](#build_query) | build a recursion-desired question for hostname, optionally suffixed with a search domain |
+| [`address_bound`](#address_bound) | the most addresses of a record type a message can hold, whatever its header says |
 | [`parse`](#parse) | decode a response, collecting the distinct addresses of the wanted record type and the final CNAME target when the answer section carries a chain |
 
 ---
@@ -32,7 +33,7 @@ Uses types from [`std.net.ip`](../ip.md).
 | `RCODE_SERVFAIL` | `u8` | `2` | response code: the server failed |
 | `RCODE_NXDOMAIN` | `u8` | `3` | response code: the name does not exist |
 | `HEADER_LENGTH` | `usize` | `12` | bytes in a message header |
-| `MAX_MESSAGE` | `usize` | `4096` | the most bytes of a message the resolver reads, a TCP length prefix included |
+| `MAX_MESSAGE` | `usize` | `4096` | the most bytes of a message the resolver reads without an allocation |
 | `MAX_NAME_TEXT` | `usize` | `254` | bytes for a decoded name, its terminator included |
 
 ## Types
@@ -79,6 +80,21 @@ search domain
 | `buf` | receives the message |
 | `capacity` | bytes at buf |
 | **returns** | message length, or 0 when the name does not encode |
+
+### address_bound
+
+```mach
+pub fun address_bound(buf: *u8, length: usize, want_type: u16) usize
+```
+
+the most addresses of a record type a message can hold, whatever its header says
+
+| Parameter | |
+| :--- | :--- |
+| `buf` | the message |
+| `length` | the bytes received |
+| `want_type` | TYPE_A or TYPE_AAAA |
+| **returns** | the answers its header counts, or as many as its bytes have room for |
 
 ### parse
 

@@ -1,5 +1,7 @@
 # RFC 6724 destination address ordering
 
+use std.allocator;
+use sorting:  std.collections.sort;
 use io_error: std.io.error;
 use std.net.ip;
 use std.net.udp;
@@ -7,19 +9,34 @@ use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 
+# how many destinations are ordered without an allocation
 val MAX_SORT: usize = 32;
 
 val SCOPE_LINK:   u8 = 0x2;
 val SCOPE_SITE:   u8 = 0x5;
 val SCOPE_GLOBAL: u8 = 0xE;
 
+# a destination and what the rules compare it by, taken once
+# ---
+# addr:          the destination
+# reachable:     the kernel has a source address for it
+# scope_match:   its scope is its source's
+# label_match:   its policy label is its source's
+# precedence:    its policy precedence
+# scope:         its scope
+# common_prefix: how many leading bits it has in common with its source
 rec Candidate {
-    addr:      ip.Addr;
-    reachable: bool;
-    source:    ip.Addr;
+    addr:          ip.Addr;
+    reachable:     bool;
+    scope_match:   bool;
+    label_match:   bool;
+    precedence:    u8;
+    scope:         u8;
+    common_prefix: usize;
 }
 
 # the address as sixteen policy octets: IPv4 maps to ::ffff:a.b.c.d
@@ -168,11 +185,11 @@ fun common_prefix(a: ip.Addr, b: ip.Addr) usize {
     ret bits;
 }
 
-# discover the source address the kernel would pick for a destination; a
-# connected UDP socket routes without sending a packet
-fun probe(addr: ip.Addr, candidate: *Candidate) {
-    candidate.addr      = addr;
-    candidate.reachable = false;
+# the source address the kernel would pick for a destination. a connected UDP
+# socket routes without sending a packet
+# ---
+# ret: false when it has none
+fun source_for(addr: ip.Addr, source: *ip.Addr) bool {
     var res_created: res[udp.Socket, io_error.Error];
     if (addr.is_v6 != 0) {
         res_created = udp.create_v6();
@@ -180,88 +197,106 @@ fun probe(addr: ip.Addr, candidate: *Candidate) {
     or {
         res_created = udp.create();
     }
-    if (sel res_created.err) { ret; }
-    var socket:          udp.Socket  = res_created.ok;
+    if (sel res_created.err) { ret false; }
+    var socket: udp.Socket = res_created.ok;
+    fin { udp.socket_close(?socket); }
+
     val endpoint:        ip.Endpoint = ip.Endpoint{addr: addr, port: 53, scope: 0};
     var sockaddr:        [128]u8;
     val sockaddr_length: usize       = ip.to_sockaddr(endpoint, ?sockaddr[0]);
-    if (os.sock_connect(socket.handle.value, ?sockaddr[0], sockaddr_length) >= 0) {
-        val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?socket);
-        if (sel res_local.ok) {
-            candidate.source    = res_local.ok.addr;
-            candidate.reachable = true;
-        }
-    }
-    udp.socket_close(?socket);
+    if (os.sock_connect(socket.handle.value, ?sockaddr[0], sockaddr_length) < 0) { ret false; }
+    val res_local: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?socket);
+    if (sel res_local.err) { ret false; }
+    @source = res_local.ok.addr;
+    ret true;
+}
+
+fun candidate_of(addr: ip.Addr) Candidate {
+    var candidate: Candidate = Candidate{addr: addr};
+    var source:    ip.Addr;
+    if (!source_for(addr, ?source)) { ret candidate; }
+
+    var label:        u8 = 0;
+    var source_label: u8 = 0;
+    var ignored:      u8 = 0;
+    policy(addr, ?candidate.precedence, ?label);
+    policy(source, ?ignored, ?source_label);
+    candidate.reachable     = true;
+    candidate.scope         = scope_of(addr);
+    candidate.scope_match   = candidate.scope == scope_of(source);
+    candidate.label_match   = label == source_label;
+    candidate.common_prefix = common_prefix(addr, source);
+    ret candidate;
 }
 
 # true when a is a strictly better destination than b
 fun better(a: *Candidate, b: *Candidate) bool {
-    if (a.reachable != b.reachable) { ret a.reachable; }
-    if (!a.reachable)               { ret false; }
-
-    val a_scope:       u8   = scope_of(a.addr);
-    val b_scope:       u8   = scope_of(b.addr);
-    val a_scope_match: bool = a_scope == scope_of(a.source);
-    val b_scope_match: bool = b_scope == scope_of(b.source);
-    if (a_scope_match != b_scope_match) { ret a_scope_match; }
-
-    var a_precedence:   u8 = 0;
-    var a_label:        u8 = 0;
-    var b_precedence:   u8 = 0;
-    var b_label:        u8 = 0;
-    var a_source_label: u8 = 0;
-    var b_source_label: u8 = 0;
-    var ignored:        u8 = 0;
-    policy(a.addr, ?a_precedence, ?a_label);
-    policy(b.addr, ?b_precedence, ?b_label);
-    policy(a.source, ?ignored, ?a_source_label);
-    policy(b.source, ?ignored, ?b_source_label);
-    val a_label_match: bool = a_label == a_source_label;
-    val b_label_match: bool = b_label == b_source_label;
-    if (a_label_match != b_label_match) { ret a_label_match; }
-
-    if (a_precedence != b_precedence) { ret a_precedence > b_precedence; }
-
-    if (a_scope != b_scope) { ret a_scope < b_scope; }
-
-    val a_prefix: usize = common_prefix(a.addr, a.source);
-    val b_prefix: usize = common_prefix(b.addr, b.source);
-    if (a.addr.is_v6 == b.addr.is_v6 && a_prefix != b_prefix) { ret a_prefix > b_prefix; }
-
+    if (a.reachable != b.reachable)                                         { ret a.reachable; }
+    if (!a.reachable)                                                       { ret false; }
+    if (a.scope_match != b.scope_match)                                     { ret a.scope_match; }
+    if (a.label_match != b.label_match)                                     { ret a.label_match; }
+    if (a.precedence != b.precedence)                                       { ret a.precedence > b.precedence; }
+    if (a.scope != b.scope)                                                 { ret a.scope < b.scope; }
+    if (a.addr.is_v6 == b.addr.is_v6 && a.common_prefix != b.common_prefix) { ret a.common_prefix > b.common_prefix; }
     ret false;
 }
 
-# stable in-place ordering of resolved destinations per RFC 6724; a set
-# larger than MAX_SORT keeps its resolver order
-pub fun sort(addrs: *ip.Addr, count: usize) {
-    if (count < 2 || count > MAX_SORT) { ret; }
-    var candidates: [32]Candidate;
-    var i:          usize = 0;
+fun compare(a: *Candidate, b: *Candidate) i64 {
+    if (better(a, b)) { ret -1; }
+    if (better(b, a)) { ret 1; }
+    ret 0;
+}
+
+# order addresses through storage the caller has
+# ---
+# candidates: count slots
+# scratch:    half as many
+fun rank(addrs: *ip.Addr, count: usize, candidates: *Candidate, scratch: *Candidate) {
+    var i: usize = 0;
     for (i < count) {
-        probe(addrs[i], ?candidates[i]);
-        i = i + 1;
+        candidates[i] = candidate_of(addrs[i]);
+        i             = i + 1;
     }
-    i = 1;
-    for (i < count) {
-        val current: Candidate = candidates[i];
-        var j:       usize     = i;
-        for (j > 0 && better(?candidates[i], ?candidates[j - 1])) { j = j - 1; }
-        if (j != i) {
-            var k: usize = i;
-            for (k > j) {
-                candidates[k] = candidates[k - 1];
-                k             = k - 1;
-            }
-            candidates[j] = current;
-        }
-        i = i + 1;
-    }
+    sorting.sort_stable_by[Candidate](candidates, count, scratch, compare);
     i = 0;
     for (i < count) {
         addrs[i] = candidates[i].addr;
         i        = i + 1;
     }
+}
+
+# stable in-place ordering of resolved destinations per RFC 6724. a set larger
+# than MAX_SORT keeps its resolver order, which sort_all orders too
+# ---
+# addrs: the destinations
+# count: how many there are
+pub fun sort(addrs: *ip.Addr, count: usize) {
+    if (count < 2 || count > MAX_SORT) { ret; }
+    var candidates: [32]Candidate;
+    var scratch:    [16]Candidate;
+    rank(addrs, count, ?candidates[0], ?scratch[0]);
+}
+
+# stable in-place ordering of any number of resolved destinations per RFC 6724
+#
+# each destination costs a socket the kernel is asked for a route with, and
+# only a set larger than MAX_SORT an allocation
+# ---
+# addrs: the destinations
+# count: how many there are
+# owner: the allocator the working storage comes from, given back before this
+#        returns
+# ret:   ok, or the allocator refusal, with the order as it was
+pub fun sort_all(addrs: *ip.Addr, count: usize, owner: *allocator.Allocator) err[allocator.Error] {
+    if (count <= MAX_SORT) {
+        sort(addrs, count);
+        ret err[allocator.Error].ok{};
+    }
+    val slots:         usize                            = count + count / 2;
+    val res_allocated: res[*Candidate, allocator.Error] = allocator.allocate[Candidate](owner, slots);
+    if (sel res_allocated.err) { ret err[allocator.Error].err{res_allocated.err}; }
+    rank(addrs, count, res_allocated.ok, ?res_allocated.ok[count]);
+    ret allocator.deallocate[Candidate](owner, res_allocated.ok, slots);
 }
 
 test resolve_order__policy_table_precedence {
