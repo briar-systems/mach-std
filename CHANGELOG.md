@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.18.0] - 2026-12-30
+
 ### Added
 
 - `std.net.resolve.order.sort_within` and `shared.deduplicate_within` take a cancellation scope. `hosts.gather` and `wire.parse_indexed` collect distinct addresses under the same scope (#1445).
