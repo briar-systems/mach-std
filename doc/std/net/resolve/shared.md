@@ -11,6 +11,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | Type | | |
 | :--- | :--- | :--- |
 | [`Pending`](#pending) | `rec` | a system lookup its caller may stop waiting for |
+| [`Seen`](#seen) | `rec` | an index of first occurrences in a growing array of addresses or endpoints |
 | [`Gathered`](#gathered) | `rec` | the distinct addresses one lookup gathers, in the order it finds them |
 | [`Host`](#host) | `tag` | what a query's host is before any name is looked up |
 
@@ -19,6 +20,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | [`error`](#error) | build a resolver error |
 | [`ended`](#ended) | the error for a scope that ended a lookup |
 | [`scope_reason`](#scope_reason) | read why a lookup's scope ended, applying its deadline first |
+| [`checkpoint`](#checkpoint) | check the lookup's scope at the start of each batch of in-memory work |
 | [`pending_make`](#pending_make) | make a pending lookup running with both references held |
 | [`pending_wait`](#pending_wait) | wait for the completion under a scope, asking the scope at least every POLL_MSEC |
 | [`pending_done`](#pending_done) | publish that the completion has stored its result, waking a waiting caller |
@@ -29,15 +31,21 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | [`allocate_endpoints`](#allocate_endpoints) | allocate endpoint storage for a resolution from its allocator |
 | [`endpoint_equal`](#endpoint_equal) | whether two endpoints are one |
 | [`collect_address`](#collect_address) | append an address to a fixed collection unless it is already held |
+| [`seen_dnit`](#seen_dnit) | release the index, leaving the array it indexed alone |
+| [`first`](#first) | index the next item if new |
 | [`gathered_make`](#gathered_make) | make an empty collection |
 | [`gathered_reserve`](#gathered_reserve) | make room for more addresses, as far as the limit leaves use for them |
+| [`reserve_within`](#reserve_within) | gathered_reserve with a cancellable copy of the addresses already held |
 | [`gathered_dnit`](#gathered_dnit) | give back the storage a collection took from its owner |
 | [`valid`](#valid) | check a resolution's fields are consistent with each other |
 | [`within_limits`](#within_limits) | check a valid resolution's storage stays within the caller's limits |
 | [`deduplicate`](#deduplicate) | drop repeated endpoints, keeping each first occurrence in its order |
+| [`deduplicate_within`](#deduplicate_within) | compact a resolution under the lookup's scope, indexing large answers |
 | [`append_unique`](#append_unique) | append an endpoint unless the resolution holds it |
+| [`append_indexed`](#append_indexed) | append distinct endpoints in system resolver order, using one index throughout |
 | [`set_canonical`](#set_canonical) | copy name into newly allocated canonical name storage of the resolution |
 | [`deliver`](#deliver) | fill a resolution with addresses the library found itself |
+| [`deliver_distinct`](#deliver_distinct) | deliver a distinct collection without searching the preceding endpoints again |
 | [`host_of`](#host_of) | read a query's host, the one place that decides whether it is numeric |
 | [`pair`](#pair) | the addresses of a query's families from one of each, IPv6 first |
 | [`deliver_host`](#deliver_host) | fill a resolution for a host that needs no lookup |
@@ -75,6 +83,31 @@ and the completion touches nothing of the caller's
 | :--- | :--- | :--- |
 | `state` | `u32` | RUNNING until the completion has stored its result, then DONE. the word the caller waits on |
 | `refs` | `i64` | the references still held, 2 when made |
+
+### Seen
+
+```mach
+pub rec Seen {
+    scope:  *std.sync.cancel.Scope;
+    owner:  *std.allocator.Allocator;
+    slots:  *usize;
+    size:   usize;
+    probes: usize;
+}
+```
+
+an index of first occurrences in a growing array of addresses or endpoints
+
+the first 32 need no allocation. the index holds positions, so moving the
+array as it grows does not invalidate it. release it with seen_dnit
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scope` | `*std.sync.cancel.Scope` | bounds the work, or nil for an unscoped collection |
+| `owner` | `*std.allocator.Allocator` | owns the index, or nil to search the array alone |
+| `slots` | `*usize` | array position plus one, zero for a free slot, initially nil |
+| `size` | `usize` | slots allocated, initially zero |
+| `probes` | `usize` | comparisons across searches, initially zero |
 
 ### Gathered
 
@@ -160,6 +193,20 @@ read why a lookup's scope ended, applying its deadline first
 | :--- | :--- |
 | `scope` | the scope |
 | **returns** | its reason, invalid for a nil scope |
+
+### checkpoint
+
+```mach
+pub fun checkpoint(scope: *std.sync.cancel.Scope, index: usize) std.sync.cancel.Reason
+```
+
+check the lookup's scope at the start of each batch of in-memory work
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | the lookup's scope, or nil for work without one |
+| `index` | steps already taken in this loop |
+| **returns** | active to go on, or why the lookup ended |
 
 ### pending_make
 
@@ -303,6 +350,37 @@ dropped
 | `addr` | the address to add |
 | **returns** | addresses held afterwards |
 
+### seen_dnit
+
+```mach
+pub fun seen_dnit(seen: *Seen) err[std.net.resolve.types.Error]
+```
+
+release the index, leaving the array it indexed alone
+
+| Parameter | |
+| :--- | :--- |
+| `seen` | the index, or nil |
+| **returns** | ok, or the allocator refusal with the index retained for a retry |
+
+### first
+
+```mach
+pub fun first[T](seen: *Seen, items: *T, count: usize, item: T) res[bool, std.net.resolve.types.Error]
+```
+
+index the next item if new. the caller appends it exactly when this says true
+and checks the scope between batches of items. this checks within searches
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | ip.Addr or ip.Endpoint |
+| `seen` | the index, used from the first item until a failure or the end |
+| `items` | the distinct items so far, initially empty |
+| `count` | how many there are |
+| `item` | the next item |
+| **returns** | true for its first occurrence, false for a duplicate, or the scope's reason or allocator refusal, after which only seen_dnit may follow |
+
 ### gathered_make
 
 ```mach
@@ -332,6 +410,21 @@ make room for more addresses, as far as the limit leaves use for them
 | `gathered` | the collection |
 | `extra` | how many addresses may follow |
 | **returns** | ok, also when a collection without an owner has less room than that, or the allocator refusal, with the collection as it was |
+
+### reserve_within
+
+```mach
+pub fun reserve_within(scope: *std.sync.cancel.Scope, gathered: *Gathered, extra: usize) err[std.net.resolve.types.Error]
+```
+
+gathered_reserve with a cancellable copy of the addresses already held
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | bounds the copy, or nil for no scope |
+| `gathered` | the collection |
+| `extra` | how many more addresses to make room for |
+| **returns** | as gathered_reserve, or the scope's reason with the collection unchanged |
 
 ### gathered_dnit
 
@@ -385,6 +478,20 @@ drop repeated endpoints, keeping each first occurrence in its order
 | `output` | the resolution |
 | **returns** | ok, or INVALID for a resolution that is not valid |
 
+### deduplicate_within
+
+```mach
+pub fun deduplicate_within(scope: *std.sync.cancel.Scope, output: *std.net.resolve.types.Resolution) err[std.net.resolve.types.Error]
+```
+
+compact a resolution under the lookup's scope, indexing large answers
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | bounds compaction, or nil for the allocation-free deduplicate |
+| `output` | the resolution, still owned but to be discarded on failure |
+| **returns** | ok, INVALID as for deduplicate, the scope's reason or an allocator refusal |
+
 ### append_unique
 
 ```mach
@@ -400,6 +507,21 @@ the first occurrence wins, preserving the target resolver's policy order
 | `output` | the resolution, with endpoint storage |
 | `endpoint` | the endpoint to add |
 | **returns** | ok, a duplicate storing nothing, INVALID without storage, or OVERLOADED when the storage is full |
+
+### append_indexed
+
+```mach
+pub fun append_indexed(seen: *Seen, output: *std.net.resolve.types.Resolution, endpoint: std.net.ip.Endpoint) err[std.net.resolve.types.Error]
+```
+
+append distinct endpoints in system resolver order, using one index throughout
+
+| Parameter | |
+| :--- | :--- |
+| `seen` | index used from the first endpoint, released by the caller at the end or after any refusal |
+| `output` | the resolution, with endpoint storage |
+| `endpoint` | the endpoint to add |
+| **returns** | as append_unique, the scope's reason or an allocator refusal |
 
 ### set_canonical
 
@@ -437,6 +559,26 @@ fill a resolution with addresses the library found itself
 | `scope` | the interface scope of every endpoint, zero for none |
 | `canonical` | the canonical name, nil when there is none |
 | **returns** | kind NO_ERROR, or NO_NAME for no address, OVERLOADED past a limit or the allocator's refusal, with nothing left in the resolution |
+
+### deliver_distinct
+
+```mach
+pub fun deliver_distinct(scope: *std.sync.cancel.Scope, query: *std.net.resolve.types.Query, limits: std.net.resolve.types.ResultLimits, output: *std.net.resolve.types.Resolution,
+    gathered: *Gathered, port: u16, canonical: str) std.net.resolve.types.Error
+```
+
+deliver a distinct collection without searching the preceding endpoints again
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | bounds the copy |
+| `query` | the query answered |
+| `limits` | caps on the result |
+| `output` | the empty resolution to fill |
+| `gathered` | distinct addresses in delivery order |
+| `port` | common port |
+| `canonical` | canonical name, or nil |
+| **returns** | as deliver, or the scope's reason with nothing delivered |
 
 ### host_of
 

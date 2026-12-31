@@ -16,6 +16,8 @@ use std.allocator;
 #[testing]
 use std.allocator.page;
 #[testing]
+use std.allocator.testing;
+#[testing]
 use std.chrono.time;
 use io_error: std.io.error;
 use std.net.ip;
@@ -58,44 +60,27 @@ fun outcome_error(outcome: lookup.Outcome) types.Error {
     ret shared.error(types.SYSTEM_FAILURE, 0);
 }
 
-# gather the hosts file's addresses for a lookup. one with more of them than the
-# storage holds is read again with twice the room
-# ---
-# ret: ok, or the hosts file failure or allocator refusal
-fun gather_hosts(gathered: *shared.Gathered, hostname: str, want_v4: bool, want_v6: bool, canonical: *u8) err[types.Error] {
-    for {
-        var hosts_lookup: hosts.Lookup = hosts.Lookup{
-            hostname:           hostname,
-            want_v4:            want_v4,
-            want_v6:            want_v6,
-            addrs:              gathered.items,
-            capacity:           gathered.capacity,
-            count:              0,
-            canonical:          canonical,
-            canonical_capacity: 254,
-        };
-        val res_collected: res[usize, io_error.Error] = hosts.collect(?hosts_lookup);
-        if (sel res_collected.err) { ret err[types.Error].err{shared.error(types.SYSTEM_FAILURE, res_collected.err.code)}; }
-        gathered.count = res_collected.ok;
-        if (gathered.count < gathered.capacity || gathered.count > gathered.limit) { ret err[types.Error].ok{}; }
-        val err_reserved: err[types.Error] = shared.gathered_reserve(gathered, gathered.capacity);
-        if (sel err_reserved.err) { ret err_reserved; }
-    }
-}
-
 # order gathered addresses and fill the resolution with them. more than the
 # limit are refused before any is asked a route for
 # ---
+# scope:     bounds ranking and delivery
+# query:     the query answered
+# limits:    caps on the result
+# output:    the empty resolution to fill
+# gathered:  distinct addresses in resolver order
+# port:      common port
 # canonical: the canonical name, or empty for the query's host
-# ret:       as shared.deliver
-fun deliver_gathered(query: *types.Query, limits: types.ResultLimits, output: *types.Resolution,
+# ret:       as shared.deliver_distinct
+fun deliver_gathered(scope: *cancel.Scope, query: *types.Query, limits: types.ResultLimits, output: *types.Resolution,
     gathered: *shared.Gathered, port: u16, canonical: str) types.Error {
+    val why: cancel.Reason = shared.scope_reason(scope);
+    if (!sel why.active)                       { ret shared.ended(why); }
     if (gathered.count > limits.max_endpoints) { ret shared.error(types.OVERLOADED, 0); }
-    val err_sorted: err[allocator.Error] = order.sort_all(gathered.items, gathered.count, output.allocator);
-    if (sel err_sorted.err) { ret shared.allocation_error(err_sorted.err); }
+    val sorted: types.Error = order.sort_within(scope, gathered.items, gathered.count, output.allocator);
+    if (sorted.kind != types.NO_ERROR) { ret sorted; }
     var name: str = canonical;
     if (name[0] == 0) { name = query.host; }
-    ret shared.deliver(query, limits, output, gathered.items, gathered.count, port, 0, name);
+    ret shared.deliver_distinct(scope, query, limits, output, gathered, port, name);
 }
 
 # resolve a query with a given policy instead of /etc/resolv.conf
@@ -134,17 +119,16 @@ pub fun resolve_with_config(scope: *cancel.Scope, query: *types.Query, owner: *a
     var gathered: shared.Gathered = shared.gathered_make(?addrs[0], 32, limits.max_endpoints, owner);
     fin { shared.gathered_dnit(?gathered); }
     var canonical: [254]u8;
-    canonical[0] = 0;
-    val err_hosts: err[types.Error] = gather_hosts(?gathered, query.host, want_v4, want_v6, ?canonical[0]);
+    val err_hosts: err[types.Error] = hosts.gather(scope, ?gathered, query.host, want_v4, want_v6, ?canonical[0]);
     if (sel err_hosts.err)   { ret err_hosts.err; }
-    if (gathered.count != 0) { ret deliver_gathered(query, limits, output, ?gathered, port, ?canonical[0]); }
+    if (gathered.count != 0) { ret deliver_gathered(scope, query, limits, output, ?gathered, port, ?canonical[0]); }
 
     var found:   lookup.Found   = lookup.found_make(?gathered, ?canonical[0]);
     val outcome: lookup.Outcome = lookup.resolve_all(config, scope, query.host, want_v4, want_v6, ?found);
     if (found.refused.kind != types.NO_ERROR) { ret found.refused; }
     if (!sel outcome.found)                   { ret outcome_error(outcome); }
     if (found.canonical_length == 0)          { canonical[0] = 0; }
-    ret deliver_gathered(query, limits, output, ?gathered, port, ?canonical[0]);
+    ret deliver_gathered(scope, query, limits, output, ?gathered, port, ?canonical[0]);
 }
 
 # resolve a query with the policy loaded from /etc/resolv.conf
@@ -276,6 +260,37 @@ test resolve_linux__family_or_service_mismatch_is_a_name_miss {
     query = query_of("localhost", "no-such-service-name", types.ANY_FAMILY, types.NUMERIC_SERVICE);
     val service: types.Error = resolve_with_config(?scope, ?query, ?owner, limits(), ?output, ?config);
     if (service.kind != types.NO_NAME) { ret 2; }
+    ret 0;
+}
+
+# end a lookup after receipt. no ranking storage or partial result is taken
+test resolve_linux__an_ended_scope_stops_a_large_answer_before_ranking {
+    var tracking: testing.Testing;
+    val tracked:  err[allocator.Error] = testing.init(?tracking);
+    if (sel tracked.err) { ret 1; }
+    fin { testing.dnit(?tracking); }
+    var query:  types.Query = query_of("many.example", nil, types.ANY_FAMILY, types.CANONICAL_NAME);
+    var output: types.Resolution;
+    shared.clear(?output, ?tracking.a);
+    var addrs:    [64]ip.Addr;
+    var gathered: shared.Gathered = shared.gathered_make(?addrs[0], 64, 64, ?tracking.a);
+    for (gathered.count < 64) {
+        addrs[gathered.count] = ip.addr_v4(ip.ipv4(192, 0, 2, gathered.count::u8));
+        gathered.count        = gathered.count + 1;
+    }
+    val caps:  types.ResultLimits = types.ResultLimits{max_endpoints: 64, max_canonical_name_bytes: 256};
+    var scope: cancel.Scope;
+    cancel.make_root(?scope, opt[time.Instant].none{});
+    cancel.cancel(?scope);
+    val cancelled: types.Error = deliver_gathered(?scope, ?query, caps, ?output, ?gathered, 80, "");
+    cancel.dnit(?scope);
+    if (cancelled.kind != types.CANCELLED) { ret 2; }
+
+    cancel.make_root(?scope, opt[time.Instant].some{time.Instant{}});
+    val expired: types.Error = deliver_gathered(?scope, ?query, caps, ?output, ?gathered, 80, "");
+    cancel.dnit(?scope);
+    if (expired.kind != types.TIMED_OUT)                                                                  { ret 3; }
+    if (testing.attempt_count(?tracking) != 0 || output.endpoints != nil || output.canonical_name != nil) { ret 4; }
     ret 0;
 }
 

@@ -4,7 +4,10 @@ use std.allocator;
 use sorting:  std.collections.sort;
 use io_error: std.io.error;
 use std.net.ip;
+use std.net.resolve.shared;
+use std.net.resolve.types;
 use std.net.udp;
+use std.sync.cancel;
 use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -247,22 +250,81 @@ fun compare(a: *Candidate, b: *Candidate) i64 {
     ret 0;
 }
 
+# sort small runs as usual. above that size, check the scope even within a
+# single merge, taking the left candidate on ties to keep resolver order
+# ---
+# scope:   bounds the sort, or nil for no scope
+# data:    candidates to order
+# count:   candidates in this run
+# scratch: room for the left half
+# ret:     active when ordered, or why the lookup ended
+fun ordered(scope: *cancel.Scope, data: *Candidate, count: usize, scratch: *Candidate) cancel.Reason {
+    val before: cancel.Reason = shared.checkpoint(scope, 0);
+    if (!sel before.active) { ret before; }
+    if (count <= MAX_SORT || scope == nil) {
+        sorting.sort_stable_by[Candidate](data, count, scratch, compare);
+        ret cancel.Reason.active{};
+    }
+    val mid:  usize         = count / 2;
+    val left: cancel.Reason = ordered(scope, data, mid, scratch);
+    if (!sel left.active) { ret left; }
+    val right: cancel.Reason = ordered(scope, ?data[mid], count - mid, scratch);
+    if (!sel right.active || !better(?data[mid], ?data[mid - 1])) { ret right; }
+
+    var i: usize = 0;
+    for (i < mid) {
+        val why: cancel.Reason = shared.checkpoint(scope, i);
+        if (!sel why.active) { ret why; }
+        scratch[i] = data[i];
+        i          = i + 1;
+    }
+    var l: usize = 0;
+    var r: usize = mid;
+    i = 0;
+    for (l < mid) {
+        val why: cancel.Reason = shared.checkpoint(scope, i);
+        if (!sel why.active) { ret why; }
+        if (r < count && better(?data[r], ?scratch[l])) {
+            data[i] = data[r];
+            r       = r + 1;
+        }
+        or {
+            data[i] = scratch[l];
+            l       = l + 1;
+        }
+        i = i + 1;
+    }
+    ret cancel.Reason.active{};
+}
+
 # order addresses through storage the caller has
 # ---
+# scope:      bounds each route probe and the sort, or nil for no scope
+# addrs:      destinations to order
+# count:      how many there are
 # candidates: count slots
 # scratch:    half as many
-fun rank(addrs: *ip.Addr, count: usize, candidates: *Candidate, scratch: *Candidate) {
+# ret:        active when ordered, or why the lookup ended
+fun rank(scope: *cancel.Scope, addrs: *ip.Addr, count: usize, candidates: *Candidate, scratch: *Candidate) cancel.Reason {
     var i: usize = 0;
     for (i < count) {
+        if (scope != nil) {
+            val why: cancel.Reason = shared.scope_reason(scope);
+            if (!sel why.active) { ret why; }
+        }
         candidates[i] = candidate_of(addrs[i]);
         i             = i + 1;
     }
-    sorting.sort_stable_by[Candidate](candidates, count, scratch, compare);
+    val sorted: cancel.Reason = ordered(scope, candidates, count, scratch);
+    if (!sel sorted.active) { ret sorted; }
     i = 0;
     for (i < count) {
+        val why: cancel.Reason = shared.checkpoint(scope, i);
+        if (!sel why.active) { ret why; }
         addrs[i] = candidates[i].addr;
         i        = i + 1;
     }
+    ret sorted;
 }
 
 # stable in-place ordering of resolved destinations per RFC 6724. a set larger
@@ -271,10 +333,7 @@ fun rank(addrs: *ip.Addr, count: usize, candidates: *Candidate, scratch: *Candid
 # addrs: the destinations
 # count: how many there are
 pub fun sort(addrs: *ip.Addr, count: usize) {
-    if (count < 2 || count > MAX_SORT) { ret; }
-    var candidates: [32]Candidate;
-    var scratch:    [16]Candidate;
-    rank(addrs, count, ?candidates[0], ?scratch[0]);
+    if (count <= MAX_SORT) { sort_using(nil, addrs, count, nil); }
 }
 
 # stable in-place ordering of any number of resolved destinations per RFC 6724
@@ -288,15 +347,47 @@ pub fun sort(addrs: *ip.Addr, count: usize) {
 #        returns
 # ret:   ok, or the allocator refusal, with the order as it was
 pub fun sort_all(addrs: *ip.Addr, count: usize, owner: *allocator.Allocator) err[allocator.Error] {
+    val sorted: res[cancel.Reason, allocator.Error] = sort_using(nil, addrs, count, owner);
+    if (sel sorted.err) { ret err[allocator.Error].err{sorted.err}; }
+    ret err[allocator.Error].ok{};
+}
+
+# order the destinations of a lookup under its scope
+# ---
+# scope: bounds the work
+# addrs: destinations, to be discarded on failure
+# count: how many there are
+# owner: owns any working storage
+# ret:   NO_ERROR, the scope's reason or the allocator refusal
+pub fun sort_within(scope: *cancel.Scope, addrs: *ip.Addr, count: usize, owner: *allocator.Allocator) types.Error {
+    val sorted: res[cancel.Reason, allocator.Error] = sort_using(scope, addrs, count, owner);
+    if (sel sorted.err)        { ret shared.allocation_error(sorted.err); }
+    if (!sel sorted.ok.active) { ret shared.ended(sorted.ok); }
+    ret shared.error(types.NO_ERROR, 0);
+}
+
+# one allocation holds both the candidates and merge space above MAX_SORT
+# ---
+# scope: bounds the work, or nil for no scope
+# addrs: destinations to order
+# count: how many there are
+# owner: allocator for that storage, not needed up to MAX_SORT
+# ret:   active when ordered, the scope's reason, or an allocator refusal
+fun sort_using(scope: *cancel.Scope, addrs: *ip.Addr, count: usize, owner: *allocator.Allocator) res[cancel.Reason, allocator.Error] {
+    if (count < 2) { ret res[cancel.Reason, allocator.Error].ok{cancel.Reason.active{}}; }
     if (count <= MAX_SORT) {
-        sort(addrs, count);
-        ret err[allocator.Error].ok{};
+        var candidates: [32]Candidate;
+        var scratch:    [16]Candidate;
+        ret res[cancel.Reason, allocator.Error].ok{rank(scope, addrs, count, ?candidates[0], ?scratch[0])};
     }
-    val slots:         usize                            = count + count / 2;
-    val res_allocated: res[*Candidate, allocator.Error] = allocator.allocate[Candidate](owner, slots);
-    if (sel res_allocated.err) { ret err[allocator.Error].err{res_allocated.err}; }
-    rank(addrs, count, res_allocated.ok, ?res_allocated.ok[count]);
-    ret allocator.deallocate[Candidate](owner, res_allocated.ok, slots);
+    val slots:     usize                            = count + count / 2;
+    val allocated: res[*Candidate, allocator.Error] = allocator.allocate[Candidate](owner, slots);
+    if (sel allocated.err) { ret res[cancel.Reason, allocator.Error].err{allocated.err}; }
+    val why:   cancel.Reason        = rank(scope, addrs, count, allocated.ok, ?allocated.ok[count]);
+    val freed: err[allocator.Error] = allocator.deallocate[Candidate](owner, allocated.ok, slots);
+    if (!sel why.active) { ret res[cancel.Reason, allocator.Error].ok{why}; }
+    if (sel freed.err)   { ret res[cancel.Reason, allocator.Error].err{freed.err}; }
+    ret res[cancel.Reason, allocator.Error].ok{why};
 }
 
 test resolve_order__policy_table_precedence {

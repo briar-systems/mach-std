@@ -6,7 +6,7 @@ hosts-file name lookup
 
 Source: [`src/net/resolve/hosts.mach`](../../../../src/net/resolve/hosts.mach)
 
-Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
+Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md), [`std.net.resolve.shared`](shared.md), [`std.net.resolve.types`](types.md), [`std.sync.cancel`](../../sync/cancel.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -16,6 +16,7 @@ Uses types from [`std.io.error`](../../io/error.md), [`std.net.ip`](../ip.md).
 | :--- | :--- |
 | [`scan_line`](#scan_line) | fold one hosts line into the lookup |
 | [`collect`](#collect) | collect every distinct hosts-file address for the lookup's hostname, in file order |
+| [`gather`](#gather) | collect distinct hosts-file addresses in file order under a lookup's scope |
 
 ---
 
@@ -83,4 +84,22 @@ lookup.addrs
 | :--- | :--- |
 | `lookup` | the lookup, whose count and canonical name start over |
 | **returns** | number of addresses written to lookup.addrs, or the failure |
+
+### gather
+
+```mach
+pub fun gather(scope: *std.sync.cancel.Scope, gathered: *std.net.resolve.shared.Gathered, hostname: str, want_v4: bool, want_v6: bool, canonical: *u8) err[std.net.resolve.types.Error]
+```
+
+collect distinct hosts-file addresses in file order under a lookup's scope
+
+| Parameter | |
+| :--- | :--- |
+| `scope` | bounds the lookup |
+| `gathered` | an empty collection, filled up to one beyond its limit |
+| `hostname` | name to match |
+| `want_v4` | collect IPv4 addresses |
+| `want_v6` | collect IPv6 addresses |
+| `canonical` | 254 bytes for the first matching name, or nil to skip it |
+| **returns** | ok, the scope's reason, the hosts file failure or an allocator refusal |
 

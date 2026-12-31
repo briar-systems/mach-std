@@ -23,6 +23,7 @@ Uses types from [`std.io.error`](../../io/error.md).
 | [`open`](#open) | open path for reading and reset the reader |
 | [`close`](#close) | release the descriptor |
 | [`next`](#next) | copy the next line into output without its LF or CRLF ending, nul-terminated |
+| [`next_while`](#next_while) | next with a check before every read, even while skipping an overlong line |
 
 ---
 
@@ -184,4 +185,21 @@ error, and a zero capacity is invalid use.
 | `output` | destination for the line bytes |
 | `capacity` | size of output in bytes |
 | **returns** | the untruncated line length, absent when exhausted, or the failure |
+
+### next_while
+
+```mach
+pub fun next_while(reader: *Reader, output: *u8, capacity: usize, context: ptr, active: fun(ptr) bool) res[opt[usize], std.io.error.Error]
+```
+
+next with a check before every read, even while skipping an overlong line
+
+| Parameter | |
+| :--- | :--- |
+| `reader` | the reader to advance |
+| `output` | destination for the line bytes |
+| `capacity` | size of output in bytes |
+| `context` | passed to active |
+| `active` | false to stop reading, nil to go on unconditionally |
+| **returns** | as next, or CANCELLED when active stopped the reader |
 

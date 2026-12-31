@@ -2,9 +2,12 @@
 
 use std.net.ip;
 use std.net.resolve.shared;
+use std.net.resolve.types;
+use std.sync.cancel;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
@@ -222,58 +225,88 @@ pub fun address_bound(buf: *u8, length: usize, want_type: u16) usize {
 #                     usable records
 pub fun parse(buf: *u8, length: usize, id: u16, want_type: u16, addrs: *ip.Addr,
     addr_capacity: usize, canonical: *u8, canonical_capacity: usize, out: *Parsed) bool {
+    var seen:   shared.Seen;
+    val parsed: res[bool, types.Error] = parse_indexed(?seen, buf, length, id, want_type, addrs, addr_capacity, canonical, canonical_capacity, out);
+    ret sel parsed.ok && parsed.ok;
+}
+
+# parse a response under a scope, indexing the distinct addresses as they arrive
+# ---
+# seen:               an empty index for this message, released by the caller
+# buf:                the message
+# length:             the bytes received
+# id:                 the id of the query
+# want_type:          TYPE_A or TYPE_AAAA
+# addrs:              receives the distinct addresses
+# addr_capacity:      slots in addrs
+# canonical:          receives the final CNAME, nil to skip it
+# canonical_capacity: bytes at canonical
+# out:                receives the summary
+# ret:                as parse, or the scope's reason or allocator refusal
+pub fun parse_indexed(seen: *shared.Seen, buf: *u8, length: usize, id: u16, want_type: u16, addrs: *ip.Addr,
+    addr_capacity: usize, canonical: *u8, canonical_capacity: usize, out: *Parsed) res[bool, types.Error] {
     out.rcode            = RCODE_FORMAT;
     out.truncated        = false;
     out.addr_count       = 0;
     out.canonical_length = 0;
-    if (length < HEADER_LENGTH) { ret false; }
-    if (read_u16(buf, 0) != id) { ret false; }
-    if ((buf[2] & 0x80) == 0)   { ret false; }
-    if ((buf[2] & 0x78) != 0)   { ret false; }
+    if (length < HEADER_LENGTH) { ret res[bool, types.Error].ok{false}; }
+    if (read_u16(buf, 0) != id) { ret res[bool, types.Error].ok{false}; }
+    if ((buf[2] & 0x80) == 0)   { ret res[bool, types.Error].ok{false}; }
+    if ((buf[2] & 0x78) != 0)   { ret res[bool, types.Error].ok{false}; }
     out.truncated = (buf[2] & 0x02) != 0;
     out.rcode     = buf[3] & 0x0F;
 
     val question_count: u16 = read_u16(buf, 4);
     val answer_count:   u16 = read_u16(buf, 6);
-    if (question_count > 1) { ret false; }
+    if (question_count > 1) { ret res[bool, types.Error].ok{false}; }
 
     var position: usize = HEADER_LENGTH;
     if (question_count == 1) {
         position = read_name(buf, length, position, nil, 0, nil);
-        if (position == 0 || position + 4 > length) { ret false; }
+        if (position == 0 || position + 4 > length) { ret res[bool, types.Error].ok{false}; }
         position = position + 4;
     }
 
     var i: u16 = 0;
     for (i < answer_count) {
+        val why: cancel.Reason = shared.checkpoint(seen.scope, i::usize);
+        if (!sel why.active) { ret res[bool, types.Error].err{shared.ended(why)}; }
         position = read_name(buf, length, position, nil, 0, nil);
-        if (position == 0 || position + 10 > length) { ret out.truncated; }
+        if (position == 0 || position + 10 > length) { ret res[bool, types.Error].ok{out.truncated}; }
         val record_type:  u16   = read_u16(buf, position);
         val record_class: u16   = read_u16(buf, position + 2);
         val data_length:  usize = read_u16(buf, position + 8)::usize;
         position = position + 10;
-        if (position + data_length > length) { ret out.truncated; }
+        if (position + data_length > length) { ret res[bool, types.Error].ok{out.truncated}; }
 
-        if (record_class == CLASS_IN && record_type == want_type) {
-            if (want_type == TYPE_A && data_length == 4) {
+        val is_address: bool = (want_type == TYPE_A && data_length == 4) || (want_type == TYPE_AAAA && data_length == 16);
+        if (record_class == CLASS_IN && record_type == want_type && is_address && out.addr_count < addr_capacity) {
+            var addr: ip.Addr;
+            if (want_type == TYPE_A) {
                 var v4: ip.IPv4;
-                v4.octets[0]   = buf[position];
-                v4.octets[1]   = buf[position + 1];
-                v4.octets[2]   = buf[position + 2];
-                v4.octets[3]   = buf[position + 3];
-                out.addr_count = shared.collect_address(addrs, addr_capacity, out.addr_count, ip.addr_v4(v4));
+                v4.octets[0] = buf[position];
+                v4.octets[1] = buf[position + 1];
+                v4.octets[2] = buf[position + 2];
+                v4.octets[3] = buf[position + 3];
+                addr         = ip.addr_v4(v4);
             }
-            if (want_type == TYPE_AAAA && data_length == 16) {
+            or {
                 var v6: ip.IPv6;
                 var j:  usize = 0;
                 for (j < 16) {
                     v6.octets[j] = buf[position + j];
                     j            = j + 1;
                 }
-                out.addr_count = shared.collect_address(addrs, addr_capacity, out.addr_count, ip.addr_v6(v6));
+                addr = ip.addr_v6(v6);
+            }
+            val fresh: res[bool, types.Error] = shared.first[ip.Addr](seen, addrs, out.addr_count, addr);
+            if (sel fresh.err) { ret fresh; }
+            if (fresh.ok) {
+                addrs[out.addr_count] = addr;
+                out.addr_count        = out.addr_count + 1;
             }
         }
-        or (record_class == CLASS_IN && record_type == TYPE_CNAME && canonical != nil) {
+        or (record_class == CLASS_IN && record_type == TYPE_CNAME && record_type != want_type && canonical != nil) {
             # the last chain link in answer order names the canonical host. it is
             # decoded aside so a rejected name never touches the committed one
             var target:        [254]u8;
@@ -293,7 +326,7 @@ pub fun parse(buf: *u8, length: usize, id: u16, want_type: u16, addrs: *ip.Addr,
         position = position + data_length;
         i        = i + 1;
     }
-    ret true;
+    ret res[bool, types.Error].ok{true};
 }
 
 #[testing]
