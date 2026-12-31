@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.18.1] - 2026-12-31
+
+### Changed
+
+- A pooled heap asks the system to extend a large span, as an unpooled one does, instead of copying it to a new span (#1450). Building the Mach compiler peaks at 6% less memory.
+
 ## [11.18.0] - 2026-12-30
 
 ### Added
