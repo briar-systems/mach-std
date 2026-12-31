@@ -26,6 +26,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`terminate`](#terminate) | exit the process with the given code |
 | [`abort`](#abort) | abort the process immediately with exit code 255 |
 | [`allocate`](#allocate) | map anonymous read-write memory |
+| [`allocate_aligned`](#allocate_aligned) | allocate anonymous read-write memory aligned to align via mmap |
 | [`deallocate`](#deallocate) | unmap memory allocate mapped |
 | [`grow`](#grow) | grow a mapping in place by mapping the free range past it, never moved |
 | [`reserve`](#reserve) | reserve address space with no access, for commit to make usable a piece at a time |
@@ -510,6 +511,20 @@ map anonymous read-write memory
 | :--- | :--- |
 | `size` | bytes to map |
 | **returns** | the mapping, or nil when size is 0 or mmap fails |
+
+### allocate_aligned
+
+```mach
+pub fun allocate_aligned(size: usize, align: usize) ptr
+```
+
+allocate anonymous read-write memory aligned to align via mmap
+
+| Parameter | |
+| :--- | :--- |
+| `size` | bytes to map. if 0, returns nil |
+| `align` | alignment in bytes, a power of two of at least a page |
+| **returns** | the aligned mapping, or nil when size is 0 or mmap fails |
 
 ### deallocate
 

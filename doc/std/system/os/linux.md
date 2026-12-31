@@ -103,6 +103,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `syscall5` | `fun` | [`std.system.os.linux.shared.syscall5`](linux/shared.md#syscall5) | execute a syscall with 5 arguments |
 | `syscall6` | `fun` | [`std.system.os.linux.shared.syscall6`](linux/shared.md#syscall6) | execute a syscall with 6 arguments |
 | `allocate` | `fun` | [`std.system.os.linux.shared.allocate`](linux/shared.md#allocate) | memory |
+| `allocate_aligned` | `fun` | [`std.system.os.linux.shared.allocate_aligned`](linux/shared.md#allocate_aligned) | allocate anonymous read-write memory aligned to align via mmap |
 | `deallocate` | `fun` | [`std.system.os.linux.shared.deallocate`](linux/shared.md#deallocate) | free memory via munmap |
 | `reserve` | `fun` | [`std.system.os.linux.shared.reserve`](linux/shared.md#reserve) | reserve address space with no access and no commit charge, for commit to make usable a piece at a time |
 | `commit` | `fun` | [`std.system.os.linux.shared.commit`](linux/shared.md#commit) | make reserved pages readable and writable via mprotect, charged on commit |

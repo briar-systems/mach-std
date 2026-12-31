@@ -96,6 +96,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `ENOTSOCK` | `val` | [`std.system.os.windows.errors.ENOTSOCK`](windows/errors.md#constants) |  |
 | `EINTR_MAX_RETRIES` | `val` | [`std.system.os.windows.errors.EINTR_MAX_RETRIES`](windows/errors.md#constants) | how many times an interrupted call is retried |
 | `allocate` | `fun` | [`std.system.os.windows.memory.allocate`](windows/memory.md#allocate) | memory |
+| `allocate_aligned` | `fun` | [`std.system.os.windows.memory.allocate_aligned`](windows/memory.md#allocate_aligned) | allocate pages aligned to align |
 | `deallocate` | `fun` | [`std.system.os.windows.memory.deallocate`](windows/memory.md#deallocate) | release pages allocate returned |
 | `reserve` | `fun` | [`std.system.os.windows.memory.reserve`](windows/memory.md#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
 | `commit` | `fun` | [`std.system.os.windows.memory.commit`](windows/memory.md#commit) | commit reserved pages read-write, charged against the commit limit |

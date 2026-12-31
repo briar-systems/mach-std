@@ -91,6 +91,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `ECANCELED` | `val` | [`std.system.os.darwin.shared.ECANCELED`](darwin/shared.md#constants) |  |
 | `EINTR_MAX_RETRIES` | `val` | [`std.system.os.darwin.shared.EINTR_MAX_RETRIES`](darwin/shared.md#constants) |  |
 | `allocate` | `fun` | [`std.system.os.darwin.shared.allocate`](darwin/shared.md#allocate) | memory |
+| `allocate_aligned` | `fun` | [`std.system.os.darwin.shared.allocate_aligned`](darwin/shared.md#allocate_aligned) | allocate anonymous read-write memory aligned to align via mmap |
 | `deallocate` | `fun` | [`std.system.os.darwin.shared.deallocate`](darwin/shared.md#deallocate) | unmap memory allocate mapped |
 | `reserve` | `fun` | [`std.system.os.darwin.shared.reserve`](darwin/shared.md#reserve) | reserve address space with no access, for commit to make usable a piece at a time |
 | `commit` | `fun` | [`std.system.os.darwin.shared.commit`](darwin/shared.md#commit) | make reserved pages readable and writable via mprotect |
