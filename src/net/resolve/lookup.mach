@@ -150,20 +150,45 @@ fun visit_deadline(timeout_ms: u64) opt[time.Instant] {
     ret opt[time.Instant].some{time.instant_add(res_started.ok, (timeout_ms::i64) * duration.MILLISECOND)};
 }
 
-# parse a message as the response to a pending query, its addresses going behind
-# those the lookup has. they count once the response is absorbed. a refused
-# allocation is kept in found.refused
+# parse a message into the space after the other kind. the addresses count
+# only once the response is absorbed
 # ---
-# ret: whether the message answers the query
-fun read_response(message: *u8, length: usize, pending: *Pending, found: *Found, parsed: *wire.Parsed) bool {
-    val addresses:    *shared.Gathered = found.addresses;
-    val err_reserved: err[types.Error] = shared.gathered_reserve(addresses, wire.address_bound(message, length, pending.qtype));
-    if (sel err_reserved.err) {
-        found.refused = err_reserved.err;
-        ret false;
-    }
-    ret wire.parse(message, length, pending.id, pending.qtype, ?addresses.items[addresses.count],
-        addresses.capacity - addresses.count, found.canonical, 254, parsed);
+# scope:   bounds decoding and any growth
+# message: the response bytes
+# length:  how many there are
+# pending: the query to match
+# found:   the lookup's result
+# parsed:  receives the response summary
+# ret:     whether the message answers the query, or why decoding stopped
+fun read_response(scope: *cancel.Scope, message: *u8, length: usize, pending: *Pending, found: *Found, parsed: *wire.Parsed) res[bool, types.Error] {
+    val addresses: *shared.Gathered = found.addresses;
+    val reserved:  err[types.Error] = shared.reserve_within(scope, addresses, wire.address_bound(message, length, pending.qtype));
+    if (sel reserved.err) { ret res[bool, types.Error].err{reserved.err}; }
+
+    # the first slots can outnumber the limit. keep just one extra to detect overflow
+    var room: usize = addresses.capacity - addresses.count;
+    if (addresses.count > addresses.limit)        { room = 0; }
+    or (room > addresses.limit - addresses.count) { room = addresses.limit - addresses.count + 1; }
+    var seen:   shared.Seen            = shared.Seen{scope: scope, owner: addresses.owner};
+    val result: res[bool, types.Error] = wire.parse_indexed(?seen, message, length, pending.id, pending.qtype,
+        ?addresses.items[addresses.count], room, found.canonical, 254, parsed);
+    val freed: err[types.Error] = shared.seen_dnit(?seen);
+    if (sel result.err) { ret result; }
+    if (sel freed.err)  { ret res[bool, types.Error].err{freed.err}; }
+    ret result;
+}
+
+# an ended scope travels back as the visit's reason. only a refusal of
+# storage belongs in found.refused
+# ---
+# scope:   the lookup's scope
+# found:   the lookup's result
+# failure: what stopped decoding
+# ret:     the scope's reason, active for an allocator refusal
+fun stopped(scope: *cancel.Scope, found: *Found, failure: types.Error) cancel.Reason {
+    val why: cancel.Reason = shared.scope_reason(scope);
+    if (sel why.active) { found.refused = failure; }
+    ret why;
 }
 
 # absorb one parsed response into the pending query and the result. a
@@ -269,8 +294,10 @@ fun exchange_tcp(server: ip.Endpoint, pending: *Pending, timeout_ms: u64, scope:
     val answered: Wait = read_exactly(?stream, message, length, scope, opt_deadline.some);
     if (sel answered.ended)  { ret answered.ended; }
     if (sel answered.lapsed) { ret cancel.Reason.active{}; }
-    var parsed: wire.Parsed;
-    if (read_response(message, length, pending, found, ?parsed) && !parsed.truncated) { absorb(pending, ?parsed, found); }
+    var parsed:  wire.Parsed;
+    val decoded: res[bool, types.Error] = read_response(scope, message, length, pending, found, ?parsed);
+    if (sel decoded.err)                 { ret stopped(scope, found, decoded.err); }
+    if (decoded.ok && !parsed.truncated) { absorb(pending, ?parsed, found); }
     ret cancel.Reason.active{};
 }
 
@@ -331,9 +358,10 @@ fun exchange(server: ip.Endpoint, pending: *Pending, pending_count: usize, timeo
                 i = i + 1;
                 cnt;
             }
-            var parsed: wire.Parsed;
-            if (!read_response(?response[0], length, ?pending[i], found, ?parsed)) {
-                if (found.refused.kind != types.NO_ERROR) { ret why; }
+            var parsed:  wire.Parsed;
+            val decoded: res[bool, types.Error] = read_response(scope, ?response[0], length, ?pending[i], found, ?parsed);
+            if (sel decoded.err) { ret stopped(scope, found, decoded.err); }
+            if (!decoded.ok) {
                 i = i + 1;
                 cnt;
             }

@@ -6,7 +6,7 @@ DNS message encoding and decoding (RFC 1035)
 
 Source: [`src/net/resolve/wire.mach`](../../../../src/net/resolve/wire.mach)
 
-Uses types from [`std.net.ip`](../ip.md).
+Uses types from [`std.net.ip`](../ip.md), [`std.net.resolve.shared`](shared.md), [`std.net.resolve.types`](types.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -17,6 +17,7 @@ Uses types from [`std.net.ip`](../ip.md).
 | [`build_query`](#build_query) | build a recursion-desired question for hostname, optionally suffixed with a search domain |
 | [`address_bound`](#address_bound) | the most addresses of a record type a message can hold, whatever its header says |
 | [`parse`](#parse) | decode a response, collecting the distinct addresses of the wanted record type and the final CNAME target when the answer section carries a chain |
+| [`parse_indexed`](#parse_indexed) | parse a response under a scope, indexing the distinct addresses as they arrive |
 
 ---
 
@@ -122,4 +123,27 @@ reported
 | `canonical_capacity` | bytes at canonical |
 | `out` | receives the summary |
 | **returns** | true when the message parsed as a response to the given id. the header's status (rcode, truncation) is reported through out even when the answer section carries no usable records |
+
+### parse_indexed
+
+```mach
+pub fun parse_indexed(seen: *std.net.resolve.shared.Seen, buf: *u8, length: usize, id: u16, want_type: u16, addrs: *std.net.ip.Addr,
+    addr_capacity: usize, canonical: *u8, canonical_capacity: usize, out: *Parsed) res[bool, std.net.resolve.types.Error]
+```
+
+parse a response under a scope, indexing the distinct addresses as they arrive
+
+| Parameter | |
+| :--- | :--- |
+| `seen` | an empty index for this message, released by the caller |
+| `buf` | the message |
+| `length` | the bytes received |
+| `id` | the id of the query |
+| `want_type` | TYPE_A or TYPE_AAAA |
+| `addrs` | receives the distinct addresses |
+| `addr_capacity` | slots in addrs |
+| `canonical` | receives the final CNAME, nil to skip it |
+| `canonical_capacity` | bytes at canonical |
+| `out` | receives the summary |
+| **returns** | as parse, or the scope's reason or allocator refusal |
 
