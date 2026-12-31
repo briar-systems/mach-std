@@ -17,7 +17,6 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | :--- | :--- |
 | [`code`](#code) | the contract's code for what the host returned |
 | [`error_message`](#error_message) | the native text for a negative code |
-| [`allocate_aligned`](#allocate_aligned) | allocate pages aligned to align |
 | [`grow`](#grow) | grow pages in place, since linear memory never moves a byte |
 | [`deallocate`](#deallocate) | keep pages for the next allocate, merged with their neighbours |
 | [`reserve`](#reserve) | linear memory has no reservation, so the whole range is taken zero filled now and commit has nothing left to do |
@@ -131,21 +130,6 @@ pub fun error_message(code: i64) str
 ```
 
 the native text for a negative code
-
-### allocate_aligned
-
-```mach
-pub fun allocate_aligned(size: usize, align: usize) ptr
-```
-
-allocate pages aligned to align. linear memory pages are already 64 KiB
-aligned, so alignments past the wasm page size are refused
-
-| Parameter | |
-| :--- | :--- |
-| `size` | bytes wanted, 0 returns nil |
-| `align` | alignment in bytes, a power of two at most page_size() |
-| **returns** | the aligned pages, released with deallocate, or nil on failure |
 
 ### grow
 

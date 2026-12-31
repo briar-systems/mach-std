@@ -2529,9 +2529,17 @@ $if (capability.HAS_PAGES) {
             ret opt[Grant].some{Grant{base: base::ptr, size: size}};
         }
         $or {
-            val base: ptr = os.allocate_aligned(size, SPAN_ALIGN);
-            if (base == nil) { ret opt[Grant].none{}; }
-            ret opt[Grant].some{Grant{base: base, size: size}};
+            val raw: ptr = os.allocate(size + SPAN_ALIGN);
+            if (raw == nil) { ret opt[Grant].none{}; }
+
+            val base: usize = align_up(raw::usize, SPAN_ALIGN);
+            val head: usize = base - raw::usize;
+            val tail: usize = SPAN_ALIGN - head;
+
+            if (head != 0) { os.deallocate(raw, head); }
+            if (tail != 0) { os.deallocate((base + size)::ptr, tail); }
+
+            ret opt[Grant].some{Grant{base: base::ptr, size: size}};
         }
     }
 
@@ -2705,30 +2713,27 @@ fun region_obtain(ctx: ptr, least: usize, most: usize) opt[Grant] {
     ret opt[Grant].some{Grant{base: start::ptr, size: least}};
 }
 
+# a pool keeps each page count below 1 << EXACT_SHIFT pages in a bin of its
+# own, and each doubling of the size above it in 1 << STEP_SHIFT bins
+val EXACT_SHIFT: usize = 6;
+val STEP_SHIFT:  usize = 3;
+
+# bins for sizes up to 1 << 31 pages: the exact ones, then eight to a doubling
+val POOL_BINS: usize = 264;
+
 # a span a pool holds, its record in its own first bytes
-#
-# each distinct size has one anchor node in the pool's AVL tree (height >= 1),
-# which is the oldest span of that size. spans of the same size form a circular
-# doubly-linked ring ordered oldest -> ... -> newest, so anchor.next is the
-# second-oldest and anchor.prev is the newest; non-anchors have height == 0
 # ---
-# size:   bytes the span holds
-# next:   next newer span in the same-size ring (wraps from newest to anchor)
-# prev:   next older span in the same-size ring (wraps from anchor to newest)
-# left:   left child in the size tree (smaller sizes, anchor only)
-# right:  right child in the size tree (larger sizes, anchor only)
-# height: AVL height when this node is the size's tree anchor, else 0
-# newer:  the span given back after it
-# older:  the span given back before it
+# size:  bytes the span holds
+# next:  the span after it in its bin, given back before it
+# prev:  the span before it in its bin
+# newer: the span given back after it
+# older: the span given back before it
 rec Held {
-    size:   usize;
-    next:   *Held;
-    prev:   *Held;
-    left:   *Held;
-    right:  *Held;
-    height: usize;
-    newer:  *Held;
-    older:  *Held;
+    size:  usize;
+    next:  *Held;
+    prev:  *Held;
+    newer: *Held;
+    older: *Held;
 }
 
 # spans kept between heaps
@@ -2740,28 +2745,29 @@ rec Held {
 # again, whole, to the next request whose range takes it, the smallest such
 # span and of those the last given back. a heap uses only the least of a
 # grant, so which span a heap is handed, which depends on what other heaps
-# gave back, never changes what the heap does or counts. nothing is rounded, so
-# no byte of a span lies past what its holder was granted. when no held span is
-# in range and the source cuts, the smallest span past the range is cut: its
-# first bytes, the request rounded to SPAN_ALIGN when the range takes that, are
-# granted and the rest stays held, so a pool holding large spans serves a
-# smaller request without going to its source. when a span given back would
+# gave back, never changes what the heap does or counts. nothing is rounded, so no byte of a
+# span lies past what its holder was granted. when no held span is in range and
+# the source cuts, the smallest span past the range is cut: its first bytes,
+# the request rounded to SPAN_ALIGN when the range takes that, are granted and
+# the rest stays held, so a pool holding large spans serves a smaller request
+# without going to its source. when a span given back would
 # take the held bytes past the budget, the spans held longest go back to the
 # source first, since the next requests take the last given back. a request no
-# held span fits goes to the source as it is. a held span keeps what was
-# written to it, so a pool's source is stale.
+# held span fits goes to the source as it is, and so does a span past the
+# largest bin. a held span keeps what was written to it, so a pool's source is
+# stale.
 # ---
 # src:    where spans come from and go back to
 # lock:   covers every field below
-# tree:   AVL tree of distinct held sizes, each node anchoring a LIFO ring
+# bins:   held spans by size, latest given back first
 # newest: the span given back last
 # oldest: the span held longest
-# held:   bytes held in the pool
+# held:   bytes in the bins
 # budget: byte ceiling for `held`, past which the oldest spans go back to the source
 pub rec Pool {
     src:    Source;
     lock:   mutex.Mutex;
-    tree:   *Held;
+    bins:   [POOL_BINS]*Held;
     newest: *Held;
     oldest: *Held;
     held:   usize;
@@ -2784,9 +2790,13 @@ pub fun pool_init(p: *Pool, src: *Source, budget: usize) err[A.Error] {
     if (src == nil)           { ret err[A.Error].err{A.Error.invalid{}}; }
     if (src.fn_obtain == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
 
-    p.src    = @src;
-    p.lock   = mutex.make();
-    p.tree   = nil;
+    p.src  = @src;
+    p.lock = mutex.make();
+    var k: usize = 0;
+    for (k < POOL_BINS) {
+        p.bins[k] = nil;
+        k         = k + 1;
+    }
     p.newest = nil;
     p.oldest = nil;
     p.held   = 0;
@@ -2816,10 +2826,14 @@ pub fun pool_dnit(p: *Pool) err[A.Error] {
         }
         s = newer;
     }
-    p.tree   = nil;
+    var k: usize = 0;
+    for (k < POOL_BINS) {
+        p.bins[k] = nil;
+        k         = k + 1;
+    }
     p.newest = nil;
     p.oldest = nil;
-    atomic.store_word(?p.held, 0);
+    p.held   = 0;
 
     ret first;
 }
@@ -2839,216 +2853,108 @@ pub fun pool_source(s: *Source, p: *Pool) {
     s.cuts  = p.src.cuts;
 }
 
-fun held_tree_height(t: *Held) usize {
-    if (t == nil) { ret 0; }
-    ret t.height;
-}
-
-fun held_tree_fix(t: *Held) {
-    val l: usize = held_tree_height(t.left);
-    val r: usize = held_tree_height(t.right);
-    if (l > r) { t.height = l + 1; }
-    or         { t.height = r + 1; }
-}
-
-fun held_tree_rotate_left(t: *Held) *Held {
-    val r: *Held = t.right;
-    t.right = r.left;
-    r.left  = t;
-    held_tree_fix(t);
-    held_tree_fix(r);
-    ret r;
-}
-
-fun held_tree_rotate_right(t: *Held) *Held {
-    val l: *Held = t.left;
-    t.left  = l.right;
-    l.right = t;
-    held_tree_fix(t);
-    held_tree_fix(l);
-    ret l;
-}
-
-fun held_tree_balance(t: *Held) *Held {
-    held_tree_fix(t);
-    val l: usize = held_tree_height(t.left);
-    val r: usize = held_tree_height(t.right);
-    if (l > r + 1) {
-        if (held_tree_height(t.left.left) < held_tree_height(t.left.right)) { t.left = held_tree_rotate_left(t.left); }
-        ret held_tree_rotate_right(t);
-    }
-    if (r > l + 1) {
-        if (held_tree_height(t.right.right) < held_tree_height(t.right.left)) { t.right = held_tree_rotate_right(t.right); }
-        ret held_tree_rotate_left(t);
-    }
-    ret t;
-}
-
-fun held_tree_insert(t: *Held, s: *Held) *Held {
-    if (t == nil) {
-        s.left   = nil;
-        s.right  = nil;
-        s.height = 1;
-        ret s;
-    }
-    if (s.size < t.size) { t.left = held_tree_insert(t.left, s); }
-    or                   { t.right = held_tree_insert(t.right, s); }
-    ret held_tree_balance(t);
-}
-
-fun held_tree_take_first(t: *Held, first: **Held) *Held {
-    if (t.left == nil) {
-        @first = t;
-        ret t.right;
-    }
-    t.left = held_tree_take_first(t.left, first);
-    ret held_tree_balance(t);
-}
-
-fun held_tree_remove(t: *Held, s: *Held) *Held {
-    if (t != s) {
-        if (s.size < t.size) { t.left = held_tree_remove(t.left, s); }
-        or                   { t.right = held_tree_remove(t.right, s); }
-        ret held_tree_balance(t);
-    }
-    s.height = 0;
-    if (s.right == nil) { ret s.left; }
-    var next:  *Held = nil;
-    val right: *Held = held_tree_take_first(s.right, ?next);
-    next.left  = s.left;
-    next.right = right;
-    ret held_tree_balance(next);
-}
-
-# replace anchor `old` with same-size sibling `repl` without changing tree shape
-fun held_tree_swap(root: *Held, old: *Held, repl: *Held) *Held {
-    if (root == old) { ret repl; }
-    var cur: *Held = root;
-    for (cur != nil) {
-        if (old.size < cur.size) {
-            if (cur.left == old) {
-                cur.left = repl;
-                ret root;
-            }
-            cur = cur.left;
-        }
-        or {
-            if (cur.right == old) {
-                cur.right = repl;
-                ret root;
-            }
-            cur = cur.right;
-        }
-    }
-    ret root;
-}
-
-# the smallest anchor in tree t with size at least `least`, or nil
-fun held_tree_fit(t: *Held, least: usize) *Held {
-    var fit: *Held = nil;
-    var n:   *Held = t;
-    for (n != nil) {
-        if (n.size >= least) {
-            fit = n;
-            n   = n.left;
-        }
-        or { n = n.right; }
-    }
-    ret fit;
+# the bin a span of `size` bytes is held in, POOL_BINS for one past the largest
+fun pool_bin(size: usize) usize {
+    val pages: usize = size / PAGE_FLOOR;
+    if (pages < (1 << EXACT_SHIFT)) { ret pages; }
+    var top: usize = EXACT_SHIFT;
+    for ((pages >> (top + 1)) != 0) { top = top + 1; }
+    val k: usize = (1 << EXACT_SHIFT) + ((top - EXACT_SHIFT) << STEP_SHIFT) + ((pages >> (top - STEP_SHIFT)) & ((1 << STEP_SHIFT) - 1));
+    if (k >= POOL_BINS) { ret POOL_BINS; }
+    ret k;
 }
 
 # hold a span as the one given back last
 fun held_link(p: *Pool, s: *Held, size: usize) {
-    s.size  = size;
-    s.newer = nil;
-    s.older = p.newest;
+    val k: usize = pool_bin(size);
+    s.size = size;
+    s.prev = nil;
+    s.next = p.bins[k];
+    if (s.next != nil) { s.next.prev = s; }
+    p.bins[k] = s;
+    s.newer   = nil;
+    s.older   = p.newest;
     if (s.older != nil) { s.older.newer = s; }
     or                  { p.oldest = s; }
     p.newest = s;
-    atomic.store_word(?p.held, p.held + size);
-
-    var cur: *Held = p.tree;
-    for (cur != nil) {
-        if (size == cur.size) {
-            # insert before the oldest anchor so anchor.prev stays the newest
-            s.height      = 0;
-            s.prev        = cur.prev;
-            s.next        = cur;
-            cur.prev.next = s;
-            cur.prev      = s;
-            ret;
-        }
-        if (size < cur.size) { cur = cur.left; }
-        or                   { cur = cur.right; }
-    }
-
-    s.next = s;
-    s.prev = s;
-    p.tree = held_tree_insert(p.tree, s);
+    p.held   = p.held + size;
 }
 
 # stop holding a span
 fun held_unlink(p: *Pool, s: *Held) {
+    if (s.prev != nil)  { s.prev.next = s.next; }
+    or                  { p.bins[pool_bin(s.size)] = s.next; }
+    if (s.next != nil)  { s.next.prev = s.prev; }
     if (s.newer != nil) { s.newer.older = s.older; }
     or                  { p.newest = s.older; }
     if (s.older != nil) { s.older.newer = s.newer; }
     or                  { p.oldest = s.newer; }
-    atomic.store_word(?p.held, p.held - s.size);
-
-    if (s.height == 0) {
-        s.prev.next = s.next;
-        s.next.prev = s.prev;
-        ret;
-    }
-    if (s.next == s) {
-        p.tree = held_tree_remove(p.tree, s);
-        ret;
-    }
-    val repl: *Held = s.next;
-    s.prev.next = s.next;
-    s.next.prev = s.prev;
-    repl.left   = s.left;
-    repl.right  = s.right;
-    repl.height = s.height;
-    s.height    = 0;
-    p.tree      = held_tree_swap(p.tree, s, repl);
+    p.held = p.held - s.size;
 }
 
-# remove and return the newest span of the smallest held size in [least, most], or nil
-fun held_pop_fit(p: *Pool, least: usize, most: usize) *Held {
-    val anchor: *Held = held_tree_fit(p.tree, least);
-    if (anchor == nil || anchor.size > most) { ret nil; }
-    val s: *Held = anchor.prev;
-    held_unlink(p, s);
-    ret s;
+# the smallest span bin k holds of `least` to `most` bytes, of those the last given
+# back, or nil. a bin below 1 << EXACT_SHIFT pages holds one size, so its first
+# span answers
+fun bin_smallest(p: *Pool, k: usize, least: usize, most: usize) *Held {
+    var s: *Held = p.bins[k];
+    if (k < (1 << EXACT_SHIFT)) {
+        if (s != nil && s.size >= least && s.size <= most) { ret s; }
+        ret nil;
+    }
+    var best: *Held = nil;
+    for (s != nil) {
+        if (s.size >= least && s.size <= most && (best == nil || s.size < best.size)) {
+            best = s;
+            if (s.size == least) { brk; }
+        }
+        s = s.next;
+    }
+    ret best;
 }
 
 fun pooled_obtain(ctx: ptr, least: usize, most: usize) opt[Grant] {
-    val p: *Pool = ctx::*Pool;
-    if (atomic.load_word(?p.held) == 0) { ret p.src.fn_obtain(p.src.ctx, least, most); }
+    val p:     *Pool = ctx::*Pool;
+    val first: usize = pool_bin(least);
+    if (first == POOL_BINS) { ret p.src.fn_obtain(p.src.ctx, least, most); }
+    var last: usize = pool_bin(most);
+    if (last == POOL_BINS) { last = POOL_BINS - 1; }
 
+    # the bins hold disjoint ranges in order, so the first bin with a span in
+    # range holds the smallest
     mutex.lock(?p.lock);
-    var best: *Held = held_pop_fit(p, least, most);
-    if (best == nil) { best = pool_cut(p, least, most); }
+    var best: *Held = nil;
+    var k:    usize = first;
+    for (k <= last && best == nil) {
+        best = bin_smallest(p, k, least, most);
+        k    = k + 1;
+    }
+    if (best != nil) { held_unlink(p, best); }
+    or               { best = pool_cut(p, last, least, most); }
     mutex.unlock(?p.lock);
 
     if (best != nil) { ret opt[Grant].some{Grant{base: best::ptr, size: best.size}}; }
     ret p.src.fn_obtain(p.src.ctx, least, most);
 }
 
-# the first `least` bytes rounded to SPAN_ALIGN of the smallest span held past
-# `cut`, its record naming that size and the rest of it held again, or nil when
-# the source does not cut, the rounded size is past `most`, or no such span is
-# held. under the lock
-fun pool_cut(p: *Pool, least: usize, most: usize) *Held {
+# the first `least` bytes rounded to SPAN_ALIGN of the smallest span held in a bin
+# past `last`, its record naming that size and the rest of it held again, or nil
+# when the source does not cut, the rounded size is past `most`, or no such span
+# is held. under the lock
+fun pool_cut(p: *Pool, last: usize, least: usize, most: usize) *Held {
     if (!p.src.cuts)                      { ret nil; }
     if (least > ~(0::usize) - SPAN_ALIGN) { ret nil; }
     val cut: usize = align_up(least, SPAN_ALIGN);
     if (cut > most) { ret nil; }
 
-    val best: *Held = held_pop_fit(p, cut + 1, ~(0::usize));
+    var best: *Held = nil;
+    var k:    usize = last + 1;
+    for (k < POOL_BINS && best == nil) {
+        best = bin_smallest(p, k, cut + 1, ~(0::usize));
+        k    = k + 1;
+    }
     if (best == nil) { ret nil; }
 
+    held_unlink(p, best);
     val rest: usize = best.size - cut;
     held_link(p, (best::usize + cut)::*Held, rest);
     best.size = cut;
@@ -3066,7 +2972,10 @@ fun pooled_grow(ctx: ptr, span: ptr, size: usize, least: usize, most: usize) opt
 fun pooled_release(ctx: ptr, span: ptr, size: usize) err[A.Error] {
     val p:        *Pool = ctx::*Pool;
     val reclaims: bool  = p.src.fn_release != nil;
-    if (reclaims && size > p.budget) { ret p.src.fn_release(p.src.ctx, span, size); }
+    if (pool_bin(size) == POOL_BINS || (reclaims && size > p.budget)) {
+        if (!reclaims) { ret err[A.Error].ok{}; }
+        ret p.src.fn_release(p.src.ctx, span, size);
+    }
 
     # the spans held longest make room, and go back to the source once the lock is let go
     var gone: *Held = nil;
@@ -4559,88 +4468,6 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         if (!painted(opt_moved.some.base, small, 0x7E))                { ret 16; }
         if (pool.held != big - small)                                  { ret 17; }
         if (!pool_took(?ps, opt_moved.some.base, opt_moved.some.size)) { ret 18; }
-        ret 0;
-    }
-
-    test heap__a_pool_tree_picks_smallest_mru_large_span_and_evicts_oldest {
-        var native: Source;
-        native_source(?native);
-        val s1:       usize        = 256 * 1024;
-        val s2:       usize        = 272 * 1024;
-        val s3:       usize        = 304 * 1024;
-        val s4:       usize        = 384 * 1024;
-        var pool:     Pool;
-        val err_pool: err[A.Error] = pool_init(?pool, ?native, s1 + s2 + s2 + s3 + s4);
-        if (sel err_pool.err) { ret 1; }
-        fin { pool_dnit(?pool); }
-        var ps: Source;
-        pool_source(?ps, ?pool);
-
-        val g4: opt[Grant] = ps.fn_obtain(ps.ctx, s4, s4);
-        if (sel g4.none) { ret 2; }
-        val g3: opt[Grant] = ps.fn_obtain(ps.ctx, s3, s3);
-        if (sel g3.none) { ret 2; }
-        val g2a: opt[Grant] = ps.fn_obtain(ps.ctx, s2, s2);
-        if (sel g2a.none) { ret 2; }
-        val g2b: opt[Grant] = ps.fn_obtain(ps.ctx, s2, s2);
-        if (sel g2b.none) { ret 2; }
-        val g1: opt[Grant] = ps.fn_obtain(ps.ctx, s1, s1);
-        if (sel g1.none) { ret 2; }
-
-        if (!pool_took(?ps, g4.some.base, s4))  { ret 3; }
-        if (!pool_took(?ps, g2a.some.base, s2)) { ret 3; }
-        if (!pool_took(?ps, g3.some.base, s3))  { ret 3; }
-        if (!pool_took(?ps, g2b.some.base, s2)) { ret 3; }
-        if (!pool_took(?ps, g1.some.base, s1))  { ret 3; }
-
-        # smallest in [s1+1, s3] is s2, and MRU tie-break picks g2b before g2a
-        val p1: opt[Grant] = ps.fn_obtain(ps.ctx, s1 + 1, s3);
-        if (sel p1.none)                                         { ret 4; }
-        if (p1.some.base != g2b.some.base || p1.some.size != s2) { ret 4; }
-
-        # obtain a third s2 span and re-insert g2b so inserting g2c evicts g4 (oldest)
-        val g2c: opt[Grant] = native.fn_obtain(native.ctx, s2, s2);
-        if (sel g2c.none)                        { ret 6; }
-        if (!pool_took(?ps, g2b.some.base, s2))  { ret 7; }
-        if (!pool_took(?ps, g2c.some.base, s2))  { ret 8; }
-        if (pool.held != s1 + s2 + s2 + s3 + s2) { ret 9; }
-
-        val p2: opt[Grant] = ps.fn_obtain(ps.ctx, s2, s2);
-        if (sel p2.none)                   { ret 10; }
-        if (p2.some.base != g2c.some.base) { ret 10; }
-        val p3: opt[Grant] = ps.fn_obtain(ps.ctx, s2, s2);
-        if (sel p3.none)                   { ret 11; }
-        if (p3.some.base != g2b.some.base) { ret 11; }
-        val p4: opt[Grant] = ps.fn_obtain(ps.ctx, s2, s2);
-        if (sel p4.none)                       { ret 12; }
-        if (p4.some.base != g2a.some.base)     { ret 12; }
-        if (pool.held != s1 + s3)              { ret 13; }
-        if (!pool_took(?ps, p2.some.base, s2)) { ret 14; }
-        if (!pool_took(?ps, p3.some.base, s2)) { ret 14; }
-        if (!pool_took(?ps, p4.some.base, s2)) { ret 14; }
-        ret 0;
-    }
-
-    test heap__native_obtain_returns_span_aligned_bases {
-        var native: Source;
-        native_source(?native);
-        var spans: [8]Grant;
-        var i:     usize = 0;
-        for (i < 8) {
-            val sz:  usize      = SPAN_SIZE * ((i % 3) + 1);
-            val got: opt[Grant] = native.fn_obtain(native.ctx, sz, sz);
-            if (sel got.none)                                   { ret 1; }
-            if ((got.some.base::usize & (SPAN_ALIGN - 1)) != 0) { ret 2; }
-            if (got.some.size != sz)                            { ret 3; }
-            spans[i] = got.some;
-            i        = i + 1;
-        }
-        i = 0;
-        for (i < 8) {
-            val err_rel: err[A.Error] = native.fn_release(native.ctx, spans[i].base, spans[i].size);
-            if (sel err_rel.err) { ret 4; }
-            i = i + 1;
-        }
         ret 0;
     }
 

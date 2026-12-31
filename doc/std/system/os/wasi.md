@@ -81,7 +81,6 @@ Source: [`src/system/os/wasi.mach`](../../../../src/system/os/wasi.mach)
 | `ENOTSUP` | `val` | [`std.system.os.wasi.shared.ENOTSUP`](wasi/shared.md#constants) |  |
 | `ETIMEDOUT` | `val` | [`std.system.os.wasi.shared.ETIMEDOUT`](wasi/shared.md#constants) |  |
 | `allocate` | `fun` | [`std.memory.linear.allocate`](../../memory/linear.md#allocate) | memory |
-| `allocate_aligned` | `fun` | [`std.system.os.wasi.shared.allocate_aligned`](wasi/shared.md#allocate_aligned) | allocate pages aligned to align |
 | `deallocate` | `fun` | [`std.system.os.wasi.shared.deallocate`](wasi/shared.md#deallocate) | keep pages for the next allocate, merged with their neighbours |
 | `reserve` | `fun` | [`std.system.os.wasi.shared.reserve`](wasi/shared.md#reserve) | linear memory has no reservation, so the whole range is taken zero filled now and commit has nothing left to do |
 | `commit` | `fun` | [`std.system.os.wasi.shared.commit`](wasi/shared.md#commit) | every page reserve returned is already usable |

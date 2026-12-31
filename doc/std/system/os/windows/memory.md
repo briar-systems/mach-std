@@ -11,7 +11,6 @@ Uses types from [`std.system.os.shared`](../shared.md).
 | Functions | |
 | :--- | :--- |
 | [`allocate`](#allocate) | commit size bytes of fresh zero-filled read-write pages |
-| [`allocate_aligned`](#allocate_aligned) | allocate pages aligned to align |
 | [`deallocate`](#deallocate) | release pages allocate returned |
 | [`grow`](#grow) | grow a mapping in place by committing its reservation past it, never moved |
 | [`reserve`](#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
@@ -48,21 +47,6 @@ commit size bytes of fresh zero-filled read-write pages
 | :--- | :--- |
 | `size` | the byte count, rounded up to whole pages by the system |
 | **returns** | the pages, released with deallocate, or nil when size is 0 or the system refuses |
-
-### allocate_aligned
-
-```mach
-pub fun allocate_aligned(size: usize, align: usize) ptr
-```
-
-allocate pages aligned to align. VirtualAlloc guarantees 64 KiB alignment,
-so alignments past 65536 are refused because VirtualFree releases whole
-
-| Parameter | |
-| :--- | :--- |
-| `size` | bytes to allocate, 0 returns nil |
-| `align` | alignment in bytes, a power of two at most 65536 |
-| **returns** | the aligned pages, released with deallocate, or nil on failure |
 
 ### deallocate
 
