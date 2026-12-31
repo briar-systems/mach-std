@@ -219,7 +219,7 @@ the state of a region source: the part of the region not yet handed out
 pub rec Pool {
     src:    Source;
     lock:   std.sync.mutex.Mutex;
-    bins:   [POOL_BINS]*Held;
+    tree:   *Held;
     newest: *Held;
     oldest: *Held;
     held:   usize;
@@ -236,26 +236,25 @@ source: a span given back is held at the size it was granted and granted
 again, whole, to the next request whose range takes it, the smallest such
 span and of those the last given back. a heap uses only the least of a
 grant, so which span a heap is handed, which depends on what other heaps
-gave back, never changes what the heap does or counts. nothing is rounded, so no byte of a
-span lies past what its holder was granted. when no held span is in range and
-the source cuts, the smallest span past the range is cut: its first bytes,
-the request rounded to SPAN_ALIGN when the range takes that, are granted and
-the rest stays held, so a pool holding large spans serves a smaller request
-without going to its source. when a span given back would
+gave back, never changes what the heap does or counts. nothing is rounded, so
+no byte of a span lies past what its holder was granted. when no held span is
+in range and the source cuts, the smallest span past the range is cut: its
+first bytes, the request rounded to SPAN_ALIGN when the range takes that, are
+granted and the rest stays held, so a pool holding large spans serves a
+smaller request without going to its source. when a span given back would
 take the held bytes past the budget, the spans held longest go back to the
 source first, since the next requests take the last given back. a request no
-held span fits goes to the source as it is, and so does a span past the
-largest bin. a held span keeps what was written to it, so a pool's source is
-stale.
+held span fits goes to the source as it is. a held span keeps what was
+written to it, so a pool's source is stale.
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `src` | `Source` | where spans come from and go back to |
 | `lock` | `std.sync.mutex.Mutex` | covers every field below |
-| `bins` | `[POOL_BINS]*Held` | held spans by size, latest given back first |
+| `tree` | `*Held` | AVL tree of distinct held sizes, each node anchoring a LIFO ring |
 | `newest` | `*Held` | the span given back last |
 | `oldest` | `*Held` | the span held longest |
-| `held` | `usize` | bytes in the bins |
+| `held` | `usize` | bytes held in the pool |
 | `budget` | `usize` | byte ceiling for `held`, past which the oldest spans go back to the source |
 
 ## Functions

@@ -36,6 +36,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`syscall5`](#syscall5) | execute a syscall with 5 arguments |
 | [`syscall6`](#syscall6) | execute a syscall with 6 arguments |
 | [`allocate`](#allocate) | allocate anonymous read-write memory via mmap |
+| [`allocate_aligned`](#allocate_aligned) | allocate anonymous read-write memory aligned to align via mmap |
 | [`deallocate`](#deallocate) | free memory via munmap |
 | [`grow`](#grow) | grow a mapping without a copy, in place or moved to a start aligned to align |
 | [`reserve`](#reserve) | reserve address space with no access and no commit charge, for commit to make usable a piece at a time |
@@ -768,6 +769,20 @@ allocate anonymous read-write memory via mmap
 | :--- | :--- |
 | `size` | number of bytes to allocate. if 0, returns nil |
 | **returns** | pointer to allocated memory, or nil on failure |
+
+### allocate_aligned
+
+```mach
+pub fun allocate_aligned(size: usize, align: usize) ptr
+```
+
+allocate anonymous read-write memory aligned to align via mmap
+
+| Parameter | |
+| :--- | :--- |
+| `size` | number of bytes to allocate. if 0, returns nil |
+| `align` | alignment in bytes, a power of two of at least a page |
+| **returns** | pointer to allocated memory aligned to align, or nil on failure |
 
 ### deallocate
 

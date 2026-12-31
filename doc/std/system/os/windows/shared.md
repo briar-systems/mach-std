@@ -181,6 +181,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `temp_dir` | `fun` | [`std.system.os.windows.location.temp_dir`](location.md#temp_dir) | resolve the directory designated for temporary files |
 | `temp_dir_native` | `fun` | [`std.system.os.windows.location.temp_dir_native`](location.md#temp_dir_native) | temp_dir in UTF-16 units, under the same truncation contract with cap in units |
 | `allocate` | `fun` | [`std.system.os.windows.memory.allocate`](memory.md#allocate) | commit size bytes of fresh zero-filled read-write pages |
+| `allocate_aligned` | `fun` | [`std.system.os.windows.memory.allocate_aligned`](memory.md#allocate_aligned) | allocate pages aligned to align |
 | `deallocate` | `fun` | [`std.system.os.windows.memory.deallocate`](memory.md#deallocate) | release pages allocate returned |
 | `grow` | `fun` | [`std.system.os.windows.memory.grow`](memory.md#grow) | grow a mapping in place by committing its reservation past it, never moved |
 | `reserve` | `fun` | [`std.system.os.windows.memory.reserve`](memory.md#reserve) | reserve address space with nothing committed, for commit to make usable a piece at a time |
