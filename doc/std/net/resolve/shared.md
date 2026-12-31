@@ -42,6 +42,7 @@ Uses types from [`std.allocator`](../../allocator.md), [`std.net.ip`](../ip.md),
 | [`deduplicate`](#deduplicate) | drop repeated endpoints, keeping each first occurrence in its order |
 | [`deduplicate_within`](#deduplicate_within) | compact a resolution under the lookup's scope, indexing large answers |
 | [`append_unique`](#append_unique) | append an endpoint unless the resolution holds it |
+| [`append_indexed`](#append_indexed) | append distinct endpoints in system resolver order, using one index throughout |
 | [`set_canonical`](#set_canonical) | copy name into newly allocated canonical name storage of the resolution |
 | [`deliver`](#deliver) | fill a resolution with addresses the library found itself |
 | [`deliver_distinct`](#deliver_distinct) | deliver a distinct collection without searching the preceding endpoints again |
@@ -506,6 +507,21 @@ the first occurrence wins, preserving the target resolver's policy order
 | `output` | the resolution, with endpoint storage |
 | `endpoint` | the endpoint to add |
 | **returns** | ok, a duplicate storing nothing, INVALID without storage, or OVERLOADED when the storage is full |
+
+### append_indexed
+
+```mach
+pub fun append_indexed(seen: *Seen, output: *std.net.resolve.types.Resolution, endpoint: std.net.ip.Endpoint) err[std.net.resolve.types.Error]
+```
+
+append distinct endpoints in system resolver order, using one index throughout
+
+| Parameter | |
+| :--- | :--- |
+| `seen` | index used from the first endpoint, released by the caller at the end or after any refusal |
+| `output` | the resolution, with endpoint storage |
+| `endpoint` | the endpoint to add |
+| **returns** | as append_unique, the scope's reason or an allocator refusal |
 
 ### set_canonical
 

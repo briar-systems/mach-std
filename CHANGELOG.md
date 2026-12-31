@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A Linux lookup checks for cancellation and expiry while reading the hosts file, decoding DNS answers, ordering addresses and delivering endpoints. A custom adapter's result can also be interrupted while repeated endpoints are removed (#1445).
+- A Linux lookup checks for cancellation and expiry while reading the hosts file, decoding DNS answers, ordering addresses and delivering endpoints. On Darwin and Windows it checks while collecting system results. A custom adapter's result can also be interrupted while repeated endpoints are removed (#1445).
 - On freestanding targets, `std.chrono.monotonic`, `std.io.route`, `std.io.wake` and `std.process.pty` each name the capabilities they need instead of reporting errors in their dependencies (#1446).
 - A lookup on Linux returns every address of a host, both kinds, up to the caller's `max_endpoints` (#1443). It kept 32 and dropped the rest without saying so, and the A and AAAA answers shared those places, so a host with 32 or more addresses of one kind lost all of the other. An answer over TCP may now be as long as DNS allows. One above 4 KiB, which is 255 A records, failed the lookup.
 - The docs of `ResultLimits.max_endpoints` say that a host with more endpoints than that is refused as `OVERLOADED`, as it is on every platform (#1443).
