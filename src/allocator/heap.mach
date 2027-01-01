@@ -103,6 +103,25 @@ val CLASS_LARGE: usize = 32;
 # block's capacity
 val LARGE_SPARE_SHIFT: usize = 3;
 
+# the step between the places a large block may start at
+val CACHE_LINE: usize = 64;
+
+# large blocks start at LARGE_PLACES places a cache line apart, and each takes
+# the place LARGE_STRIDE lines on from the last one's, wrapping past the end.
+# were all at one place, equal blocks would agree in the low bits of their
+# addresses, compete for the same sets of a first-level cache, often 64 sets of
+# a line each, and have a load of one wait on a store to another a whole number
+# of 4 KiB pages away.
+#
+# a power of two of places and an odd stride put any 2^n blocks taken in a row,
+# up to LARGE_PLACES, on 2^n different lines modulo 2^n, so a walk at a
+# power-of-two step meets different sets in each. of the odd strides 9 keeps
+# such blocks furthest apart: 9 lines for up to four, 4 lines for up to eight.
+# the places span half a 4 KiB page, so a block a whole number of pages long
+# finds them in what its header leaves of the page it starts in
+val LARGE_PLACES: usize = 32;
+val LARGE_STRIDE: usize = 9;
+
 # alignment every size class satisfies without being widened
 val MIN_ALIGN: usize = 16;
 
@@ -286,7 +305,8 @@ rec Local {
 #              shed found none below it
 # taken:       per class, blocks handed out through records since given back
 # given:       per class, blocks released through records since given back
-# large_taken: blocks that owned their span, handed out
+# large_taken: blocks that owned their span, handed out. the count places the next
+#              one in its page
 # large_given: blocks that owned their span, released
 # large_live:  payload bytes of live blocks that own their span
 # large_total: payload bytes of every block that owned its span, never decremented
@@ -412,7 +432,7 @@ fun granularity(size: usize) usize {
 
 # bytes a span's header takes, up to where its first block may start
 fun span_header_size() usize {
-    ret align_up($size_of(Span), 64);
+    ret align_up($size_of(Span), CACHE_LINE);
 }
 
 # offset of the first block of a class span
@@ -1160,6 +1180,22 @@ fun remote_give(l: *Local, s: *Span, p: ptr) {
     l.given[c] = l.given[c] + 1;
 }
 
+# the most bytes large_shift moves a block aligned at `want`, which the size of
+# its span allows for whatever its turn, so equal requests take equal spans and
+# one given back serves the next. it is the last place rounded down to `want`,
+# nothing for an alignment past every place
+fun large_reach(want: usize) usize {
+    ret ((LARGE_PLACES - 1) * CACHE_LINE) & ~(want - 1);
+}
+
+# how far past the first byte it could start at a large block aligned at `want`
+# starts, when `turn` were handed out before it. blocks taken in a row differ
+# up to an alignment of 8 lines, which is less than any two such places are apart
+fun large_shift(turn: usize, want: usize) usize {
+    val place: usize = (turn * LARGE_STRIDE) % LARGE_PLACES;
+    ret (place * CACHE_LINE) & ~(want - 1);
+}
+
 # take a span holding a single block of `size` bytes at `align`, under the lock
 fun take_large(h: *Heap, size: usize, align: usize) Block {
     var want: usize = align;
@@ -1173,12 +1209,15 @@ fun take_large(h: *Heap, size: usize, align: usize) Block {
     val head: usize = align_up(span_header_size(), want);
 
     # refuse a request whose span geometry would wrap usize
-    if (head < want)              { ret Block{address: nil, zeroed: false}; }
-    if (size > (0 - head) - page) { ret Block{address: nil, zeroed: false}; }
+    val reach: usize = large_reach(want);
+    if (head < want)                      { ret Block{address: nil, zeroed: false}; }
+    if (size > (0 - head) - reach - page) { ret Block{address: nil, zeroed: false}; }
 
-    val total: usize = align_up(head + size, page);
+    # an alignment that leaves the block a place to shift to is at most half of
+    # one page, so the block starts below SPAN_ALIGN whenever `want` is below it
+    val total: usize = align_up(head + reach + size, page);
     val most:  usize = large_most(total, page);
-    var data:  usize = head;
+    var data:  usize = head + large_shift(h.large_taken, want);
 
     var s: *Span = nil;
     if (want < SPAN_ALIGN) {
@@ -3769,6 +3808,48 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         ret each(case_interleaved_mixed_sizes_keep_the_invariants);
     }
 
+    # equal large blocks taken in a row, fresh or from retained spans, start on
+    # different lines of their page at the alignment they asked for, in spans of
+    # one size
+    #[testing]
+    fun case_equal_large_blocks_start_apart(h: *Heap, a: *A.Allocator) i32 {
+        val size:  usize = 262144;
+        var kept:  [32]ptr;
+        var align: usize = 16;
+        for (align <= 512) {
+            val lines: usize = (align + CACHE_LINE - 1) / CACHE_LINE;
+            var used:  [64]bool;
+            var i:     usize = 0;
+            for (i < LARGE_PLACES / lines) {
+                val got: res[ptr, A.Error] = A.allocate_raw(a, size, align);
+                if (sel got.err)                              { ret 2; }
+                if ((got.ok::usize & (align - 1)) != 0)       { ret 3; }
+                if (span_of(got.ok).size != size + granule()) { ret 4; }
+
+                val line: usize = got.ok::usize % PAGE_FLOOR / CACHE_LINE;
+                if (lines == 1 && used[line])                                      { ret 5; }
+                if (i > 0 && line == kept[i - 1]::usize % PAGE_FLOOR / CACHE_LINE) { ret 6; }
+                used[line] = true;
+                kept[i]    = got.ok;
+                i          = i + 1;
+            }
+            if (!check(h)) { ret 7; }
+
+            i = 0;
+            for (i < LARGE_PLACES / lines) {
+                val gone: err[A.Error] = A.deallocate_raw(a, kept[i], size, align);
+                if (sel gone.err) { ret 8; }
+                i = i + 1;
+            }
+            align = align * 2;
+        }
+        ret 0;
+    }
+
+    test heap__equal_large_blocks_start_on_different_lines_of_a_page {
+        ret each(case_equal_large_blocks_start_apart);
+    }
+
     test heap__a_large_block_grows_without_a_copy {
         var src: Source;
         native_source(?src);
@@ -4002,7 +4083,7 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
     #[testing]
     fun walked_fit(h: *Heap, size: usize) *Span {
         val page:  usize = granule();
-        val total: usize = align_up(align_up(span_header_size(), MIN_ALIGN) + size, page);
+        val total: usize = align_up(span_header_size() + large_reach(MIN_ALIGN) + size, page);
         val most:  usize = large_most(total, page);
         val at:    usize = align_up(most, SPAN_ALIGN);
         var fit:   *Span = nil;
@@ -4404,7 +4485,7 @@ $if (capability.HAS_PAGES && capability.HAS_THREADS) {
         val err_heap_made: err[A.Error] = init(?h, ?ps, 0);
         if (sel err_heap_made.err) { ret 11; }
         fin { dnit(?h); }
-        val size:       usize             = two - page - span_header_size();
+        val size:       usize             = two - page - span_header_size() - large_reach(16);
         val res_zeroed: res[ptr, A.Error] = zallocate_raw(?h, size, 16);
         if (sel res_zeroed.err) { ret 12; }
         val at: usize = res_zeroed.ok::usize;

@@ -48,6 +48,18 @@ requests up to MAX_SMALL (8 KiB) round to one of 32 classes carved from
 64 KiB spans. a larger request gets a span of its own, from its size up to
 that rounded to 64 KiB, the address range the span takes in any case.
 
+a large block starts at one of 32 places a cache line apart in the first page
+its alignment allows, each 9 lines on from the last, so equal blocks walked
+together do not evict each other from a first-level cache. the place follows
+from how many large blocks the heap handed out before, so a program that makes
+the same requests in the same order gets the same places. a span is sized for
+the furthest place. that costs nothing for a block a whole number of pages
+long, whose header leaves the room, and at most one page more for any other,
+or 64 KiB of memory where the source grants whole 64 KiB pages, as wasm linear
+memory does. a request aligned at 2 KiB or more starts at one place and costs
+nothing more. a block that grows without a copy keeps its place, whether or not
+its mapping moves.
+
 alignment is honoured for every request. a small request aligned beyond 16
 bytes is served by the first class that is a multiple of it, and one aligned
 beyond a span is placed by address in a span of its own. a resize stays in
