@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.20.0] - 2027-01-01
+
+Needs mach 8.29.0.
+
+### Changed
+
+- On darwin and on x86_64 windows, a program built for extensions past its system's floor checks that the processor has them before its own start-up runs (#1459), as linux programs have since 11.19.0. Where one is missing it names it on stderr and ends with status 126. A build that selects nothing past the floor carries no check and is unchanged. Windows on aarch64 has no check, as it does not say what a processor lacks.
+- The check asks only for what the system's floor does not already hold, read from `$mach.build.floor` (#1459). In `std.system.cpu.extension.x86_64`, `aarch64` and `riscv`, `SELECTED` is now `NEEDED` and the field `Row.selected` is `Row.needed`. `std.runtime.require.x86_64.lacks` takes the register state a system enables only on first use.
+
 ## [11.19.0] - 2027-01-01
 
 ### Added
