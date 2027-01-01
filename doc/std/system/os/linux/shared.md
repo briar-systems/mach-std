@@ -10,7 +10,7 @@ provides thread creation and the thread pointer's block.
 
 Source: [`src/system/os/linux/shared.mach`](../../../../../src/system/os/linux/shared.mach)
 
-Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system.file_identity`](../../file_identity.md), [`std.system.os.shared`](../shared.md).
+Uses types from [`std.system.cpu.extension.table`](../../cpu/extension/table.md), [`std.system.cpu.features`](../../cpu/features.md), [`std.system.file_identity`](../../file_identity.md), [`std.system.os.shared`](../shared.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -163,6 +163,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`ignore_sigpipe`](#ignore_sigpipe) | ignore SIGPIPE for this process |
 | [`sleep`](#sleep) | suspend execution for the given number of nanoseconds |
 | [`cpu_features`](#cpu_features) | the running processor's instruction-set extensions |
+| [`cpu_extensions`](#cpu_extensions) | whether the processor has each extension std can ask about |
 | [`cpu_dit`](#cpu_dit) | whether the processor and kernel provide the data-independent-timing mode |
 | [`cpu_count`](#cpu_count) | the number of CPUs available to this process |
 | [`thread_affinity`](#thread_affinity) | read the calling thread's CPU affinity |
@@ -2747,8 +2748,7 @@ the running processor's instruction-set extensions
 
 x86_64 reads cpuid, which needs no OS. aarch64 reads AT_HWCAP from the
 auxiliary vector past envp, which the kernel filled before the process
-started, so the answer is ready before main. HWCAP_AES is bit 3,
-HWCAP_PMULL bit 4 and HWCAP_SHA2 bit 6, and a bit the kernel leaves clear
+started, so the answer is ready before main, and a bit the kernel leaves clear
 reads false. riscv asks riscv_hwprobe for the base behaviour and IMA_EXT_0
 keys, and on a kernel without the call reads the single-letter extensions
 from AT_HWCAP. a caller that runs before the runtime captured envp sees ENOSYS
@@ -2756,6 +2756,24 @@ from AT_HWCAP. a caller that runs before the runtime captured envp sees ENOSYS
 | Parameter | |
 | :--- | :--- |
 | `out` | filled with the extensions the processor has |
+| **returns** | 0, or a negative native code |
+
+### cpu_extensions
+
+```mach
+pub fun cpu_extensions(out: *std.system.cpu.extension.table.Answers) i64
+```
+
+whether the processor has each extension std can ask about
+
+x86_64 reads cpuid. aarch64 reads AT_HWCAP, AT_HWCAP2 and AT_HWCAP3, and riscv asks
+riscv_hwprobe for the IMA_EXT_0 key. there a bit the kernel leaves clear reads absent only
+where the kernel knows the bit, by the version it gives, and unknown on an older one. a
+caller that runs before the runtime captured envp sees ENOSYS on aarch64
+
+| Parameter | |
+| :--- | :--- |
+| `out` | receives the answer for each, in the order of the rows |
 | **returns** | 0, or a negative native code |
 
 ### cpu_dit

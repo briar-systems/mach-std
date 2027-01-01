@@ -13,10 +13,12 @@
 # false with no error, avx, avx2 and fma too, and `-cpu max,-xsave` reads avx,
 # avx2 and fma false because no OS saves ymm state there), and the arm64 probe
 # under `qemu-aarch64 -cpu max`. no
-# qemu aarch64 model lacks AES, so the arm64 false case is not exercised. a
-# build for linux-x86_64-aes, which selects aes and pclmul, reports both under
-# qemu64 while the probe reads them absent, which is the build-time half of
-# features().
+# qemu aarch64 model lacks AES, so the arm64 false case is not exercised.
+#
+# a build that selects an extension starts only on a processor that has it
+# (std.runtime.require). the builds for linux-x86_64-aes, -fma and -v3 and for
+# linux-aarch64-lse and linux-riscv64-zvkned print what a lesser qemu model
+# lacks and end with status 126, and run on one that has it all.
 #
 # usage: verify.sh <mach> <target>
 set -euo pipefail
@@ -35,6 +37,7 @@ case "$target" in
     *x86_64) names=(aes pclmul sha avx avx2 avx512f fma) ;;
     *) names=(aes pmull sha2) ;;
 esac
+lacks="extensions this processor lacks:"
 
 build() {
     "$mach" build . --target "$1" >/dev/null
@@ -68,6 +71,23 @@ probe() {
     probed="$(echo "$out" | tr -d '\r' | sed -n 's/^probed //p')"
     [ -n "$have" ] && [ -n "$probed" ] || fail "no probe output under: $*"
     echo "$have|$probed"
+}
+
+# a build that selects an extension ends with status 126 and the message where the
+# processor lacks it
+# ---
+# $1:  the message after "this program needs "
+# $2-: the command
+refused() {
+    local message="this program needs $1" out code
+    shift
+    set +e
+    out="$("$@" 2>&1 >/dev/null)"
+    code=$?
+    set -e
+    [ "$code" -eq 126 ] || fail "exit $code, not 126, under: $*"
+    [ "$out" = "$message" ] || fail "said '$out', not '$message', under: $*"
+    echo "OK: $* says: $out"
 }
 
 # the expected "a=0 b=1" line from the OS's own view
@@ -143,18 +163,40 @@ if [ "$target" = linux-x86_64 ] && command -v qemu-x86_64 >/dev/null; then
     echo "OK: qemu-x86_64 -cpu max,-fma reads fma=0 beside avx=1, so fma is its own bit"
 
     fused="$(build linux-x86_64-fma)"
-    [ "$(vectors qemu-x86_64 -cpu max,-fma "$fused")" = "avx=1 avx2=1 avx512f=0 fma=1|avx=1 avx2=1 avx512f=0 fma=0" ] \
-        || fail "a build selecting fma does not report it under max,-fma"
-    echo "OK: a build selecting fma reports it under max,-fma, where the probe reads it absent"
+    refused "$lacks fma" qemu-x86_64 -cpu max,-fma "$fused"
+    probe qemu-x86_64 -cpu max "$fused" >/dev/null
+    echo "OK: a build selecting fma runs under max"
 
-    selected="$(build linux-x86_64-aes)"
-    [ "$(crypto qemu-x86_64 -cpu qemu64 "$selected")" = "aes=1 pclmul=1|aes=0 pclmul=0" ] \
-        || fail "a build selecting aes and pclmul does not report them under qemu64"
-    echo "OK: a build selecting aes and pclmul reports both under qemu64, where the probe reads them absent"
+    aes="$(build linux-x86_64-aes)"
+    refused "$lacks pclmul, aes" qemu-x86_64 -cpu qemu64 "$aes"
+    probe qemu-x86_64 -cpu max "$aes" >/dev/null
+    echo "OK: a build selecting aes and pclmul runs under max"
+
+    # the processor has avx, and no system saves its registers
+    level="$(build linux-x86_64-v3)"
+    refused "an x86-64-v3 processor, and this one lacks fma, movbe, xsave, osxsave, avx, f16c, bmi1, avx2, bmi2, lzcnt" \
+        qemu-x86_64 -cpu Nehalem "$level"
+    refused "an x86-64-v3 processor, and this one lacks fma, xsave, osxsave, avx, f16c, avx2" \
+        qemu-x86_64 -cpu max,-xsave "$level"
+    probe qemu-x86_64 -cpu max "$level" >/dev/null
+    echo "OK: a build selecting x86-64-v3 runs under max"
 fi
 if [ "$target" = linux-x86_64 ] && command -v qemu-aarch64 >/dev/null; then
     arm="$(build linux-aarch64)"
     [ "$(crypto qemu-aarch64 -cpu max "$arm")" = "aes=1 pmull=1|aes=1 pmull=1" ] \
         || fail "qemu-aarch64 -cpu max does not report aes and pmull"
     echo "OK: qemu-aarch64 -cpu max reports aes=1 pmull=1"
+
+    lse="$(build linux-aarch64-lse)"
+    refused "$lacks FEAT_LSE" qemu-aarch64 -cpu cortex-a53 "$lse"
+    probe qemu-aarch64 -cpu neoverse-n1 "$lse" >/dev/null
+    echo "OK: a build selecting lse runs under neoverse-n1"
+fi
+if [ "$target" = linux-x86_64 ] && command -v qemu-riscv64 >/dev/null; then
+    vector="$(build linux-riscv64-zvkned)"
+    refused "$lacks zvkned, zve32x" qemu-riscv64 -cpu rv64 -r 6.11 "$vector"
+    # a kernel older than the bit does not say, so nothing is refused
+    qemu-riscv64 -cpu rv64 -r 6.7 "$vector" >/dev/null || fail "a 6.7 kernel's silence about zvkned refuses the program"
+    qemu-riscv64 -cpu max "$vector" >/dev/null || fail "qemu-riscv64 -cpu max does not run a build selecting zvkned"
+    echo "OK: a build selecting zvkned runs under max, and on a kernel that cannot tell"
 fi

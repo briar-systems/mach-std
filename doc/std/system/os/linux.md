@@ -231,6 +231,7 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `console_unwatch` | `fun` | [`std.system.os.linux.shared.console_unwatch`](linux/shared.md#console_unwatch) | linux has no console events |
 | `sleep` | `fun` | [`std.system.os.linux.shared.sleep`](linux/shared.md#sleep) | suspend execution for the given number of nanoseconds |
 | `cpu_count` | `fun` | [`std.system.os.linux.shared.cpu_count`](linux/shared.md#cpu_count) | the number of CPUs available to this process |
+| `cpu_extensions` | `fun` | [`std.system.os.linux.shared.cpu_extensions`](linux/shared.md#cpu_extensions) | whether the processor has each extension std can ask about |
 | `cpu_features` | `fun` | [`std.system.os.linux.shared.cpu_features`](linux/shared.md#cpu_features) | the running processor's instruction-set extensions |
 | `cpu_dit` | `fun` | [`std.system.os.linux.shared.cpu_dit`](linux/shared.md#cpu_dit) | whether the processor and kernel provide the data-independent-timing mode |
 | `thread_affinity` | `fun` | [`std.system.os.linux.shared.thread_affinity`](linux/shared.md#thread_affinity) | read the calling thread's CPU affinity |

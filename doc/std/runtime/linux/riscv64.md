@@ -8,11 +8,25 @@ Source: [`src/runtime/linux/riscv64.mach`](../../../../src/runtime/linux/riscv64
 
 | Functions | |
 | :--- | :--- |
+| [`require_selected`](#require_selected) | end the process with what the processor lacks of what the build selects, or return |
 | [`_start`](#_start) | the ELF entry, the steps the module comment lists |
 
 ---
 
 ## Functions
+
+### require_selected
+
+```mach
+#[naked]
+#[symbol("_rt_require")]
+pub fun require_selected()
+```
+
+end the process with what the processor lacks of what the build selects, or return
+
+riscv_hwprobe answers, so a kernel without it, older than 6.4, has nothing checked. 4096
+bytes of stack hold the longest message, `require__every_name_fits_the_entrys_buffer`
 
 ### _start
 

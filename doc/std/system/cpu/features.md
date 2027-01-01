@@ -19,6 +19,10 @@ an extension. the SELECTED_* values say what the build target selects: a
 selected extension is required by the binary, so it is reported present
 without a probe.
 
+the record has the extensions something picks a path by. where the processor or
+linux answers for each is a row of std.system.cpu.extension, which has every
+other extension too.
+
 Source: [`src/system/cpu/features.mach`](../../../../src/system/cpu/features.mach)
 
 | Type | | |
@@ -28,10 +32,10 @@ Source: [`src/system/cpu/features.mach`](../../../../src/system/cpu/features.mac
 | Functions | |
 | :--- | :--- |
 | [`selected`](#selected) | the features the build target selects, which the binary requires |
-| [`probe`](#probe) | the features the running processor reports through cpuid and xgetbv |
+| [`probe`](#probe) | the features the running processor reports through cpuid and xgetbv, which need no OS |
 | [`merge`](#merge) | the union of what the build selects and what the processor reports |
+| [`from_hwcap`](#from_hwcap) | decode AT_HWCAP |
 | [`from_hwprobe`](#from_hwprobe) | decode the riscv_hwprobe values for the base behaviour and IMA_EXT_0 keys |
-| [`from_hwcap`](#from_hwcap) | decode AT_HWCAP, which names single-letter extensions only |
 
 ---
 
@@ -160,17 +164,14 @@ Only where `$mach.build.arch == $mach.arch.x86_64`.
 pub fun probe(out: *Features)
 ```
 
-the features the running processor reports through cpuid and xgetbv
+the features the running processor reports through cpuid and xgetbv, which need no OS
 
-leaf 1 ecx bit 9 is ssse3, bit 19 is sse4.1, bit 25 is aes and bit 1 is
-pclmulqdq. leaf 7 subleaf 0 ebx bit 29 is sha, and leaf 0 eax says
-whether leaf 7 exists. those five use only xmm state, which every x86_64
-operating system enables. avx (leaf 1 ecx bit 28), fma (leaf 1 ecx bit
-12), f16c (leaf 1 ecx bit 29), avx2 (leaf 7 ebx bit 5), avx512f (leaf 7
-ebx bit 16), vaes (leaf 7 ecx bit 9) and vpclmulqdq (leaf 7 ecx bit 10) also need
-the OS to save their registers, so each counts only when leaf 1 ecx bit
-27 (osxsave) is set and xgetbv reports the ymm state, and for avx512f
-the opmask and zmm state too, in xcr0. cpuid and xgetbv need no OS
+the rows say where each lies and which registers the OS has to save for it, and are read
+in the order of their leaf
+
+| Parameter | |
+| :--- | :--- |
+| `out` | filled with the extensions the processor has |
 
 ### merge
 
@@ -179,6 +180,19 @@ pub fun merge(out: *Features, probed: Features)
 ```
 
 the union of what the build selects and what the processor reports
+
+### from_hwcap
+
+```mach
+pub fun from_hwcap(out: *Features, hwcap: u64)
+```
+
+decode AT_HWCAP
+
+| Parameter | |
+| :--- | :--- |
+| `out` | record to fill |
+| `hwcap` | the AT_HWCAP auxv value |
 
 ### from_hwprobe
 
@@ -195,19 +209,4 @@ decode the riscv_hwprobe values for the base behaviour and IMA_EXT_0 keys
 | `out` | record to fill, zicsr and zifencei set false |
 | `base` | the value for HWPROBE_BASE_BEHAVIOR, 0 when the key is unknown |
 | `ext0` | the value for HWPROBE_IMA_EXT_0, 0 when the key is unknown |
-
-### from_hwcap
-
-Only where `$mach.build.arch == $mach.arch.riscv64 || $mach.build.arch == $mach.arch.riscv32` and not `$mach.build.arch == $mach.arch.x86_64` nor `$mach.build.arch == $mach.arch.aarch64`.
-
-```mach
-pub fun from_hwcap(out: *Features, hwcap: u64)
-```
-
-decode AT_HWCAP, which names single-letter extensions only
-
-| Parameter | |
-| :--- | :--- |
-| `out` | record to fill, zkt, zicsr and zifencei set false |
-| `hwcap` | the AT_HWCAP auxv value |
 

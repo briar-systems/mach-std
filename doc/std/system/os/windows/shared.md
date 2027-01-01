@@ -271,6 +271,7 @@ Source: [`src/system/os/windows/shared.mach`](../../../../../src/system/os/windo
 | `ignore_sigpipe` | `fun` | [`std.system.os.windows.process.ignore_sigpipe`](process.md#ignore_sigpipe) | ignore SIGPIPE for this process |
 | `running_under_wine` | `fun` | [`std.system.os.windows.process.running_under_wine`](process.md#running_under_wine) | detect whether the process is running under the wine windows compatibility layer rather than on genuine windows |
 | `cpu_count` | `fun` | [`std.system.os.windows.processor.cpu_count`](processor.md#cpu_count) | the number of CPUs available to this process |
+| `cpu_extensions` | `fun` | [`std.system.os.windows.processor.cpu_extensions`](processor.md#cpu_extensions) | whether the processor has each extension std can ask about |
 | `cpu_features` | `fun` | [`std.system.os.windows.processor.cpu_features`](processor.md#cpu_features) | the running processor's instruction-set extensions |
 | `cpu_dit` | `fun` | [`std.system.os.windows.processor.cpu_dit`](processor.md#cpu_dit) | windows offers no way to set the data-independent-timing mode |
 | `thread_affinity` | `fun` | [`std.system.os.windows.processor.thread_affinity`](processor.md#thread_affinity) | read the calling thread's CPU affinity, as global CPU indices |
