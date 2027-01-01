@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.18.2] - 2027-01-01
+
+### Changed
+
+- A heap starts each large block at one of 32 places, a cache line apart, instead of always at the same offset (#1456). Equal large blocks no longer compete for the same cache sets: a float FFT over heap arrays takes about half the cycles. Equal blocks may now count up to 1984 bytes apart in `live_bytes` and `allocated_bytes`, as the capacity of one depends on its place.
+
 ## [11.18.1] - 2026-12-31
 
 ### Changed
