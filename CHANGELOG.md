@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.19.0] - 2027-01-01
+
+### Added
+
+- `std.system.cpu.extension` answers present, absent or unknown for each instruction-set extension there is a way to ask the running processor about, by the compiler's names (#1459). It asks on every call, where `std.system.cpu.features` keeps its few fields cached for a program that picks a path. An operating system of your own provides `os.cpu_extensions` for it.
+
+### Changed
+
+- On linux, a program built for extensions past the base of its architecture checks that the processor has them before anything else runs (#1459). Where one is missing it names it on stderr and ends with status 126, where it used to stop at the first such instruction. A build that selects `x86-64-v3` says `this program needs an x86-64-v3 processor, and this one lacks avx2, bmi2`. The check covers x86_64, aarch64 and riscv64 programs that use `std.runtime`, and not shared libraries. On aarch64 and riscv64 an extension the running kernel is too old to report is not checked. A program built for the base carries no check and is unchanged.
+
 ## [11.18.2] - 2027-01-01
 
 ### Changed
