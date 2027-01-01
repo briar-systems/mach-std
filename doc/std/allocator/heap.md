@@ -188,7 +188,7 @@ changing hands, spans no record holds and blocks that own their span.
 | `horizon` | `usize` | `clock` when the epoch before began, the stamp a retained span stays below once it went unused for a whole epoch, or 0 once shed found none below it |
 | `taken` | `[32]usize` | per class, blocks handed out through records since given back |
 | `given` | `[32]usize` | per class, blocks released through records since given back |
-| `large_taken` | `usize` | blocks that owned their span, handed out |
+| `large_taken` | `usize` | blocks that owned their span, handed out. the count places the next one in its page |
 | `large_given` | `usize` | blocks that owned their span, released |
 | `large_live` | `usize` | payload bytes of live blocks that own their span |
 | `large_total` | `usize` | payload bytes of every block that owned its span, never decremented |
