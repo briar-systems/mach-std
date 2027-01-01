@@ -195,6 +195,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `console_unwatch` | `fun` | [`std.system.os.darwin.shared.console_unwatch`](darwin/shared.md#console_unwatch) | darwin has no console events |
 | `sleep` | `fun` | [`std.system.os.darwin.shared.sleep`](darwin/shared.md#sleep) | suspend execution for the given number of nanoseconds |
 | `cpu_count` | `fun` | [`std.system.os.darwin.shared.cpu_count`](darwin/shared.md#cpu_count) | the currently active processor count reads hw.activecpu, with a minimum of one if the query fails |
+| `cpu_extensions` | `fun` | [`std.system.os.darwin.shared.cpu_extensions`](darwin/shared.md#cpu_extensions) | whether the processor has each extension std can ask about |
 | `cpu_features` | `fun` | [`std.system.os.darwin.shared.cpu_features`](darwin/shared.md#cpu_features) | the running processor's instruction-set extensions |
 | `cpu_dit` | `fun` | [`std.system.os.darwin.shared.cpu_dit`](darwin/shared.md#cpu_dit) | whether the processor provides the data-independent-timing mode |
 | `thread_affinity` | `fun` | [`std.system.os.darwin.shared.thread_affinity`](darwin/shared.md#thread_affinity) | darwin has no hard CPU affinity: THREAD_AFFINITY_POLICY is a scheduling hint over tags, not a CPU set, so neither affinity primitive is offered |

@@ -214,6 +214,7 @@ Source: [`src/system/os/windows.mach`](../../../../src/system/os/windows.mach)
 | `console_unwatch` | `fun` | [`std.system.os.windows.process.console_unwatch`](windows/process.md#console_unwatch) | stop the console's control events from calling a handler console_watch took |
 | `sleep` | `fun` | [`std.system.os.windows.clock.sleep`](windows/clock.md#sleep-1) | suspend execution for the given number of nanoseconds |
 | `cpu_count` | `fun` | [`std.system.os.windows.processor.cpu_count`](windows/processor.md#cpu_count) | the number of CPUs available to this process |
+| `cpu_extensions` | `fun` | [`std.system.os.windows.processor.cpu_extensions`](windows/processor.md#cpu_extensions) | whether the processor has each extension std can ask about |
 | `cpu_features` | `fun` | [`std.system.os.windows.processor.cpu_features`](windows/processor.md#cpu_features) | the running processor's instruction-set extensions |
 | `cpu_dit` | `fun` | [`std.system.os.windows.processor.cpu_dit`](windows/processor.md#cpu_dit) | windows offers no way to set the data-independent-timing mode |
 | `thread_affinity` | `fun` | [`std.system.os.windows.processor.thread_affinity`](windows/processor.md#thread_affinity) | read the calling thread's CPU affinity, as global CPU indices |

@@ -7,12 +7,13 @@ them a thread may run on
 
 Source: [`src/system/os/windows/processor.mach`](../../../../../src/system/os/windows/processor.mach)
 
-Uses types from [`std.system.cpu.features`](../../cpu/features.md).
+Uses types from [`std.system.cpu.extension.table`](../../cpu/extension/table.md), [`std.system.cpu.features`](../../cpu/features.md).
 
 | Functions | |
 | :--- | :--- |
 | [`cpu_count`](#cpu_count) | the number of CPUs available to this process |
 | [`cpu_features`](#cpu_features) | the running processor's instruction-set extensions |
+| [`cpu_extensions`](#cpu_extensions) | whether the processor has each extension std can ask about |
 | [`cpu_dit`](#cpu_dit) | windows offers no way to set the data-independent-timing mode |
 | [`thread_affinity`](#thread_affinity) | read the calling thread's CPU affinity, as global CPU indices |
 | [`set_thread_affinity`](#set_thread_affinity) | pin the calling thread to the CPUs set in words |
@@ -50,6 +51,23 @@ the armv8 crypto extensions as one feature
 | Parameter | |
 | :--- | :--- |
 | `out` | filled with the extensions the processor has |
+| **returns** | 0 |
+
+### cpu_extensions
+
+```mach
+pub fun cpu_extensions(out: *std.system.cpu.extension.table.Answers) i64
+```
+
+whether the processor has each extension std can ask about
+
+x86_64 reads cpuid and xcr0. aarch64 asks the kernel, whose no does not tell a processor
+that lacks a feature from a windows that does not know it, so there an extension reads
+present or unknown
+
+| Parameter | |
+| :--- | :--- |
+| `out` | receives the answer for each, in the order of the rows |
 | **returns** | 0 |
 
 ### cpu_dit

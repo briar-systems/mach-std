@@ -10,7 +10,7 @@ trap, because apple promises none.
 
 Source: [`src/system/os/darwin/shared.mach`](../../../../../src/system/os/darwin/shared.mach)
 
-Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system.file_identity`](../../file_identity.md), [`std.system.os.darwin.libsystem`](libsystem.md), [`std.system.os.shared`](../shared.md).
+Uses types from [`std.system.cpu.extension.table`](../../cpu/extension/table.md), [`std.system.cpu.features`](../../cpu/features.md), [`std.system.file_identity`](../../file_identity.md), [`std.system.os.darwin.libsystem`](libsystem.md), [`std.system.os.shared`](../shared.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -122,6 +122,7 @@ Uses types from [`std.system.cpu.features`](../../cpu/features.md), [`std.system
 | [`sleep`](#sleep) | suspend execution for the given number of nanoseconds |
 | [`cpu_count`](#cpu_count) | the currently active processor count reads hw.activecpu, with a minimum of one if the query fails |
 | [`cpu_features`](#cpu_features) | the running processor's instruction-set extensions |
+| [`cpu_extensions`](#cpu_extensions) | whether the processor has each extension std can ask about |
 | [`cpu_dit`](#cpu_dit) | whether the processor provides the data-independent-timing mode |
 | [`thread_affinity`](#thread_affinity) | darwin has no hard CPU affinity: THREAD_AFFINITY_POLICY is a scheduling hint over tags, not a CPU set, so neither affinity primitive is offered |
 | [`set_thread_affinity`](#set_thread_affinity) | darwin has no hard CPU affinity, so a thread cannot be pinned |
@@ -2072,6 +2073,23 @@ or absent when the processor lacks it, as hw.activecpu is read above
 | :--- | :--- |
 | `out` | filled with the extensions the processor has |
 | **returns** | 0, or a negative native code |
+
+### cpu_extensions
+
+```mach
+pub fun cpu_extensions(out: *std.system.cpu.extension.table.Answers) i64
+```
+
+whether the processor has each extension std can ask about
+
+x86_64 reads cpuid and xcr0. darwin saves avx-512 state only after a thread first uses it,
+so xcr0 leaves it out until then, and hw.optional.avx512f says that it will. aarch64 asks
+sysctl for hw.optional.arm.\<name>, and a name this kernel does not know reads unknown
+
+| Parameter | |
+| :--- | :--- |
+| `out` | receives the answer for each, in the order of the rows |
+| **returns** | 0 |
 
 ### cpu_dit
 
