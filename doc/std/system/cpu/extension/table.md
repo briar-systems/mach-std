@@ -45,6 +45,9 @@ pub tag Answer: u8 {
 
 whether the running processor has an extension
 
+x86_64 never answers unknown, since cpuid answers for every row: a processor older than the
+leaf that tells of an extension lacks it
+
 | Case | Payload | |
 | :--- | :--- | :--- |
 | `unknown` |  | nothing says, as on a kernel older than the extension |

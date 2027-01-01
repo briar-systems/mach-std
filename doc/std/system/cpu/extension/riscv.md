@@ -37,9 +37,9 @@ Source: [`src/system/cpu/extension/riscv.mach`](../../../../../src/system/cpu/ex
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `ROWS` | `[46]Row` | `[46]Row{...}` | every extension, in the order of its word and bit |
-| `COUNT` | `u64` | `46` | how many rows there are |
-| `SELECTED` | `u32` | `$mach.build.ext.v::u32 + $mach.build.ext.zba::u32 + $mach.build.ext.zbb::u32 + $mach.build.ext.zbs::u32 + $mach.build.ext.zicboz::u32 + $mach.build.ext.zbc::u32 + $mach.build.ext.zbkb::u32 + $mach.build.ext.zbkc::u32 + $mach.build.ext.zbkx::u32 + $mach.build.ext.zknd::u32 + $mach.build.ext.zkne::u32 + $mach.build.ext.zknh::u32 + $mach.build.ext.zksed::u32 + $mach.build.ext.zksh::u32 + $mach.build.ext.zvbb::u32 + $mach.build.ext.zvbc::u32 + $mach.build.ext.zvkb::u32 + $mach.build.ext.zvkg::u32 + $mach.build.ext.zvkned::u32 + $mach.build.ext.zvknha::u32 + $mach.build.ext.zvknhb::u32 + $mach.build.ext.zvksed::u32 + $mach.build.ext.zvksh::u32 + $mach.build.ext.zfh::u32 + $mach.build.ext.zfhmin::u32 + $mach.build.ext.zvfh::u32 + $mach.build.ext.zvfhmin::u32 + $mach.build.ext.zfa::u32 + $mach.build.ext.zacas::u32 + $mach.build.ext.zicond::u32 + $mach.build.ext.zve32x::u32 + $mach.build.ext.zve32f::u32 + $mach.build.ext.zve64x::u32 + $mach.build.ext.zve64f::u32 + $mach.build.ext.zve64d::u32 + $mach.build.ext.zimop::u32 + $mach.build.ext.zcb::u32 + $mach.build.ext.zcmop::u32 + $mach.build.ext.zawrs::u32 + $mach.build.ext.zicntr::u32 + $mach.build.ext.zihpm::u32 + $mach.build.ext.zfbfmin::u32 + $mach.build.ext.zvfbfmin::u32 + $mach.build.ext.zvfbfwma::u32 + $mach.build.ext.zicbom::u32 + $mach.build.ext.zabha::u32` | how many of the rows the build selects |
+| `ROWS` | `[_]Row` | `[_]Row{...}` | every extension, in the order of its word and bit |
+| `COUNT` | `u64` | `$length_of(ROWS)` | how many rows there are |
+| `SELECTED` | `u32` | `TERMS % ROW` | how many of the rows the build selects |
 
 ## Types
 
