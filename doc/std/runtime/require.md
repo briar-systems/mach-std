@@ -13,13 +13,13 @@ what on stderr and ends with status 126, which a shell gives a file it cannot ru
 the check itself must run on the processor it turns away. it is asm throughout, from the
 entry to the exit, so the compiler emits nothing into it, and its text holds no `$if`, so a
 build of the system's floor assembles the same instructions and refuses any that the floor
-lacks. what the build selects reaches it as data, the rows of
-std.system.cpu.extension.
+lacks. what the build needs reaches it as data, the rows of std.system.cpu.extension.
 
-only a build that selects an extension with a row past the system's floor carries it. that
-needs the floor, and the compiler does not yet say what it holds. linux's holds no
-extension with a row, so there every selected row lies past it, and no other system has the
-check yet. riscv32 has none either.
+only a build that selects an extension with a row past its system's floor carries it. every
+x86_64 is asked with cpuid. on aarch64 and riscv64 the system is, by its words on linux
+and by name on darwin, and what it does not know is not checked. windows on aarch64 tells of
+what a processor has and not of what it lacks, so there nothing is checked. riscv32 has no
+check either.
 
 the check lies in the entry, so a program without std.runtime and a shared library have
 none, and what a loader runs ahead of the entry, such as the initializers of a shared
@@ -31,5 +31,5 @@ Source: [`src/runtime/require.mach`](../../../src/runtime/require.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `NEEDED` | `bool` | `rows.SELECTED != 0` | whether the entry calls the check |
+| `NEEDED` | `bool` | `rows.NEEDED != 0` | whether the entry calls the check |
 
