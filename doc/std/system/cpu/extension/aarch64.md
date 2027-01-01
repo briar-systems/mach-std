@@ -7,7 +7,7 @@ the aarch64 extensions linux answers for, and where
 this is the one place std states an AT_HWCAP bit of an extension.
 `std.system.cpu.extension` reads every row as it runs, `os.cpu_features` takes the bits of
 its fields from here, and the check before main (std.runtime.require) reads the rows the
-build selects.
+build needs.
 
 the names are masc's, the compiler's own, so a row whose name the compiler drops or
 renames fails to compile. the bits are linux's (arch/arm64/include/uapi/asm/hwcap.h), and
@@ -44,7 +44,7 @@ Source: [`src/system/cpu/extension/aarch64.mach`](../../../../../src/system/cpu/
 | `SHA2` | `Row` | `Row{...}` |  |
 | `ROWS` | `[_]Row` | `[_]Row{...}` | every extension, in the order of its word and bit |
 | `COUNT` | `u64` | `$length_of(ROWS)` | how many rows there are |
-| `SELECTED` | `u32` | `TERMS % ROW` | how many of the rows the build selects |
+| `NEEDED` | `u32` | `TERMS % ROW` | how many of the rows the build needs |
 
 ## Types
 
@@ -52,11 +52,11 @@ Source: [`src/system/cpu/extension/aarch64.mach`](../../../../../src/system/cpu/
 
 ```mach
 pub rec Row {
-    name:     [20]u8;
-    since:    u16;
-    word:     u8;
-    selected: u1;
-    mask:     u64;
+    name:   [20]u8;
+    since:  u16;
+    word:   u8;
+    needed: u1;
+    mask:   u64;
 }
 ```
 
@@ -68,6 +68,6 @@ offsets `require__the_rows_lie_where_the_check_reads_them` holds
 | `name` | `[20]u8` | the compiler's name, filled with spaces to its size |
 | `since` | `u16` | the first kernel that answers for it, its major version times 256 and its minor |
 | `word` | `u8` | the word of the answer, an index into what `os.cpu_words` reads |
-| `selected` | `u1` | whether the build selects it |
+| `needed` | `u1` | whether the build selects it and the system's floor does not hold it |
 | `mask` | `u64` | the bit of the word |
 

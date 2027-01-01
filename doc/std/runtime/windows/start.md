@@ -8,6 +8,8 @@ provides `_start` (via `mainCRTStartup`), the PE entry point of windows
 executables.
 
 windows does not pass argc/argv on the stack. this entrypoint:
+  0. on x86_64 has the processor checked first where the build selects anything past
+     windows' floor (std.runtime.windows.x86_64)
   1. calls _rt_init to install the main thread's block
   2. calls _rt_args, which reads GetCommandLineW and splits it into UTF-8
      arguments and into the UTF-16 ones std.runtime.native reads, in
@@ -27,7 +29,7 @@ Uses types from [`std.runtime.native.view`](../native/view.md).
 | Functions | |
 | :--- | :--- |
 | [`native_args`](#native_args) | the arguments as the UTF-16 units the command line held, for std.runtime.native |
-| [`_start`](#_start) | the PE entry, the steps the module comment lists |
+| [`_start`](#_start) | the PE entry, the steps the module comment lists past the check |
 
 ---
 
@@ -48,11 +50,11 @@ the arguments as the UTF-16 units the command line held, for std.runtime.native
 ### _start
 
 ```mach
-#[symbol("mainCRTStartup")]
+#[symbol(ENTRY)]
 pub fun _start()
 ```
 
-the PE entry, the steps the module comment lists
+the PE entry, the steps the module comment lists past the check
 
 the loader calls it as any function, with the stack aligned as the platform's
 convention states, so it is ordinary mach code: the compiler gives its frame the

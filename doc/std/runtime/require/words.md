@@ -12,7 +12,7 @@ Source: [`src/runtime/require/words.mach`](../../../../src/runtime/require/words
 
 | Functions | |
 | :--- | :--- |
-| [`lacks`](#lacks) | what the processor lacks of the rows the build selects, written out |
+| [`lacks`](#lacks) | what the processor lacks of the rows the build needs, written out |
 
 ---
 
@@ -26,9 +26,9 @@ Source: [`src/runtime/require/words.mach`](../../../../src/runtime/require/words
 pub fun lacks(rows: *Row, count: u64, head: *u8, out: *u8, words: *u64) u64
 ```
 
-what the processor lacks of the rows the build selects, written out
+what the processor lacks of the rows the build needs, written out
 
-a row the build does not select is passed over
+a row the build does not need is passed over
 
 | Parameter | |
 | :--- | :--- |
@@ -37,5 +37,5 @@ a row the build does not select is passed over
 | `head` | what comes before the first name, ended by a zero byte |
 | `out` | receives `head`, the names and a newline where something is lacking, up to 22 bytes for each row past the head's |
 | `words` | linux's words, indexed by a row's |
-| **returns** | the bytes written, 0 where the processor has every selected row |
+| **returns** | the bytes written, 0 where the processor has every row the build needs |
 
