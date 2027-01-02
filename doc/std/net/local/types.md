@@ -17,6 +17,8 @@ Uses types from [`std.net.local.endpoint`](endpoint.md).
 | [`Listener`](#listener) | `rec` | a bound local listener |
 | [`Stream`](#stream) | `rec` | one owner closes the handle, and receive operations exclude aliased reads and close |
 | [`PeerIdentity`](#peeridentity) | `rec` | the credentials of a connected peer, as far as the target reports them |
+| [`Descriptor`](#descriptor) | `rec` | a raw native descriptor carried by local stream descriptor passing |
+| [`Received`](#received) | `rec` | the outcome of a local stream read that accepts descriptors |
 
 ---
 
@@ -29,6 +31,7 @@ Uses types from [`std.net.local.endpoint`](endpoint.md).
 | `REJECT_STALE` | `StalePolicy` | `0` | the bind fails while a file is at the path |
 | `REMOVE_STALE_SOCKET` | `StalePolicy` | `1` | a socket file nothing answers at is replaced |
 | `INHERIT_PERMISSIONS` | `u32` | `0xffffffff` | leave the socket file's permissions as the process creates them |
+| `INVALID_DESCRIPTOR` | `usize` | `(-1)::isize::usize` | sentinel value for an empty or closed Descriptor |
 
 ## Types
 
@@ -155,4 +158,37 @@ the credentials of a connected peer, as far as the target reports them
 | `has_process` | `bool` | process was reported |
 | `has_user` | `bool` | user was reported |
 | `has_group` | `bool` | group was reported |
+
+### Descriptor
+
+```mach
+pub rec Descriptor {
+    value: usize;
+}
+```
+
+a raw native descriptor carried by local stream descriptor passing
+
+mach zero-initialization yields 0 (POSIX STDIN), not INVALID_DESCRIPTOR;
+initialize unused slots with descriptor_invalid()
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `value` | `usize` | the native descriptor, or INVALID_DESCRIPTOR when empty or closed |
+
+### Received
+
+```mach
+pub rec Received {
+    bytes:       usize;
+    descriptors: usize;
+}
+```
+
+the outcome of a local stream read that accepts descriptors
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `bytes` | `usize` | bytes written into the caller's buffer, 0 at end of stream |
+| `descriptors` | `usize` | valid descriptors written into the front of the caller's array |
 

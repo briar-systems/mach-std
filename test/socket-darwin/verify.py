@@ -42,6 +42,10 @@ PEEK = Edit(SHARED,
             "    val peeked: i64 = ls.recvmsg(fd::i32, ?message, ls.MSG_PEEK);\n",
             "    val peeked: i64 = ls.recvmsg(fd::i32, ?message, 0);\n")
 
+CLOEXEC_REFUSE = Edit(SHARED,
+                      "                val flagged: i64 = set_fd_flags(raw_fd, FD_CLOEXEC);\n",
+                      "                val flagged: i64 = EIO;\n")
+
 
 def controls(fixture, executable):
     # the refusal modes only pass against a std whose flag configuration fails, and fail against the honest build
@@ -56,6 +60,9 @@ def controls(fixture, executable):
     fixture.exits(accepted, "accept-refusal", 45, "accept-refusal without the cleanup close")
     peekless = fixture.build("socket", fixture.mutate("no-peek", PEEK))
     fixture.exits(peekless, "local-bytes", 127, "local-bytes without the peek")
+    fixture.exits(executable, "local-descriptors-cloexec-refusal", 174, "local-descriptors-cloexec-refusal against the honest build")
+    cloexec_refused = fixture.build("socket", fixture.mutate("cloexec-refuse", CLOEXEC_REFUSE))
+    fixture.exits(cloexec_refused, "local-descriptors-cloexec-refusal", 0, "local-descriptors-cloexec-refusal")
 
 
 def checks(fixture):
@@ -92,6 +99,7 @@ def checks(fixture):
 
     expected = {
         "local-bytes": f"local-bytes prefix=3 refusals=8 peek-fault={-errno.EFAULT} rights-released=32",
+        "local-descriptors": f"local-descriptors roundtrip=2 cloexec=1 range-closed=2 default-refused={-errno.ENOTSUP}",
         "local-async": f"local-async refusal={-errno.ENOTSUP} bytes=0 rights-released=16",
         "internet-async-capability": f"internet-async local-refused={-errno.ENOTSUP} invalid={-errno.EBADF}",
     }

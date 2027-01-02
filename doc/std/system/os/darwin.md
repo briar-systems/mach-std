@@ -276,7 +276,12 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `sock_send` | `fun` | [`std.system.os.darwin.shared.sock_send`](darwin/shared.md#sock_send) | send bytes on a connected socket through write |
 | `sock_send_file` | `fun` | [`std.system.os.darwin.shared.sock_send_file`](darwin/shared.md#sock_send_file) | send part of a file on a connected socket without reading or moving the file's own offset |
 | `sock_recv` | `fun` | [`std.system.os.darwin.shared.sock_recv`](darwin/shared.md#sock_recv) | raw native read semantics do not safely discard ancillary descriptor rights |
+| `SCM_RIGHTS` | `val` | [`std.system.os.darwin.shared.SCM_RIGHTS`](darwin/shared.md#constants) |  |
+| `SCM_MAX_FD` | `val` | [`std.system.os.darwin.shared.SCM_MAX_FD`](darwin/shared.md#constants) |  |
+| `LOCAL_CONTROL_CAPACITY` | `val` | [`std.system.os.darwin.shared.LOCAL_CONTROL_CAPACITY`](darwin/shared.md#constants) |  |
 | `local_stream_recv` | `fun` | [`std.system.os.darwin.shared.local_stream_recv`](darwin/shared.md#local_stream_recv) | exclusively borrow the receive queue through peek and consume, including all aliases |
+| `local_stream_send_rights` | `fun` | [`std.system.os.darwin.shared.local_stream_send_rights`](darwin/shared.md#local_stream_send_rights) | send bytes together with borrowed descriptor rights over a local stream |
+| `local_stream_recv_rights` | `fun` | [`std.system.os.darwin.shared.local_stream_recv_rights`](darwin/shared.md#local_stream_recv_rights) | receive bytes and SCM_RIGHTS descriptors on a local stream |
 | `IoVector` | `rec` | [`std.system.os.shared.IoVector`](shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
 | `sock_write_vector` | `fun` | [`std.system.os.darwin.shared.sock_write_vector`](darwin/shared.md#sock_write_vector) | write a gather list to a socket |
 | `sock_send_message` | `fun` | [`std.system.os.darwin.shared.sock_send_message`](darwin/shared.md#sock_send_message) | send a gather list with an optional address and ancillary data |

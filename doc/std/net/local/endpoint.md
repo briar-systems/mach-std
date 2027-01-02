@@ -17,6 +17,7 @@ Uses types from [`std.io.error`](../../io/error.md).
 | Functions | |
 | :--- | :--- |
 | [`capabilities`](#capabilities-1) | the local transport capabilities of the build target |
+| [`maximum_descriptors`](#maximum_descriptors) | the maximum number of descriptors one local stream call may pass or receive |
 | [`maximum_name_length`](#maximum_name_length) | the longest name the target accepts for a kind |
 | [`supported`](#supported) | check an endpoint's name is non-empty and within its kind's limit on this target |
 | [`path_bytes`](#path_bytes) | the nul-terminated path a filesystem endpoint names |
@@ -89,6 +90,7 @@ pub rec Capabilities {
     atomic_rename_no_replace: bool;
     stale_cleanup:            bool;
     custom_permissions:       bool;
+    descriptor_passing:       bool;
 }
 ```
 
@@ -112,6 +114,7 @@ what the target's local transport supports
 | `atomic_rename_no_replace` | `bool` | rename refuses an occupied path atomically |
 | `stale_cleanup` | `bool` | REMOVE_STALE_SOCKET is honoured |
 | `custom_permissions` | `bool` | bind options may set the socket file's permissions |
+| `descriptor_passing` | `bool` | opt-in descriptor passing on local streams |
 
 ## Functions
 
@@ -126,6 +129,18 @@ the local transport capabilities of the build target
 | Parameter | |
 | :--- | :--- |
 | **returns** | the capability set, all false on a target with no local transport |
+
+### maximum_descriptors
+
+```mach
+pub fun maximum_descriptors() usize
+```
+
+the maximum number of descriptors one local stream call may pass or receive
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | SCM_MAX_FD on linux and darwin, 0 on all other targets |
 
 ### maximum_name_length
 

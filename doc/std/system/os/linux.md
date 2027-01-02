@@ -331,6 +331,9 @@ Source: [`src/system/os/linux.mach`](../../../../src/system/os/linux.mach)
 | `LOCAL_CONTROL_CAPACITY` | `val` | [`std.system.os.linux.shared.LOCAL_CONTROL_CAPACITY`](linux/shared.md#constants) | CMSG_SPACE(253 descriptors) + CMSG_SPACE(ucred) + CMSG_SPACE(pidfd): the largest descriptor set together with the fixed-size records SO_PASSCRED and SO_PASSPIDFD prepend to it |
 | `sock_recv_close_rights` | `fun` | [`std.system.os.linux.shared.sock_recv_close_rights`](linux/shared.md#sock_recv_close_rights) | receives bytes and closes every descriptor the kernel installed for them |
 | `local_stream_recv` | `fun` | [`std.system.os.linux.shared.local_stream_recv`](linux/shared.md#local_stream_recv) | byte reception for local streams: rights a peer attaches are observed and closed |
+| `local_stream_send_rights` | `fun` | [`std.system.os.linux.shared.local_stream_send_rights`](linux/shared.md#local_stream_send_rights) | send bytes together with borrowed descriptor rights over a local stream |
+| `sock_recv_rights` | `fun` | [`std.system.os.linux.shared.sock_recv_rights`](linux/shared.md#sock_recv_rights) | receive bytes and SCM_RIGHTS descriptors into caller storage with MSG_CMSG_CLOEXEC |
+| `local_stream_recv_rights` | `fun` | [`std.system.os.linux.shared.local_stream_recv_rights`](linux/shared.md#local_stream_recv_rights) | receive bytes and SCM_RIGHTS descriptors on a local stream with bounded control storage |
 | `sock_set_nonblocking` | `fun` | [`std.system.os.linux.shared.sock_set_nonblocking`](linux/shared.md#sock_set_nonblocking) | switch a socket between blocking and nonblocking |
 | `sock_connect_begin` | `fun` | [`std.system.os.linux.shared.sock_connect_begin`](linux/shared.md#sock_connect_begin) | start a connect on a nonblocking socket |
 | `sock_connect_poll` | `fun` | [`std.system.os.linux.shared.sock_connect_poll`](linux/shared.md#sock_connect_poll) | ask whether a connect sock_connect_begin started has settled, without waiting |

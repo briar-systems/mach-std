@@ -211,6 +211,9 @@ Uses types from [`std.system.cpu.extension.table`](../../cpu/extension/table.md)
 | [`sock_receive_messages`](#sock_receive_messages) | receive messages with one call, as many as are queued on a nonblocking socket |
 | [`sock_recv_close_rights`](#sock_recv_close_rights) | receives bytes and closes every descriptor the kernel installed for them |
 | [`local_stream_recv`](#local_stream_recv) | byte reception for local streams: rights a peer attaches are observed and closed |
+| [`local_stream_send_rights`](#local_stream_send_rights) | send bytes together with borrowed descriptor rights over a local stream |
+| [`sock_recv_rights`](#sock_recv_rights) | receive bytes and SCM_RIGHTS descriptors into caller storage with MSG_CMSG_CLOEXEC |
+| [`local_stream_recv_rights`](#local_stream_recv_rights) | receive bytes and SCM_RIGHTS descriptors on a local stream with bounded control storage |
 | [`sock_set_nonblocking`](#sock_set_nonblocking) | switch a socket between blocking and nonblocking |
 | [`sock_connect_begin`](#sock_connect_begin) | start a connect on a nonblocking socket |
 | [`sock_connect_poll`](#sock_connect_poll) | ask whether a connect sock_connect_begin started has settled, without waiting |
@@ -3534,6 +3537,77 @@ byte reception for local streams: rights a peer attaches are observed and closed
 | `buffer` | receives the bytes |
 | `length` | bytes to read at most |
 | **returns** | bytes read, 0 at the end, or a negative native code |
+
+### local_stream_send_rights
+
+```mach
+pub fun local_stream_send_rights(fd: usize, buffer: *u8, length: usize, descriptors: *usize, descriptor_count: usize) i64
+```
+
+send bytes together with borrowed descriptor rights over a local stream
+
+a zero descriptor_count sends plain bytes without an empty SCM_RIGHTS record.
+descriptors remain owned by the caller; on a partial positive byte write the
+kernel has already sent the rights with the first chunk. retries automatically
+on EINTR.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open socket descriptor |
+| `buffer` | bytes to send, nil only when length is 0 |
+| `length` | bytes to send, must be non-zero when descriptor_count > 0 |
+| `descriptors` | borrowed native descriptors, nil only when descriptor_count is 0 |
+| `descriptor_count` | count of descriptors to send, at most SCM_MAX_FD |
+| **returns** | bytes sent, or a negative native code |
+
+### sock_recv_rights
+
+```mach
+pub fun sock_recv_rights(fd: usize, buffer: *u8, length: usize, address: *u8, address_length: *u32, control: *u8, capacity: usize, descriptors: *usize, descriptor_capacity: usize, received_descriptors: *usize) i64
+```
+
+receive bytes and SCM_RIGHTS descriptors into caller storage with MSG_CMSG_CLOEXEC
+
+output slots are pre-filled with -1 and received_descriptors is zeroed before
+any validation return. malformed records, truncation, or an undersized
+descriptor array close every installed descriptor exactly once. SCM_PIDFD
+records are closed once without double-closing returned SCM_RIGHTS. when a
+read fails with ERANGE (undersized descriptor array or MSG_CTRUNC) or EIO
+(malformed control data), the descriptors are closed and the bytes that
+arrived with them have already been consumed, with the stream continuing
+behind them; the caller should close the stream.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open socket descriptor |
+| `buffer` | receives the bytes |
+| `length` | bytes to read at most, must be non-zero |
+| `address` | receives the sender's address, or nil |
+| `address_length` | its capacity, then its filled length |
+| `control` | word-aligned control storage, zero-filled before receive |
+| `capacity` | control storage size in bytes |
+| `descriptors` | receives installed SCM_RIGHTS descriptors |
+| `descriptor_capacity` | capacity of descriptors in entries |
+| `received_descriptors` | receives the count written into descriptors |
+| **returns** | bytes read, 0 at end of stream, or a negative native code |
+
+### local_stream_recv_rights
+
+```mach
+pub fun local_stream_recv_rights(fd: usize, buffer: *u8, length: usize, descriptors: *usize, descriptor_capacity: usize, received_descriptors: *usize) i64
+```
+
+receive bytes and SCM_RIGHTS descriptors on a local stream with bounded control storage
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open socket descriptor |
+| `buffer` | receives the bytes |
+| `length` | bytes to read at most, must be non-zero |
+| `descriptors` | receives installed SCM_RIGHTS descriptors |
+| `descriptor_capacity` | capacity of descriptors in entries |
+| `received_descriptors` | receives the count written into descriptors |
+| **returns** | bytes read, 0 at end of stream, or a negative native code |
 
 ### sock_set_nonblocking
 

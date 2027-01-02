@@ -25,6 +25,31 @@
 #   cause, and buffer contents on failure are unspecified.
 # - windows local sockets carry no rights, so reads are plain.
 #
+# opt-in descriptor passing (when capabilities().descriptor_passing is true, on
+# linux and darwin) is provided by stream_write_descriptors,
+# stream_read_descriptors, and the Descriptor helpers. callers own every
+# returned Descriptor and must close or transfer it with descriptor_close,
+# descriptor_close_all, or descriptor_into_raw. mach zero-initialization yields 0
+# (POSIX STDIN), not INVALID_DESCRIPTOR, so initialize unused Descriptor slots
+# with descriptor_invalid(). sent descriptors are borrowed and remain owned by
+# the caller. on linux received descriptors use MSG_CMSG_CLOEXEC; on darwin
+# FD_CLOEXEC is applied via fcntl(F_SETFD, FD_CLOEXEC) immediately after recvmsg
+# returns, leaving an inherent narrow window if another thread forks and execs
+# concurrently.
+#
+# on linux stream sockets, one read can join a preceding plain write with the
+# descriptor-bearing write after it (for example, "abc" written plainly then "d"
+# with one descriptor yields "abcd" and the descriptor in a 16-byte read), so a
+# caller cannot assume the first byte read is the byte the descriptors were sent
+# with. a protocol carrying descriptors needs its own framing, such as reading
+# exact byte counts up to the message that carries descriptors.
+#
+# when a read fails with RANGE (undersized descriptor array or MSG_CTRUNC) or
+# another post-recvmsg refusal (malformed control data or darwin FD_CLOEXEC
+# failure), the descriptors are closed and the bytes that arrived with them
+# have already been consumed, with the stream continuing behind them; the caller
+# should close the stream.
+#
 # raw os sock_recv and sock_receive_message keep native ancillary behaviour and
 # do not give this byte-only contract.
 #
@@ -101,12 +126,122 @@ fwd types.ListenOptions;
 fwd types.Listener;
 fwd types.Stream;
 fwd types.PeerIdentity;
+fwd types.INVALID_DESCRIPTOR;
+fwd types.Descriptor;
+fwd types.Received;
 
 # the local transport capabilities of the build target
 # ---
 # ret: the capability set (see endpoint.capabilities)
 pub fun capabilities() endpoint.Capabilities {
     ret endpoint.capabilities();
+}
+
+# the maximum number of descriptors one local stream call may pass or receive
+# ---
+# ret: SCM_MAX_FD (253) on linux and darwin, 0 on all other targets
+pub fun maximum_descriptors() usize {
+    ret endpoint.maximum_descriptors();
+}
+
+# an empty or closed descriptor value
+# ---
+# ret: a Descriptor holding INVALID_DESCRIPTOR
+pub fun descriptor_invalid() types.Descriptor {
+    ret types.Descriptor{value: INVALID_DESCRIPTOR};
+}
+
+# whether a descriptor does not hold INVALID_DESCRIPTOR
+# ---
+# descriptor: the descriptor to inspect
+# ret:        true when descriptor.value != INVALID_DESCRIPTOR
+pub fun descriptor_is_valid(descriptor: types.Descriptor) bool {
+    ret descriptor.value != INVALID_DESCRIPTOR;
+}
+
+# wrap a raw native descriptor value
+# ---
+# raw: the native descriptor value
+# ret: a Descriptor holding raw
+pub fun descriptor_from_raw(raw: usize) types.Descriptor {
+    ret types.Descriptor{value: raw};
+}
+
+# take ownership of a descriptor's raw value, leaving it INVALID_DESCRIPTOR
+# ---
+# descriptor: the descriptor to empty
+# ret:        the raw value, INVALID for nil, or CLOSED when already invalid
+pub fun descriptor_into_raw(descriptor: *types.Descriptor) res[usize, io_error.Error] {
+    if (descriptor == nil) {
+        ret res[usize, io_error.Error].err{invalid(io_error.OP_RELEASE)};
+    }
+    if (descriptor.value == INVALID_DESCRIPTOR) {
+        ret res[usize, io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_RELEASE)};
+    }
+    val raw: usize = descriptor.value;
+    descriptor.value = INVALID_DESCRIPTOR;
+    ret res[usize, io_error.Error].ok{raw};
+}
+
+# close a descriptor and unconditionally set it to INVALID_DESCRIPTOR
+# ---
+# descriptor: the descriptor to close
+# ret:        ok, UNSUPPORTED where descriptor passing is unavailable, INVALID
+#             for nil or a value above i32 range, CLOSED when already invalid,
+#             or the native close failure
+pub fun descriptor_close(descriptor: *types.Descriptor) err[io_error.Error] {
+    if (!capabilities().descriptor_passing) {
+        ret err[io_error.Error].err{io_error.make(io_error.UNSUPPORTED, io_error.OP_CLOSE)};
+    }
+    if (descriptor == nil) {
+        ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
+    }
+    if (descriptor.value == INVALID_DESCRIPTOR) {
+        ret err[io_error.Error].err{io_error.make(io_error.CLOSED, io_error.OP_CLOSE)};
+    }
+    val raw: usize = descriptor.value;
+    descriptor.value = INVALID_DESCRIPTOR;
+    if (raw > 0x7fffffff) {
+        ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
+    }
+    val code: i64 = impl.close_descriptor(raw);
+    if (code < 0) { ret err[io_error.Error].err{os.error(code, io_error.OP_CLOSE)}; }
+    ret err[io_error.Error].ok{};
+}
+
+# close every valid descriptor in an array, skipping INVALID_DESCRIPTOR slots
+#
+# continues closing remaining valid slots after an error and reports the first
+# failure encountered
+# ---
+# descriptors: array of descriptors, nil only when count is 0
+# count:       number of slots in descriptors
+# ret:         ok, UNSUPPORTED where descriptor passing is unavailable, INVALID
+#              for nil with non-zero count, or the first close error
+pub fun descriptor_close_all(descriptors: *types.Descriptor, count: usize) err[io_error.Error] {
+    if (!capabilities().descriptor_passing) {
+        ret err[io_error.Error].err{io_error.make(io_error.UNSUPPORTED, io_error.OP_CLOSE)};
+    }
+    if (descriptors == nil && count != 0) {
+        ret err[io_error.Error].err{invalid(io_error.OP_CLOSE)};
+    }
+    var has_error:   bool           = false;
+    var first_error: io_error.Error = io_error.Error{};
+    var i:           usize          = 0;
+    for (i < count) {
+        if (descriptors[i].value != INVALID_DESCRIPTOR) {
+            val closed: err[io_error.Error] = descriptor_close(?descriptors[i]);
+            if (sel closed.err) {
+                if (!has_error) {
+                    has_error   = true;
+                    first_error = closed.err;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (has_error) { ret err[io_error.Error].err{first_error}; }
+    ret err[io_error.Error].ok{};
 }
 
 # a filesystem endpoint named by a nul-terminated UTF-8 path
@@ -362,6 +497,91 @@ pub fun stream_write(stream: *types.Stream, buffer: *u8, length: usize) res[usiz
     val count: i64 = os.sock_send(stream.handle, buffer, length);
     if (count < 0) { ret res[usize, io_error.Error].err{os.error(count, io_error.OP_WRITE)}; }
     ret res[usize, io_error.Error].ok{count::usize};
+}
+
+# write bytes together with borrowed descriptors over a local stream
+#
+# descriptors remain owned by the caller and are never closed by this call.
+# on a partial write (sent > 0), the descriptors were already sent with the
+# first chunk and must not be re-sent. a zero descriptor_count sends plain
+# bytes without an empty control record.
+# ---
+# stream:           the open stream
+# buffer:           bytes to send, nil only for a zero length
+# length:           bytes to send, must be non-zero when descriptor_count > 0
+# descriptors:      borrowed descriptors, nil only for a zero count
+# descriptor_count: count of descriptors to send, at most maximum_descriptors()
+# ret:              bytes written, UNSUPPORTED where descriptor passing is
+#                   unavailable, INVALID for bad arguments or descriptors, or
+#                   the write failure
+pub fun stream_write_descriptors(stream: *types.Stream, buffer: *u8, length: usize, descriptors: *types.Descriptor, descriptor_count: usize) res[usize, io_error.Error] {
+    if (!capabilities().descriptor_passing) {
+        ret res[usize, io_error.Error].err{io_error.make(io_error.UNSUPPORTED, io_error.OP_WRITE)};
+    }
+    if (stream == nil || stream.handle == (-1)::isize::usize) {
+        ret res[usize, io_error.Error].err{invalid(io_error.OP_WRITE)};
+    }
+    val count: i64 = impl.write_descriptors(stream.handle, buffer, length, descriptors, descriptor_count);
+    if (count < 0) { ret res[usize, io_error.Error].err{os.error(count, io_error.OP_WRITE)}; }
+    ret res[usize, io_error.Error].ok{count::usize};
+}
+
+fun invalidate_descriptors(descriptors: *types.Descriptor, count: usize) {
+    if (descriptors == nil) { ret; }
+    var k: usize = 0;
+    for (k < count) {
+        descriptors[k] = descriptor_invalid();
+        k              = k + 1;
+    }
+}
+
+# read bytes together with opt-in descriptors from a local stream
+#
+# descriptors[0..descriptor_capacity] are pre-filled with descriptor_invalid()
+# before any capability or argument check. callers own the returned descriptors
+# and must close or transfer them. on linux MSG_CMSG_CLOEXEC is used; on darwin
+# FD_CLOEXEC is set immediately after recvmsg returns.
+#
+# on linux stream sockets, one read can join a preceding plain write with the
+# descriptor-bearing write after it (for example, "abc" written plainly then "d"
+# with one descriptor yields "abcd" and the descriptor in a 16-byte read), so a
+# caller cannot assume the first byte read is the byte the descriptors were sent
+# with. a protocol carrying descriptors needs its own framing, such as reading
+# exact byte counts up to the message that carries descriptors.
+#
+# when a read fails with RANGE (undersized descriptor array or MSG_CTRUNC) or
+# another post-recvmsg refusal (malformed control data or darwin FD_CLOEXEC
+# failure), the descriptors are closed and the bytes that arrived with them
+# have already been consumed, with the stream continuing behind them; the caller
+# should close the stream.
+# ---
+# stream:              the open stream
+# buffer:              where the bytes go
+# length:              buffer size in bytes, must be non-zero
+# descriptors:         output slots for received descriptors
+# descriptor_capacity: capacity of descriptors in entries
+# ret:                 bytes and descriptor counts, UNSUPPORTED where descriptor
+#                      passing is unavailable, INVALID for bad arguments, RANGE
+#                      when more descriptors arrive than fit or control data is
+#                      truncated (all closed, bytes consumed), or the read failure
+pub fun stream_read_descriptors(stream: *types.Stream, buffer: *u8, length: usize, descriptors: *types.Descriptor, descriptor_capacity: usize) res[types.Received, io_error.Error] {
+    if (!capabilities().descriptor_passing) {
+        invalidate_descriptors(descriptors, descriptor_capacity);
+        ret res[types.Received, io_error.Error].err{io_error.make(io_error.UNSUPPORTED, io_error.OP_READ)};
+    }
+    if (stream == nil || stream.handle == (-1)::isize::usize) {
+        invalidate_descriptors(descriptors, descriptor_capacity);
+        ret res[types.Received, io_error.Error].err{invalid(io_error.OP_READ)};
+    }
+    var received_count: usize = 0;
+    val count:          i64   = impl.read_descriptors(stream.handle, buffer, length, descriptors, descriptor_capacity, ?received_count);
+    if (count < 0) { ret res[types.Received, io_error.Error].err{os.error(count, io_error.OP_READ)}; }
+    var i: usize = 0;
+    for (i < received_count) {
+        opening.next(descriptors[i].value);
+        i = i + 1;
+    }
+    ret res[types.Received, io_error.Error].ok{types.Received{bytes: count::usize, descriptors: received_count}};
 }
 
 # shut down the sending side, so the peer reads the end of the stream
@@ -1127,6 +1347,369 @@ $if ($mach.build.sys == $mach.sys.linux) {
             if (descriptor_count() != before)                               { ret 12; }
         }
         if (!pipe_intact(?pipe[0], 'n')) { ret 13; }
+        ret 0;
+    }
+}
+
+$if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+    #[testing]
+    fun local_pair(scratch: *os.Scratch, listener: *types.Listener, client: *types.Stream, server: *types.Stream) i64 {
+        var path:         os.ScratchPath;
+        val res_endpoint: res[endpoint.Endpoint, io_error.Error] = endpoint.scratch_endpoint(scratch, "desc.sock", ?path);
+        if (sel res_endpoint.err) { ret 1; }
+        val bound:   endpoint.Endpoint   = res_endpoint.ok;
+        var options: types.ListenOptions = default_listen_options();
+        options.stale = REMOVE_STALE_SOCKET;
+        val res_listener: res[types.Listener, io_error.Error] = listen(bound, options);
+        if (sel res_listener.err) { ret 2; }
+        @listener          = res_listener.ok;
+        client.handle      = (-1)::isize::usize;
+        client.server_side = false;
+        if (raw.connect(bound, false, ?client.handle) < 0) {
+            listener_close(listener);
+            ret 3;
+        }
+        val res_accepted: res[types.Stream, io_error.Error] = accept(listener);
+        if (sel res_accepted.err) {
+            stream_close(client, lifecycle.ABORTIVE);
+            listener_close(listener);
+            ret 4;
+        }
+        @server = res_accepted.ok;
+        ret 0;
+    }
+
+    #[testing]
+    fun descriptor_is_cloexec_in_os(handle: usize) bool {
+        var inheritable: bool = true;
+        ret os.sock_inheritable(handle, ?inheritable) == 0 && !inheritable;
+    }
+
+    #[testing]
+    fun descriptor_all_invalid(descriptors: *types.Descriptor, start: usize, end: usize) bool {
+        var i: usize = start;
+        for (i < end) {
+            if (descriptors[i].value != INVALID_DESCRIPTOR) { ret false; }
+            i = i + 1;
+        }
+        ret true;
+    }
+
+    #[testing]
+    fun descriptor_fill_value(descriptors: *types.Descriptor, count: usize, value: usize) {
+        var i: usize = 0;
+        for (i < count) {
+            descriptors[i] = descriptor_from_raw(value);
+            i              = i + 1;
+        }
+    }
+
+    test local_stream__descriptor_round_trip_cloexec_and_zero_leak {
+        var p1_r: usize = os.INVALID_HANDLE;
+        var p1_w: usize = os.INVALID_HANDLE;
+        var p2_r: usize = os.INVALID_HANDLE;
+        var p2_w: usize = os.INVALID_HANDLE;
+        if (os.pipe(?p1_r, ?p1_w) < 0 || os.pipe(?p2_r, ?p2_w) < 0) {
+            if (p1_r != os.INVALID_HANDLE) { os.close(p1_r); }
+            if (p1_w != os.INVALID_HANDLE) { os.close(p1_w); }
+            ret 1;
+        }
+        fin {
+            os.close(p1_r);
+            os.close(p1_w);
+            os.close(p2_r);
+            os.close(p2_w);
+        }
+        var listener: types.Listener;
+        var client:   types.Stream;
+        var server:   types.Stream;
+        var scratch:  os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 90; }
+        fin { fs.scratch_remove(?scratch); }
+        if (local_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
+        fin {
+            stream_close(?client, lifecycle.ABORTIVE);
+            stream_close(?server, lifecycle.ABORTIVE);
+            listener_close(?listener);
+        }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            val before: i64 = descriptor_count();
+            if (before < 0) { ret 3; }
+        }
+
+        var one_send: [1]types.Descriptor;
+        one_send[0] = descriptor_from_raw(p1_r);
+        val res_sent1: res[usize, io_error.Error] = stream_write_descriptors(?server, "1", 1, ?one_send[0], 1);
+        if (!(sel res_sent1.ok && res_sent1.ok == 1)) { ret 4; }
+
+        var buffer: [16]u8;
+        var recv:   [4]types.Descriptor;
+        descriptor_fill_value(?recv[0], 4, 99);
+        val res_recv1: res[types.Received, io_error.Error] = stream_read_descriptors(?client, ?buffer[0], 16, ?recv[0], 4);
+        if (!sel res_recv1.ok) { ret 5; }
+        val got1: types.Received = res_recv1.ok;
+        if (got1.bytes != 1 || got1.descriptors != 1 || buffer[0] != '1') { ret 6; }
+        if (!descriptor_is_valid(recv[0]))                                { ret 7; }
+        if (!descriptor_all_invalid(?recv[0], 1, 4))                      { ret 8; }
+        if (!descriptor_is_cloexec_in_os(recv[0].value))                  { ret 9; }
+        var marker: u8 = 'A';
+        var byte:   u8 = 0;
+        if (os.write(p1_w, ?marker, 1) != 1 || os.read(recv[0].value, ?byte, 1) != 1 || byte != 'A') { ret 10; }
+        if (refused(descriptor_close_all(?recv[0], 1)))                                              { ret 11; }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (descriptor_count() != before) { ret 12; }
+        }
+
+        var two_send: [2]types.Descriptor;
+        two_send[0] = descriptor_from_raw(p1_r);
+        two_send[1] = descriptor_from_raw(p2_w);
+        val res_sent2: res[usize, io_error.Error] = stream_write_descriptors(?server, "multi", 5, ?two_send[0], 2);
+        if (!(sel res_sent2.ok && res_sent2.ok == 5)) { ret 13; }
+
+        descriptor_fill_value(?recv[0], 4, 77);
+        val res_recv2: res[types.Received, io_error.Error] = stream_read_descriptors(?client, ?buffer[0], 16, ?recv[0], 4);
+        if (!sel res_recv2.ok) { ret 14; }
+        val got2: types.Received = res_recv2.ok;
+        if (got2.bytes != 5 || got2.descriptors != 2
+            || buffer[0] != 'm' || buffer[1] != 'u' || buffer[2] != 'l' || buffer[3] != 't' || buffer[4] != 'i') {
+            ret 15;
+        }
+        if (!descriptor_is_valid(recv[0]) || !descriptor_is_valid(recv[1]))                             { ret 16; }
+        if (!descriptor_all_invalid(?recv[0], 2, 4))                                                    { ret 17; }
+        if (!descriptor_is_cloexec_in_os(recv[0].value) || !descriptor_is_cloexec_in_os(recv[1].value)) { ret 18; }
+        marker = 'M';
+        byte   = 0;
+        if (os.write(p1_w, ?marker, 1) != 1 || os.read(recv[0].value, ?byte, 1) != 1 || byte != 'M') { ret 19; }
+        marker = 'N';
+        byte   = 0;
+        if (os.write(recv[1].value, ?marker, 1) != 1 || os.read(p2_r, ?byte, 1) != 1 || byte != 'N') { ret 20; }
+        val transferred: res[usize, io_error.Error] = descriptor_into_raw(?recv[0]);
+        if (sel transferred.err) { ret 21; }
+        val raw_transferred: usize = transferred.ok;
+        if (descriptor_is_valid(recv[0])) {
+            os.close(raw_transferred);
+            ret 22;
+        }
+        if (refused(descriptor_close_all(?recv[0], 2))) {
+            os.close(raw_transferred);
+            ret 23;
+        }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (descriptor_count() != before + 1) {
+                os.close(raw_transferred);
+                ret 24;
+            }
+        }
+        if (os.close(raw_transferred) < 0) { ret 25; }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (descriptor_count() != before) { ret 26; }
+        }
+        ret 0;
+    }
+
+    test local_stream__undersized_descriptor_array_closes_all_without_leak {
+        var p_r: usize = os.INVALID_HANDLE;
+        var p_w: usize = os.INVALID_HANDLE;
+        if (os.pipe(?p_r, ?p_w) < 0) { ret 1; }
+        fin {
+            os.close(p_r);
+            os.close(p_w);
+        }
+        var listener: types.Listener;
+        var client:   types.Stream;
+        var server:   types.Stream;
+        var scratch:  os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 90; }
+        fin { fs.scratch_remove(?scratch); }
+        if (local_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
+        fin {
+            stream_close(?client, lifecycle.ABORTIVE);
+            stream_close(?server, lifecycle.ABORTIVE);
+            listener_close(?listener);
+        }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            val before: i64 = descriptor_count();
+            if (before < 0) { ret 3; }
+        }
+        var send_fds: [3]types.Descriptor;
+        descriptor_fill_value(?send_fds[0], 3, p_r);
+        val res_sent1: res[usize, io_error.Error] = stream_write_descriptors(?server, "3", 1, ?send_fds[0], 3);
+        if (!(sel res_sent1.ok && res_sent1.ok == 1)) { ret 4; }
+        var buffer: [16]u8;
+        var two:    [2]types.Descriptor;
+        descriptor_fill_value(?two[0], 2, 0);
+        val res_range1: res[types.Received, io_error.Error] = stream_read_descriptors(?client, ?buffer[0], 16, ?two[0], 2);
+        if (!(sel res_range1.err && (res_range1.err.kind == io_error.RANGE && res_range1.err.operation == io_error.OP_READ))) { ret 5; }
+        if (!descriptor_all_invalid(?two[0], 0, 2))                                                                           { ret 6; }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (descriptor_count() != before) { ret 7; }
+        }
+
+        val res_sent2: res[usize, io_error.Error] = stream_write_descriptors(?server, "2", 1, ?send_fds[0], 2);
+        if (!(sel res_sent2.ok && res_sent2.ok == 1)) { ret 8; }
+        val res_range2: res[types.Received, io_error.Error] = stream_read_descriptors(?client, ?buffer[0], 16, nil, 0);
+        if (!(sel res_range2.err && (res_range2.err.kind == io_error.RANGE && res_range2.err.operation == io_error.OP_READ))) { ret 9; }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (descriptor_count() != before) { ret 10; }
+        }
+        ret 0;
+    }
+
+    test local_stream__descriptor_read_orderly_eof_and_byte_only_default {
+        var p_r: usize = os.INVALID_HANDLE;
+        var p_w: usize = os.INVALID_HANDLE;
+        if (os.pipe(?p_r, ?p_w) < 0) { ret 1; }
+        fin {
+            os.close(p_r);
+            os.close(p_w);
+        }
+        var scratch: os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 90; }
+        fin { fs.scratch_remove(?scratch); }
+        var listener: types.Listener;
+        var client:   types.Stream;
+        var server:   types.Stream;
+        if (local_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
+        fin {
+            stream_close(?client, lifecycle.ABORTIVE);
+            stream_close(?server, lifecycle.ABORTIVE);
+            listener_close(?listener);
+        }
+        $if ($mach.build.sys == $mach.sys.linux) {
+            val before: i64 = descriptor_count();
+            if (before < 0) { ret 3; }
+        }
+        var one: [1]types.Descriptor;
+        one[0] = descriptor_from_raw(p_r);
+        val res_sent: res[usize, io_error.Error] = stream_write_descriptors(?server, "b", 1, ?one[0], 1);
+        if (!(sel res_sent.ok && res_sent.ok == 1)) { ret 4; }
+        var buffer:      [16]u8;
+        val res_default: res[usize, io_error.Error] = stream_read(?client, ?buffer[0], 16);
+        $if ($mach.build.sys == $mach.sys.linux) {
+            if (!(sel res_default.ok && res_default.ok == 1) || buffer[0] != 'b') { ret 5; }
+            if (descriptor_count() != before)                                     { ret 6; }
+        }
+        $or {
+            if (!(sel res_default.err && (res_default.err.kind == io_error.UNSUPPORTED && res_default.err.operation == io_error.OP_READ))) { ret 7; }
+            if (client.handle == INVALID_DESCRIPTOR)                                                                                       { ret 8; }
+        }
+
+        var listener2: types.Listener;
+        var client2:   types.Stream;
+        var server2:   types.Stream;
+        var scratch2:  os.Scratch;
+        if (os.scratch_make(?scratch2) < 0) { ret 91; }
+        fin { fs.scratch_remove(?scratch2); }
+        if (local_pair(?scratch2, ?listener2, ?client2, ?server2) != 0) { ret 9; }
+        fin {
+            stream_close(?client2, lifecycle.ABORTIVE);
+            stream_close(?server2, lifecycle.ABORTIVE);
+            listener_close(?listener2);
+        }
+        if (refused(stream_shutdown_write(?server2))) { ret 10; }
+        var fds: [4]types.Descriptor;
+        descriptor_fill_value(?fds[0], 4, 0);
+        val res_eof: res[types.Received, io_error.Error] = stream_read_descriptors(?client2, ?buffer[0], 16, ?fds[0], 4);
+        if (!sel res_eof.ok) { ret 11; }
+        val got_eof: types.Received = res_eof.ok;
+        if (got_eof.bytes != 0 || got_eof.descriptors != 0) { ret 12; }
+        if (!descriptor_all_invalid(?fds[0], 0, 4))         { ret 13; }
+        ret 0;
+    }
+}
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    test local_stream__linux_recv_rights_truncation_closes_all {
+        if (linux.running_under_user_emulation()) { ret 77; }
+        var pipe: [2]i32;
+        if (linux.pipe(?pipe[0]) < 0) { ret 1; }
+        fin {
+            linux.close(pipe[0]);
+            linux.close(pipe[1]);
+        }
+        var listener: types.Listener;
+        var client:   types.Stream;
+        var server:   types.Stream;
+        var scratch:  os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 90; }
+        fin { fs.scratch_remove(?scratch); }
+        if (rights_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
+        fin {
+            stream_close(?client, lifecycle.ABORTIVE);
+            stream_close(?server, lifecycle.ABORTIVE);
+            listener_close(?listener);
+        }
+        val before: i64 = descriptor_count();
+        if (before < 0) { ret 3; }
+        val word:     usize = $size_of(usize);
+        val header:   usize = word + 8;
+        var buffer:   [64]u8;
+        var control:  [8]u64;
+        var out_fds:  [4]usize;
+        var received: usize = 99;
+        if (send_rights(server.handle, "t", 1, pipe[0], 3) != 1) { ret 4; }
+        val rc: i64 = linux.sock_recv_rights(client.handle, ?buffer[0], 64, nil, nil, (?control[0])::*u8, header + 2 * 4, ?out_fds[0], 4, ?received);
+        if (rc != linux.ERANGE) { ret 5; }
+        if (received != 0)      { ret 6; }
+        var i: usize = 0;
+        for (i < 4) {
+            if (out_fds[i] != INVALID_DESCRIPTOR) { ret 7; }
+            i = i + 1;
+        }
+        if (descriptor_count() != before) { ret 8; }
+        ret 0;
+    }
+
+    test local_stream__linux_passpidfd_closed_without_double_close {
+        if (linux.running_under_user_emulation()) { ret 77; }
+        var pipe: [2]i32;
+        if (linux.pipe(?pipe[0]) < 0) { ret 1; }
+        fin {
+            linux.close(pipe[0]);
+            linux.close(pipe[1]);
+        }
+        var listener: types.Listener;
+        var client:   types.Stream;
+        var server:   types.Stream;
+        var scratch:  os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 90; }
+        fin { fs.scratch_remove(?scratch); }
+        if (rights_pair(?scratch, ?listener, ?client, ?server) != 0) { ret 2; }
+        fin {
+            stream_close(?client, lifecycle.ABORTIVE);
+            stream_close(?server, lifecycle.ABORTIVE);
+            listener_close(?listener);
+        }
+        var enable: i32 = 1;
+        if (os.sock_setopt(client.handle, os.SOL_SOCKET, 76, (?enable)::*u8, 4) < 0) { ret 77; }
+        val before: i64 = descriptor_count();
+        if (before < 0) { ret 3; }
+
+        var send_fds: [2]types.Descriptor;
+        send_fds[0] = descriptor_from_raw(pipe[0]::usize);
+        send_fds[1] = descriptor_from_raw(pipe[1]::usize);
+        val res_sent1: res[usize, io_error.Error] = stream_write_descriptors(?server, "P", 1, ?send_fds[0], 2);
+        if (!(sel res_sent1.ok && res_sent1.ok == 1)) { ret 4; }
+        var buffer: [16]u8;
+        var recv:   [4]types.Descriptor;
+        descriptor_fill_value(?recv[0], 4, 0);
+        val res_recv1: res[types.Received, io_error.Error] = stream_read_descriptors(?client, ?buffer[0], 16, ?recv[0], 4);
+        if (!sel res_recv1.ok) { ret 5; }
+        val got1: types.Received = res_recv1.ok;
+        if (got1.bytes != 1 || got1.descriptors != 2 || buffer[0] != 'P') { ret 6; }
+        if (!descriptor_all_invalid(?recv[0], 2, 4))                      { ret 7; }
+        if (descriptor_count() != before + 2)                             { ret 8; }
+        if (refused(descriptor_close_all(?recv[0], 2)))                   { ret 9; }
+        if (descriptor_count() != before)                                 { ret 10; }
+
+        val res_sent2: res[usize, io_error.Error] = stream_write_descriptors(?server, "Q", 1, ?send_fds[0], 2);
+        if (!(sel res_sent2.ok && res_sent2.ok == 1)) { ret 11; }
+        var one: [1]types.Descriptor;
+        one[0] = descriptor_from_raw(0);
+        val res_range: res[types.Received, io_error.Error] = stream_read_descriptors(?client, ?buffer[0], 16, ?one[0], 1);
+        if (!(sel res_range.err && (res_range.err.kind == io_error.RANGE && res_range.err.operation == io_error.OP_READ))) { ret 12; }
+        if (one[0].value != INVALID_DESCRIPTOR)                                                                            { ret 13; }
+        if (descriptor_count() != before)                                                                                  { ret 14; }
         ret 0;
     }
 }
