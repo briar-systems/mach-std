@@ -16,6 +16,9 @@ Uses types from [`std.net.local.endpoint`](endpoint.md), [`std.net.local.types`]
 | [`prepare_bind`](#prepare_bind) | refuse bind options the target cannot honour |
 | [`apply_permissions`](#apply_permissions) | the permissions of a socket file, which prepare_bind admits only as inherited |
 | [`read`](#read) | receive bytes on a stream |
+| [`write_descriptors`](#write_descriptors) | descriptor passing, which windows local sockets do not support |
+| [`read_descriptors`](#read_descriptors) | descriptor passing, which windows local sockets do not support |
+| [`close_descriptor`](#close_descriptor) | descriptor closing for passed local descriptors, unsupported on windows |
 | [`peer_identity`](#peer_identity) | peer credentials, which windows local sockets do not report |
 | [`rename`](#rename) | move a listener's socket file to another path, with no occupancy or identity check |
 
@@ -91,6 +94,54 @@ receive bytes on a stream
 | `buffer` | storage for the bytes |
 | `length` | bytes of storage |
 | **returns** | bytes received, 0 at the end of the stream, or a negative native code |
+
+### write_descriptors
+
+```mach
+pub fun write_descriptors(handle: usize, buffer: *u8, length: usize, descriptors: *std.net.local.types.Descriptor, descriptor_count: usize) i64
+```
+
+descriptor passing, which windows local sockets do not support
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the native socket, unused |
+| `buffer` | unused |
+| `length` | unused |
+| `descriptors` | unused |
+| `descriptor_count` | unused |
+| **returns** | ENOTSUP |
+
+### read_descriptors
+
+```mach
+pub fun read_descriptors(handle: usize, buffer: *u8, length: usize, descriptors: *std.net.local.types.Descriptor, descriptor_capacity: usize, received_descriptors: *usize) i64
+```
+
+descriptor passing, which windows local sockets do not support
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the native socket, unused |
+| `buffer` | unused |
+| `length` | unused |
+| `descriptors` | unused |
+| `descriptor_capacity` | unused |
+| `received_descriptors` | set to 0 when non-nil |
+| **returns** | ENOTSUP |
+
+### close_descriptor
+
+```mach
+pub fun close_descriptor(raw: usize) i64
+```
+
+descriptor closing for passed local descriptors, unsupported on windows
+
+| Parameter | |
+| :--- | :--- |
+| `raw` | unused |
+| **returns** | ENOTSUP |
 
 ### peer_identity
 

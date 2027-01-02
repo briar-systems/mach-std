@@ -4253,6 +4253,230 @@ pub fun local_stream_recv(fd: usize, buffer: *u8, length: usize) i64 {
     ret read(fd::i32, buffer, peeked::usize);
 }
 
+pub val SCM_RIGHTS:             i32   = 1;
+pub val SCM_MAX_FD:             usize = 253;
+pub val LOCAL_CONTROL_CAPACITY: usize = 4096;
+val     CONTROL_HEADER_SIZE:    usize = 12;
+
+fun control_space(payload: usize) usize {
+    ret CONTROL_HEADER_SIZE + ((payload + 3) & ~(3::usize));
+}
+
+fun close_control_rights(control: *u8, capacity: usize) {
+    var offset: usize = 0;
+    for (offset + CONTROL_HEADER_SIZE <= capacity) {
+        val base:          usize             = control::usize + offset;
+        val header:        *ls.ControlHeader = base::*ls.ControlHeader;
+        val record_length: usize             = header.length::usize;
+        if (record_length < CONTROL_HEADER_SIZE || record_length > capacity - offset) { brk; }
+        val payload: usize = record_length - CONTROL_HEADER_SIZE;
+        if (header.level == SOL_SOCKET && header.kind == SCM_RIGHTS) {
+            val count: usize = payload / 4;
+            var i:     usize = 0;
+            for (i < count) {
+                val raw_fd: i32 = @((base + CONTROL_HEADER_SIZE + i * 4)::*i32);
+                if (raw_fd >= 0) { close(raw_fd); }
+                i = i + 1;
+            }
+        }
+        val step: usize = control_space(payload);
+        if (step >= capacity - offset) { brk; }
+        offset = offset + step;
+    }
+}
+
+# send bytes together with borrowed descriptor rights over a local stream
+#
+# a zero descriptor_count sends plain bytes without an empty SCM_RIGHTS record.
+# descriptors remain owned by the caller; on a partial positive byte write the
+# kernel has already sent the rights with the first chunk.
+# ---
+# fd:               the open socket descriptor
+# buffer:           bytes to send, nil only when length is 0
+# length:           bytes to send, must be non-zero when descriptor_count > 0
+# descriptors:      borrowed native descriptors, nil only when descriptor_count is 0
+# descriptor_count: count of descriptors to send, at most SCM_MAX_FD
+# ret:              bytes sent, or a negative native code
+pub fun local_stream_send_rights(fd: usize, buffer: *u8, length: usize, descriptors: *usize, descriptor_count: usize) i64 {
+    if (fd > 0x7fffffff) { ret EBADF; }
+    if ((buffer == nil && length != 0)
+        || length > 0x7fffffff
+        || (descriptors == nil && descriptor_count != 0)
+        || descriptor_count > SCM_MAX_FD
+        || (descriptor_count > 0 && length == 0)) {
+        ret EINVAL;
+    }
+    if (descriptor_count == 0) {
+        if (length == 0) { ret 0; }
+        ret sock_send(fd, buffer, length);
+    }
+    var i: usize = 0;
+    for (i < descriptor_count) {
+        if (descriptors[i] > 0x7fffffff) { ret EINVAL; }
+        i = i + 1;
+    }
+    val payload_bytes: usize = descriptor_count * 4;
+    val control_len:   usize = control_space(payload_bytes);
+    var control:       [256]u32;
+    val control_ptr:   *u8   = (?control[0])::*u8;
+    var z:             usize = 0;
+    for (z < control_len) {
+        control_ptr[z] = 0;
+        z              = z + 1;
+    }
+    val base:   usize             = control_ptr::usize;
+    val header: *ls.ControlHeader = base::*ls.ControlHeader;
+    @header = ls.ControlHeader{
+        length: (CONTROL_HEADER_SIZE + payload_bytes)::u32,
+        level:  SOL_SOCKET,
+        kind:   SCM_RIGHTS,
+    };
+    i = 0;
+    for (i < descriptor_count) {
+        @((base + CONTROL_HEADER_SIZE + i * 4)::*i32) = descriptors[i]::i32;
+        i                                             = i + 1;
+    }
+    var vector: IoVector = IoVector{data: buffer, length: length};
+    ret sock_send_message(fd, ?vector, 1, nil, 0, control_ptr, control_len);
+}
+
+# receive bytes and SCM_RIGHTS descriptors on a local stream
+#
+# darwin lacks MSG_CMSG_CLOEXEC, so FD_CLOEXEC is applied via fcntl(F_SETFD,
+# FD_CLOEXEC) right after recvmsg returns; an inherent narrow window exists if
+# another thread calls fork/exec concurrently. output slots are pre-filled with
+# -1 and received_descriptors is zeroed before any validation return.
+# ---
+# fd:                   the open socket descriptor
+# buffer:               receives the bytes
+# length:               bytes to read at most, must be non-zero
+# descriptors:          receives installed SCM_RIGHTS descriptors
+# descriptor_capacity:  capacity of descriptors in entries
+# received_descriptors: receives the count written into descriptors
+# ret:                  bytes read, 0 at end of stream, or a negative native code
+pub fun local_stream_recv_rights(fd: usize, buffer: *u8, length: usize, descriptors: *usize, descriptor_capacity: usize, received_descriptors: *usize) i64 {
+    if (received_descriptors != nil) { @received_descriptors = 0; }
+    if (descriptors != nil) {
+        var k: usize = 0;
+        for (k < descriptor_capacity) {
+            descriptors[k] = (-1)::isize::usize;
+            k              = k + 1;
+        }
+    }
+    if (fd > 0x7fffffff) { ret EBADF; }
+    if (buffer == nil
+        || length == 0
+        || length > 0x7fffffff
+        || received_descriptors == nil
+        || (descriptors == nil && descriptor_capacity != 0)) {
+        ret EINVAL;
+    }
+    var control:     [1024]u32;
+    val control_ptr: *u8   = (?control[0])::*u8;
+    var z:           usize = 0;
+    for (z < LOCAL_CONTROL_CAPACITY) {
+        control_ptr[z] = 0;
+        z              = z + 1;
+    }
+    var vector:  ls.IoVector = ls.IoVector{data: buffer, length: length};
+    var message: ls.MessageHeader;
+    message_make(?message, nil, 0, ?vector, 1, control_ptr, LOCAL_CONTROL_CAPACITY);
+    val result: i64 = ls.recvmsg(fd::i32, ?message, 0);
+    if (result == -1) {
+        val err_code: i64 = ls.fail_errno();
+        close_control_rights(control_ptr, LOCAL_CONTROL_CAPACITY);
+        ret err_code;
+    }
+    if (result == 0) {
+        close_control_rights(control_ptr, LOCAL_CONTROL_CAPACITY);
+        ret 0;
+    }
+    val control_len: usize = message.control_length::usize;
+    if ((message.flags & ls.MSG_CTRUNC) != 0) {
+        close_control_rights(control_ptr, LOCAL_CONTROL_CAPACITY);
+        ret ERANGE;
+    }
+    if (control_len > LOCAL_CONTROL_CAPACITY) {
+        close_control_rights(control_ptr, LOCAL_CONTROL_CAPACITY);
+        ret EIO;
+    }
+    var offset:        usize = 0;
+    var rights_count:  usize = 0;
+    var over_capacity: bool  = false;
+    for (offset < control_len) {
+        if (control_len - offset < CONTROL_HEADER_SIZE) {
+            close_control_rights(control_ptr, control_len);
+            ret EIO;
+        }
+        val base:          usize             = control_ptr::usize + offset;
+        val header:        *ls.ControlHeader = base::*ls.ControlHeader;
+        val record_length: usize             = header.length::usize;
+        if (record_length < CONTROL_HEADER_SIZE || record_length > control_len - offset) {
+            close_control_rights(control_ptr, control_len);
+            ret EIO;
+        }
+        val payload: usize = record_length - CONTROL_HEADER_SIZE;
+        if (header.level == SOL_SOCKET && header.kind == SCM_RIGHTS) {
+            if ((payload % 4) != 0) {
+                close_control_rights(control_ptr, control_len);
+                ret EIO;
+            }
+            val count: usize = payload / 4;
+            var i:     usize = 0;
+            for (i < count) {
+                val raw_fd: i32 = @((base + CONTROL_HEADER_SIZE + i * 4)::*i32);
+                if (raw_fd < 0) {
+                    close_control_rights(control_ptr, control_len);
+                    ret EIO;
+                }
+                i = i + 1;
+            }
+            if (count > descriptor_capacity - rights_count) { over_capacity = true; }
+            or                                              { rights_count = rights_count + count; }
+        }
+        val step: usize = control_space(payload);
+        if (step >= control_len - offset) { brk; }
+        offset = offset + step;
+    }
+    if (over_capacity) {
+        close_control_rights(control_ptr, control_len);
+        ret ERANGE;
+    }
+    var out: usize = 0;
+    offset = 0;
+    for (offset < control_len) {
+        val base:          usize             = control_ptr::usize + offset;
+        val header:        *ls.ControlHeader = base::*ls.ControlHeader;
+        val record_length: usize             = header.length::usize;
+        val payload:       usize             = record_length - CONTROL_HEADER_SIZE;
+        if (header.level == SOL_SOCKET && header.kind == SCM_RIGHTS) {
+            val count: usize = payload / 4;
+            var i:     usize = 0;
+            for (i < count) {
+                val raw_fd:  i32 = @((base + CONTROL_HEADER_SIZE + i * 4)::*i32);
+                val flagged: i64 = set_fd_flags(raw_fd, FD_CLOEXEC);
+                if (flagged < 0) {
+                    close_control_rights(control_ptr, control_len);
+                    var r: usize = 0;
+                    for (r < out) {
+                        descriptors[r] = (-1)::isize::usize;
+                        r              = r + 1;
+                    }
+                    ret flagged;
+                }
+                descriptors[out] = raw_fd::usize;
+                out              = out + 1;
+                i                = i + 1;
+            }
+        }
+        val step: usize = control_space(payload);
+        if (step >= control_len - offset) { brk; }
+        offset = offset + step;
+    }
+    @received_descriptors = out;
+    ret result;
+}
+
 # write a gather list to a socket
 # ---
 # fd:      socket fd

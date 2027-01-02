@@ -16,6 +16,9 @@ Uses types from [`std.net.local.endpoint`](endpoint.md), [`std.net.local.types`]
 | [`apply_permissions`](#apply_permissions) | give the bound socket file its mode |
 | [`prepare_bind`](#prepare_bind) | refuse bind options the target cannot honour, and clear the way for the bind |
 | [`read`](#read) | bytes only: linux closes every right the peer attached, darwin refuses before installing any |
+| [`write_descriptors`](#write_descriptors) | send bytes together with borrowed descriptors over a local stream |
+| [`read_descriptors`](#read_descriptors) | receive bytes and descriptors over a local stream |
+| [`close_descriptor`](#close_descriptor) | close a raw native descriptor without truncating values above i32 range |
 | [`peer_identity`](#peer_identity) | fill in the peer's credentials, process too on linux, user and group on darwin |
 | [`rename`](#rename) | move an owned listener's socket file to another path |
 
@@ -91,6 +94,54 @@ bytes only: linux closes every right the peer attached, darwin refuses before in
 | `buffer` | where the bytes go |
 | `length` | the buffer size in bytes |
 | **returns** | bytes read, 0 at end of stream, or a negative native code |
+
+### write_descriptors
+
+```mach
+pub fun write_descriptors(handle: usize, buffer: *u8, length: usize, descriptors: *std.net.local.types.Descriptor, descriptor_count: usize) i64
+```
+
+send bytes together with borrowed descriptors over a local stream
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the native socket |
+| `buffer` | bytes to send, nil only when length is 0 |
+| `length` | bytes to send |
+| `descriptors` | borrowed descriptors, nil only when descriptor_count is 0 |
+| `descriptor_count` | count of descriptors to send |
+| **returns** | bytes sent, or a negative native code |
+
+### read_descriptors
+
+```mach
+pub fun read_descriptors(handle: usize, buffer: *u8, length: usize, descriptors: *std.net.local.types.Descriptor, descriptor_capacity: usize, received_descriptors: *usize) i64
+```
+
+receive bytes and descriptors over a local stream
+
+| Parameter | |
+| :--- | :--- |
+| `handle` | the native socket |
+| `buffer` | where the bytes go |
+| `length` | the buffer size in bytes |
+| `descriptors` | receives installed descriptors |
+| `descriptor_capacity` | capacity of descriptors in entries |
+| `received_descriptors` | receives the count written into descriptors |
+| **returns** | bytes read, 0 at end of stream, or a negative native code |
+
+### close_descriptor
+
+```mach
+pub fun close_descriptor(raw: usize) i64
+```
+
+close a raw native descriptor without truncating values above i32 range
+
+| Parameter | |
+| :--- | :--- |
+| `raw` | the native descriptor |
+| **returns** | 0, EBADF when raw exceeds i32 range, or a negative native code |
 
 ### peer_identity
 

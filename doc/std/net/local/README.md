@@ -29,6 +29,18 @@ descriptor table:
   cause, and buffer contents on failure are unspecified.
 - windows local sockets carry no rights, so reads are plain.
 
+opt-in descriptor passing (when capabilities().descriptor_passing is true, on
+linux and darwin) is provided by stream_write_descriptors,
+stream_read_descriptors, and the Descriptor helpers. callers own every
+returned Descriptor and must close or transfer it with descriptor_close,
+descriptor_close_all, or descriptor_into_raw. mach zero-initialization yields 0
+(POSIX STDIN), not INVALID_DESCRIPTOR, so initialize unused Descriptor slots
+with descriptor_invalid(). sent descriptors are borrowed and remain owned by
+the caller. on linux received descriptors use MSG_CMSG_CLOEXEC; on darwin
+FD_CLOEXEC is applied via fcntl(F_SETFD, FD_CLOEXEC) immediately after recvmsg
+returns, leaving an inherent narrow window if another thread forks and execs
+concurrently.
+
 raw os sock_recv and sock_receive_message keep native ancillary behaviour and
 do not give this byte-only contract.
 

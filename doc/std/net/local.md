@@ -29,6 +29,18 @@ descriptor table:
   cause, and buffer contents on failure are unspecified.
 - windows local sockets carry no rights, so reads are plain.
 
+opt-in descriptor passing (when capabilities().descriptor_passing is true, on
+linux and darwin) is provided by stream_write_descriptors,
+stream_read_descriptors, and the Descriptor helpers. callers own every
+returned Descriptor and must close or transfer it with descriptor_close,
+descriptor_close_all, or descriptor_into_raw. mach zero-initialization yields 0
+(POSIX STDIN), not INVALID_DESCRIPTOR, so initialize unused Descriptor slots
+with descriptor_invalid(). sent descriptors are borrowed and remain owned by
+the caller. on linux received descriptors use MSG_CMSG_CLOEXEC; on darwin
+FD_CLOEXEC is applied via fcntl(F_SETFD, FD_CLOEXEC) immediately after recvmsg
+returns, leaving an inherent narrow window if another thread forks and execs
+concurrently.
+
 raw os sock_recv and sock_receive_message keep native ancillary behaviour and
 do not give this byte-only contract.
 
@@ -47,6 +59,13 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | Functions | |
 | :--- | :--- |
 | [`capabilities`](#capabilities) | the local transport capabilities of the build target |
+| [`maximum_descriptors`](#maximum_descriptors) | the maximum number of descriptors one local stream call may pass or receive |
+| [`descriptor_invalid`](#descriptor_invalid) | an empty or closed descriptor value |
+| [`descriptor_is_valid`](#descriptor_is_valid) | whether a descriptor does not hold INVALID_DESCRIPTOR |
+| [`descriptor_from_raw`](#descriptor_from_raw) | wrap a raw native descriptor value |
+| [`descriptor_into_raw`](#descriptor_into_raw) | take ownership of a descriptor's raw value, leaving it INVALID_DESCRIPTOR |
+| [`descriptor_close`](#descriptor_close) | close a descriptor and unconditionally set it to INVALID_DESCRIPTOR |
+| [`descriptor_close_all`](#descriptor_close_all) | close every valid descriptor in an array, skipping INVALID_DESCRIPTOR slots |
 | [`filesystem`](#filesystem) | a filesystem endpoint named by a nul-terminated UTF-8 path |
 | [`filesystem_bytes`](#filesystem_bytes) | a filesystem endpoint named by length bytes of a path |
 | [`filesystem_native`](#filesystem_native) | a filesystem endpoint from a path in native units (see endpoint.filesystem_native) |
@@ -62,6 +81,8 @@ Uses types from [`std.io.error`](../io/error.md), [`std.io.lifecycle`](../io/lif
 | [`accept`](#accept) | wait for and accept one connection as a blocking stream |
 | [`stream_read`](#stream_read) | exclusively borrow the stream receive queue and close state, including raw aliases |
 | [`stream_write`](#stream_write) | write bytes to a stream |
+| [`stream_write_descriptors`](#stream_write_descriptors) | write bytes together with borrowed descriptors over a local stream |
+| [`stream_read_descriptors`](#stream_read_descriptors) | read bytes together with opt-in descriptors from a local stream |
 | [`stream_shutdown_write`](#stream_shutdown_write) | shut down the sending side, so the peer reads the end of the stream |
 | [`peer_identity`](#peer_identity) | the credentials of a stream's peer, as far as the target reports them |
 | [`listener_rename`](#listener_rename) | rename never knowingly replaces an occupied path callers must serialize parent directory mutation where atomic no-replace rename is unavailable |
@@ -83,6 +104,99 @@ the local transport capabilities of the build target
 | Parameter | |
 | :--- | :--- |
 | **returns** | the capability set (see endpoint.capabilities) |
+
+### maximum_descriptors
+
+```mach
+pub fun maximum_descriptors() usize
+```
+
+the maximum number of descriptors one local stream call may pass or receive
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | SCM_MAX_FD (253) on linux and darwin, 0 on all other targets |
+
+### descriptor_invalid
+
+```mach
+pub fun descriptor_invalid() std.net.local.types.Descriptor
+```
+
+an empty or closed descriptor value
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | a Descriptor holding INVALID_DESCRIPTOR |
+
+### descriptor_is_valid
+
+```mach
+pub fun descriptor_is_valid(descriptor: std.net.local.types.Descriptor) bool
+```
+
+whether a descriptor does not hold INVALID_DESCRIPTOR
+
+| Parameter | |
+| :--- | :--- |
+| `descriptor` | the descriptor to inspect |
+| **returns** | true when descriptor.value != INVALID_DESCRIPTOR |
+
+### descriptor_from_raw
+
+```mach
+pub fun descriptor_from_raw(raw: usize) std.net.local.types.Descriptor
+```
+
+wrap a raw native descriptor value
+
+| Parameter | |
+| :--- | :--- |
+| `raw` | the native descriptor value |
+| **returns** | a Descriptor holding raw |
+
+### descriptor_into_raw
+
+```mach
+pub fun descriptor_into_raw(descriptor: *std.net.local.types.Descriptor) res[usize, std.io.error.Error]
+```
+
+take ownership of a descriptor's raw value, leaving it INVALID_DESCRIPTOR
+
+| Parameter | |
+| :--- | :--- |
+| `descriptor` | the descriptor to empty |
+| **returns** | the raw value, INVALID for nil, or CLOSED when already invalid |
+
+### descriptor_close
+
+```mach
+pub fun descriptor_close(descriptor: *std.net.local.types.Descriptor) err[std.io.error.Error]
+```
+
+close a descriptor and unconditionally set it to INVALID_DESCRIPTOR
+
+| Parameter | |
+| :--- | :--- |
+| `descriptor` | the descriptor to close |
+| **returns** | ok, UNSUPPORTED where descriptor passing is unavailable, INVALID for nil or a value above i32 range, CLOSED when already invalid, or the native close failure |
+
+### descriptor_close_all
+
+```mach
+pub fun descriptor_close_all(descriptors: *std.net.local.types.Descriptor, count: usize) err[std.io.error.Error]
+```
+
+close every valid descriptor in an array, skipping INVALID_DESCRIPTOR slots
+
+continues closing remaining valid slots after an error and reports the first
+failure encountered
+
+| Parameter | |
+| :--- | :--- |
+| `descriptors` | array of descriptors, nil only when count is 0 |
+| `count` | number of slots in descriptors |
+| **returns** | ok, UNSUPPORTED where descriptor passing is unavailable, INVALID for nil with non-zero count, or the first close error |
 
 ### filesystem
 
@@ -293,6 +407,50 @@ write bytes to a stream
 | `length` | bytes to send |
 | **returns** | bytes written, which may be fewer than length, INVALID for a nil or closed stream or nil buffer, or the write failure |
 
+### stream_write_descriptors
+
+```mach
+pub fun stream_write_descriptors(stream: *std.net.local.types.Stream, buffer: *u8, length: usize, descriptors: *std.net.local.types.Descriptor, descriptor_count: usize) res[usize, std.io.error.Error]
+```
+
+write bytes together with borrowed descriptors over a local stream
+
+descriptors remain owned by the caller and are never closed by this call.
+on a partial write (sent > 0), the descriptors were already sent with the
+first chunk and must not be re-sent. a zero descriptor_count sends plain
+bytes without an empty control record.
+
+| Parameter | |
+| :--- | :--- |
+| `stream` | the open stream |
+| `buffer` | bytes to send, nil only for a zero length |
+| `length` | bytes to send, must be non-zero when descriptor_count > 0 |
+| `descriptors` | borrowed descriptors, nil only for a zero count |
+| `descriptor_count` | count of descriptors to send, at most maximum_descriptors() |
+| **returns** | bytes written, UNSUPPORTED where descriptor passing is unavailable, INVALID for bad arguments or descriptors, or the write failure |
+
+### stream_read_descriptors
+
+```mach
+pub fun stream_read_descriptors(stream: *std.net.local.types.Stream, buffer: *u8, length: usize, descriptors: *std.net.local.types.Descriptor, descriptor_capacity: usize) res[std.net.local.types.Received, std.io.error.Error]
+```
+
+read bytes together with opt-in descriptors from a local stream
+
+descriptors[0..descriptor_capacity] are pre-filled with descriptor_invalid()
+before any capability or argument check. callers own the returned descriptors
+and must close or transfer them. on linux MSG_CMSG_CLOEXEC is used; on darwin
+FD_CLOEXEC is set immediately after recvmsg returns.
+
+| Parameter | |
+| :--- | :--- |
+| `stream` | the open stream |
+| `buffer` | where the bytes go |
+| `length` | buffer size in bytes, must be non-zero |
+| `descriptors` | output slots for received descriptors |
+| `descriptor_capacity` | capacity of descriptors in entries |
+| **returns** | bytes and descriptor counts, UNSUPPORTED where descriptor passing is unavailable, INVALID for bad arguments, RANGE when more descriptors arrive than fit or control data is truncated (all closed), or the read failure |
+
 ### stream_shutdown_write
 
 ```mach
@@ -388,4 +546,7 @@ the listener is marked closed whatever the outcome
 | `Listener` | `rec` | [`std.net.local.types.Listener`](local/types.md#listener) | a bound local listener |
 | `Stream` | `rec` | [`std.net.local.types.Stream`](local/types.md#stream) | one owner closes the handle, and receive operations exclude aliased reads and close |
 | `PeerIdentity` | `rec` | [`std.net.local.types.PeerIdentity`](local/types.md#peeridentity) | the credentials of a connected peer, as far as the target reports them |
+| `INVALID_DESCRIPTOR` | `val` | [`std.net.local.types.INVALID_DESCRIPTOR`](local/types.md#constants) | sentinel value for an empty or closed Descriptor |
+| `Descriptor` | `rec` | [`std.net.local.types.Descriptor`](local/types.md#descriptor) | a raw native descriptor carried by local stream descriptor passing |
+| `Received` | `rec` | [`std.net.local.types.Received`](local/types.md#received) | the outcome of a local stream read that accepts descriptors |
 

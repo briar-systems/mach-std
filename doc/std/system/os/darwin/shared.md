@@ -172,6 +172,8 @@ Uses types from [`std.system.cpu.extension.table`](../../cpu/extension/table.md)
 | [`sock_send_file`](#sock_send_file) | send part of a file on a connected socket without reading or moving the file's own offset |
 | [`sock_recv`](#sock_recv) | raw native read semantics do not safely discard ancillary descriptor rights |
 | [`local_stream_recv`](#local_stream_recv) | exclusively borrow the receive queue through peek and consume, including all aliases |
+| [`local_stream_send_rights`](#local_stream_send_rights) | send bytes together with borrowed descriptor rights over a local stream |
+| [`local_stream_recv_rights`](#local_stream_recv_rights) | receive bytes and SCM_RIGHTS descriptors on a local stream |
 | [`sock_write_vector`](#sock_write_vector) | write a gather list to a socket |
 | [`sock_send_message`](#sock_send_message) | send a gather list with an optional address and ancillary data |
 | [`sock_receive_message`](#sock_receive_message) | raw recvmsg preserves native ancillary ownership and truncation behavior |
@@ -318,6 +320,9 @@ Uses types from [`std.system.cpu.extension.table`](../../cpu/extension/table.md)
 | `SOCKADDR_IN_SIZE` | `usize` | `16` |  |
 | `SOCKADDR_IN6_SIZE` | `usize` | `28` |  |
 | `SOCKADDR_STORAGE_SIZE` | `usize` | `128` |  |
+| `SCM_RIGHTS` | `i32` | `1` |  |
+| `SCM_MAX_FD` | `usize` | `253` |  |
+| `LOCAL_CONTROL_CAPACITY` | `usize` | `4096` |  |
 | `CONNECT_PENDING` | `i64` | `1` | what sock_connect_begin and sock_connect_poll return while the connect is in flight |
 | `DNS_HOSTS_PATH` | `str` | `"/etc/hosts"` |  |
 
@@ -2866,6 +2871,50 @@ ancillary refusal leaves the socket and its queued rights owned by the caller.
 | `buffer` | receives the bytes |
 | `length` | bytes to read at most |
 | **returns** | bytes read, 0 at the end, or a negative native code |
+
+### local_stream_send_rights
+
+```mach
+pub fun local_stream_send_rights(fd: usize, buffer: *u8, length: usize, descriptors: *usize, descriptor_count: usize) i64
+```
+
+send bytes together with borrowed descriptor rights over a local stream
+
+a zero descriptor_count sends plain bytes without an empty SCM_RIGHTS record.
+descriptors remain owned by the caller; on a partial positive byte write the
+kernel has already sent the rights with the first chunk.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open socket descriptor |
+| `buffer` | bytes to send, nil only when length is 0 |
+| `length` | bytes to send, must be non-zero when descriptor_count > 0 |
+| `descriptors` | borrowed native descriptors, nil only when descriptor_count is 0 |
+| `descriptor_count` | count of descriptors to send, at most SCM_MAX_FD |
+| **returns** | bytes sent, or a negative native code |
+
+### local_stream_recv_rights
+
+```mach
+pub fun local_stream_recv_rights(fd: usize, buffer: *u8, length: usize, descriptors: *usize, descriptor_capacity: usize, received_descriptors: *usize) i64
+```
+
+receive bytes and SCM_RIGHTS descriptors on a local stream
+
+darwin lacks MSG_CMSG_CLOEXEC, so FD_CLOEXEC is applied via fcntl(F_SETFD,
+FD_CLOEXEC) right after recvmsg returns; an inherent narrow window exists if
+another thread calls fork/exec concurrently. output slots are pre-filled with
+-1 and received_descriptors is zeroed before any validation return.
+
+| Parameter | |
+| :--- | :--- |
+| `fd` | the open socket descriptor |
+| `buffer` | receives the bytes |
+| `length` | bytes to read at most, must be non-zero |
+| `descriptors` | receives installed SCM_RIGHTS descriptors |
+| `descriptor_capacity` | capacity of descriptors in entries |
+| `received_descriptors` | receives the count written into descriptors |
+| **returns** | bytes read, 0 at end of stream, or a negative native code |
 
 ### sock_write_vector
 
