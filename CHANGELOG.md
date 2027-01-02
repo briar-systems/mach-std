@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.21.0] - 2027-01-02
+
+### Added
+
+- `std.net.local` passes open descriptors between processes over a local stream, on linux and darwin (#1458). `stream_write_descriptors` sends up to 253 of them along with at least one byte, and `stream_read_descriptors` receives them as `Descriptor` values the caller owns and closes, or hands on with `descriptor_into_raw`. They arrive closed on exec. Where more arrive than the caller has room for, all are closed and the read is refused with `RANGE`. A byte stream keeps no message boundaries, so a protocol that passes descriptors needs its own framing. `capabilities().descriptor_passing` says whether a system has it, and elsewhere the calls answer `UNSUPPORTED`. `stream_read` and `std.net.async.local` still take bytes only. Thanks to @eppingtj.
+
 ## [11.20.0] - 2027-01-01
 
 Needs mach 8.29.0.
