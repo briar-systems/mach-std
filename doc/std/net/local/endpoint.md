@@ -140,7 +140,7 @@ the maximum number of descriptors one local stream call may pass or receive
 
 | Parameter | |
 | :--- | :--- |
-| **returns** | SCM_MAX_FD (253) on linux and darwin, 0 on all other targets |
+| **returns** | SCM_MAX_FD on linux and darwin, 0 on all other targets |
 
 ### maximum_name_length
 

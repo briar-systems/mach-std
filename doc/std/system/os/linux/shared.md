@@ -3548,7 +3548,8 @@ send bytes together with borrowed descriptor rights over a local stream
 
 a zero descriptor_count sends plain bytes without an empty SCM_RIGHTS record.
 descriptors remain owned by the caller; on a partial positive byte write the
-kernel has already sent the rights with the first chunk.
+kernel has already sent the rights with the first chunk. retries automatically
+on EINTR.
 
 | Parameter | |
 | :--- | :--- |
@@ -3570,7 +3571,11 @@ receive bytes and SCM_RIGHTS descriptors into caller storage with MSG_CMSG_CLOEX
 output slots are pre-filled with -1 and received_descriptors is zeroed before
 any validation return. malformed records, truncation, or an undersized
 descriptor array close every installed descriptor exactly once. SCM_PIDFD
-records are closed once without double-closing returned SCM_RIGHTS.
+records are closed once without double-closing returned SCM_RIGHTS. when a
+read fails with ERANGE (undersized descriptor array or MSG_CTRUNC) or EIO
+(malformed control data), the descriptors are closed and the bytes that
+arrived with them have already been consumed, with the stream continuing
+behind them; the caller should close the stream.
 
 | Parameter | |
 | :--- | :--- |

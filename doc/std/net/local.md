@@ -41,6 +41,19 @@ FD_CLOEXEC is applied via fcntl(F_SETFD, FD_CLOEXEC) immediately after recvmsg
 returns, leaving an inherent narrow window if another thread forks and execs
 concurrently.
 
+on linux stream sockets, one read can join a preceding plain write with the
+descriptor-bearing write after it (for example, "abc" written plainly then "d"
+with one descriptor yields "abcd" and the descriptor in a 16-byte read), so a
+caller cannot assume the first byte read is the byte the descriptors were sent
+with. a protocol carrying descriptors needs its own framing, such as reading
+exact byte counts up to the message that carries descriptors.
+
+when a read fails with RANGE (undersized descriptor array or MSG_CTRUNC) or
+another post-recvmsg refusal (malformed control data or darwin FD_CLOEXEC
+failure), the descriptors are closed and the bytes that arrived with them
+have already been consumed, with the stream continuing behind them; the caller
+should close the stream.
+
 raw os sock_recv and sock_receive_message keep native ancillary behaviour and
 do not give this byte-only contract.
 
@@ -442,6 +455,19 @@ before any capability or argument check. callers own the returned descriptors
 and must close or transfer them. on linux MSG_CMSG_CLOEXEC is used; on darwin
 FD_CLOEXEC is set immediately after recvmsg returns.
 
+on linux stream sockets, one read can join a preceding plain write with the
+descriptor-bearing write after it (for example, "abc" written plainly then "d"
+with one descriptor yields "abcd" and the descriptor in a 16-byte read), so a
+caller cannot assume the first byte read is the byte the descriptors were sent
+with. a protocol carrying descriptors needs its own framing, such as reading
+exact byte counts up to the message that carries descriptors.
+
+when a read fails with RANGE (undersized descriptor array or MSG_CTRUNC) or
+another post-recvmsg refusal (malformed control data or darwin FD_CLOEXEC
+failure), the descriptors are closed and the bytes that arrived with them
+have already been consumed, with the stream continuing behind them; the caller
+should close the stream.
+
 | Parameter | |
 | :--- | :--- |
 | `stream` | the open stream |
@@ -449,7 +475,7 @@ FD_CLOEXEC is set immediately after recvmsg returns.
 | `length` | buffer size in bytes, must be non-zero |
 | `descriptors` | output slots for received descriptors |
 | `descriptor_capacity` | capacity of descriptors in entries |
-| **returns** | bytes and descriptor counts, UNSUPPORTED where descriptor passing is unavailable, INVALID for bad arguments, RANGE when more descriptors arrive than fit or control data is truncated (all closed), or the read failure |
+| **returns** | bytes and descriptor counts, UNSUPPORTED where descriptor passing is unavailable, INVALID for bad arguments, RANGE when more descriptors arrive than fit or control data is truncated (all closed, bytes consumed), or the read failure |
 
 ### stream_shutdown_write
 
