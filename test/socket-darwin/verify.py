@@ -22,15 +22,15 @@ def quiet(executable, mode):
 
 SHARED = "src/system/os/darwin/shared.mach"
 
-# the flag configuration answers EIO where it sets O_NONBLOCK
+# the flag configuration answers EIO where it is asked for a nonblocking socket
 REFUSE = Edit(SHARED,
-              "        val changed: i64 = set_file_flags(fd, current::i32 | O_NONBLOCK);\n",
-              "        val changed: i64 = EIO;\n")
+              "    ret sock_set_nonblocking(fd::usize, nonblocking);\n",
+              "    if (nonblocking) { ret EIO; }\n    ret sock_set_nonblocking(fd::usize, nonblocking);\n")
 
 # each cleanup close sits in the creation or the accept path that owns the descriptor
-CREATE = "    val raw: i32 = ls.socket(domain, typ, protocol);\n"
-ACCEPT = "    val raw: i32 = ls.accept(fd::i32, addr, addrlen);\n"
-CLOSE = "    if (raw == -1) { ret ls.fail_errno(); }\n    val configured: i64 = configure_socket_flags(raw, nonblocking, non_inheritable);\n    if (configured < 0) {\n"
+CREATE = "    if (configured >= 0) { configured = configure_socket_flags(raw, nonblocking, non_inheritable); }\n"
+ACCEPT = "    if (configured >= 0 || configured == EINVAL) { configured = configure_socket_flags(raw, nonblocking, non_inheritable); }\n"
+CLOSE = "    if (configured < 0) {\n"
 
 
 def leak(path):
